@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
+#include <string_view>
 #include <thread>
 #include "libc/semaphore.h"
 #include "libc/unistd.h"
@@ -553,6 +554,51 @@ void guest_gettimeofday_reports_unix_seconds_and_microseconds() {
     require(timezone[0] == 0 && timezone[1] == 0);
 }
 
+struct ThreadInspection {
+    std::atomic<bool> release{false};
+    uintptr_t local_address = 0;
+    int tid = 0;
+};
+
+void* BIONIC_CALL wait_for_inspection(void* argument) {
+    auto& state = *static_cast<ThreadInspection*>(argument);
+    int local = 0;
+    state.local_address = reinterpret_cast<uintptr_t>(&local);
+    state.tid = gettid();
+    state.release.wait(false);
+    return nullptr;
+}
+
+void guest_thread_attributes_report_windows_stack_and_identity() {
+    // Arrange
+    ThreadInspection state;
+    pthread_t thread{};
+    require(pthread_create(&thread, nullptr, wait_for_inspection, &state) == 0);
+    pthread_attr_t attr{};
+    void* base = nullptr;
+    size_t size = 0;
+    size_t guard = 0;
+    char name[16]{};
+
+    // Act
+    const int queried = pthread_getattr_np(thread, &attr);
+    const int stack = pthread_attr_getstack(&attr, &base, &size);
+    const int protection = pthread_attr_getguardsize(&attr, &guard);
+    const int set = pthread_setname_np(thread, "guest-worker");
+    const int get = pthread_getname_np(thread, name, sizeof(name));
+    const int tid = pthread_gettid_np(thread);
+    state.release.store(true);
+    state.release.notify_one();
+    const int joined = pthread_join(thread, nullptr);
+
+    // Assert
+    const auto bottom = reinterpret_cast<uintptr_t>(base);
+    require(queried == 0 && stack == 0 && protection == 0 && bottom && guard && size > guard);
+    require(state.local_address >= bottom && state.local_address - bottom < size);
+    require(set == 0 && get == 0 && std::string_view(name) == "guest-worker");
+    require(tid > 0 && tid == state.tid && joined == 0 && pthread_gettid_np(thread) == -1);
+}
+
 void guest_signal_sets_cover_the_android_signal_number_range() {
     // Arrange
     bionic_sigset64_t mask = UINT64_MAX;
@@ -585,6 +631,7 @@ void run_vfs_path_tests();
 void run_vfs_io_tests();
 
 int main() {
+    guest_thread_attributes_report_windows_stack_and_identity();
     guest_signal_sets_cover_the_android_signal_number_range();
     guest_gettimeofday_reports_unix_seconds_and_microseconds();
     guest_system_queries_report_host_page_and_thread_identity();

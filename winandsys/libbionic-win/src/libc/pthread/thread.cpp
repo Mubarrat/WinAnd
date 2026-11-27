@@ -1,14 +1,22 @@
 #include <Windows.h>
 #include <process.h>
+#include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
 
 #include "libc/pthread.h"
+#include "libc/sched.h"
+#include "libc/stdlib.h"
+#include "libc/unistd.h"
+#include "libc/errno.h"
 
 namespace bionic {
 void cleanup_pthread_keys();
@@ -20,6 +28,7 @@ constexpr int kNoThread = 3;
 constexpr int kAgain = 11;
 constexpr int kInvalid = 22;
 constexpr int kDeadlock = 35;
+constexpr int kRange = 34;
 constexpr int kNotSupported = 95;
 constexpr uint32_t kDetached = 1;
 constexpr size_t kDefaultStackSize = 1024 * 1024;
@@ -33,6 +42,8 @@ struct Thread {
     bool detached = false;
     bool joining = false;
     bool finished = false;
+    bool stack_ready = false;
+    pthread_attr_t stack{};
 
     ~Thread() {
         if (handle) CloseHandle(handle);
@@ -43,10 +54,39 @@ std::atomic<pthread_t> next_id{1};
 thread_local pthread_t current_id = 0;
 thread_local Thread* current_thread = nullptr;
 std::mutex threads_mutex;
+std::condition_variable thread_started;
 std::map<pthread_t, std::shared_ptr<Thread>> threads;
 
 pthread_t allocate_id() {
     return next_id.fetch_add(1, std::memory_order_relaxed);
+}
+
+pthread_attr_t current_stack() {
+    pthread_attr_t attr{};
+    ULONG_PTR low, high;
+    GetCurrentThreadStackLimits(&low, &high);
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(&attr, &region, sizeof(region))) return attr;
+    const auto base = reinterpret_cast<uintptr_t>(region.AllocationBase);
+    if (!base || base >= high) return attr;
+    attr.stack_base = region.AllocationBase;
+    attr.stack_size = high - base;
+    for (auto cursor = base; cursor < high;) {
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &region, sizeof(region)) ||
+            region.AllocationBase != attr.stack_base) break;
+        if (region.Protect & PAGE_GUARD) {
+            attr.guard_size = region.RegionSize;
+            break;
+        }
+        cursor = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
+    }
+    return attr;
+}
+
+std::shared_ptr<Thread> find_live_thread(pthread_t id) {
+    std::lock_guard lock(threads_mutex);
+    const auto entry = threads.find(id);
+    return entry != threads.end() && !entry->second->finished ? entry->second : nullptr;
 }
 
 void finish_thread(void* result) {
@@ -64,6 +104,13 @@ unsigned __stdcall start_thread(void* context) {
     auto* thread = static_cast<Thread*>(context);
     current_thread = thread;
     current_id = thread->id;
+    const auto stack = current_stack();
+    {
+        std::lock_guard lock(threads_mutex);
+        thread->stack = stack;
+        thread->stack_ready = true;
+    }
+    thread_started.notify_all();
     void* result = thread->start(thread->argument);
     finish_thread(result);
     return 0;
@@ -74,6 +121,7 @@ unsigned __stdcall start_thread(void* context) {
 int pthread_attr_init(pthread_attr_t* attr) {
     *attr = {};
     attr->stack_size = kDefaultStackSize;
+    attr->guard_size = getpagesize();
     return 0;
 }
 
@@ -95,6 +143,22 @@ int pthread_attr_setdetachstate(pthread_attr_t* attr, int state) {
 
 int pthread_attr_getstacksize(const pthread_attr_t* attr, size_t* size) {
     *size = attr->stack_size;
+    return 0;
+}
+
+int pthread_attr_getstack(const pthread_attr_t* attr, void** base, size_t* size) {
+    *base = attr->stack_base;
+    *size = attr->stack_size;
+    return 0;
+}
+
+int pthread_attr_getguardsize(const pthread_attr_t* attr, size_t* size) {
+    *size = attr->guard_size;
+    return 0;
+}
+
+int pthread_attr_getschedparam(const pthread_attr_t* attr, sched_param* param) {
+    param->sched_priority = attr->sched_priority;
     return 0;
 }
 
@@ -140,6 +204,67 @@ pthread_t pthread_self(void) {
 
 int pthread_equal(pthread_t left, pthread_t right) {
     return left == right;
+}
+
+int pthread_getattr_np(pthread_t id, pthread_attr_t* attr) {
+    std::unique_lock lock(threads_mutex);
+    if (id == pthread_self() && !current_thread) {
+        lock.unlock();
+        *attr = current_stack();
+        return attr->stack_base ? 0 : kNotSupported;
+    }
+    const auto entry = threads.find(id);
+    if (entry == threads.end() || entry->second->finished) return kNoThread;
+    const auto thread = entry->second;
+    thread_started.wait(lock, [&] { return thread->stack_ready; });
+    if (thread->finished) return kNoThread;
+    *attr = thread->stack;
+    if (thread->detached) attr->flags |= kDetached;
+    return attr->stack_base ? 0 : kNotSupported;
+}
+
+int pthread_gettid_np(pthread_t id) {
+    if (id == pthread_self()) return static_cast<int>(GetCurrentThreadId());
+    const auto thread = find_live_thread(id);
+    const DWORD tid = thread ? GetThreadId(thread->handle) : 0;
+    if (tid) return static_cast<int>(tid);
+    errno = kNoThread;
+    return -1;
+}
+
+int pthread_getname_np(pthread_t id, char* name, size_t size) {
+    constexpr size_t task_name_size = 16;
+    if (!name) return kInvalid;
+    if (size < task_name_size) return kRange;
+    const auto other = id == pthread_self() ? nullptr : find_live_thread(id);
+    if (id != pthread_self() && !other) return kNoThread;
+    PWSTR description = nullptr;
+    if (FAILED(GetThreadDescription(other ? other->handle : GetCurrentThread(), &description)))
+        return kNoThread;
+    const int converted = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, description, -1,
+        name, static_cast<int>((std::min)(size, size_t{INT_MAX})), nullptr, nullptr);
+    const bool unnamed = !*description;
+    LocalFree(description);
+    if (!converted) return kRange;
+    if (unnamed) {
+        const auto* program = getprogname();
+        const auto length = (std::min)(std::strlen(program), task_name_size - 1);
+        std::memcpy(name, program, length);
+        name[length] = '\0';
+    }
+    return 0;
+}
+
+int pthread_setname_np(pthread_t id, const char* name) {
+    if (!name) return kInvalid;
+    wchar_t description[16];
+    if (std::strlen(name) >= std::size(description)) return kRange;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, description,
+            static_cast<int>(std::size(description)))) return kInvalid;
+    const auto other = id == pthread_self() ? nullptr : find_live_thread(id);
+    if (id != pthread_self() && !other) return kNoThread;
+    return SUCCEEDED(SetThreadDescription(other ? other->handle : GetCurrentThread(), description))
+        ? 0 : kNoThread;
 }
 
 void pthread_exit(void* result) {
