@@ -3,12 +3,208 @@
 #include "elf_image.h"
 #include "encoding.h"
 #include "package_file.h"
+#include "libdl/dlfcn.h"
+#include "libc/sys/system_properties.h"
+#include "winand/dl_backend.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <fstream>
 #include <filesystem>
+#include <map>
+#include <memory>
+#include <set>
 #include <string>
+#include <vector>
 
 namespace {
+
+const wchar_t bridge_module_anchor = L'\0';
+
+std::filesystem::path BridgeDirectory() {
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, &bridge_module_anchor, &module))
+        throw std::runtime_error("Cannot locate the ART bridge DLL");
+    wchar_t path[32768];
+    const DWORD length = GetModuleFileNameW(module, path, 32768);
+    if (!length || length >= 32768)
+        throw std::runtime_error("Cannot read the ART bridge DLL path");
+    return std::filesystem::path(std::wstring_view(path, length)).parent_path();
+}
+
+bool ProvidedByBionic(std::string_view name) {
+    return name == "libc.so" || name == "libm.so" || name == "libdl.so" || name == "libdl_android.so" ||
+           name == "libstatspull.so" || name == "libstatssocket.so";
+}
+
+void SeedBuildProperties(const std::filesystem::path& system) {
+    const auto path = system / L"build.prop";
+    if (!std::filesystem::is_regular_file(path)) return;
+    const winand::PackageFile file(path);
+    std::string_view rest(file.bytes().data(), file.bytes().size());
+    while (!rest.empty()) {
+        const auto newline = rest.find('\n');
+        auto line = rest.substr(0, newline);
+        rest = newline == rest.npos ? std::string_view{} : rest.substr(newline + 1);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        const auto separator = line.find('=');
+        if (line.empty() || line.front() == '#' || separator == line.npos ||
+            line.find('\0') != line.npos) continue;
+        const std::string name(line.substr(0, separator));
+        const std::string value(line.substr(separator + 1));
+        winand_property_seed(name.c_str(), value.c_str());
+    }
+}
+
+class ArtLibraries {
+public:
+    using MissingImports = std::map<std::string, std::set<std::string>>;
+
+    ArtLibraries(const std::filesystem::path& system, const std::vector<std::filesystem::path>& dirs,
+                 MissingImports* missing = nullptr)
+        : system_(system), dirs_(dirs), missing_(missing),
+          previous_backend_(winand_set_dl_backend(&backend_)) {}
+
+    ~ArtLibraries() { winand_set_dl_backend(previous_backend_); }
+
+    std::filesystem::path Find(std::string_view name) const {
+        const auto filename = std::filesystem::path(winand::decode_text(name));
+        if (filename != filename.filename() || filename.empty() ||
+            filename == L"." || filename == L"..")
+            throw std::runtime_error("Invalid ELF dependency name");
+        for (const auto& dir : dirs_) {
+            if (std::filesystem::is_regular_file(dir / filename))
+                return dir / filename;
+        }
+        return {};
+    }
+
+    const winand::elf::Image& Load(const std::filesystem::path& path) {
+        const auto [entry, inserted] = images_.try_emplace(path);
+        if (!inserted) {
+            if (!entry->second)
+                throw std::runtime_error("Circular ELF dependency: " + path.filename().string());
+            return *entry->second;
+        }
+        try {
+            const winand::PackageFile file(path);
+            const auto relative = path.lexically_relative(system_).generic_u8string();
+            std::string guest_path;
+            if (!relative.empty() && !relative.starts_with(u8"../")) {
+                guest_path = (relative.starts_with(u8"apex/") ? "/" : "/system/") +
+                    std::string(relative.begin(), relative.end());
+            } else {
+                const auto host = path.generic_u8string();
+                if (host.size() >= 3 && host[1] == u8':' && host[2] == u8'/')
+                    guest_path = "/mnt/" + std::string(1, static_cast<char>(host[0])) +
+                        std::string(host.begin() + 2, host.end());
+            }
+            std::vector<const winand::elf::Image*> dependencies;
+            bool uses_bionic = false;
+            winand::elf::Image::ReportMissingImport report;
+            if (missing_) {
+                report = [&](std::string_view symbol) {
+                    (*missing_)[std::string(symbol)].insert(winand::encode_text(
+                        path.filename().wstring(), winand::Encoding::Utf8));
+                };
+            }
+            entry->second = std::make_unique<winand::elf::Image>(file.bytes(),
+                [&](std::string_view symbol) -> void* {
+                    for (const auto* dependency : dependencies) {
+                        if (auto* address = dependency->FindSymbol(symbol))
+                            return address;
+                    }
+                    if (!uses_bionic || !bionic_)
+                        return nullptr;
+                    const std::string name(symbol);
+                    return reinterpret_cast<void*>(GetProcAddress(bionic_, name.c_str()));
+                },
+                [&](std::string_view name) {
+                    if (ProvidedByBionic(name)) {
+                        if (!bionic_)
+                            throw std::runtime_error("libbionic-win.dll is unavailable");
+                        uses_bionic = true;
+                        return;
+                    }
+                    const auto dependency = Find(name);
+                    if (dependency.empty())
+                        throw std::runtime_error("Missing ELF dependency: " + std::string(name));
+                    dependencies.push_back(&Load(dependency));
+                }, guest_path, std::move(report));
+            return *entry->second;
+        } catch (...) {
+            images_.erase(entry);
+            throw;
+        }
+    }
+
+private:
+    static void* OpenLibrary(void* context, const char* name, int flags) noexcept {
+        auto& libraries = *static_cast<ArtLibraries*>(context);
+        try {
+            void* handle = &libraries;
+            if (name && !ProvidedByBionic(name)) {
+                const auto path = libraries.Find(name);
+                if (path.empty() || ((flags & RTLD_NOLOAD) && !libraries.images_.contains(path)))
+                    return nullptr;
+                handle = const_cast<winand::elf::Image*>(&libraries.Load(path));
+            } else if (name) {
+                handle = libraries.bionic_;
+                if (!handle) return nullptr;
+            }
+            ++libraries.handles_[handle];
+            return handle;
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
+    static void* FindSymbol(void* context, void* handle, const char* name) noexcept {
+        auto& libraries = *static_cast<ArtLibraries*>(context);
+        if (handle && !libraries.handles_.contains(handle)) return nullptr;
+        if (!handle || handle == &libraries) {
+            for (const auto& [path, image] : libraries.images_) {
+                if (image) {
+                    if (auto* address = image->FindSymbol(name)) return address;
+                }
+            }
+        } else if (handle != libraries.bionic_) {
+            return static_cast<winand::elf::Image*>(handle)->FindSymbol(name);
+        }
+        return libraries.bionic_
+            ? reinterpret_cast<void*>(GetProcAddress(libraries.bionic_, name)) : nullptr;
+    }
+
+    static int CloseLibrary(void* context, void* handle) noexcept {
+        auto& handles = static_cast<ArtLibraries*>(context)->handles_;
+        const auto entry = handles.find(handle);
+        if (entry == handles.end()) return -1;
+        if (--entry->second == 0) handles.erase(entry);
+        return 0;
+    }
+
+    static int FindAddress(void* context, const void* address, Dl_info* info) noexcept {
+        const auto& libraries = *static_cast<ArtLibraries*>(context);
+        for (const auto& [path, image] : libraries.images_) {
+            winand::elf::Image::AddressInfo entry{};
+            if (image && image->DescribeAddress(address, entry)) {
+                *info = {entry.path, entry.base, entry.symbol_name, entry.symbol_address};
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    const std::filesystem::path& system_;
+    const std::vector<std::filesystem::path>& dirs_;
+    MissingImports* missing_;
+    HMODULE bionic_ = GetModuleHandleW(L"libbionic-win.dll");
+    std::map<std::filesystem::path, std::unique_ptr<winand::elf::Image>> images_;
+    std::map<void*, size_t> handles_;
+    const WinAndDlBackend backend_{this, OpenLibrary, FindSymbol, CloseLibrary, FindAddress};
+    const WinAndDlBackend* previous_backend_;
+};
 
 int Fail(wchar_t* error, std::uint32_t capacity, std::wstring_view message, int code) {
     if (error && capacity) {
@@ -19,21 +215,83 @@ int Fail(wchar_t* error, std::uint32_t capacity, std::wstring_view message, int 
     return code;
 }
 
+std::wstring SaveImportAudit(const std::string& message) {
+    wchar_t directory[MAX_PATH];
+    const DWORD length = GetTempPathW(MAX_PATH, directory);
+    if (!length || length >= MAX_PATH) return {};
+    wchar_t filename[MAX_PATH];
+    if (!GetTempFileNameW(directory, L"WAN", 0, filename)) return {};
+    std::ofstream report(std::filesystem::path(filename), std::ios::binary | std::ios::trunc);
+    report.write(message.data(), static_cast<std::streamsize>(message.size()));
+    report.close();
+    if (report) return filename;
+    DeleteFileW(filename);
+    return {};
+}
+
 int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std::uint32_t capacity) {
     if (!guest || !guest->runtime_folder || !session)
         return Fail(error, capacity, L"Invalid ART bridge launch request.", ERROR_INVALID_PARAMETER);
     *session = nullptr;
 
     try {
-        const auto art = std::filesystem::path(guest->runtime_folder).parent_path() /
-            L"system/apex/com.android.art/lib64/libart.so";
+        const auto system = std::filesystem::path(guest->runtime_folder).parent_path() / L"system";
+        const auto android = BridgeDirectory() / L"android";
+        const auto staged = system / L"apex/com.android.art/lib64/libart.so";
+        const auto bundled = android / L"libart.so";
+        const auto& art = std::filesystem::is_regular_file(bundled) ? bundled : staged;
         if (!std::filesystem::is_regular_file(art))
             return Fail(error, capacity, L"ART is missing. Expected the staged x86-64 library at:\n" +
-                art.wstring(), ERROR_FILE_NOT_FOUND);
+                bundled.wstring() + L"\n" + staged.wstring(), ERROR_FILE_NOT_FOUND);
 
         try {
             const winand::PackageFile library(art);
-            const winand::elf::Image image(library.bytes());
+            std::vector<std::filesystem::path> library_dirs{
+                android, staged.parent_path(), system / L"lib64"};
+            if (std::filesystem::is_directory(system / L"apex")) {
+                for (const auto& apex : std::filesystem::directory_iterator(system / L"apex")) {
+                    if (apex.is_directory())
+                        library_dirs.push_back(apex.path() / L"lib64");
+                }
+            }
+            std::sort(library_dirs.begin() + 3, library_dirs.end());
+            ArtLibraries::MissingImports imports;
+            {
+                ArtLibraries audit(system, library_dirs, &imports);
+                std::wstring missing;
+                for (const auto& name : winand::elf::Image::NeededLibraries(library.bytes())) {
+                    if (!ProvidedByBionic(name) && audit.Find(name).empty())
+                        missing += L"\n" + winand::decode_text(name);
+                }
+                if (!missing.empty())
+                    return Fail(error, capacity, L"The staged Android image is missing ART dependencies:\n" +
+                        art.wstring() + missing, ERROR_MOD_NOT_FOUND);
+                audit.Load(art);
+            }
+            if (!imports.empty()) {
+                std::string message = "Unresolved ELF symbols (" + std::to_string(imports.size()) + "):\n";
+                for (const auto& [name, modules] : imports) {
+                    message += "  " + name + " [";
+                    const char* separator = "";
+                    for (const auto& module : modules) {
+                        message += separator + module;
+                        separator = ", ";
+                    }
+                    message += "]\n";
+                }
+                std::fputs(message.c_str(), stderr);
+                OutputDebugStringA(message.c_str());
+                auto dialog = winand::decode_text(message);
+                if (const auto report = SaveImportAudit(message); !report.empty()) {
+                    const auto newline = dialog.find(L'\n');
+                    dialog.insert(newline + 1, L"Full report: " + report + L"\n\n");
+                }
+                return Fail(error, capacity, dialog, ERROR_PROC_NOT_FOUND);
+            }
+            ArtLibraries libraries(system, library_dirs);
+            SeedBuildProperties(system);
+
+            const auto& image = libraries.Load(art);
             if (!image.FindFunction("JNI_CreateJavaVM"))
                 return Fail(error, capacity, L"The staged ART library has no JNI_CreateJavaVM export.",
                             ERROR_PROC_NOT_FOUND);

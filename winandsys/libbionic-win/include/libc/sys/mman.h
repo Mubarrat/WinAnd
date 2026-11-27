@@ -28,6 +28,9 @@ BIONIC_API void* mmap64(void* address, size_t length, int protection, int flags,
 BIONIC_API int munmap(void* address, size_t length);
 BIONIC_API int mprotect(void* address, size_t length, int protection);
 BIONIC_API int msync(void* address, size_t length, int flags);
+BIONIC_API int mlock(const void* address, size_t length);
+BIONIC_API int munlock(const void* address, size_t length);
+BIONIC_API int mincore(void* address, size_t length, unsigned char* residency);
 
 #ifdef __cplusplus
 }

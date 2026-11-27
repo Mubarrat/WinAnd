@@ -1,4 +1,6 @@
 #include <Windows.h>
+#include <Psapi.h>
+#include <algorithm>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -8,6 +10,7 @@
 #include "libc/sys/mman.h"
 #include "libc/vfs/mapping.h"
 #include "libc/errno.h"
+#include "winand/mapped_image.h"
 
 namespace {
 
@@ -32,6 +35,7 @@ struct Mapping {
 
 std::mutex mapping_mutex;
 std::map<uintptr_t, Mapping> mappings;
+std::map<const void*, std::vector<bionic::vfs::MappingRegion>> loaded_images;
 
 const SYSTEM_INFO& system_info() {
     static const SYSTEM_INFO info = [] {
@@ -96,7 +100,31 @@ std::vector<bionic::vfs::MappingRegion> bionic::vfs::mapping_regions() {
     std::vector<MappingRegion> regions;
     regions.reserve(mappings.size());
     for (const auto& [address, mapping] : mappings) regions.push_back(mapping.region);
+    for (const auto& [base, image] : loaded_images)
+        regions.insert(regions.end(), image.begin(), image.end());
+    std::ranges::sort(regions, {}, &MappingRegion::start);
     return regions;
+}
+
+int winand_register_image(const void* base, const char* path,
+                          const winand_image_segment* segments, size_t count) {
+    try {
+        std::vector<bionic::vfs::MappingRegion> regions;
+        regions.reserve(count);
+        for (size_t index = 0; index < count; ++index) {
+            const auto& segment = segments[index];
+            regions.push_back({segment.start, segment.end, segment.offset, 0, 0, false, path});
+        }
+        std::lock_guard lock(mapping_mutex);
+        return loaded_images.try_emplace(base, std::move(regions)).second ? 0 : -1;
+    } catch (const std::bad_alloc&) {
+        return -1;
+    }
+}
+
+void winand_unregister_image(const void* base) {
+    std::lock_guard lock(mapping_mutex);
+    loaded_images.erase(base);
 }
 
 void* mmap64(void* address, size_t length, int protection, int flags, int fd, int64_t offset) {
@@ -276,6 +304,74 @@ int msync(void* address, size_t length, int flags) {
     if (!mapping) return fail(12);
     if (mapping->flush && (flags & MS_SYNC) && !FlushViewOfFile(address, length)) {
         return fail(memory_error(GetLastError()));
+    }
+    return 0;
+}
+
+namespace {
+
+int set_residency_lock(const void* address, size_t length, bool lock_pages) {
+    if (!length) return 0;
+    const auto start = reinterpret_cast<uintptr_t>(address);
+    if (length > (std::numeric_limits<uintptr_t>::max)() - start) return fail(22);
+
+    const auto page = system_info().dwPageSize;
+    const auto base = start & ~static_cast<uintptr_t>(page - 1);
+    size_t rounded;
+    if (!round_length(length + (start - base), rounded)) return fail(22);
+    if (rounded > (std::numeric_limits<uintptr_t>::max)() - base) return fail(22);
+
+    std::lock_guard lock(mapping_mutex);
+    if (!containing(base, rounded)) return fail(12);
+    auto* region = reinterpret_cast<void*>(base);
+    if (lock_pages ? VirtualLock(region, rounded) : VirtualUnlock(region, rounded)) return 0;
+    const DWORD error = GetLastError();
+    if (!lock_pages && error == ERROR_NOT_LOCKED) return 0;
+    if (error == ERROR_WORKING_SET_QUOTA) return fail(12);
+    return fail(memory_error(error));
+}
+
+} // namespace
+
+int mlock(const void* address, size_t length) {
+    return set_residency_lock(address, length, true);
+}
+
+int munlock(const void* address, size_t length) {
+    return set_residency_lock(address, length, false);
+}
+
+int mincore(void* address, size_t length, unsigned char* residency) {
+    const auto start = reinterpret_cast<uintptr_t>(address);
+    const auto page = system_info().dwPageSize;
+    if (start % page) return fail(22);
+    if (!length) return 0;
+    size_t rounded;
+    if (!round_length(length, rounded) ||
+        rounded > (std::numeric_limits<uintptr_t>::max)() - start) return fail(12);
+    if (!residency) return fail(14);
+
+    std::lock_guard lock(mapping_mutex);
+    for (auto cursor = start; cursor < start + rounded;) {
+        MEMORY_BASIC_INFORMATION region{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &region, sizeof(region)) ||
+            region.State != MEM_COMMIT) return fail(12);
+        const auto base = reinterpret_cast<uintptr_t>(region.BaseAddress);
+        const auto available = region.RegionSize - (cursor - base);
+        cursor += std::min(available, start + rounded - cursor);
+    }
+
+    PSAPI_WORKING_SET_EX_INFORMATION pages[128]{};
+    const size_t count = rounded / page;
+    for (size_t offset = 0; offset < count;) {
+        const size_t batch = std::min(count - offset, std::size(pages));
+        for (size_t index = 0; index < batch; ++index)
+            pages[index].VirtualAddress = reinterpret_cast<void*>(start + (offset + index) * page);
+        if (!K32QueryWorkingSetEx(GetCurrentProcess(), pages, static_cast<DWORD>(batch * sizeof(pages[0]))))
+            return fail(memory_error(GetLastError()));
+        for (size_t index = 0; index < batch; ++index)
+            residency[offset + index] = pages[index].VirtualAttributes.Valid ? 1 : 0;
+        offset += batch;
     }
     return 0;
 }

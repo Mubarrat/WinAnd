@@ -76,3 +76,11 @@ uint64_t bionic_strtoull(const char* text, char** end, int base) {
 extern "C" BIONIC_API int bionic_atoi(const char* text) {
     return static_cast<int>(bionic_strtoll(text, nullptr, 10));
 }
+
+int64_t bionic_strtoll_l(const char* text, char** end, int base, bionic_locale_t) {
+    return bionic_strtoll(text, end, base);
+}
+
+uint64_t bionic_strtoull_l(const char* text, char** end, int base, bionic_locale_t) {
+    return bionic_strtoull(text, end, base);
+}

@@ -1,4 +1,5 @@
 #include "libc/pthread.h"
+#include "libc/signal.h"
 
 #include <Windows.h>
 #include <array>
@@ -552,6 +553,31 @@ void guest_gettimeofday_reports_unix_seconds_and_microseconds() {
     require(timezone[0] == 0 && timezone[1] == 0);
 }
 
+void guest_signal_sets_cover_the_android_signal_number_range() {
+    // Arrange
+    bionic_sigset64_t mask = UINT64_MAX;
+    static_assert(sizeof(mask) == 8);
+    const int minimum = __libc_current_sigrtmin();
+    const int maximum = __libc_current_sigrtmax();
+    require(sigemptyset64(&mask) == 0);
+
+    // Act
+    const int first = sigaddset(&mask, 1);
+    const int last = sigaddset64(&mask, maximum);
+    const auto bits = mask;
+    const int removed = sigdelset64(&mask, 1);
+    const int member = sigismember(&mask, maximum);
+    const int invalid = sigaddset64(&mask, maximum + 1);
+    const int error = errno;
+    const int filled = sigfillset(&mask);
+
+    // Assert
+    require(minimum == 42 && maximum == 64);
+    require(first == 0 && last == 0 && bits == 0x8000000000000001ull);
+    require(removed == 0 && member == 1 && invalid == -1 && error == 22);
+    require(filled == 0 && mask == UINT64_MAX);
+}
+
 } // namespace
 
 void run_string_tests();
@@ -559,6 +585,7 @@ void run_vfs_path_tests();
 void run_vfs_io_tests();
 
 int main() {
+    guest_signal_sets_cover_the_android_signal_number_range();
     guest_gettimeofday_reports_unix_seconds_and_microseconds();
     guest_system_queries_report_host_page_and_thread_identity();
     recursive_mutex_tracks_lock_depth();

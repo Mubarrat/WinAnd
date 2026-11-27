@@ -1,0 +1,298 @@
+#include "libc/stdio.h"
+#include "libc/fcntl.h"
+#include "libc/malloc.h"
+#include "libc/unistd.h"
+
+#include <atomic>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+
+#include "libc/errno.h"
+
+extern "C" BIONIC_CALL int bionic_fcntl_impl(int fd, int command, int argument);
+
+struct bionic_stream {
+    int fd;
+    int access;
+    bool owned;
+    std::atomic<bool> failed{false};
+    std::atomic<bool> eof{false};
+    int pushed = EOF;
+    std::mutex io;
+
+    bionic_stream(int descriptor, int mode, bool dynamic = false)
+        : fd(descriptor), access(mode & O_ACCMODE), owned(dynamic) {}
+};
+
+namespace {
+bionic_stream input(0, O_RDONLY);
+bionic_stream output(1, O_WRONLY);
+bionic_stream errors(2, O_WRONLY);
+
+int open_flags(const char* mode) {
+    if (!mode) return -1;
+    int flags;
+    switch (*mode) {
+    case 'r': flags = O_RDONLY; break;
+    case 'w': flags = O_WRONLY | O_CREAT | O_TRUNC; break;
+    case 'a': flags = O_WRONLY | O_CREAT | O_APPEND; break;
+    default: return -1;
+    }
+    for (++mode; *mode; ++mode) {
+        switch (*mode) {
+        case '+': flags = (flags & ~O_ACCMODE) | O_RDWR; break;
+        case 'b': break;
+        case 'e': flags |= O_CLOEXEC; break;
+        case 'x': flags |= O_EXCL; break;
+        default: return -1;
+        }
+    }
+    return flags;
+}
+
+// The caller holds the stream lock and supplies a nonempty output buffer.
+int64_t read_stream(bionic_stream& stream, char* buffer, size_t size) {
+    if (stream.access == O_WRONLY) {
+        errno = 9;
+        stream.failed.store(true, std::memory_order_relaxed);
+        return -1;
+    }
+    if (stream.pushed != EOF) {
+        *buffer = static_cast<char>(stream.pushed);
+        stream.pushed = EOF;
+        return 1;
+    }
+    if (stream.eof.load(std::memory_order_relaxed)) return 0;
+    const auto result = read(stream.fd, buffer, size);
+    if (result == 0) stream.eof.store(true, std::memory_order_relaxed);
+    if (result < 0) stream.failed.store(true, std::memory_order_relaxed);
+    return result;
+}
+}
+
+extern "C" {
+bionic_stream* bionic_stdin = &input;
+bionic_stream* bionic_stdout = &output;
+bionic_stream* bionic_stderr = &errors;
+}
+
+int bionic_fileno(bionic_stream* stream) {
+    return stream->fd;
+}
+
+bionic_stream* bionic_fopen(const char* path, const char* mode) {
+    const int flags = open_flags(mode);
+    if (flags == -1) {
+        errno = 22;
+        return nullptr;
+    }
+    auto* stream = new (std::nothrow) bionic_stream(-1, flags, true);
+    if (!stream) {
+        errno = 12;
+        return nullptr;
+    }
+    stream->fd = open(path, flags, 0666);
+    if (stream->fd >= 0) return stream;
+    delete stream;
+    return nullptr;
+}
+
+bionic_stream* bionic_fdopen(int fd, const char* mode) {
+    const int flags = open_flags(mode);
+    if (flags == -1) {
+        errno = 22;
+        return nullptr;
+    }
+    const int status = bionic_fcntl_impl(fd, F_GETFL, 0);
+    if (status < 0) return nullptr;
+    const int access = status & O_ACCMODE;
+    if (access != O_RDWR && access != (flags & O_ACCMODE)) {
+        errno = 22;
+        return nullptr;
+    }
+    std::unique_ptr<bionic_stream> stream(new (std::nothrow) bionic_stream(fd, flags, true));
+    if (!stream) {
+        errno = 12;
+        return nullptr;
+    }
+    if ((flags & O_APPEND) && !(status & O_APPEND) &&
+        bionic_fcntl_impl(fd, F_SETFL, status | O_APPEND) != 0) return nullptr;
+    if ((flags & O_CLOEXEC) && bionic_fcntl_impl(fd, F_SETFD, FD_CLOEXEC) != 0) return nullptr;
+    return stream.release();
+}
+
+int bionic_fclose(bionic_stream* stream) {
+    const int result = close(stream->fd);
+    if (stream->owned) delete stream;
+    return result;
+}
+
+int bionic_feof(bionic_stream* stream) {
+    return stream->eof.load(std::memory_order_relaxed);
+}
+
+void bionic_clearerr(bionic_stream* stream) {
+    std::lock_guard lock(stream->io);
+    stream->failed.store(false, std::memory_order_relaxed);
+    stream->eof.store(false, std::memory_order_relaxed);
+}
+
+size_t bionic_fread(void* data, size_t size, size_t count, bionic_stream* stream) {
+    if (!size || !count) return 0;
+    if (count > (std::numeric_limits<size_t>::max)() / size) {
+        errno = 75;
+        stream->failed.store(true, std::memory_order_relaxed);
+        return 0;
+    }
+    auto* bytes = static_cast<char*>(data);
+    const auto total = size * count;
+    std::lock_guard lock(stream->io);
+    size_t received = 0;
+    while (received < total) {
+        const auto result = read_stream(*stream, bytes + received, total - received);
+        if (result <= 0) break;
+        received += static_cast<size_t>(result);
+    }
+    return received / size;
+}
+
+int bionic_fgetc(bionic_stream* stream) {
+    unsigned char byte;
+    return bionic_fread(&byte, 1, 1, stream) == 1 ? byte : EOF;
+}
+
+char* bionic_fgets(char* buffer, int size, bionic_stream* stream) {
+    if (size <= 0) return nullptr;
+    std::lock_guard lock(stream->io);
+    int copied = 0;
+    while (copied < size - 1) {
+        const auto result = read_stream(*stream, buffer + copied, 1);
+        if (result < 0 || (result == 0 && !copied)) return nullptr;
+        if (result == 0 || buffer[copied++] == '\n') break;
+    }
+    buffer[copied] = '\0';
+    return buffer;
+}
+
+int bionic_ungetc(int ch, bionic_stream* stream) {
+    if (ch == EOF || stream->access == O_WRONLY) return EOF;
+    std::lock_guard lock(stream->io);
+    if (stream->pushed != EOF) return EOF;
+    stream->pushed = static_cast<unsigned char>(ch);
+    stream->eof.store(false, std::memory_order_relaxed);
+    return stream->pushed;
+}
+
+int64_t getdelim(char** line, size_t* capacity, int delimiter, bionic_stream* stream) {
+    if (!line || !capacity) {
+        errno = 22;
+        return -1;
+    }
+
+    std::lock_guard lock(stream->io);
+    size_t length = 0;
+    constexpr size_t max_length = INT64_MAX;
+    constexpr size_t max_capacity = max_length + 1;
+    for (;;) {
+        if (length == max_length) {
+            errno = 75;
+            return -1;
+        }
+        if (!*line || *capacity < length + 2) {
+            const size_t current = *line ? *capacity : 0;
+            const size_t next = current < 128 ? 128 :
+                (current > max_capacity / 2 ? max_capacity : current * 2);
+            auto* resized = static_cast<char*>(bionic_realloc(*line, next));
+            if (!resized) return -1;
+            *line = resized;
+            *capacity = next;
+        }
+
+        const auto result = read_stream(*stream, *line + length, 1);
+        if (result < 0 || (result == 0 && length == 0)) return -1;
+        if (result == 0) break;
+        if (static_cast<unsigned char>((*line)[length++]) == static_cast<unsigned char>(delimiter))
+            break;
+    }
+    (*line)[length] = '\0';
+    return static_cast<int64_t>(length);
+}
+
+int64_t getline(char** line, size_t* capacity, bionic_stream* stream) {
+    return getdelim(line, capacity, '\n', stream);
+}
+
+int bionic_fseek(bionic_stream* stream, int64_t offset, int origin) {
+    std::lock_guard lock(stream->io);
+    if (origin == SEEK_CUR && stream->pushed != EOF) {
+        const auto position = lseek(stream->fd, 0, SEEK_CUR);
+        if (position < 0) return -1;
+        if (position > 0) {
+            if (offset == INT64_MIN) {
+                errno = 22;
+                return -1;
+            }
+            --offset;
+        }
+    }
+    if (lseek(stream->fd, offset, origin) < 0) return -1;
+    stream->pushed = EOF;
+    stream->eof.store(false, std::memory_order_relaxed);
+    return 0;
+}
+
+int64_t bionic_ftell(bionic_stream* stream) {
+    std::lock_guard lock(stream->io);
+    const auto position = lseek(stream->fd, 0, SEEK_CUR);
+    return position > 0 && stream->pushed != EOF ? position - 1 : position;
+}
+
+int bionic_ferror(bionic_stream* stream) {
+    return stream->failed.load(std::memory_order_relaxed);
+}
+
+int bionic_fflush(bionic_stream*) {
+    // Guest streams send output directly to their descriptors.
+    return 0;
+}
+
+size_t bionic_fwrite(const void* data, size_t size, size_t count, bionic_stream* stream) {
+    if (!size || !count) return 0;
+    if (count > (std::numeric_limits<size_t>::max)() / size) {
+        errno = 75;
+        stream->failed.store(true, std::memory_order_relaxed);
+        return 0;
+    }
+    const size_t total = size * count;
+    const auto* bytes = static_cast<const char*>(data);
+    std::lock_guard lock(stream->io);
+    if (stream->access == O_RDONLY) {
+        errno = 9;
+        stream->failed.store(true, std::memory_order_relaxed);
+        return 0;
+    }
+    size_t written = 0;
+    while (written < total) {
+        const auto result = write(stream->fd, bytes + written, total - written);
+        if (result <= 0) {
+            if (result == 0) errno = 5;
+            stream->failed.store(true, std::memory_order_relaxed);
+            break;
+        }
+        written += static_cast<size_t>(result);
+    }
+    return written / size;
+}
+
+int bionic_fputs(const char* text, bionic_stream* stream) {
+    const size_t size = std::strlen(text);
+    return bionic_fwrite(text, 1, size, stream) == size ? 0 : EOF;
+}
+
+int bionic_fputc(int ch, bionic_stream* stream) {
+    const auto byte = static_cast<unsigned char>(ch);
+    return bionic_fwrite(&byte, 1, 1, stream) == 1 ? byte : EOF;
+}

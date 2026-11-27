@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 #include "export.h"
 
 #define O_RDONLY 00000000
@@ -12,6 +14,7 @@
 #define O_APPEND 00002000
 #define O_NONBLOCK 00004000
 #define O_DIRECTORY 00200000
+#define O_NOFOLLOW 00400000
 #define O_CLOEXEC 02000000
 #define AT_FDCWD (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
@@ -22,6 +25,7 @@
 #define F_GETFD 1
 #define F_SETFD 2
 #define F_GETFL 3
+#define F_SETFL 4
 #define F_DUPFD_CLOEXEC 1030
 #define FD_CLOEXEC 1
 
@@ -30,7 +34,11 @@ extern "C" {
 #endif
 
 BIONIC_API int open(const char* path, int flags, ...);
+BIONIC_API int open64(const char* path, int flags, ...);
 BIONIC_API int openat(int dirfd, const char* path, int flags, ...);
+BIONIC_API int openat64(int dirfd, const char* path, int flags, ...);
+BIONIC_API int creat(const char* path, uint32_t mode);
+BIONIC_API int creat64(const char* path, uint32_t mode);
 BIONIC_API int fcntl(int fd, int command, ...);
 
 #ifdef __cplusplus

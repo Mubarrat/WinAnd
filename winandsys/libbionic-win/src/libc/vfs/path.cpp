@@ -3,6 +3,7 @@
 
 #include <Windows.h>
 #include <algorithm>
+#include <filesystem>
 #include <limits>
 
 namespace bionic::vfs {
@@ -92,6 +93,19 @@ std::wstring default_root(const wchar_t* base, const wchar_t* suffix) {
     return root;
 }
 
+std::wstring installed_system_root() {
+    auto configured = default_root(L"WINAND_SYS_INSTALL_DIR", LR"(\system)");
+    if (!configured.empty()) return configured;
+
+    const HMODULE bionic = GetModuleHandleW(L"libbionic-win.dll");
+    if (!bionic) return {};
+    wchar_t filename[32768];
+    const DWORD length = GetModuleFileNameW(bionic, filename, 32768);
+    if (!length || length >= 32768) return {};
+    const auto bin = std::filesystem::path(std::wstring_view(filename, length)).parent_path();
+    return (bin.parent_path() / L"system").wstring();
+}
+
 struct MountSetting {
     const wchar_t* key;
     const wchar_t* environment_name;
@@ -134,7 +148,7 @@ Mounts load_mounts() {
     Mounts mounts{
         default_root(L"USERPROFILE", LR"(\WinAnd\sdcard)"),
         default_root(L"LOCALAPPDATA", LR"(\WinAnd\data)"),
-        default_root(L"WINAND_SYS_INSTALL_DIR", LR"(\system)"),
+        installed_system_root(),
         default_root(L"TEMP", LR"(\WinAnd)"),
     };
     auto config = environment(L"WINAND_VFS_CONFIG");

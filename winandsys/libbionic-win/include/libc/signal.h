@@ -1,0 +1,56 @@
+#pragma once
+
+#include <stdint.h>
+#include "export.h"
+
+typedef uint64_t bionic_sigset_t;
+typedef bionic_sigset_t bionic_sigset64_t;
+
+#define BIONIC_SIGSEGV 11
+#define BIONIC_SA_SIGINFO 4
+#define BIONIC_SA_NODEFER 0x40000000
+#define BIONIC_SA_RESETHAND 0x80000000u
+
+typedef struct {
+    int si_signo;
+    int si_errno;
+    int si_code;
+    int padding;
+    void* si_addr;
+    uint64_t reserved[13];
+} bionic_siginfo_t;
+
+struct bionic_sigaction {
+    int sa_flags;
+    union {
+        void (BIONIC_CALL *sa_handler)(int);
+        void (BIONIC_CALL *sa_sigaction)(int, bionic_siginfo_t*, void*);
+    };
+    bionic_sigset_t sa_mask;
+    void (BIONIC_CALL *sa_restorer)(void);
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+BIONIC_API int sigemptyset(bionic_sigset_t* set);
+BIONIC_API int sigemptyset64(bionic_sigset_t* set);
+BIONIC_API int sigfillset(bionic_sigset_t* set);
+BIONIC_API int sigfillset64(bionic_sigset_t* set);
+BIONIC_API int sigaddset(bionic_sigset_t* set, int signal);
+BIONIC_API int sigaddset64(bionic_sigset_t* set, int signal);
+BIONIC_API int sigdelset(bionic_sigset_t* set, int signal);
+BIONIC_API int sigdelset64(bionic_sigset_t* set, int signal);
+BIONIC_API int sigismember(const bionic_sigset_t* set, int signal);
+BIONIC_API int sigismember64(const bionic_sigset_t* set, int signal);
+BIONIC_API int __libc_current_sigrtmin(void);
+BIONIC_API int __libc_current_sigrtmax(void);
+BIONIC_API int sigaction(int signal, const struct bionic_sigaction* action,
+                         struct bionic_sigaction* old_action);
+BIONIC_API int sigaction64(int signal, const struct bionic_sigaction* action,
+                           struct bionic_sigaction* old_action);
+
+#ifdef __cplusplus
+}
+#endif

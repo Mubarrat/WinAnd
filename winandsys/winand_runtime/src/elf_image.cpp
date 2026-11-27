@@ -1,10 +1,15 @@
 #include "elf_image.h"
+#include "libc/tls.h"
+#include "winand/mapped_image.h"
 
 #include <windows.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
+#include <optional>
+#include <set>
 #include <stdexcept>
 
 namespace winand::elf {
@@ -44,10 +49,68 @@ struct Segment {
     unsigned flags;
 };
 
+struct Relocation {
+    std::uint64_t address = 0;
+    std::uint64_t info = 0;
+    std::uint64_t addend = 0;
+};
+
+std::uint64_t ReadSleb(Bytes& bytes) {
+    std::uint64_t value = 0;
+    for (unsigned shift = 0; shift < 64; shift += 7) {
+        if (bytes.empty()) break;
+        const auto byte = static_cast<unsigned char>(bytes.front());
+        bytes = bytes.subspan(1);
+        if (shift == 63 && byte != 0 && byte != 0x7f) break;
+        value |= std::uint64_t(byte & 0x7f) << shift;
+        if (!(byte & 0x80)) {
+            if ((byte & 0x40) && shift < 57) value |= ~std::uint64_t{0} << (shift + 7);
+            return value;
+        }
+    }
+    throw std::runtime_error("Invalid signed LEB128 in Android packed relocations");
+}
+
+void AppendAndroidRela(Bytes bytes, std::vector<Relocation>& entries) {
+    if (bytes.size() < 4 || std::string_view(bytes.data(), 4) != "APS2")
+        throw std::runtime_error("Invalid Android packed relocation signature");
+    bytes = bytes.subspan(4);
+    const auto count = ReadSleb(bytes);
+    Relocation entry{ReadSleb(bytes)};
+    if (count > 4 * 1024 * 1024)
+        throw std::runtime_error("Android packed relocation count exceeds the loader limit");
+    for (std::uint64_t done = 0; done < count;) {
+        const auto group = ReadSleb(bytes);
+        const auto flags = ReadSleb(bytes);
+        if (!group || group > count - done || flags > 15 || ((flags & 4) && !(flags & 8)))
+            throw std::runtime_error("Invalid Android packed relocation group");
+        const auto delta = (flags & 2) ? ReadSleb(bytes) : 0;
+        if (flags & 1) entry.info = ReadSleb(bytes);
+        if (!(flags & 8)) entry.addend = 0;
+        if (flags & 4) entry.addend += ReadSleb(bytes);
+        for (std::uint64_t index = 0; index < group; ++index) {
+            entry.address += (flags & 2) ? delta : ReadSleb(bytes);
+            if (!(flags & 1)) entry.info = ReadSleb(bytes);
+            if ((flags & 8) && !(flags & 4)) entry.addend += ReadSleb(bytes);
+            entries.push_back(entry);
+        }
+        done += group;
+    }
+    if (!bytes.empty()) throw std::runtime_error("Trailing bytes in Android packed relocations");
+}
+
 struct File {
+    Bytes headers;
     Bytes bytes;
     std::vector<Segment> segments;
     Bytes dynamic;
+    struct Tls {
+        std::uint64_t address;
+        std::uint64_t initialized;
+        std::uint64_t size;
+        std::uint64_t alignment;
+    };
+    std::optional<Tls> tls;
 
     explicit File(Bytes image) : bytes(image) {
         if (bytes.size() < 64 || std::string_view(bytes.data(), 4) != "\x7f" "ELF" ||
@@ -57,7 +120,7 @@ struct File {
         const auto count = Number(bytes, 56, 2);
         if (!count || Number(bytes, 54, 2) != 56)
             throw std::runtime_error("Invalid ELF program header table");
-        const auto headers = Slice(bytes, Number(bytes, 32, 8), count * 56);
+        headers = Slice(bytes, Number(bytes, 32, 8), count * 56);
         for (size_t index = 0; index < count; ++index) {
             const auto entry = headers.subspan(index * 56, 56);
             const auto type = Number(entry, 0, 4);
@@ -73,7 +136,15 @@ struct File {
             } else if (type == 2) {
                 dynamic = Slice(bytes, offset, size);
             } else if (type == 7) {
-                throw std::runtime_error("ELF module requires Linux TLS");
+                const auto address = Number(entry, 16, 8);
+                const auto memory = Number(entry, 40, 8);
+                const auto alignment = (std::max)(Number(entry, 48, 8), std::uint64_t{1});
+                if (tls || !memory || size > memory || memory > 256 * 1024 * 1024 ||
+                    !std::has_single_bit(alignment) ||
+                    address % alignment || alignment > 65536)
+                    throw std::runtime_error("Invalid ELF TLS segment");
+                Slice(bytes, offset, size);
+                tls = Tls{address, size, memory, alignment};
             }
         }
         if (segments.empty() || dynamic.size() < 16 || dynamic.size() % 16)
@@ -81,10 +152,10 @@ struct File {
         for (size_t index = 0; index < dynamic.size(); index += 16) {
             switch (Number(dynamic, index, 8)) {
             case 0: return;
-            case 1: case 12: case 13: case 17: case 18:
-            case 22: case 25: case 26: case 32:
-            case 0x6000000f: case 0x60000011:
-                throw std::runtime_error("ELF module requires imports, initialization, or unsupported relocations");
+            case 32:
+                throw std::runtime_error("ELF shared object declares an unsupported pre-initializer array");
+            case 17: case 18: case 22: case 0x6000000f:
+                throw std::runtime_error("ELF module requires unsupported REL or text relocations");
             }
         }
         throw std::runtime_error("Unterminated ELF dynamic table");
@@ -115,10 +186,76 @@ std::uint64_t RoundUp(std::uint64_t value, std::uint64_t page) {
     return (value + page - 1) / page * page;
 }
 
+std::uint64_t DynamicSymbolCount(const File& file) {
+    if (const auto sysv_hash = file.Tag(4))
+        return Number(file.At(sysv_hash, 8), 4, 4);
+
+    constexpr std::uint64_t gnu_hash_tag = 0x6ffffef5;
+    const auto hash_address = file.Tag(gnu_hash_tag);
+    if (!hash_address)
+        throw std::runtime_error("ELF dynamic symbol table has no SysV or GNU hash");
+
+    const auto header = file.At(hash_address, 16);
+    const auto bucket_count = Number(header, 0, 4);
+    const auto first_symbol = Number(header, 4, 4);
+    const auto bloom_count = Number(header, 8, 4);
+    if (!bucket_count || !first_symbol || !std::has_single_bit(bloom_count))
+        throw std::runtime_error("Invalid ELF GNU hash header");
+
+    const auto buckets_offset = 16 + bloom_count * 8;
+    const auto chains_offset = buckets_offset + bucket_count * 4;
+    if (hash_address > UINT64_MAX - chains_offset)
+        throw std::runtime_error("ELF GNU hash address overflows");
+    const auto buckets = file.At(hash_address, chains_offset).subspan(
+        static_cast<size_t>(buckets_offset));
+
+    // GNU hash groups symbols by bucket. The last nonempty chain ends at the last symbol.
+    std::uint64_t last_bucket = 0;
+    for (size_t offset = 0; offset < buckets.size(); offset += 4) {
+        const auto bucket = Number(buckets, offset, 4);
+        if (bucket && bucket < first_symbol)
+            throw std::runtime_error("Invalid ELF GNU hash bucket");
+        last_bucket = (std::max)(last_bucket, bucket);
+    }
+    if (!last_bucket) return first_symbol;
+
+    for (auto index = last_bucket; index <= UINT32_MAX; ++index) {
+        const auto offset = chains_offset + (index - first_symbol) * 4;
+        if (hash_address > UINT64_MAX - offset)
+            throw std::runtime_error("ELF GNU hash chain address overflows");
+        if (Number(file.At(hash_address + offset, 4), 0, 4) & 1) return index + 1;
+    }
+    throw std::runtime_error("Unterminated ELF GNU hash chain");
+}
+
+std::vector<std::string> ReadNeededLibraries(const File& file) {
+    std::vector<std::string> result;
+    const auto strings = file.At(file.Tag(5), file.Tag(10));
+    for (size_t offset = 0; offset < file.dynamic.size(); offset += 16) {
+        const auto tag = Number(file.dynamic, offset, 8);
+        if (!tag) break;
+        if (tag != 1) continue;
+        result.emplace_back(Text(strings, Number(file.dynamic, offset + 8, 8)));
+    }
+    return result;
+}
+
 } // namespace
 
-Image::Image(Bytes bytes, ResolveFunction resolve) {
+std::vector<std::string> Image::NeededLibraries(Bytes bytes) {
+    return ReadNeededLibraries(File(bytes));
+}
+
+Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependency,
+             std::string_view guest_path, ReportMissingImport report_missing) : path_(guest_path) {
     File file(bytes);
+    const auto strings = file.At(file.Tag(5), file.Tag(10));
+    for (const auto& dependency : ReadNeededLibraries(file)) {
+        if (!load_dependency) {
+            throw std::runtime_error("ELF dependency requires a loader: " + std::string(dependency));
+        }
+        load_dependency(dependency);
+    }
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     const std::uint64_t page = system.dwPageSize;
@@ -146,24 +283,68 @@ Image::Image(Bytes bytes, ResolveFunction resolve) {
                     size <= segment.memory_size - (address - segment.address);
             });
         };
+        if (!file.Tag(6) || file.Tag(11) != 24)
+            throw std::runtime_error("Invalid ELF dynamic symbol table");
+        const auto count = DynamicSymbolCount(file);
+        const auto symbols = file.At(file.Tag(6), count * 24);
+        std::set<std::string_view> missing_symbols;
+        const auto symbol_address = [&](std::uint64_t index) -> std::uintptr_t {
+            if (!index || index >= count) throw std::runtime_error("Invalid ELF symbol index");
+            const auto symbol = symbols.subspan(static_cast<size_t>(index) * 24, 24);
+            const auto kind = Number(symbol, 4, 1);
+            const auto section = Number(symbol, 6, 2);
+            const auto value = Number(symbol, 8, 8);
+            const auto name = Text(strings, Number(symbol, 0, 4));
+            if ((kind & 0xf) > 2) throw std::runtime_error("Unsupported ELF symbol: " + std::string(name));
+            if (section == 0xfff1) return value; // SHN_ABS
+            if (section) {
+                if (!segment_at(value, 1, (kind & 0xf) == 2 ? 1 : 0))
+                    throw std::runtime_error("ELF symbol is outside loadable memory: " + std::string(name));
+                return reinterpret_cast<std::uintptr_t>(base + value);
+            }
+            const auto address = name == "__tls_get_addr" ? reinterpret_cast<void*>(&__tls_get_addr)
+                                                           : (resolve ? resolve(name) : nullptr);
+            if (!address && (kind >> 4) != 2)
+                missing_symbols.insert(name);
+            return reinterpret_cast<std::uintptr_t>(address);
+        };
         for (const auto& segment : file.segments) {
             if (segment.file_size)
                 std::memcpy(base + segment.address, bytes.data() + segment.offset, static_cast<size_t>(segment.file_size));
         }
 
         const auto rela_size = file.Tag(8);
+        std::vector<Relocation> rela;
         if (rela_size) {
             if (file.Tag(9) != 24 || rela_size % 24)
                 throw std::runtime_error("Invalid ELF RELA table");
             const auto entries = file.At(file.Tag(7), rela_size);
             for (size_t offset = 0; offset < entries.size(); offset += 24) {
-                const auto address = Number(entries, offset, 8);
-                const auto addend = Number(entries, offset + 16, 8);
-                if (Number(entries, offset + 8, 8) != 8 || !segment_at(address, 8, 2) || !segment_at(addend, 1, 0))
-                    throw std::runtime_error("Unsupported ELF relocation");
-                const auto relocated = reinterpret_cast<std::uintptr_t>(base + addend);
-                std::memcpy(base + address, &relocated, sizeof(relocated));
+                rela.push_back({Number(entries, offset, 8), Number(entries, offset + 8, 8),
+                                Number(entries, offset + 16, 8)});
             }
+        }
+        const auto android_rela = file.Tag(0x60000011);
+        const auto android_rela_size = file.Tag(0x60000012);
+        if (android_rela || android_rela_size) {
+            if (!android_rela || !android_rela_size || rela_size)
+                throw std::runtime_error("Invalid Android packed RELA table");
+            AppendAndroidRela(file.At(android_rela, android_rela_size), rela);
+        }
+        for (const auto& [address, info, addend] : rela) {
+            const auto kind = static_cast<std::uint32_t>(info);
+            if (file.tls && (kind == 16 || kind == 17)) continue;
+            if (!segment_at(address, 8, 2))
+                throw std::runtime_error("ELF relocation target is not writable");
+            std::uintptr_t relocated;
+            if (info == 8 && segment_at(addend, 1, 0)) {
+                relocated = reinterpret_cast<std::uintptr_t>(base + addend);
+            } else if (kind == 1 || (kind == 6 && !addend)) {
+                relocated = symbol_address(info >> 32) + addend;
+            } else {
+                throw std::runtime_error("Unsupported ELF relocation type " + std::to_string(kind));
+            }
+            std::memcpy(base + address, &relocated, sizeof(relocated));
         }
 
         const auto relr_address = file.Tag(36);
@@ -204,15 +385,38 @@ Image::Image(Bytes bytes, ResolveFunction resolve) {
             }
         }
 
-        const auto count = Number(file.At(file.Tag(4), 8), 4, 4);
-        if (!file.Tag(4) || file.Tag(11) != 24)
-            throw std::runtime_error("Expected a SysV ELF dynamic symbol table");
-        const auto symbols = file.At(file.Tag(6), count * 24);
-        const auto strings = file.At(file.Tag(5), file.Tag(10));
+        if (file.tls && file.tls->size) {
+            const auto& tls = *file.tls;
+            if (tls.initialized && !segment_at(tls.address, tls.initialized, 0))
+                throw std::runtime_error("ELF TLS segment is outside loadable memory");
+            if (tls.initialized) file.At(tls.address, tls.initialized);
+            tls_module_ = winand_tls_register(tls.initialized ? base + tls.address : nullptr,
+                                              tls.initialized, tls.size, tls.alignment);
+            if (!tls_module_) throw std::runtime_error("Cannot register ELF TLS module");
+            for (const auto& [address, info, addend] : rela) {
+                const auto kind = static_cast<std::uint32_t>(info);
+                if (kind != 16 && kind != 17) continue;
+                const auto index = info >> 32;
+                if (!segment_at(address, 8, 2) || index >= count)
+                    throw std::runtime_error("Invalid ELF TLS relocation");
+                std::uint64_t symbol_offset = 0;
+                if (index) {
+                    const auto symbol = symbols.subspan(static_cast<size_t>(index) * 24, 24);
+                    if ((Number(symbol, 4, 1) & 0xf) != 6 || !Number(symbol, 6, 2))
+                        throw std::runtime_error("ELF TLS imports from other modules are unsupported");
+                    symbol_offset = Number(symbol, 8, 8);
+                }
+                if ((kind == 16 && addend != 0) ||
+                    (kind == 17 && (symbol_offset >= tls.size || addend >= tls.size - symbol_offset)))
+                    throw std::runtime_error("Invalid ELF TLS relocation addend");
+                const auto value = kind == 16 ? tls_module_ : symbol_offset + addend;
+                std::memcpy(base + address, &value, sizeof(value));
+            }
+        }
         const auto plt_size = file.Tag(2);
         if (plt_size) {
-            if (!resolve || file.Tag(20) != 7 || plt_size % 24)
-                throw std::runtime_error("ELF PLT imports require a System V resolver and a RELA table");
+            if (file.Tag(20) != 7 || plt_size % 24)
+                throw std::runtime_error("ELF PLT imports require a RELA table");
             const auto entries = file.At(file.Tag(23), plt_size);
             for (size_t offset = 0; offset < entries.size(); offset += 24) {
                 const auto address = Number(entries, offset, 8);
@@ -221,28 +425,61 @@ Image::Image(Bytes bytes, ResolveFunction resolve) {
                 if (static_cast<std::uint32_t>(info) != 7 || !index || index >= count ||
                     Number(entries, offset + 16, 8) || !segment_at(address, 8, 2))
                     throw std::runtime_error("Unsupported ELF PLT relocation");
-                const auto symbol = symbols.subspan(static_cast<size_t>(index) * 24, 24);
-                const auto type = Number(symbol, 4, 1);
-                if ((type != 0x10 && type != 0x12) || Number(symbol, 6, 2))
-                    throw std::runtime_error("Unsupported ELF import symbol");
-                const auto name = Text(strings, Number(symbol, 0, 4));
-                const auto function = resolve(name);
-                if (!function)
-                    throw std::runtime_error("Unresolved ELF function: " + std::string(name));
-                const auto target = reinterpret_cast<std::uintptr_t>(function);
+                const auto target = symbol_address(index);
                 std::memcpy(base + address, &target, sizeof(target));
             }
         }
+        if (report_missing) {
+            for (const auto name : missing_symbols) report_missing(name);
+        } else if (!missing_symbols.empty()) {
+            std::string message = "Unresolved ELF symbols (" + std::to_string(missing_symbols.size()) + "):";
+            for (const auto name : missing_symbols) message += "\n  " + std::string(name);
+            throw std::runtime_error(message);
+        }
         for (size_t offset = 0; offset < symbols.size(); offset += 24) {
-            if (Number(symbols, offset + 4, 1) != 0x12 || !Number(symbols, offset + 6, 2))
+            const auto info = Number(symbols, offset + 4, 1);
+            const auto kind = info & 0xf;
+            const auto binding = info >> 4;
+            const auto visibility = Number(symbols, offset + 5, 1) & 3;
+            if ((kind != 1 && kind != 2) || (binding != 1 && binding != 2) ||
+                (visibility != 0 && visibility != 3) || !Number(symbols, offset + 6, 2))
                 continue;
             const auto address = Number(symbols, offset + 8, 8);
-            if (!segment_at(address, 1, 1))
-                throw std::runtime_error("ELF function is outside executable memory");
-            functions_.emplace_back(Text(strings, Number(symbols, offset, 4)), base + address);
+            if (!segment_at(address, 1, kind == 2 ? 1 : 0))
+                throw std::runtime_error("ELF export is outside loadable memory");
+            auto& exports = kind == 2 ? functions_ : objects_;
+            exports.push_back({std::string(Text(strings, Number(symbols, offset, 4))),
+                base + address, Number(symbols, offset + 16, 8)});
+        }
+
+        // The import audit exposes symbol addresses for dependency lookup only.
+        if (report_missing) return;
+
+        std::vector<std::uintptr_t> initializers;
+        const auto collect_initializer = [&](std::uintptr_t pointer) {
+            if (!pointer || pointer == UINTPTR_MAX) return;
+            const auto image_base = reinterpret_cast<std::uintptr_t>(base);
+            if (pointer < image_base || !segment_at(pointer - image_base, 1, 1))
+                throw std::runtime_error("ELF initializer is outside executable memory");
+            initializers.push_back(pointer);
+        };
+        if (const auto init = file.Tag(12)) {
+            if (!segment_at(init, 1, 1)) throw std::runtime_error("Invalid ELF DT_INIT");
+            collect_initializer(reinterpret_cast<std::uintptr_t>(base + init));
+        }
+        if (const auto length = file.Tag(27)) {
+            const auto address = file.Tag(25);
+            if (length % 8 || !segment_at(address, length, 4))
+                throw std::runtime_error("Invalid ELF initializer array");
+            for (size_t offset = 0; offset < length; offset += 8) {
+                std::uintptr_t entry;
+                std::memcpy(&entry, base + address + offset, sizeof(entry));
+                collect_initializer(entry);
+            }
         }
 
         DWORD previous = 0;
+        std::vector<winand_image_segment> regions;
         if (!VirtualProtect(base, static_cast<size_t>(end), PAGE_NOACCESS, &previous))
             throw std::runtime_error("Cannot restrict ELF image memory");
         for (const auto& segment : file.segments) {
@@ -250,28 +487,86 @@ Image::Image(Bytes bytes, ResolveFunction resolve) {
                 continue;
             const auto start = segment.address / page * page;
             const auto length = RoundUp(segment.address + segment.memory_size, page) - start;
+            load_ranges_.emplace_back(start, length);
             const DWORD protection = (segment.flags & 1) ? PAGE_EXECUTE_READ :
                                      (segment.flags & 2) ? PAGE_READWRITE : PAGE_READONLY;
             if (!VirtualProtect(base + start, static_cast<size_t>(length), protection, &previous))
                 throw std::runtime_error("Cannot protect ELF load segment");
+            if (!guest_path.empty() && segment.file_size) {
+                const auto mapped_start = reinterpret_cast<std::uintptr_t>(base + start);
+                const auto backed_length = RoundUp(segment.address + segment.file_size, page) - start;
+                regions.push_back({mapped_start, mapped_start + backed_length,
+                    segment.offset / page * page});
+            }
         }
         if (!FlushInstructionCache(GetCurrentProcess(), memory_, static_cast<size_t>(end)))
             throw std::runtime_error("Cannot flush ELF instruction cache");
+        if (!regions.empty()) {
+            const std::string path(guest_path);
+            if (winand_register_image(memory_, path.c_str(), regions.data(), regions.size()) != 0)
+                throw std::runtime_error("Cannot register ELF load segments");
+            registered_ = true;
+        }
+        if (winand_register_phdrs(memory_, path_.c_str(), file.headers.data(),
+                static_cast<uint16_t>(file.headers.size() / 56), tls_module_) != 0)
+            throw std::runtime_error("Cannot register ELF program headers");
+        phdrs_registered_ = true;
+        using Init = void (__attribute__((sysv_abi)) *)();
+        for (const auto entry : initializers) reinterpret_cast<Init>(entry)();
     } catch (...) {
+        if (phdrs_registered_) winand_unregister_phdrs(memory_);
+        if (registered_) winand_unregister_image(memory_);
+        if (tls_module_) winand_tls_unregister(tls_module_);
         VirtualFree(memory_, 0, MEM_RELEASE);
         throw;
     }
 }
 
 Image::~Image() {
+    if (phdrs_registered_) winand_unregister_phdrs(memory_);
+    if (registered_) winand_unregister_image(memory_);
+    if (tls_module_) winand_tls_unregister(tls_module_);
     VirtualFree(memory_, 0, MEM_RELEASE);
 }
 
 void* Image::FindFunction(std::string_view name) const {
-    for (const auto& [symbol, address] : functions_)
-        if (symbol == name)
-            return address;
+    for (const auto& symbol : functions_)
+        if (symbol.name == name)
+            return symbol.address;
     return nullptr;
+}
+
+void* Image::FindSymbol(std::string_view name) const {
+    if (auto* function = FindFunction(name)) return function;
+    for (const auto& symbol : objects_) {
+        if (symbol.name == name) return symbol.address;
+    }
+    return nullptr;
+}
+
+bool Image::DescribeAddress(const void* address, AddressInfo& result) const noexcept {
+    const auto pointer = reinterpret_cast<std::uintptr_t>(address);
+    const auto base = reinterpret_cast<std::uintptr_t>(memory_);
+    if (pointer < base) return false;
+    const auto offset = pointer - base;
+    if (std::ranges::none_of(load_ranges_, [&](const auto& range) {
+            return offset >= range.first && offset - range.first < range.second;
+        })) return false;
+
+    result = {path_.c_str(), memory_, nullptr, nullptr};
+    std::uintptr_t nearest = 0;
+    for (const auto* symbols : {&functions_, &objects_}) {
+        for (const auto& symbol : *symbols) {
+            const auto start = reinterpret_cast<std::uintptr_t>(symbol.address);
+            if (start <= pointer && start > nearest &&
+                (pointer == start || pointer - start < symbol.size)) {
+                nearest = start;
+                result.symbol_name = symbol.name.c_str();
+                result.symbol_address = symbol.address;
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace winand::elf

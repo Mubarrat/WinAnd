@@ -1,6 +1,10 @@
 #include <Windows.h>
+#include <array>
+#include <string_view>
 
 #include "libc/pthread.h"
+#include "libc/sched.h"
+#include "libc/stdlib.h"
 #include "libc/unistd.h"
 #include "libc/errno.h"
 
@@ -10,6 +14,27 @@ int getpid() {
 
 int gettid() {
     return static_cast<int>(GetCurrentThreadId());
+}
+
+int sched_yield() {
+    SwitchToThread();
+    return 0;
+}
+
+const char* getprogname() {
+    static const auto program = [] {
+        wchar_t path[32768];
+        std::array<char, 32768 * 3> result{};
+        const DWORD count = GetModuleFileNameW(nullptr, path, 32768);
+        if (!count || count >= 32768) return result;
+        const std::wstring_view full(path, count);
+        const auto name = full.substr(full.find_last_of(L"\\/") + 1);
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(),
+            static_cast<int>(name.size()), result.data(), static_cast<int>(result.size() - 1),
+            nullptr, nullptr);
+        return result;
+    }();
+    return program.data();
 }
 
 int getpagesize() {

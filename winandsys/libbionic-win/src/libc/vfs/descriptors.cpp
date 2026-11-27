@@ -166,7 +166,7 @@ struct Epoll {
 struct FileDescription {
     HANDLE handle = INVALID_HANDLE_VALUE;
     NodeKind kind = NodeKind::handle;
-    int flags = O_RDONLY;
+    std::atomic<int> flags{O_RDONLY};
     bool directory = false;
     std::string guest_path;
     std::string snapshot;
@@ -359,17 +359,21 @@ int open_path(int dirfd, const char* path, int flags) {
     if (!path) return fail(14);
     if (*path == '\0') return fail(2);
     constexpr int supported = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND |
-                              O_DIRECTORY | O_CLOEXEC;
+                              O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     if ((flags & O_ACCMODE) == O_ACCMODE || (flags & ~supported)) return fail(22);
 
     auto routed = resolve_path(dirfd, path);
     if (!routed) return -1;
+    const bool trailing_slash = std::string_view(path).ends_with('/');
+    const bool no_follow = (flags & O_NOFOLLOW) && !trailing_slash;
+    const bool exclusive_create = (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
 
     auto file = std::make_shared<FileDescription>();
     file->flags = flags;
     file->guest_path = std::move(routed->guest);
     if (routed->kind != bionic::vfs::PathKind::disk && virtual_directory(file->guest_path)) {
         if ((flags & O_CREAT) && (flags & O_EXCL)) return fail(17);
+        if (no_follow && file->guest_path == "/proc/self") return fail(40);
         if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_TRUNC | O_CREAT))) return fail(21);
         file->directory = true;
         file->kind = NodeKind::virtual_directory;
@@ -390,7 +394,8 @@ int open_path(int dirfd, const char* path, int flags) {
     if (routed->kind == bionic::vfs::PathKind::proc) {
         if ((flags & O_CREAT) && (flags & O_EXCL)) return fail(17);
         if (auto target = bionic::vfs::proc_executable(file->guest_path)) {
-            if (std::string_view(path).ends_with('/')) return fail(20);
+            if (trailing_slash) return fail(20);
+            if (no_follow) return fail(40);
             if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC)) return fail(26);
             if (!target->starts_with("/mnt/")) return fail(2);
             return open_path(AT_FDCWD, target->c_str(), flags & ~O_CREAT);
@@ -408,25 +413,42 @@ int open_path(int dirfd, const char* path, int flags) {
     DWORD desired = 0;
     if (access_mode != O_WRONLY) desired |= GENERIC_READ;
     if (access_mode != O_RDONLY) desired |= GENERIC_WRITE;
-    const bool directory_required = (flags & O_DIRECTORY) || std::string_view(path).ends_with('/');
+    const bool directory_required = (flags & O_DIRECTORY) || trailing_slash;
     if (directory_required && (flags & O_CREAT)) return fail(22);
     DWORD disposition = OPEN_EXISTING;
-    if (flags & O_CREAT) {
-        disposition = (flags & O_EXCL) ? CREATE_NEW : ((flags & O_TRUNC) ? CREATE_ALWAYS : OPEN_ALWAYS);
-    } else if (flags & O_TRUNC) {
+    const bool defer_truncate = no_follow && (flags & O_TRUNC) && !exclusive_create;
+    if (exclusive_create) {
+        disposition = CREATE_NEW;
+    } else if (flags & O_CREAT) {
+        disposition = (flags & O_TRUNC) && !defer_truncate ? CREATE_ALWAYS : OPEN_ALWAYS;
+    } else if ((flags & O_TRUNC) && !defer_truncate) {
         disposition = TRUNCATE_EXISTING;
     }
+    DWORD attributes = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS;
+    if (no_follow) attributes |= FILE_FLAG_OPEN_REPARSE_POINT;
+    if (defer_truncate) desired |= GENERIC_WRITE;
     file->handle = CreateFileW(routed->host.c_str(), desired,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                               disposition, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS,
-                               nullptr);
+                               disposition, attributes, nullptr);
     if (file->handle == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
 
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(file->handle, &info)) return fail(windows_error(GetLastError()));
+    if (no_follow && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        FILE_ATTRIBUTE_TAG_INFO tag{};
+        if (!GetFileInformationByHandleEx(file->handle, FileAttributeTagInfo, &tag, sizeof(tag)))
+            return fail(windows_error(GetLastError()));
+        if (IsReparseTagNameSurrogate(tag.ReparseTag)) return fail(40);
+    }
     file->directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if (directory_required && !file->directory) return fail(20);
     if (file->directory && access_mode != O_RDONLY) return fail(21);
+    if (defer_truncate) {
+        if (file->directory) return fail(21);
+        FILE_END_OF_FILE_INFO end{};
+        if (!SetFileInformationByHandle(file->handle, FileEndOfFileInfo, &end, sizeof(end)))
+            return fail(windows_error(GetLastError()));
+    }
     return descriptors().insert(std::move(file));
 }
 
@@ -1489,7 +1511,12 @@ int rmdir(const char* path) {
     return unlinkat(AT_FDCWD, path, AT_REMOVEDIR);
 }
 
-int renameat(int old_dirfd, const char* old_path, int new_dirfd, const char* new_path) {
+int renameat2(int old_dirfd, const char* old_path, int new_dirfd,
+              const char* new_path, unsigned flags) {
+    constexpr unsigned known_flags = RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT;
+    if ((flags & ~known_flags) || ((flags & RENAME_EXCHANGE) && flags != RENAME_EXCHANGE))
+        return fail(22);
+    if (flags & (RENAME_EXCHANGE | RENAME_WHITEOUT)) return fail(95);
     try {
         const auto source = resolve_disk_mutation(old_dirfd, old_path);
         if (!source) return -1;
@@ -1511,7 +1538,8 @@ int renameat(int old_dirfd, const char* old_path, int new_dirfd, const char* new
         const auto size = static_cast<DWORD>(sizeof(FILE_RENAME_INFO) + name_bytes);
         auto storage = std::make_unique<unsigned char[]>(size);
         auto* info = reinterpret_cast<FILE_RENAME_INFO*>(storage.get());
-        info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        info->Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        if (!(flags & RENAME_NOREPLACE)) info->Flags |= FILE_RENAME_FLAG_REPLACE_IF_EXISTS;
         info->FileNameLength = name_bytes;
         std::memcpy(storage.get() + offsetof(FILE_RENAME_INFO, FileName),
                     destination->host.c_str(), name_bytes);
@@ -1522,12 +1550,32 @@ int renameat(int old_dirfd, const char* old_path, int new_dirfd, const char* new
     }
 }
 
+int renameat(int old_dirfd, const char* old_path, int new_dirfd, const char* new_path) {
+    return renameat2(old_dirfd, old_path, new_dirfd, new_path, 0);
+}
+
 int bionic_rename(const char* old_path, const char* new_path) {
     return renameat(AT_FDCWD, old_path, AT_FDCWD, new_path);
 }
 
 int open(const char* path, int flags, ...) {
     return openat(AT_FDCWD, path, flags, 0);
+}
+
+int open64(const char* path, int flags, ...) {
+    return openat(AT_FDCWD, path, flags, 0);
+}
+
+int openat64(int dirfd, const char* path, int flags, ...) {
+    return openat(dirfd, path, flags, 0);
+}
+
+int creat(const char* path, uint32_t mode) {
+    return open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+}
+
+int creat64(const char* path, uint32_t mode) {
+    return creat(path, mode);
 }
 
 int openat(int dirfd, const char* path, int flags, ...) {
@@ -1759,6 +1807,17 @@ extern "C" BIONIC_CALL int bionic_fcntl_impl(int fd, int command, int argument) 
             const auto file = descriptors().get(fd);
             return file ? file->flags & (O_ACCMODE | O_APPEND | O_DIRECTORY | O_NONBLOCK) : fail(9);
         }
+        case F_SETFL: {
+            const auto file = descriptors().get(fd);
+            if (!file) return fail(9);
+            constexpr int mutable_flags = O_APPEND | O_NONBLOCK;
+            int current = file->flags.load();
+            do {
+                if (file->socket && ((current ^ argument) & O_NONBLOCK)) return fail(95);
+            } while (!file->flags.compare_exchange_weak(
+                current, (current & ~mutable_flags) | (argument & mutable_flags)));
+            return 0;
+        }
         default:
             return fail(descriptors().get(fd) ? 22 : 9);
         }
@@ -1949,6 +2008,23 @@ int fsync(int fd) {
         return FlushFileBuffers(file->handle) ? 0 : fail(windows_error(GetLastError()));
     } catch (const std::bad_alloc&) {
         return fail(12);
+    }
+}
+
+int isatty(int fd) {
+    try {
+        const auto file = descriptors().get(fd);
+        if (!file) {
+            fail(9);
+            return 0;
+        }
+        DWORD mode;
+        if (file->kind == NodeKind::handle && GetConsoleMode(file->handle, &mode)) return 1;
+        fail(25);
+        return 0;
+    } catch (const std::bad_alloc&) {
+        fail(12);
+        return 0;
     }
 }
 

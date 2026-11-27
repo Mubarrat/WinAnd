@@ -10,7 +10,12 @@ namespace {
 
 #ifdef WINAND_TEST_ELF_ENGINE
 void* ResolveBionic(std::string_view name) {
-    if (name != "strlcpy" && name != "getauxval")
+    if (name != "strlcpy" && name != "getauxval" && name != "hypot" && name != "fmaf" &&
+        name != "AStatsEvent_obtain" && name != "AStatsEvent_writeInt64" &&
+        name != "AStatsEvent_write" && name != "AStatsEvent_release" &&
+        name != "isalpha" && name != "tolower_l" && name != "_ctype_" &&
+        name != "stdin" && name != "stdout" && name != "stderr" &&
+        name != "fileno" && name != "fflush")
         return nullptr;
     // BIONIC_API exports this function with the guest System V convention.
     const auto bionic = GetModuleHandleW(L"libbionic-win.dll");

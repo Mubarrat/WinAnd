@@ -1,6 +1,8 @@
 #pragma once
 
 #include <span>
+#include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -8,20 +10,44 @@
 namespace winand::elf {
 
 // Loads a trusted x86-64 ELF shared object. The optional resolver supplies
-// System V function addresses for named imports. TLS and constructors remain unsupported.
+// System V function addresses for named imports. Dynamic TLS is module-local.
 class Image {
 public:
-    using ResolveFunction = void* (*)(std::string_view);
-    explicit Image(std::span<const char> file, ResolveFunction resolve = nullptr);
+    using ResolveFunction = std::function<void*(std::string_view)>;
+    using LoadDependency = std::function<void(std::string_view)>;
+    using ReportMissingImport = std::function<void(std::string_view)>;
+    static std::vector<std::string> NeededLibraries(std::span<const char> bytes);
+    explicit Image(std::span<const char> file, ResolveFunction resolve = {},
+                   LoadDependency load_dependency = {}, std::string_view guest_path = {},
+                   ReportMissingImport report_missing = {});
     ~Image();
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;
 
     void* FindFunction(std::string_view name) const;
+    void* FindSymbol(std::string_view name) const;
+    struct AddressInfo {
+        const char* path;
+        void* base;
+        const char* symbol_name;
+        void* symbol_address;
+    };
+    bool DescribeAddress(const void* address, AddressInfo& result) const noexcept;
 
 private:
+    struct Symbol {
+        std::string name;
+        void* address;
+        std::uint64_t size;
+    };
     void* memory_ = nullptr;
-    std::vector<std::pair<std::string, void*>> functions_;
+    std::uint64_t tls_module_ = 0;
+    bool registered_ = false;
+    bool phdrs_registered_ = false;
+    std::string path_;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> load_ranges_;
+    std::vector<Symbol> functions_;
+    std::vector<Symbol> objects_;
 };
 
 } // namespace winand::elf

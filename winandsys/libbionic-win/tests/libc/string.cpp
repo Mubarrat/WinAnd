@@ -1,4 +1,12 @@
 #include "libc/string.h"
+#include "libc/strings.h"
+#include "libc/locale.h"
+#include "libc/libgen.h"
+#include "libc/sched.h"
+#include "libc/wchar.h"
+#include "libc/wctype.h"
+#include "libc/sys/system_properties.h"
+#include "libc/android/api-level.h"
 #include "libc/malloc.h"
 #include "libc/stdlib.h"
 
@@ -8,6 +16,7 @@
 #include <cstdlib>
 #include <source_location>
 #include <string_view>
+#include <thread>
 #include "libc/errno.h"
 
 namespace {
@@ -281,9 +290,257 @@ void guest_search_handles_terminators_and_bounded_binary_input() {
     require(byte == binary + 2 && bounded == 1);
 }
 
+void case_insensitive_search_honors_length_and_unsigned_bytes() {
+    // Arrange
+    const char text[] = "xxAbCy";
+
+    // Act
+    const auto* found = strcasestr(text, "aBc");
+    const auto* missing = strcasestr(text, "ABCYZ");
+    const int prefix = strncasecmp("AbC", "aBd", 2);
+    const int high_byte = strcasecmp("\xff", "\x7f");
+
+    // Assert
+    require(found == text + 2 && missing == nullptr);
+    require(prefix == 0 && high_byte > 0 && strcasestr(text, "") == text);
+}
+
+void reentrant_tokenizers_keep_independent_cursors() {
+    // Arrange
+    char left[] = "::one:::two:";
+    char right[] = "x,y";
+    char* left_cursor = nullptr;
+    char* right_cursor = nullptr;
+
+    // Act
+    const char* one = strtok_r(left, ":", &left_cursor);
+    const char* x = strtok_r(right, ",", &right_cursor);
+    const char* two = strtok_r(nullptr, ":", &left_cursor);
+    const char* y = strtok_r(nullptr, ",", &right_cursor);
+    const char* exhausted = strtok_r(nullptr, ":", &left_cursor);
+
+    // Assert
+    require(one && two && x && y && exhausted == nullptr);
+    require(std::string_view(one) == "one" && std::string_view(two) == "two");
+    require(std::string_view(x) == "x" && std::string_view(y) == "y");
+}
+
+void copy_functions_return_guest_buffer_positions() {
+    // Arrange
+    const auto module = GetModuleHandleW(L"libbionic-win.dll");
+    using Copy = void* (BIONIC_CALL *)(void*, const void*, int, size_t);
+    const auto copy = std::bit_cast<Copy>(GetProcAddress(module, "memccpy"));
+    require(copy != nullptr);
+    const unsigned char source[] = {1, 255, 2};
+    unsigned char destination[] = {9, 9, 9};
+    char text[4] = {};
+
+    // Act
+    const auto* after_stop = copy(destination, source, -1, sizeof(source));
+    const auto* terminator = stpcpy(text, "abc");
+
+    // Assert
+    require(after_stop == destination + 2 && destination[1] == 255 && destination[2] == 9);
+    require(terminator == text + 3 && std::string_view(text) == "abc");
+}
+
+void guest_wide_classification_uses_unicode_scalar_values() {
+    // Arrange
+    constexpr uint32_t deseret_capital = 0x10400;
+    constexpr uint32_t deseret_small = 0x10428;
+
+    // Act
+    const int alphabetic = bionic_iswalpha_l(deseret_capital, nullptr);
+    const auto lowered = bionic_towlower_l(deseret_capital, nullptr);
+    const auto upper = bionic_towupper_l(deseret_small, nullptr);
+    const int whitespace = bionic_iswspace_l(0x2003, nullptr);
+    const int digit = bionic_iswdigit_l(0x0662, nullptr);
+
+    // Assert
+    require(alphabetic && lowered == deseret_small && upper == deseret_capital);
+    require(whitespace && digit && !bionic_iswalpha(0xd800) && !bionic_iswprint(UINT32_MAX));
+}
+
+void guest_wide_string_operations_use_four_byte_elements() {
+    // Arrange
+    const bionic_wchar_t text[] = {0x10400, 0x20ac, 0};
+    const bionic_wchar_t alternate[] = {0x10400, 0x20ad, 0};
+    bionic_wchar_t key[2]{};
+
+    // Act
+    const auto length = bionic_wcslen(text);
+    const auto key_length = bionic_wcsxfrm_l(key, text, 2, nullptr);
+    const auto* found = bionic_wmemchr(text, 0x20ac, 2);
+    const auto order = bionic_wmemcmp(text, alternate, 2);
+
+    // Assert
+    require(length == 2 && key_length == 2 && key[0] == 0x10400 && !key[1]);
+    require(found == text + 1 && order < 0 && bionic_wcscoll_l(text, alternate, nullptr) < 0);
+}
+
+void guest_multibyte_conversion_resumes_utf8_and_rejects_surrogates() {
+    // Arrange
+    static_assert(sizeof(bionic_mbstate_t) == 8 && sizeof(bionic_wchar_t) == 4);
+    bionic_mbstate_t state{};
+    bionic_wchar_t value = 0;
+    char bytes[4]{};
+
+    // Act
+    const auto part = bionic_mbrtowc(&value, "\xf0\x9f", 2, &state);
+    const int pending = bionic_mbsinit(&state);
+    const auto completed = bionic_mbrtowc(&value, "\x98\x80", 2, &state);
+    const auto encoded = bionic_wcrtomb(bytes, value, &state);
+    const auto rejected = bionic_mbrtowc(nullptr, "\xed\xa0\x80", 3, &state);
+    const int error = errno;
+
+    // Assert
+    require(part == static_cast<size_t>(-2) && !pending && completed == 2 && value == 0x1f600);
+    require(encoded == 4 && std::string_view(bytes, 4) == "\xf0\x9f\x98\x80");
+    require(rejected == static_cast<size_t>(-1) && error == 84 && bionic_mbsinit(&state));
+}
+
+void guest_wide_string_conversion_preserves_cursor_at_capacity() {
+    // Arrange
+    const bionic_wchar_t wide[] = {'A', 0x20ac, 0};
+    const auto* input = wide;
+    char bytes[5]{};
+    bionic_wchar_t decoded[3]{};
+
+    // Act
+    const auto first = bionic_wcsnrtombs(bytes, &input, 3, 3, nullptr);
+    const bool stopped = input == wide + 1;
+    const auto second = bionic_wcsrtombs(bytes + first, &input, sizeof(bytes) - first, nullptr);
+    const char* reverse = bytes;
+    const auto count = bionic_mbsrtowcs(decoded, &reverse, 3, nullptr);
+
+    // Assert
+    require(first == 1 && stopped && second == 3 && !input);
+    require(count == 2 && !reverse && decoded[0] == 'A' && decoded[1] == 0x20ac && !decoded[2]);
+}
+
+void guest_path_and_process_names_match_their_sources() {
+    // Arrange
+    const char path[] = "/apex/runtime//bin/art///";
+
+    // Act
+    const auto* base = basename(path);
+    const auto* parent = dirname(path);
+    const auto* program = getprogname();
+    const int yielded = sched_yield();
+
+    // Assert
+    require(base && parent && std::string_view(base) == "art");
+    require(std::string_view(parent) == "/apex/runtime//bin");
+    require(std::string_view(basename("///")) == "/" && std::string_view(dirname(nullptr)) == ".");
+    require(program && std::string_view(program) == "libbionic-win_tests.exe" && yielded == 0);
+}
+
+void system_property_updates_preserve_handles_and_wake_waiters() {
+    // Arrange
+    const char name[] = "debug.winand.test.property";
+    require(__system_property_set(name, "old") == 0);
+    const auto* property = __system_property_find(name);
+    require(property != nullptr);
+    const auto old_serial = __system_property_serial(property);
+    const auto old_area = __system_property_area_serial();
+    const bionic_timespec timeout{1, 0};
+    uint32_t serial = 0;
+
+    // Act
+    std::thread writer([&] { require(__system_property_set(name, "new") == 0); });
+    const bool updated = __system_property_wait(property, old_serial, &serial, &timeout);
+    writer.join();
+    char value[PROP_VALUE_MAX]{};
+    const int size = __system_property_get(name, value);
+    const bionic_timespec immediate{};
+    const bool repeated = __system_property_wait(property, serial, &serial, &immediate);
+
+    // Assert
+    require(updated && !repeated && serial != old_serial && __system_property_area_serial() != old_area);
+    require(property == __system_property_find(name) && size == 3 && std::string_view(value) == "new");
+}
+
+void system_property_seed_sets_guest_api_level() {
+    // Arrange
+    const char name[] = "ro.build.version.sdk";
+
+    // Act
+    const int seeded = winand_property_seed(name, "37");
+    const int rejected = __system_property_set(name, "38");
+    const int level = android_get_device_api_level();
+
+    // Assert
+    require(seeded == 0 && rejected == -1 && level == 37);
+}
+
+void guest_locale_conversions_use_android_numeric_and_byte_order() {
+    // Arrange
+    const auto locale = newlocale(BIONIC_LC_ALL_MASK, "C.UTF-8", nullptr);
+    require(locale != nullptr);
+    char* tail = nullptr;
+    char key[3]{};
+    errno = 0;
+
+    // Act
+    const auto fraction = bionic_strtod_l("0x1.8p+2!", &tail, locale);
+    const bool parsed_hex = fraction == 6.0 && *tail == '!';
+    const auto overflow = bionic_strtof_l("1e1000?", &tail, locale);
+    const int range_error = errno;
+    const bool parsed_overflow = overflow > 0 && *tail == '?';
+    const auto integer = bionic_strtoll_l("0x100000000", &tail, 0, locale);
+    const auto key_length = bionic_strxfrm_l(key, "zeta", sizeof(key), locale);
+    const int ordering = bionic_strcoll_l("Z", "a", locale);
+    freelocale(locale);
+
+    // Assert
+    require(parsed_hex && parsed_overflow && range_error == 34);
+    require(integer == 0x100000000LL && *tail == '\0');
+    require(key_length == 4 && std::string_view(key) == "ze" && ordering < 0);
+}
+
+void guest_locale_overrides_are_thread_local() {
+    // Arrange
+    const auto* original = bionic_setlocale(6, nullptr);
+    const auto ascii = newlocale(BIONIC_LC_ALL_MASK, "POSIX", nullptr);
+    require(original && ascii && bionic_setlocale(6, "en_US.UTF-8"));
+    const auto copy = duplocale(ascii);
+    require(copy && copy != ascii);
+
+    // Act
+    const auto previous = uselocale(copy);
+    const size_t local_width = __ctype_get_mb_cur_max();
+    size_t other_width = 0;
+    std::thread worker([&] { other_width = __ctype_get_mb_cur_max(); });
+    worker.join();
+    const auto prior = uselocale(previous);
+    const auto* conventions = bionic_localeconv();
+    const auto* unsupported = bionic_setlocale(6, "unknown");
+    const int error = errno;
+    require(bionic_setlocale(6, original));
+    freelocale(copy);
+    freelocale(ascii);
+
+    // Assert
+    require(previous == BIONIC_LC_GLOBAL_LOCALE && prior == copy);
+    require(local_width == 1 && other_width == 4);
+    require(std::string_view(conventions->decimal_point) == "." && !unsupported && error == 2);
+}
+
 } // namespace
 
 void run_string_tests() {
+    guest_wide_classification_uses_unicode_scalar_values();
+    guest_wide_string_operations_use_four_byte_elements();
+    guest_multibyte_conversion_resumes_utf8_and_rejects_surrogates();
+    guest_wide_string_conversion_preserves_cursor_at_capacity();
+    guest_path_and_process_names_match_their_sources();
+    system_property_updates_preserve_handles_and_wake_waiters();
+    system_property_seed_sets_guest_api_level();
+    guest_locale_conversions_use_android_numeric_and_byte_order();
+    guest_locale_overrides_are_thread_local();
+    case_insensitive_search_honors_length_and_unsigned_bytes();
+    reentrant_tokenizers_keep_independent_cursors();
+    copy_functions_return_guest_buffer_positions();
     guest_search_handles_terminators_and_bounded_binary_input();
     guest_integer_conversion_uses_lp64_limits_and_consumes_overflow_digits();
     guest_error_messages_use_android_errno_values();

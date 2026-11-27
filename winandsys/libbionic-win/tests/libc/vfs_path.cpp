@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cwchar>
+#include <filesystem>
 #include <fstream>
 #include <source_location>
 
@@ -135,6 +136,30 @@ void android_package_cache_uses_private_data_mount() {
     require(cache && alias && cache->kind == PathKind::disk && cache->host == alias->host);
 }
 
+void installed_system_mount_follows_bionic_dll() {
+    // Arrange
+    wchar_t filename[32768];
+    const auto dll = GetModuleHandleW(L"libbionic-win.dll");
+    require(dll != nullptr);
+    const DWORD length = GetModuleFileNameW(dll, filename, 32768);
+    require(length && length < 32768);
+    const auto root = std::filesystem::path(filename).parent_path().parent_path() / L"system";
+    // The default applies when neither a mount override nor an adjacent config is supplied.
+    if (GetEnvironmentVariableW(L"WINAND_SYS_INSTALL_DIR", nullptr, 0) ||
+        GetEnvironmentVariableW(L"WINAND_SYSTEM", nullptr, 0) ||
+        GetEnvironmentVariableW(L"WINAND_VFS_CONFIG", nullptr, 0))
+        return;
+
+    // Act
+    const auto configured = load_mounts();
+    const auto apex = route_path(configured, "/", "/apex/com.android.art/lib64/libart.so");
+
+    // Assert
+    require(configured.system == root.wstring());
+    require(apex && apex->host == LR"(\\?\)" +
+        (root / LR"(apex\com.android.art\lib64\libart.so)").wstring());
+}
+
 } // namespace
 
 void run_vfs_path_tests() {
@@ -144,4 +169,5 @@ void run_vfs_path_tests() {
     host_path_syntax_cannot_bypass_mounts();
     mount_config_overrides_only_valid_entries();
     android_package_cache_uses_private_data_mount();
+    installed_system_mount_follows_bionic_dll();
 }

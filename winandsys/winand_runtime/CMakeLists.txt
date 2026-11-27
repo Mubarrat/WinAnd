@@ -26,10 +26,11 @@ add_test(NAME winand_runtime.framework_handoff
 add_library(winand_elf STATIC src/elf_image.cpp)
 winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(winand_elf PRIVATE libbionic-win)
 
 add_library(winand_art_bridge SHARED src/art_bridge.cpp)
 winand_apply_defaults(winand_art_bridge)
-target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common)
+target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win)
 add_dependencies(winand_runtime winand_art_bridge)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
@@ -39,18 +40,25 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
     find_program(WINAND_ELF_TEST_LLD NAMES ld.lld HINTS "${compiler_dir}")
     if(WINAND_ELF_TEST_CLANG AND WINAND_ELF_TEST_LLD)
         set(elf_fixture "${CMAKE_CURRENT_BINARY_DIR}/elf_fixture.so")
+        set(elf_dependency "${CMAKE_CURRENT_BINARY_DIR}/elf_dependency.so")
+        add_custom_command(OUTPUT "${elf_dependency}"
+            COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
+                "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
+                -fPIC -nostdlib -shared "-Wl,--hash-style=sysv,-soname,elf_dependency.so"
+                -o "${elf_dependency}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/elf_dependency.c"
+            DEPENDS tests/elf_dependency.c VERBATIM)
         add_custom_command(OUTPUT "${elf_fixture}"
             COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
                 "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
-                -fPIC -fvisibility=hidden -nostdlib -shared "-Wl,--hash-style=sysv,-z,separate-code"
-                -o "${elf_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/elf_fixture.c"
-            DEPENDS tests/elf_fixture.c VERBATIM)
+                -fPIC -fvisibility=hidden -nostdlib -shared "-Wl,--hash-style=gnu,-z,separate-code,--pack-dyn-relocs=android"
+                -o "${elf_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/elf_fixture.c" "${elf_dependency}"
+            DEPENDS tests/elf_fixture.c "${elf_dependency}" VERBATIM)
         add_custom_target(winand_elf_fixture DEPENDS "${elf_fixture}")
         add_executable(winand_elf_tests tests/elf_tests.cpp)
         winand_apply_defaults(winand_elf_tests)
-        target_link_libraries(winand_elf_tests PRIVATE winand_elf winand_common)
+        target_link_libraries(winand_elf_tests PRIVATE winand_elf winand_common libbionic-win)
         add_dependencies(winand_elf_tests winand_elf_fixture)
-        add_test(NAME winand_runtime.elf_execution COMMAND winand_elf_tests "${elf_fixture}")
+        add_test(NAME winand_runtime.elf_execution COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}")
         set(bionic_fixture "${CMAKE_CURRENT_BINARY_DIR}/bionic_fixture.so")
         add_custom_command(OUTPUT "${bionic_fixture}"
             COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu

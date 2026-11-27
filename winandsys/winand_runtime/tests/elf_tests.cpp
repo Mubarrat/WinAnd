@@ -1,16 +1,246 @@
 #include "elf_image.h"
 #include "package_file.h"
+#include "libc/fcntl.h"
+#include "libc/unistd.h"
+#include "libdl/dlfcn.h"
+#include "libc/android/dlext.h"
+#include "libc/link.h"
+#include "libc/sys/ucontext.h"
+
+#include <Windows.h>
+#include "winand/dl_backend.h"
 
 #include <iostream>
+#include <memory>
 #include <stdexcept>
+#include <thread>
+
+static_assert(sizeof(android_dlextinfo) == 48);
+static_assert(offsetof(android_dlextinfo, library_fd_offset) == 32);
+static_assert(offsetof(android_dlextinfo, library_namespace) == 40);
+static_assert(sizeof(Elf64_Phdr) == 56);
+static_assert(sizeof(dl_phdr_info) == 64);
+static_assert(offsetof(dl_phdr_info, dlpi_adds) == 32);
+
+static int BIONIC_CALL inspect_program_headers(dl_phdr_info* info, size_t size, void* data) {
+    if (std::string_view(info->dlpi_name) != static_cast<const char*>(data)) return 0;
+    if (size != sizeof(*info) || !info->dlpi_addr || !info->dlpi_adds) return -1;
+    for (uint16_t index = 0; index < info->dlpi_phnum; ++index)
+        if (info->dlpi_phdr[index].p_type == 1) return 23;
+    return -1;
+}
+
+static void check_program_header_iteration(const winand::PackageFile& dependency) {
+    // Arrange
+    char path[] = "/apex/fixture/lib64/elf_dependency.so";
+
+    // Act
+    int loaded;
+    {
+        const winand::elf::Image image(dependency.bytes(), {}, {}, path);
+        loaded = dl_iterate_phdr(inspect_program_headers, path);
+    }
+    const int unloaded = dl_iterate_phdr(inspect_program_headers, path);
+
+    // Assert
+    if (loaded != 23 || unloaded != 0)
+        throw std::runtime_error("Guest dl_iterate_phdr did not reflect the ELF image lifetime");
+}
+
+static void check_android_dlopen_ext() {
+    // Arrange
+    int opened = 0;
+    const WinAndDlBackend backend{&opened,
+        [](void* context, const char*, int) noexcept -> void* {
+            ++*static_cast<int*>(context);
+            return context;
+        }, nullptr, nullptr, nullptr};
+    const auto* previous = winand_set_dl_backend(&backend);
+    android_dlextinfo options{};
+
+    // Act
+    const auto* ordinary = android_dlopen_ext("fixture.so", RTLD_NOW, &options);
+    options.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
+    const auto* extended = android_dlopen_ext("fixture.so", RTLD_NOW, &options);
+    const auto* error = dlerror();
+    winand_set_dl_backend(previous);
+
+    // Assert
+    if (ordinary != &opened || extended || opened != 1 || !error ||
+        std::string_view(error).find("unsupported") == std::string_view::npos)
+        throw std::runtime_error("Guest android_dlopen_ext did not validate extension flags");
+}
+
+static void check_proc_maps(std::string_view path, bool present) {
+    // Arrange
+    const int fd = open("/proc/self/maps", O_RDONLY);
+    if (fd < 0) throw std::runtime_error("Cannot open guest proc maps");
+    std::string snapshot;
+    char buffer[4096];
+
+    // Act
+    int64_t size;
+    while ((size = read(fd, buffer, sizeof(buffer))) > 0)
+        snapshot.append(buffer, static_cast<size_t>(size));
+    const int closed = close(fd);
+
+    // Assert
+    if (size < 0 || closed != 0 || (snapshot.find(path) != std::string::npos) != present)
+        throw std::runtime_error("Guest proc maps did not reflect the ELF image lifetime");
+}
+
+static void check_image_mapping_lifetime(const winand::PackageFile& dependency) {
+    constexpr std::string_view path = "/apex/fixture/lib64/elf_dependency.so";
+    {
+        const winand::elf::Image image(dependency.bytes(), {}, {}, path);
+        check_proc_maps(path, true);
+    }
+    check_proc_maps(path, false);
+}
+
+static void check_dynamic_linker(const winand::PackageFile& dependency) {
+    // Arrange
+    constexpr std::string_view path = "/apex/fixture/lib64/elf_dependency.so";
+    winand::elf::Image image(dependency.bytes(), {}, {}, path);
+    const WinAndDlBackend backend{&image,
+        [](void* context, const char* name, int) noexcept -> void* {
+            return name && std::string_view(name) == "elf_dependency.so" ? context : nullptr;
+        },
+        [](void* context, void* handle, const char* name) noexcept -> void* {
+            return context == handle ? static_cast<winand::elf::Image*>(context)->FindSymbol(name)
+                                     : nullptr;
+        },
+        [](void* context, void* handle) noexcept { return context == handle ? 0 : -1; },
+        [](void* context, const void* address, Dl_info* info) noexcept {
+            winand::elf::Image::AddressInfo entry{};
+            if (!static_cast<winand::elf::Image*>(context)->DescribeAddress(address, entry)) return 0;
+            *info = {entry.path, entry.base, entry.symbol_name, entry.symbol_address};
+            return 1;
+        }};
+    const auto* previous = winand_set_dl_backend(&backend);
+    using Read = int (__attribute__((sysv_abi)) *)();
+
+    // Act
+    void* handle = dlopen("elf_dependency.so", RTLD_NOW);
+    const auto read = reinterpret_cast<Read>(dlsym(handle, "fixture_dependency_read"));
+    const auto missing = dlsym(handle, "absent");
+    const char* error = dlerror();
+    const bool named_error = error && std::string_view(error).find("absent") != std::string_view::npos;
+    const bool error_consumed = dlerror() == nullptr;
+    Dl_info info{};
+    const auto* address = reinterpret_cast<void*>(read);
+    const int found_address = dladdr(address, &info);
+    const int unknown_address = dladdr(&image, &info);
+    const int closed = dlclose(handle);
+    winand_set_dl_backend(previous);
+
+    // Assert
+    if (!handle || !read || read() != 19 || missing || !named_error || !error_consumed || closed != 0)
+        throw std::runtime_error("Guest libdl dispatch failed");
+    if (!found_address || unknown_address || !info.dli_fname || !info.dli_sname ||
+        info.dli_fname != path || std::string_view(info.dli_sname) != "fixture_dependency_read" ||
+        !info.dli_fbase || info.dli_saddr != address)
+        throw std::runtime_error("Guest dladdr did not describe its ELF symbol");
+}
+
+static void check_dynamic_tls(const winand::elf::Image& module) {
+    // Arrange
+    using Step = int (__attribute__((sysv_abi)) *)();
+    const auto step = reinterpret_cast<Step>(module.FindFunction("fixture_tls_step"));
+    if (!step) throw std::runtime_error("ELF TLS fixture export is missing");
+    int other = 0;
+
+    // Act
+    const int first = step();
+    std::thread worker([&] { other = step(); });
+    worker.join();
+    const int second = step();
+
+    // Assert
+    if (first != 41 || other != 41 || second != 43)
+        throw std::runtime_error("ELF TLS initialization, alignment, or isolation failed");
+}
+
+static void check_initializers(const winand::elf::Image& module) {
+    // Arrange
+    using Read = int (__attribute__((sysv_abi)) *)();
+    const auto read = reinterpret_cast<Read>(module.FindFunction("fixture_init_result"));
+
+    // Act
+    const int result = read ? read() : 0;
+
+    // Assert
+    if (result != 38)
+        throw std::runtime_error("ELF dependency imports or initializer order failed");
+}
+
+static thread_local void* expected_fault;
+static thread_local bool handled_fault;
+
+static void BIONIC_CALL recover_guest_fault(int signal, bionic_siginfo_t* info, void* context) {
+    auto& registers = static_cast<bionic_ucontext_t*>(context)->uc_mcontext.gregs;
+    handled_fault = signal == BIONIC_SIGSEGV && info->si_code == 2 &&
+        info->si_addr == expected_fault && registers[REG_RDI] == reinterpret_cast<int64_t>(expected_fault);
+    registers[REG_RAX] = 42;
+    registers[REG_RIP] += 2; // fixture_fault starts with the two-byte faulting load.
+}
+
+static void check_guest_exception_bridge(const winand::elf::Image& image) {
+    // Arrange
+    using Fault = int (BIONIC_CALL *)(const void*);
+    const auto fault = reinterpret_cast<Fault>(image.FindFunction("fixture_fault"));
+    expected_fault = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    bionic_sigaction previous{};
+    bionic_sigaction action{};
+    action.sa_flags = BIONIC_SA_SIGINFO;
+    action.sa_sigaction = recover_guest_fault;
+    if (!fault || !expected_fault || sigaction(BIONIC_SIGSEGV, &action, &previous) != 0)
+        throw std::runtime_error("Cannot prepare guest exception fixture");
+
+    // Act
+    const int result = fault(expected_fault);
+    const int restored = sigaction(BIONIC_SIGSEGV, &previous, nullptr);
+    const bool freed = VirtualFree(expected_fault, 0, MEM_RELEASE);
+
+    // Assert
+    if (!handled_fault || result != 42 || restored != 0 || !freed)
+        throw std::runtime_error("Guest SIGSEGV did not resume with the handler's register changes");
+}
+
+static void check_missing_import_audit(const winand::PackageFile& file) {
+    // Arrange
+    std::vector<std::string> missing;
+
+    // Act
+    const winand::elf::Image audit(file.bytes(), {}, [](std::string_view) {}, {},
+        [&](std::string_view name) { missing.emplace_back(name); });
+
+    // Assert
+    const std::vector<std::string> expected{"fixture_dependency_read", "fixture_dependency_value"};
+    if (missing != expected || !audit.FindFunction("fixture_answer"))
+        throw std::runtime_error("ELF import audit did not report all missing strong symbols");
+}
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 2)
+    if (argc != 3)
         return 1;
     try {
         // Arrange
         const winand::PackageFile file(argv[1]);
-        const winand::elf::Image module(file.bytes());
+        check_missing_import_audit(file);
+        const winand::PackageFile dependency_file(argv[2]);
+        check_image_mapping_lifetime(dependency_file);
+        check_dynamic_linker(dependency_file);
+        check_android_dlopen_ext();
+        check_program_header_iteration(dependency_file);
+        std::unique_ptr<winand::elf::Image> dependency;
+        const winand::elf::Image module(file.bytes(),
+            [&](std::string_view name) { return dependency->FindSymbol(name); },
+            [&](std::string_view name) {
+                if (name != "elf_dependency.so" || dependency)
+                    throw std::runtime_error("Unexpected ELF dependency");
+                dependency = std::make_unique<winand::elf::Image>(dependency_file.bytes());
+            });
         using Answer = int (__attribute__((sysv_abi)) *)(int, int);
         const auto answer = reinterpret_cast<Answer>(module.FindFunction("fixture_answer"));
 
@@ -26,6 +256,9 @@ int wmain(int argc, wchar_t** argv) {
         // Assert
         if (result != 42 || module.FindFunction("absent") || !truncated_rejected)
             throw std::runtime_error("ELF handoff, relocation, or rejection failed");
+        check_dynamic_tls(module);
+        check_guest_exception_bridge(module);
+        check_initializers(module);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

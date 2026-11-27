@@ -1,6 +1,7 @@
 #include "libc/fcntl.h"
 #include "libc/dirent.h"
 #include "libc/linux/ashmem.h"
+#include "libc/malloc.h"
 #include "libc/poll.h"
 #include "libc/sys/eventfd.h"
 #include "libc/sys/epoll.h"
@@ -267,6 +268,233 @@ void vfs_mutations_preserve_open_file_after_unlink() {
     require(rmdir(directory_path.c_str()) == 0);
 }
 
+void terminal_query_distinguishes_virtual_devices_from_invalid_fds() {
+    // Arrange
+    const int fd = open("/dev/null", O_RDONLY);
+    require(fd >= 3);
+
+    // Act
+    const int device = isatty(fd);
+    const int device_error = errno;
+    require(close(fd) == 0);
+    const int invalid = isatty(fd);
+    const int invalid_error = errno;
+
+    // Assert
+    require(device == 0 && device_error == 25);
+    require(invalid == 0 && invalid_error == 9);
+}
+
+void fdopen_preserves_offset_and_applies_append_to_duplicates() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto filename = directory + "/fdopen";
+    const int fd = open(filename.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    require(fd >= 3 && write(fd, "ab", 2) == 2 && lseek(fd, 1, SEEK_SET) == 1);
+    const int duplicate = dup(fd);
+    require(duplicate >= 3);
+
+    // Act
+    auto* stream = bionic_fdopen(fd, "ae");
+    require(stream != nullptr);
+    const auto position = bionic_ftell(stream);
+    const int descriptor_flags = fcntl(fd, F_GETFD);
+    const int shared_flags = fcntl(duplicate, F_GETFL);
+    const auto written = bionic_fwrite("c", 1, 1, stream);
+    const auto unreadable = bionic_fgetc(stream);
+    const int closed = bionic_fclose(stream);
+    char contents[3]{};
+    const auto read_count = pread(duplicate, contents, sizeof(contents), 0);
+
+    // Assert
+    require(position == 1 && descriptor_flags == FD_CLOEXEC && (shared_flags & O_APPEND));
+    require(written == 1 && unreadable == EOF && closed == 0 && fcntl(fd, F_GETFD) == -1);
+    require(read_count == 3 && std::string_view(contents, 3) == "abc");
+    require(close(duplicate) == 0 && unlink(filename.c_str()) == 0);
+    require(rmdir(directory.c_str()) == 0);
+}
+
+void dynamic_line_reads_preserve_binary_data_and_grow() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto filename = directory + "/lines";
+    auto* stream = bionic_fopen(filename.c_str(), "w+");
+    require(stream != nullptr);
+    std::string contents(300, 'a');
+    contents[4] = '\0';
+    contents += "|tail";
+    require(bionic_fwrite(contents.data(), 1, contents.size(), stream) == contents.size());
+    require(bionic_fseek(stream, 0, SEEK_SET) == 0);
+    size_t capacity = 8;
+    auto* line = static_cast<char*>(bionic_malloc(capacity));
+    require(line != nullptr);
+
+    // Act
+    const auto first = getdelim(&line, &capacity, '|', stream);
+    const bool preserved = first == 301 && capacity >= 302 && line[301] == '\0' &&
+        std::string_view(line, 301) == std::string_view(contents).substr(0, 301);
+    const auto last = getline(&line, &capacity, stream);
+    const bool tail = last == 4 && std::string_view(line) == "tail";
+    const auto exhausted = getline(&line, &capacity, stream);
+
+    // Assert
+    require(preserved && tail && exhausted == -1 && bionic_feof(stream));
+    bionic_free(line);
+    require(bionic_fclose(stream) == 0);
+    require(unlink(filename.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+void guest_stream_line_reads_and_pushback_share_position() {
+    // Arrange
+    auto* stream = bionic_fopen("/proc/self/cmdline", "r");
+    require(stream != nullptr);
+    const int original = bionic_fgetc(stream);
+    require(original != EOF);
+
+    // Act
+    const int pushed = bionic_ungetc('x', stream);
+    const auto position = bionic_ftell(stream);
+    char line[2]{};
+    const auto* result = bionic_fgets(line, sizeof(line), stream);
+    const auto next = bionic_ftell(stream);
+    require(bionic_ungetc('y', stream) == 'y');
+    const int seek = bionic_fseek(stream, 0, SEEK_CUR);
+    const int actual = bionic_fgetc(stream);
+
+    // Assert
+    require(pushed == 'x' && position == 0 && result == line && std::string_view(line) == "x");
+    require(next == 1 && seek == 0 && actual == original);
+    require(bionic_fclose(stream) == 0);
+}
+
+void fortified_io_uses_guest_streams_and_positioned_io() {
+    // Arrange
+    const auto module = GetModuleHandleW(L"libbionic-win.dll");
+    using Write = int64_t (BIONIC_CALL *)(int, const void*, size_t, int64_t, size_t);
+    using Read = size_t (BIONIC_CALL *)(void*, size_t, size_t, bionic_stream*, size_t);
+    const auto checked_write = reinterpret_cast<Write>(GetProcAddress(module, "__pwrite64_chk"));
+    const auto checked_read = reinterpret_cast<Read>(GetProcAddress(module, "__fread_chk"));
+    require(checked_write && checked_read);
+    const auto directory = create_test_directory();
+    const auto filename = directory + "/fortified";
+    auto* stream = bionic_fopen(filename.c_str(), "w+");
+    require(stream != nullptr);
+    char data[2]{};
+
+    // Act
+    const auto written = checked_write(bionic_fileno(stream), "xy", 2, 0, 2);
+    const auto position = bionic_ftell(stream);
+    const auto received = checked_read(data, 1, sizeof(data), stream, sizeof(data));
+
+    // Assert
+    require(written == 2 && position == 0 && received == 2 && std::string_view(data, 2) == "xy");
+    require(bionic_fclose(stream) == 0);
+    require(unlink(filename.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+void guest_stream_reads_partial_items_and_seek_clears_eof() {
+    // Arrange
+    const auto path = create_test_directory();
+    const auto filename = path + "/stream";
+    auto* stream = bionic_fopen(filename.c_str(), "w+b");
+    require(stream != nullptr && bionic_fwrite("abc", 1, 3, stream) == 3);
+    require(bionic_fseek(stream, 0, SEEK_SET) == 0);
+    const int fd = bionic_fileno(stream);
+    char buffer[4]{};
+
+    // Act
+    const auto items = bionic_fread(buffer, 2, 2, stream);
+    const int eof = bionic_feof(stream);
+    const auto position = bionic_ftell(stream);
+    const int seek = bionic_fseek(stream, -1, SEEK_END);
+    const int cleared = bionic_feof(stream);
+    const int byte = bionic_fgetc(stream);
+    const int closed = bionic_fclose(stream);
+
+    // Assert
+    require(items == 1 && std::string_view(buffer) == "abc" && eof && position == 3);
+    require(seek == 0 && !cleared && byte == 'c' && closed == 0);
+    require(fcntl(fd, F_GETFD) == -1);
+    require(unlink(filename.c_str()) == 0 && rmdir(path.c_str()) == 0);
+}
+
+void nofollow_rejects_proc_links_and_accepts_regular_entries() {
+    // Arrange
+    const int proc = open("/proc", O_DIRECTORY);
+    require(proc >= 3);
+    const auto path = create_test_directory();
+    const auto filename = path + "/entry";
+    const int file = creat(filename.c_str(), 0600);
+    require(file >= 3 && write(file, "x", 1) == 1 && close(file) == 0);
+
+    // Act
+    const int self_link = openat(proc, "self", O_DIRECTORY | O_NOFOLLOW);
+    const int self_error = errno;
+    const int exe_link = openat(proc, "self/exe", O_RDONLY | O_NOFOLLOW);
+    const int exe_error = errno;
+    const int snapshot = openat(proc, "self/cmdline", O_RDONLY | O_NOFOLLOW);
+    const int truncated = open(filename.c_str(), O_WRONLY | O_TRUNC | O_NOFOLLOW);
+    struct stat info{};
+    const int status = truncated >= 0 ? fstat(truncated, &info) : -1;
+
+    // Assert
+    require(self_link == -1 && self_error == 40 && exe_link == -1 && exe_error == 40);
+    require(snapshot >= 3 && truncated >= 3 && status == 0 && info.st_size == 0);
+    require(close(proc) == 0 && close(snapshot) == 0 && close(truncated) == 0);
+    require(unlink(filename.c_str()) == 0 && rmdir(path.c_str()) == 0);
+}
+
+void large_file_open_variants_share_the_vfs_and_truncate() {
+    // Arrange
+    const auto path = create_test_directory();
+    const auto filename = path + "/entry";
+    const int directory = open64(path.c_str(), O_RDONLY | O_DIRECTORY);
+    require(directory >= 3);
+    const int writer = creat64(filename.c_str(), 0600);
+    require(writer >= 3 && write(writer, "x", 1) == 1 && close(writer) == 0);
+
+    // Act
+    const int reader = openat64(directory, "entry", O_RDONLY);
+    require(reader >= 3);
+    char byte = 0;
+    const auto count = read(reader, &byte, 1);
+    const int truncated = creat(filename.c_str(), 0600);
+    require(truncated >= 3);
+    struct stat info{};
+    const int status = fstatat(directory, "entry", &info, 0);
+
+    // Assert
+    require(count == 1 && byte == 'x' && status == 0 && info.st_size == 0);
+    require(close(truncated) == 0 && close(reader) == 0);
+    require(unlinkat(directory, "entry", 0) == 0 && close(directory) == 0);
+    require(rmdir(path.c_str()) == 0);
+}
+
+void directory_relative_rename_noreplace_preserves_existing_entry() {
+    // Arrange
+    const auto path = create_test_directory();
+    const int directory = open(path.c_str(), O_RDONLY | O_DIRECTORY);
+    require(directory >= 3);
+    const int source = openat(directory, "source", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    const int target = openat(directory, "target", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    require(source >= 3 && target >= 3);
+    require(write(target, "x", 1) == 1);
+    require(close(source) == 0 && close(target) == 0);
+
+    // Act
+    const int collision = renameat2(directory, "source", directory, "target", RENAME_NOREPLACE);
+    const int collision_error = errno;
+    const int moved = renameat2(directory, "source", directory, "new", RENAME_NOREPLACE);
+    struct stat target_info{};
+    const int target_status = fstatat(directory, "target", &target_info, 0);
+
+    // Assert
+    require(collision == -1 && collision_error == EEXIST);
+    require(moved == 0 && target_status == 0 && target_info.st_size == 1);
+    require(unlinkat(directory, "new", 0) == 0 && unlinkat(directory, "target", 0) == 0);
+    require(close(directory) == 0 && rmdir(path.c_str()) == 0);
+}
+
 void positioned_io_and_truncation_preserve_shared_offset() {
     // Arrange
     const auto directory = create_test_directory();
@@ -386,6 +614,30 @@ void disk_directory_lists_executable_with_file_identity() {
     // Assert
     require(found && end_error == 0);
     require(closedir(directory) == 0);
+}
+
+void mapping_residency_reports_locked_pages() {
+    // Arrange
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const size_t page = system.dwPageSize;
+    auto* view = static_cast<unsigned char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(view != MAP_FAILED);
+    unsigned char resident = 0;
+
+    // Act
+    const int locked = mlock(view + 1, 1);
+    const int queried = mincore(view, 1, &resident);
+    const int unlocked = munlock(view + 1, 1);
+    const int unaligned = mincore(view + 1, 1, &resident);
+    const int alignment_error = errno;
+    const int unmapped = munmap(view, page);
+
+    // Assert
+    require(locked == 0 && queried == 0 && resident == 1);
+    require(unlocked == 0 && unmapped == 0);
+    require(unaligned == -1 && alignment_error == 22);
 }
 
 void anonymous_mapping_tracks_guest_page_protections() {
@@ -1015,12 +1267,22 @@ void run_vfs_io_tests() {
     stat_reports_same_identity_by_path_and_descriptor();
     fstatat_resolves_relative_path_against_directory();
     vfs_mutations_preserve_open_file_after_unlink();
+    directory_relative_rename_noreplace_preserves_existing_entry();
+    large_file_open_variants_share_the_vfs_and_truncate();
+    nofollow_rejects_proc_links_and_accepts_regular_entries();
+    guest_stream_reads_partial_items_and_seek_clears_eof();
+    fortified_io_uses_guest_streams_and_positioned_io();
+    guest_stream_line_reads_and_pushback_share_position();
+    dynamic_line_reads_preserve_binary_data_and_grow();
+    fdopen_preserves_offset_and_applies_append_to_duplicates();
+    terminal_query_distinguishes_virtual_devices_from_invalid_fds();
     positioned_io_and_truncation_preserve_shared_offset();
     access_checks_virtual_file_permissions();
     faccessat_resolves_relative_disk_files();
     virtual_directory_rewinds_and_owns_descriptor();
     disk_directory_lists_executable_with_file_identity();
     anonymous_mapping_tracks_guest_page_protections();
+    mapping_residency_reports_locked_pages();
     private_file_mapping_survives_close_and_preserves_file_contents();
     ashmem_views_share_pages_after_descriptors_close();
     ashmem_protection_mask_limits_new_views();

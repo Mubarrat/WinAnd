@@ -17,6 +17,7 @@ extern "C" {
 BIONIC_API int close(int fd);
 BIONIC_API int getpid(void);
 BIONIC_API int gettid(void);
+BIONIC_API int isatty(int fd);
 BIONIC_API int getpagesize(void);
 BIONIC_API int64_t sysconf(int name);
 BIONIC_API int dup(int fd);

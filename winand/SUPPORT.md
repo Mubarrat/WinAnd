@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Windows SCM registration, startup, recovery, status, start, stop, restart, and removal. The elevated lifecycle test below is opt-in |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | The native host and framework bridge build. Android execution requires an ART engine adapter and matching Android userspace, which are outside the verified matrix |
+| Android compatibility | Native ELF fixtures execute on the Windows host. The staged Android 17 image reaches the ART import audit. ART VM startup and Android Activity rendering remain open |
 
 ## Windows services
 
@@ -89,18 +89,17 @@ arguments after the first literal `--` are passed through to the guest.
 
 ## Native host and Android engine boundary
 
-The Windows build produces `winand_runtime.dll`, `winand_framework.dll`, and
-`libbionic-win.dll` together. The runtime accepts an existing package launch
+The Windows build produces `winand_runtime.dll`, `winand_framework.dll`,
+`winand_art_bridge.dll`, and `libbionic-win.dll`. The runtime accepts an existing package launch
 ABI and exports `WinAndLaunchV1` as well. It owns the HWND, DirectComposition
 swapchain, message loop, and normalized mouse and keyboard events.
 
-The framework loads `winand_art_bridge.dll` from the runtime folder. That
-adapter must export `WinAndGetAndroidEngineV1` and implement the contract in
-`winandsys/winand_framework/include/android_engine.h`. It owns ART startup
-and the Android lifecycle, rendering, and event translation. WinAnd does
-not include a Windows ELF loader, a compatible ART build, Android 17 system
-artifacts, or the complete Bionic and service interfaces needed to boot them.
-The host reports an error if the engine adapter is unavailable.
+The framework loads `winand_art_bridge.dll` from the runtime folder using
+`WinAndGetAndroidEngineV1`. The contract in
+[`android_engine.h`](../winandsys/winand_framework/include/android_engine.h)
+covers startup, the Activity lifecycle, rendering, and event translation.
+The current bridge implements ELF dependency inspection and loading up to
+the VM startup boundary. The host reports an error if the bridge is unavailable.
 
 The package builder reads PNG and WIC-supported raster icons, plus adaptive
 icons composed from raster, solid-color, or simple vector layers. The
@@ -159,8 +158,28 @@ the host, and a drawing/input surface. A development classpath override
 does not supply those native services or guarantee that precompiled ART
 images will accept a replacement boot JAR.
 
-The experimental x86-64 ELF loader can map a self-contained shared object,
-apply relative relocations, and call a function using the System V ABI.
-The CTest fixture builds its ELF locally without a Linux sysroot. ART still
-needs dependency resolution, Android relocation formats and TLS, and an
-adapter that binds the guest imports to Bionic and the Windows host.
+## ART startup diagnostics
+
+The bridge first looks for `android/libart.so` beside its DLL, then for
+`system/apex/com.android.art/lib64/libart.so` in the staged runtime. The
+import audit walks the dependency graph before running ELF constructors.
+If it reports unresolved symbols, open the **Full report** path at the top
+of the dialog. The complete report is also written to stderr and Windows
+debug output. An import listed with multiple libraries needs to be available
+to each of those callers.
+
+Run the focused suite from a configured x64 clang-cl build directory.
+
+```powershell
+cmake --build build/winand --target libbionic-win_tests winand_elf_tests winand_runtime_tests
+ctest --test-dir build/winand --output-on-failure -R 'libbionic-win\.all|winand_runtime\.'
+```
+
+The ELF and native-window tests use locally built fixtures. The staged ART
+audit exercises the real Android library graph. The next execution check is
+to boot ART and invoke a small DEX method, then launch an offline APK with a
+visible Activity.
+
+If the linker reports permission denied when writing a runtime DLL, close
+the WinAnd app using that DLL before rebuilding. A separate CMake build
+directory also lets you run the fixture suite while an app is open.

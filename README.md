@@ -4,9 +4,9 @@ WinAnd is an independent Android application packager and an in-development nati
 
 ## Project status
 
-The package builder, Windows launcher, and native host are available for development. The verified build target is x64 Windows. Android app execution still requires an ART engine adapter, matching Android userspace, and the native and framework interfaces needed by the guest. Windows 10 and 11 app compatibility is a development goal. See the [support matrix](winand/SUPPORT.md#support-matrix) for current verification.
+The package builder, launcher, and native Windows host build on x64 Windows. Tests execute x86-64 ELF fixtures through the native host. The experimental ART bridge can inspect the staged Android 17 dependency graph, where startup currently stops at unresolved guest imports before ELF initializers run. Starting the ART VM and launching a real Android Activity are the next runtime milestones. See the [support matrix](winand/SUPPORT.md#support-matrix) for current verification.
 
-If startup reports that it could not load `winand_art_bridge.dll`, the launcher reached the framework bridge and stopped before ART started. A successfully built or double-clicked EXE establishes that the packaging or Windows launch path works. Android app execution is a separate milestone.
+If startup reports unresolved ELF symbols, open the **Full report** path near the top of the dialog. It contains the complete list and the libraries that import each symbol. See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics).
 
 ## Packaging and portability
 
@@ -24,8 +24,8 @@ For a trusted package that exceeds the ZIP-bomb thresholds, pass `--no-scan` to 
 | Component | Current role and limits |
 | --- | --- |
 | `winand_runtime.dll` | Exposes `WinAndLaunchV1`, creates a Win32 window and DirectComposition swapchain, and supplies a Windows message loop and normalized mouse and keyboard input. ANGLE, Vulkan, and app-specific Windows desktop integrations are future work. |
-| `libbionic-win.dll` and ELF loading | The repository includes partial Bionic implementations and an experimental x86-64 ELF loader. A native guest fixture reaches a frame callback through the Win32 host and calls Bionic's `strlcpy` through a resolved System V import. General Android dependency loading, TLS, relocation coverage, and exception unwinding remain incomplete. |
-| `winand_framework.dll` | Defines the engine contract and loads `winand_art_bridge.dll`. The experimental bridge is built with WinAndSys and attempts to load the staged ART ELF. The current Android 17 image stops at unsupported Linux TLS. ART startup and the Android Activity lifecycle remain development milestones. |
+| `libbionic-win.dll` and ELF loading | Provides part of Android's libc, libm, and libdl interfaces. Tests cover linked ELF images, SysV imports, GNU and SysV hash tables, Android relocations, module-local TLS, and recovery from a guest access violation. Direct Linux `%fs` TLS, full signal delivery, and DWARF unwinding remain open. |
+| `winand_framework.dll` and `winand_art_bridge.dll` | Define and implement the experimental engine handoff. The ART bridge prefers `bin/android/libart.so` and falls back to the staged ART APEX. It audits strong ELF imports before running constructors. Booting the VM with `JNI_CreateJavaVM` and hosting the Android Activity lifecycle remain open. |
 | Android SDK artifacts | Optional CMake presets stage an official Android 17 x86-64 SDK image for local development without a local Soong build. The staged ART libraries are Android ELF binaries and need a compatible loader, native dependencies, and matching boot artifacts. |
 
 The project uses C++20 alongside C and x64-specific code, with CMake, Ninja, and clang-cl for Windows builds. The shared code supports JSON and JSONC with BOM-aware text decoding. The CLI's global `--json` mode emits a structured result and avoids interactive runtime prompts.
@@ -34,7 +34,7 @@ The project uses C++20 alongside C and x64-specific code, with CMake, Ninja, and
 
 1. **Packaging and release verification.** Extend bundle and split-package coverage. Verify overlay compatibility, signing and stub updates, and Windows installation on clean systems. `app update` replaces a packaged app's stub. An archive-based updater for WinAnd itself is a separate proposal.
 2. **Native Android library execution.** Extend ELF dependency resolution, Android relocations, TLS, unwind support, and the Bionic APIs needed by real NDK libraries. Validate the System V to Windows x64 boundary with native tests. Specific page layouts and boundary timings need implementation and measurement.
-3. **ART and the Android framework.** Boot ART with matching Android 17 artifacts and execute a small DEX method. Then bring up an Activity with the required JNI registrations, lifecycle, resources, package and window APIs, and input and rendering. Compatibility with stock framework JARs and precompiled boot images needs testing.
+3. **ART and the Android framework.** Prioritize the imports and runtime behavior needed to boot ART with matching Android 17 artifacts and execute a small DEX method. Then launch a small offline APK and verify its Activity lifecycle, resources, package and window APIs, input, and rendering. Compatibility with stock framework JARs and precompiled boot images needs testing.
 4. **Windows graphics, media, and app integration.** Explore ANGLE or Vulkan presentation, WebView2, Media Foundation and WASAPI, and Android IPC and app services over Windows primitives such as named pipes. Per-app desktop controls, Android Studio debugging, and WinGet distribution are proposed work.
 
 ## Project scope

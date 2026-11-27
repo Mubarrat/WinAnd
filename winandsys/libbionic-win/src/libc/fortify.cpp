@@ -4,6 +4,8 @@
 #include <limits>
 
 #include "libc/fcntl.h"
+#include "libc/stdio.h"
+#include "libc/string.h"
 #include "libc/unistd.h"
 
 namespace {
@@ -28,6 +30,17 @@ void check_open_flags(int flags) {
 } // namespace
 
 extern "C" {
+
+[[noreturn]] BIONIC_API void __assert(const char* file, int line, const char* expression) {
+    std::fprintf(stderr, "%s:%d: assertion failed: %s\n", file, line, expression);
+    std::abort();
+}
+
+[[noreturn]] BIONIC_API void __assert2(const char* file, int line, const char* function,
+                                     const char* expression) {
+    std::fprintf(stderr, "%s:%d: %s: assertion failed: %s\n", file, line, function, expression);
+    std::abort();
+}
 
 BIONIC_API void __stack_chk_fail() {
     fail("libc: stack corruption detected\n");
@@ -63,6 +76,81 @@ BIONIC_API int64_t __read_chk(int fd, void* buffer, size_t count, size_t capacit
 BIONIC_API int64_t __write_chk(int fd, const void* buffer, size_t count, size_t capacity) {
     check_size(count, capacity, "FORTIFY: write source overflow\n");
     return write(fd, buffer, count);
+}
+
+BIONIC_API size_t __fread_chk(void* buffer, size_t size, size_t count,
+                             bionic_stream* stream, size_t capacity) {
+    size_t bytes;
+    if (!__builtin_mul_overflow(size, count, &bytes))
+        check_size(bytes, capacity, "FORTIFY: fread destination overflow\n");
+    return bionic_fread(buffer, size, count, stream);
+}
+
+BIONIC_API size_t __fwrite_chk(const void* buffer, size_t size, size_t count,
+                              bionic_stream* stream, size_t capacity) {
+    size_t bytes;
+    if (!__builtin_mul_overflow(size, count, &bytes))
+        check_size(bytes, capacity, "FORTIFY: fwrite source overflow\n");
+    return bionic_fwrite(buffer, size, count, stream);
+}
+
+BIONIC_API int64_t __pread64_chk(int fd, void* buffer, size_t count, int64_t offset,
+                                size_t capacity) {
+    check_size(count, INT64_MAX, "FORTIFY: pread count exceeds SSIZE_MAX\n");
+    check_size(count, capacity, "FORTIFY: pread destination overflow\n");
+    return pread64(fd, buffer, count, offset);
+}
+
+BIONIC_API int64_t __pread_chk(int fd, void* buffer, size_t count, int64_t offset,
+                              size_t capacity) {
+    return __pread64_chk(fd, buffer, count, offset, capacity);
+}
+
+BIONIC_API int64_t __pwrite64_chk(int fd, const void* buffer, size_t count, int64_t offset,
+                                 size_t capacity) {
+    check_size(count, INT64_MAX, "FORTIFY: pwrite count exceeds SSIZE_MAX\n");
+    check_size(count, capacity, "FORTIFY: pwrite source overflow\n");
+    return pwrite64(fd, buffer, count, offset);
+}
+
+BIONIC_API int64_t __pwrite_chk(int fd, const void* buffer, size_t count, int64_t offset,
+                               size_t capacity) {
+    return __pwrite64_chk(fd, buffer, count, offset, capacity);
+}
+
+BIONIC_API char* __strchr_chk(const char* text, int ch, size_t capacity) {
+    const auto byte = static_cast<char>(ch);
+    for (size_t index = 0; index < capacity; ++index) {
+        if (text[index] == byte) return const_cast<char*>(text + index);
+        if (text[index] == '\0') return nullptr;
+    }
+    fail("FORTIFY: strchr read past end of buffer\n");
+}
+
+BIONIC_API char* __strcpy_chk(char* destination, const char* source, size_t capacity) {
+    const size_t length = std::strlen(source) + 1;
+    check_size(length, capacity, "FORTIFY: strcpy destination overflow\n");
+    return static_cast<char*>(std::memcpy(destination, source, length));
+}
+
+BIONIC_API size_t __strlcpy_chk(char* destination, const char* source, size_t size,
+                               size_t capacity) {
+    check_size(size, capacity, "FORTIFY: strlcpy destination overflow\n");
+    return strlcpy(destination, source, size);
+}
+
+BIONIC_API char* __strncpy_chk2(char* destination, const char* source, size_t count,
+                              size_t destination_capacity, size_t source_capacity) {
+    check_size(count, destination_capacity, "FORTIFY: strncpy destination overflow\n");
+    for (size_t index = 0; index < count; ++index) {
+        if (index >= source_capacity) fail("FORTIFY: strncpy source overflow\n");
+        destination[index] = source[index];
+        if (!destination[index]) {
+            std::memset(destination + index + 1, 0, count - index - 1);
+            break;
+        }
+    }
+    return destination;
 }
 
 BIONIC_API int __open_2(const char* path, int flags) {
