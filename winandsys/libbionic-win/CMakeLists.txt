@@ -1,0 +1,68 @@
+file(GLOB_RECURSE BIONIC_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.S"
+)
+
+file(GLOB_RECURSE BIONIC_HEADERS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp"
+)
+
+add_library(libbionic-win SHARED
+    ${BIONIC_SOURCES}
+    ${BIONIC_HEADERS}
+    src/libc/libc.def
+)
+
+winand_apply_defaults(libbionic-win)
+
+target_include_directories(libbionic-win
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+# WaitOnAddress / WakeByAddress* require Synchronization.lib; BCrypt for /dev/urandom
+target_link_libraries(libbionic-win PRIVATE
+    winand_common
+    ntdll
+    ws2_32
+    synchronization
+    shell32
+    bcrypt
+)
+
+target_compile_definitions(libbionic-win
+    PRIVATE LIBBIONIC_WIN_BUILDING_DLL
+    PUBLIC _CRT_DECLARE_NONSTDC_NAMES=0
+)
+
+# --- Tests for libbionic-win ---
+file(GLOB_RECURSE BIONIC_TEST_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp"
+)
+
+if(BIONIC_TEST_SOURCES)
+    add_executable(libbionic-win_tests
+        ${BIONIC_TEST_SOURCES}
+        src/libc/vfs/path.cpp
+    )
+
+    winand_apply_defaults(libbionic-win_tests)
+
+    target_include_directories(libbionic-win_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+
+    target_link_libraries(libbionic-win_tests PRIVATE
+        libbionic-win
+        winand_common
+        synchronization
+    )
+
+    add_test(NAME libbionic-win.all COMMAND libbionic-win_tests)
+    set_tests_properties(libbionic-win.all PROPERTIES TIMEOUT 30)
+endif()

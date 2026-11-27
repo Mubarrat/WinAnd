@@ -1,0 +1,49 @@
+#pragma once
+
+#include "package_launch.h"
+
+#include <cstdint>
+
+// Borrowed COM pointers. The engine must release back-buffer references when
+// notified with a null surface, and render only on the calling window thread.
+struct WinAndSurfaceV1 {
+    HWND window;
+    void* d3d11_device;
+    void* dxgi_swap_chain;
+    std::uint32_t width;
+    std::uint32_t height;
+};
+
+enum class WinAndInputKindV1 : std::uint32_t { PointerMove, PointerButton, Wheel, Key, Text };
+enum class WinAndActivityV1 : std::uint32_t { Resume, Pause };
+
+struct WinAndInputV1 {
+    WinAndInputKindV1 kind;
+    std::int32_t x;
+    std::int32_t y;
+    std::int32_t value;
+    std::uint32_t modifiers;
+};
+
+struct WinAndGuestV1 {
+    const wchar_t* host_exe;
+    const wchar_t* runtime_folder;
+    std::uint32_t package_count;
+    const WinAndPackageV1* packages;
+    int argc;
+    const wchar_t* const* argv;
+};
+
+struct WinAndAndroidEngineV1 {
+    std::uint32_t size;
+    int (WINAPI* start)(const WinAndGuestV1* guest, void** session, wchar_t* error, std::uint32_t capacity);
+    void (WINAPI* surface)(void* session, const WinAndSurfaceV1* surface);
+    void (WINAPI* activity)(void* session, WinAndActivityV1 state);
+    void (WINAPI* input)(void* session, const WinAndInputV1* event);
+    int (WINAPI* frame)(void* session);
+    void (WINAPI* stop)(void* session);
+};
+
+// A future Android engine supplies this entry point in winand_art_bridge.dll.
+// All callbacks are synchronous. A successful start returns a non-null session.
+using WinAndGetAndroidEngineV1Fn = const WinAndAndroidEngineV1* (WINAPI*)();

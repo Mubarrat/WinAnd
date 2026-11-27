@@ -1,0 +1,25 @@
+# Contributing to WinAnd
+
+Contributions can include compatibility reports, fixes, C++ tests, and documentation. Follow the [code of conduct](CODE_OF_CONDUCT.md) in all project discussions.
+
+## Report a problem
+
+Include the WinAnd revision, command and options, Windows version and architecture, and the runtime revision or folder in use. Describe what you expected and what happened. For launch failures, include the complete diagnostic and the output of `winand doctor --json`. Identify the input format and whether split APKs were involved when relevant.
+
+Use a small, redistributable reproduction when possible. Remove credentials and personal information from logs. Send suspected vulnerabilities through the [private security reporting process](SECURITY.md).
+
+## Make and test a change
+
+1. Build and run the existing tests using the [README](README.md).
+2. Keep public headers under the owning project's `include/` directory and implementations in `src/`. Follow the surrounding project's conventions.
+3. Write tests in C++ using Arrange–Act–Assert and follow the test style in the nearest project. Cover affected failure paths as well as the expected behavior.
+4. Preserve compatibility with existing package overlays, configuration files, and launch ABIs. If a change touches one of these contracts, describe how you verified it against previously built artifacts.
+5. Run `ctest --test-dir build/winand --output-on-failure`. For Windows registration, services, elevation, or signing changes, use the relevant checks in the [support guide](winand/SUPPORT.md).
+
+## Submit a change
+
+Explain the problem, what changed, and how you verified it. Mention any behavior that still needs testing on Windows or with an Android runtime. Keep unrelated changes out of the review.
+
+Preserve existing copyright and license notices. For imported code or test fixtures, document the source, applicable terms, and any modifications. Keep local build output, downloaded system images, and proprietary application binaries out of the submission. See the [licensing guide](LICENSE.md).
+
+General project questions can be sent to [contact@mubarrat.com](mailto:contact@mubarrat.com).

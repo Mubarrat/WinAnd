@@ -1,0 +1,57 @@
+file(GLOB_RECURSE WINAND_CLI_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h"
+)
+
+set(WINAND_STUB_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../winand_stub")
+add_executable(winand
+    ${WINAND_CLI_SOURCES}
+    "${WINAND_STUB_SOURCE_DIR}/src/stub/app_info.cpp"
+    "${WINAND_STUB_SOURCE_DIR}/src/stub/args.cpp"
+    "${WINAND_STUB_SOURCE_DIR}/src/stub/locator.cpp"
+    "${WINAND_STUB_SOURCE_DIR}/src/stub/runtime_host.cpp"
+)
+winand_apply_defaults(winand)
+
+target_include_directories(winand PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${WINAND_STUB_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_link_libraries(winand PRIVATE
+    winand_common
+    advapi32
+    shell32
+    winhttp
+    windowscodecs
+    d3d11
+    d2d1
+    ole32
+    version
+    shlwapi
+    xmllite
+)
+
+add_executable(winand_cli_tests tests/cli_tests.cpp)
+winand_apply_defaults(winand_cli_tests)
+target_include_directories(winand_cli_tests PRIVATE "../tests/include")
+target_link_libraries(winand_cli_tests PRIVATE winand_common)
+add_dependencies(winand_cli_tests winand winand_stub_test_runtime)
+add_test(NAME winand.cli COMMAND winand_cli_tests
+    "$<TARGET_FILE:winand>" "$<TARGET_FILE_DIR:winand_stub_test_runtime>" "${CMAKE_CURRENT_BINARY_DIR}/test-cli")
+set_tests_properties(winand.cli PROPERTIES TIMEOUT 90)
+
+option(WINAND_TEST_WINDOWS_SERVICES "Run elevated Windows SCM tests in a disposable VM" OFF)
+if(WINAND_TEST_WINDOWS_SERVICES)
+    add_executable(winand_service_test_worker tests/service_worker.cpp)
+    winand_apply_defaults(winand_service_test_worker)
+    add_executable(winand_service_tests tests/service_tests.cpp)
+    winand_apply_defaults(winand_service_tests)
+    target_include_directories(winand_service_tests PRIVATE "../tests/include")
+    add_dependencies(winand_service_tests winand winand_service_test_worker)
+    add_test(NAME winand.service_lifecycle COMMAND winand_service_tests
+        "$<TARGET_FILE:winand>" "$<TARGET_FILE:winand_service_test_worker>" "${CMAKE_CURRENT_BINARY_DIR}/test-service")
+    set_tests_properties(winand.service_lifecycle PROPERTIES TIMEOUT 210)
+endif()

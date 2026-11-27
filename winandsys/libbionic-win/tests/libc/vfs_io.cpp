@@ -1,0 +1,1047 @@
+#include "libc/fcntl.h"
+#include "libc/dirent.h"
+#include "libc/linux/ashmem.h"
+#include "libc/poll.h"
+#include "libc/sys/eventfd.h"
+#include "libc/sys/epoll.h"
+#include "libc/sys/ioctl.h"
+#include "libc/stdio.h"
+#include "libc/stdlib.h"
+#include "libc/sys/random.h"
+#include "libc/sys/stat.h"
+#include "libc/sys/statfs.h"
+#include "libc/sys/statvfs.h"
+#include "libc/sys/mman.h"
+#include "libc/sys/socket.h"
+#include "libc/unistd.h"
+
+#include <Windows.h>
+#include <cstdlib>
+#include <cstdio>
+#include <source_location>
+#include <string>
+#include <thread>
+#include "libc/errno.h"
+
+namespace {
+
+void require(bool success, std::source_location location = std::source_location::current()) {
+    if (success) return;
+    std::fprintf(stderr, "%s:%u: check failed (Win32=%lu)\n", location.file_name(), location.line(), GetLastError());
+    std::exit(EXIT_FAILURE);
+}
+
+void duplicated_disk_descriptors_share_the_file_offset() {
+    // Arrange
+    wchar_t executable[32768];
+    const DWORD length = GetModuleFileNameW(nullptr, executable, 32768);
+    require(length > 3 && length < 32768 && executable[1] == L':');
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, executable, length, nullptr, 0,
+                                          nullptr, nullptr);
+    require(bytes > 3);
+    std::string host(bytes, '\0');
+    require(WideCharToMultiByte(CP_UTF8, 0, executable, length, host.data(), bytes,
+                                nullptr, nullptr) == bytes);
+    std::string guest = "/mnt/" + host.substr(0, 1) + host.substr(2);
+    for (auto& ch : guest) if (ch == '\\') ch = '/';
+    const int fd = open(guest.c_str(), O_RDONLY);
+    require(fd >= 3);
+    const int duplicate = dup(fd);
+    require(duplicate >= 3 && duplicate != fd);
+    char first = 0;
+    char second = 0;
+
+    // Act
+    const auto first_size = read(fd, &first, 1);
+    const int closed = close(fd);
+    const auto second_size = read(duplicate, &second, 1);
+
+    // Assert
+    require(first_size == 1 && first == 'M');
+    require(closed == 0 && second_size == 1 && second == 'Z');
+    require(close(duplicate) == 0);
+}
+
+void null_device_discards_writes_and_returns_eof() {
+    // Arrange
+    const int fd = open("/dev/null", O_RDWR);
+    require(fd >= 3);
+    char byte = 'x';
+
+    // Act
+    const auto written = write(fd, &byte, 1);
+    const auto received = read(fd, &byte, 1);
+
+    // Assert
+    require(written == 1 && received == 0 && byte == 'x');
+    require(close(fd) == 0);
+}
+
+void random_devices_fill_requested_buffers() {
+    // Arrange
+    const int fd = open("/dev/urandom", O_RDONLY);
+    require(fd >= 3);
+    unsigned char bytes[32] = {};
+
+    // Act
+    const auto received = read(fd, bytes, sizeof(bytes));
+
+    // Assert
+    require(received == sizeof(bytes));
+    require(close(fd) == 0);
+}
+
+void proc_maps_describes_committed_memory() {
+    // Arrange
+    const auto path = "/proc/" + std::to_string(GetCurrentProcessId()) + "/maps";
+    const int fd = open(path.c_str(), O_RDONLY);
+    require(fd >= 3);
+    char line[256] = {};
+
+    // Act
+    const auto size = read(fd, line, sizeof(line) - 1);
+    unsigned long long start = 0;
+    unsigned long long end = 0;
+    char permissions[5] = {};
+    const int fields = sscanf_s(line, "%llx-%llx %4s", &start, &end, permissions, 5u);
+
+    // Assert
+    require(size > 0 && fields == 3 && start < end && permissions[3] != '\0');
+    require(close(fd) == 0);
+}
+
+void proc_cmdline_ends_with_nul() {
+    // Arrange
+    const int fd = open("/proc/self/cmdline", O_RDONLY);
+    require(fd >= 3);
+    char byte = 'x';
+
+    // Act
+    const auto offset = lseek(fd, -1, FILE_END);
+    const auto received = read(fd, &byte, 1);
+    const auto eof = read(fd, &byte, 1);
+
+    // Assert
+    require(offset > 0 && received == 1 && byte == '\0' && eof == 0);
+    require(close(fd) == 0);
+}
+
+void proc_exe_readlink_writes_only_target_bytes() {
+    // Arrange
+    char target[] = "????????";
+
+    // Act
+    const auto length = readlink("/proc/self/exe", target, 5);
+
+    // Assert
+    require(length == 5 && std::string(target) == "/mnt/???");
+}
+
+void fcntl_duplicates_at_lowest_requested_slot() {
+    // Arrange
+    const int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    require(fd >= 3 && fd < 100);
+
+    // Act
+    const int first = fcntl(fd, F_DUPFD, 100);
+    const int second = fcntl(fd, F_DUPFD_CLOEXEC, 100);
+    const int original_flags = fcntl(fd, F_GETFD);
+    const int first_flags = fcntl(first, F_GETFD);
+    const int second_flags = fcntl(second, F_GETFD);
+    const int set_flags = fcntl(first, F_SETFD, FD_CLOEXEC);
+
+    // Assert
+    require(first == 100 && second == 101);
+    require(original_flags == FD_CLOEXEC && first_flags == 0 && second_flags == FD_CLOEXEC);
+    require(set_flags == 0 && fcntl(first, F_GETFD) == FD_CLOEXEC);
+    require(fcntl(first, F_GETFL) == O_RDWR);
+    require(close(second) == 0 && close(first) == 0 && close(fd) == 0);
+}
+
+void dup3_replaces_destination_and_sets_its_flag() {
+    // Arrange
+    const int source = open("/dev/null", O_RDONLY);
+    const int target = open("/dev/null", O_WRONLY);
+    require(source >= 3 && target >= 3 && source != target);
+
+    // Act
+    const int duplicate = dup3(source, target, O_CLOEXEC);
+    const int identical = dup3(source, source, 0);
+
+    // Assert
+    require(duplicate == target && identical == -1);
+    require(fcntl(target, F_GETFD) == FD_CLOEXEC && fcntl(source, F_GETFD) == 0);
+    require(fcntl(target, F_GETFL) == O_RDONLY);
+    require(close(target) == 0 && close(source) == 0);
+}
+
+void stat_reports_same_identity_by_path_and_descriptor() {
+    // Arrange
+    const int executable = open("/proc/self/exe", O_RDONLY);
+    require(executable >= 3);
+    struct stat by_path{};
+    struct stat by_descriptor{};
+    struct stat64 by_empty_path{};
+    struct stat link{};
+
+    // Act
+    const int path_status = stat("/proc/self/exe", &by_path);
+    const int fd_status = fstat(executable, &by_descriptor);
+    const int empty_status = fstatat64(executable, "", &by_empty_path, AT_EMPTY_PATH);
+    const int link_status = lstat("/proc/self/exe", &link);
+
+    // Assert
+    require(path_status == 0 && fd_status == 0 && empty_status == 0 && link_status == 0);
+    require(S_ISREG(by_path.st_mode) && by_path.st_size > 0);
+    require(by_path.st_ino == by_descriptor.st_ino && by_path.st_dev == by_descriptor.st_dev);
+    require(by_path.st_size == by_empty_path.st_size && S_ISLNK(link.st_mode));
+    require(close(executable) == 0);
+}
+
+void fstatat_resolves_relative_path_against_directory() {
+    // Arrange
+    char target[32768];
+    const auto length = readlink("/proc/self/exe", target, sizeof(target));
+    require(length > 0 && length < static_cast<int64_t>(sizeof(target)));
+    const std::string path(target, static_cast<size_t>(length));
+    const auto slash = path.rfind('/');
+    const int directory = open(path.substr(0, slash).c_str(), O_RDONLY | O_DIRECTORY);
+    require(directory >= 3);
+    struct stat relative{};
+    struct stat absolute{};
+
+    // Act
+    const int relative_status = fstatat(directory, path.c_str() + slash + 1, &relative, 0);
+    const int absolute_status = fstatat(-1, path.c_str(), &absolute, 0);
+
+    // Assert
+    require(relative_status == 0 && absolute_status == 0);
+    require(relative.st_ino == absolute.st_ino && relative.st_size == absolute.st_size);
+    require(close(directory) == 0);
+}
+
+std::string create_test_directory() {
+    wchar_t temp[MAX_PATH];
+    const DWORD temp_length = GetModuleFileNameW(nullptr, temp, MAX_PATH);
+    require(temp_length > 0 && temp_length < MAX_PATH);
+    auto* separator = std::wcsrchr(temp, L'\\');
+    require(separator != nullptr);
+    *separator = L'\0';
+    wchar_t reserved[MAX_PATH];
+    require(GetTempFileNameW(temp, L"WAT", 0, reserved) != 0);
+    char utf8[MAX_PATH * 4];
+    require(WideCharToMultiByte(CP_UTF8, 0, reserved, -1, utf8, sizeof(utf8), nullptr, nullptr) > 0);
+    require(utf8[1] == ':');
+    std::string directory_path = std::string("/mnt/") + utf8[0] + (utf8 + 2);
+    for (auto& ch : directory_path) if (ch == '\\') ch = '/';
+    require(DeleteFileW(reserved));
+    require(mkdir(directory_path.c_str(), 0700) == 0);
+    return directory_path;
+}
+
+void vfs_mutations_preserve_open_file_after_unlink() {
+    // Arrange
+    const auto directory_path = create_test_directory();
+    const int directory = open(directory_path.c_str(), O_RDONLY | O_DIRECTORY);
+    require(directory >= 3);
+    const int fd = openat(directory, "original", O_RDWR | O_CREAT | O_EXCL, 0600);
+    require(fd >= 3);
+    require(write(fd, "x", 1) == 1);
+
+    // Act
+    const int renamed = renameat(directory, "original", directory, "moved");
+    require(renamed == 0);
+    struct stat info{};
+    const int renamed_status = fstatat(directory, "moved", &info, 0);
+    require(renamed_status == 0);
+    const int unlinked = unlinkat(directory, "moved", 0);
+    const int missing = fstatat(directory, "moved", &info, 0);
+    const auto offset = lseek(fd, 0, FILE_BEGIN);
+    char byte = 0;
+    const auto count = read(fd, &byte, 1);
+
+    // Assert
+    require(renamed == 0 && renamed_status == 0 && info.st_size == 1);
+    require(unlinked == 0 && missing == -1 && offset == 0 && count == 1 && byte == 'x');
+    require(close(fd) == 0 && close(directory) == 0);
+    require(rmdir(directory_path.c_str()) == 0);
+}
+
+void positioned_io_and_truncation_preserve_shared_offset() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto path = directory + "/positioned";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    require(fd >= 3 && write(fd, "abc", 3) == 3);
+    const int duplicate = dup(fd);
+    require(duplicate >= 3);
+    char first = 0;
+    char replaced = 0;
+    struct stat info{};
+
+    // Act
+    const auto read_first = pread(fd, &first, 1, 0);
+    const auto written = pwrite64(duplicate, "x", 1, 1);
+    const int shortened = ftruncate(fd, 2);
+    const int flushed = fdatasync(duplicate);
+    const auto offset = lseek(duplicate, 0, FILE_CURRENT);
+    const auto read_replaced = pread64(duplicate, &replaced, 1, 1);
+    const int metadata = fstat(fd, &info);
+
+    // Assert
+    require(read_first == 1 && first == 'a' && written == 1);
+    require(shortened == 0 && flushed == 0 && offset == 3);
+    require(read_replaced == 1 && replaced == 'x' && metadata == 0 && info.st_size == 2);
+    require(close(fd) == 0 && close(duplicate) == 0);
+    require(unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+void access_checks_virtual_file_permissions() {
+    // Arrange
+    const char* path = "/proc/self/cmdline";
+
+    // Act
+    const int readable = access(path, R_OK);
+    const int writable = access(path, W_OK);
+    const int write_error = errno;
+    const int invalid = access(path, 8);
+    const int invalid_error = errno;
+
+    // Assert
+    require(readable == 0 && writable == -1 && write_error == 13);
+    require(invalid == -1 && invalid_error == 22);
+}
+
+void faccessat_resolves_relative_disk_files() {
+    // Arrange
+    char target[32768];
+    const auto length = readlink("/proc/self/exe", target, sizeof(target));
+    require(length > 0);
+    const std::string executable(target, static_cast<size_t>(length));
+    const auto slash = executable.rfind('/');
+    require(slash != std::string::npos);
+    const int directory = open(executable.substr(0, slash).c_str(), O_RDONLY | O_DIRECTORY);
+    require(directory >= 3);
+
+    // Act
+    const int relative = faccessat(directory, executable.c_str() + slash + 1, R_OK, AT_EACCESS);
+    const int absolute = faccessat(-1, executable.c_str(), F_OK, 0);
+    const int invalid = faccessat(-1, executable.c_str() + slash + 1, F_OK, 0);
+    const int invalid_error = errno;
+
+    // Assert
+    require(relative == 0 && absolute == 0);
+    require(invalid == -1 && invalid_error == 9);
+    require(close(directory) == 0);
+}
+
+void virtual_directory_rewinds_and_owns_descriptor() {
+    // Arrange
+    DIR* directory = opendir("/proc/self");
+    require(directory != nullptr);
+    const int fd = dirfd(directory);
+    require(fd >= 3);
+
+    // Act
+    std::string names;
+    while (const auto* entry = readdir(directory)) {
+        names.append(entry->d_name);
+        names.push_back(' ');
+    }
+    rewinddir(directory);
+    const auto* first = readdir64(directory);
+    const bool rewound = first && std::string(first->d_name) == ".";
+    const int closed = closedir(directory);
+    const int stale = fcntl(fd, F_GETFD);
+
+    // Assert
+    require(names == ". .. maps cmdline exe ");
+    require(rewound && closed == 0 && stale == -1 && errno == 9);
+}
+
+void disk_directory_lists_executable_with_file_identity() {
+    // Arrange
+    char target[32768];
+    const auto length = readlink("/proc/self/exe", target, sizeof(target));
+    require(length > 0);
+    const std::string path(target, static_cast<size_t>(length));
+    const auto slash = path.rfind('/');
+    require(slash != std::string::npos);
+    const auto filename = path.substr(slash + 1);
+    DIR* directory = opendir(path.substr(0, slash).c_str());
+    require(directory != nullptr);
+    struct stat info{};
+    require(fstatat(dirfd(directory), filename.c_str(), &info, 0) == 0);
+
+    // Act
+    bool found = false;
+    errno = 0;
+    while (const auto* entry = readdir(directory)) {
+        if (filename == entry->d_name) {
+            found = entry->d_type == DT_REG && entry->d_ino == info.st_ino;
+        }
+    }
+    const int end_error = errno;
+
+    // Assert
+    require(found && end_error == 0);
+    require(closedir(directory) == 0);
+}
+
+void anonymous_mapping_tracks_guest_page_protections() {
+    // Arrange
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const auto page = info.dwPageSize;
+    auto* memory = static_cast<unsigned char*>(
+        mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(memory != MAP_FAILED);
+    const auto initial = memory[page];
+    memory[page] = 42;
+    MEMORY_BASIC_INFORMATION protection{};
+
+    // Act
+    const int changed = mprotect(memory + page, page, PROT_READ);
+    const auto queried = VirtualQuery(memory + page, &protection, sizeof(protection));
+    const auto retained = memory[page];
+    const int unmapped = munmap(memory, 2 * page);
+
+    // Assert
+    require(initial == 0 && retained == 42);
+    require(changed == 0 && queried != 0 && protection.Protect == PAGE_READONLY);
+    require(unmapped == 0);
+}
+
+void private_file_mapping_survives_close_and_preserves_file_contents() {
+    // Arrange
+    const int fd = open("/proc/self/exe", O_RDONLY);
+    require(fd >= 3);
+
+    // Act
+    auto* view = static_cast<char*>(mmap(nullptr, 2, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0));
+    require(view != MAP_FAILED);
+    const int closed = close(fd);
+    const char original = view[0];
+    view[0] = 'X';
+    const int second = open("/proc/self/exe", O_RDONLY);
+    char underlying = 0;
+    const auto bytes = read(second, &underlying, 1);
+    const char changed = view[0];
+
+    // Assert
+    require(closed == 0 && changed == 'X' && original == 'M');
+    require(bytes == 1 && underlying == original);
+    require(close(second) == 0 && munmap(view, 2) == 0);
+}
+
+void ashmem_views_share_pages_after_descriptors_close() {
+    // Arrange
+    const int fd = open("/dev/ashmem", O_RDWR | O_CLOEXEC);
+    require(fd >= 3);
+    require(ioctl(fd, ASHMEM_SET_NAME, "test-region") == 0);
+    require(ioctl(fd, ASHMEM_SET_SIZE, uint64_t{4096}) == 0);
+    const int second = dup(fd);
+    require(second >= 3);
+    char name[ASHMEM_NAME_LEN]{};
+
+    // Act
+    const int named = ioctl(second, static_cast<int>(ASHMEM_GET_NAME), name);
+    const int size = ioctl(second, ASHMEM_GET_SIZE);
+    auto* writer = static_cast<char*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* reader = static_cast<const char*>(mmap(nullptr, 4096, PROT_READ, MAP_SHARED, second, 0));
+    require(writer != MAP_FAILED && reader != MAP_FAILED);
+    const int resized = ioctl(second, ASHMEM_SET_SIZE, uint64_t{8192});
+    const int closed_first = close(fd);
+    const int closed_second = close(second);
+    writer[17] = 'w';
+    const char observed = reader[17];
+
+    // Assert
+    require(named == 0 && std::string(name) == "test-region" && size == 4096);
+    require(resized == -1 && closed_first == 0 && closed_second == 0 && observed == 'w');
+    require(munmap(writer, 4096) == 0);
+    require(munmap(const_cast<char*>(reader), 4096) == 0);
+}
+
+void ashmem_protection_mask_limits_new_views() {
+    // Arrange
+    const int fd = open("/dev/ashmem", O_RDWR);
+    require(fd >= 3);
+    require(ioctl(fd, ASHMEM_SET_SIZE, uint64_t{4096}) == 0);
+    require(ioctl(fd, ASHMEM_SET_PROT_MASK, uint64_t{PROT_READ}) == 0);
+
+    // Act
+    const auto denied = mmap(nullptr, 4096, PROT_WRITE, MAP_SHARED, fd, 0);
+    const int map_error = errno;
+    auto* view = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    require(view != MAP_FAILED);
+    const int changed = mprotect(view, 4096, PROT_READ | PROT_WRITE);
+    const int protect_error = errno;
+
+    // Assert
+    require(denied == MAP_FAILED && map_error == 13);
+    require(changed == -1 && protect_error == 13);
+    require(munmap(view, 4096) == 0 && close(fd) == 0);
+}
+
+void guest_working_directory_controls_relative_paths() {
+    // Arrange
+    const int directory = open("/proc/self", O_RDONLY | O_DIRECTORY);
+    require(directory >= 3);
+    char cwd[64]{};
+    char target[32]{};
+    struct stat info{};
+
+    // Act
+    const int moved = fchdir(directory);
+    const int closed = close(directory);
+    const int metadata = fstatat(AT_FDCWD, "cmdline", &info, 0);
+    const auto linked = readlink("./exe", target, sizeof(target));
+    const auto working = getcwd(cwd, sizeof(cwd));
+    const int reset = chdir("../..");
+
+    // Assert
+    require(moved == 0 && closed == 0 && metadata == 0 && S_ISREG(info.st_mode));
+    require(linked >= 5 && std::string_view(target, 5) == "/mnt/");
+    require(working == cwd && std::string(cwd) == "/proc/self" && reset == 0);
+    require(getcwd(cwd, sizeof(cwd)) == cwd && std::string(cwd) == "/");
+}
+
+void drives_directory_lists_windows_drive_letters() {
+    // Arrange
+    const DWORD expected = GetLogicalDrives();
+    DIR* directory = opendir("/mnt");
+    require(directory != nullptr && expected != 0);
+
+    // Act
+    DWORD seen = 0;
+    while (const auto* entry = readdir(directory)) {
+        const char ch = entry->d_name[0];
+        if (ch >= 'a' && ch <= 'z' && entry->d_name[1] == '\0' && entry->d_type == DT_DIR) {
+            seen |= 1UL << (ch - 'a');
+        }
+    }
+
+    // Assert
+    require(seen == expected && closedir(directory) == 0);
+}
+
+void nonblocking_pipe_tracks_duplicated_writer_lifetime() {
+    // Arrange
+    int ends[2]{};
+    require(pipe2(ends, O_NONBLOCK | O_CLOEXEC) == 0);
+    const int writer = dup(ends[1]);
+    require(writer >= 3);
+    struct stat identity{};
+    struct stat peer{};
+    require(fstat(ends[0], &identity) == 0 && fstat(writer, &peer) == 0);
+    char byte = 0;
+
+    // Act
+    const int flags = fcntl(ends[0], F_GETFD);
+    const auto empty = read(ends[0], &byte, 1);
+    const int empty_error = errno;
+    const int closed = close(ends[1]);
+    const auto sent = write(writer, "x", 1);
+    const auto received = read(ends[0], &byte, 1);
+    const int last_closed = close(writer);
+    const auto eof = read(ends[0], &byte, 1);
+
+    // Assert
+    require(flags == FD_CLOEXEC && S_ISFIFO(identity.st_mode) && identity.st_ino == peer.st_ino);
+    require(empty == -1 && empty_error == 11 && closed == 0);
+    require(sent == 1 && received == 1 && byte == 'x' && last_closed == 0 && eof == 0);
+    require(close(ends[0]) == 0);
+}
+
+void pipe_reports_broken_write_after_reader_closes() {
+    // Arrange
+    int ends[2]{};
+    require(pipe(ends) == 0);
+    require(close(ends[0]) == 0);
+
+    // Act
+    const auto result = write(ends[1], "x", 1);
+    const int error = errno;
+
+    // Assert
+    require(result == -1 && error == 32);
+    require(close(ends[1]) == 0);
+}
+
+void eventfd_wakes_poll_and_shares_semaphore_count() {
+    // Arrange
+    const int counter = eventfd(0, EFD_NONBLOCK | EFD_SEMAPHORE);
+    require(counter >= 3);
+    const int duplicate = dup(counter);
+    require(duplicate >= 3);
+    struct pollfd item{counter, POLLIN, 0};
+    const int empty = poll(&item, 1, 0);
+    std::thread producer([&] {
+        Sleep(15);
+        require(eventfd_write(duplicate, 2) == 0);
+    });
+
+    // Act
+    const int ready = poll(&item, 1, 1000);
+    producer.join();
+    eventfd_t first = 0;
+    eventfd_t second = 0;
+    const int read_first = eventfd_read(counter, &first);
+    const int read_second = eventfd_read(duplicate, &second);
+    const int drained = poll(&item, 1, 0);
+
+    // Assert
+    require(empty == 0 && ready == 1 && drained == 0);
+    require(read_first == 0 && read_second == 0 && first == 1 && second == 1);
+    require(close(duplicate) == 0 && close(counter) == 0);
+}
+
+void poll_reports_pipe_data_hangup_and_invalid_descriptors() {
+    // Arrange
+    int ends[2];
+    require(pipe(ends) == 0);
+    require(write(ends[1], "x", 1) == 1 && close(ends[1]) == 0);
+    struct pollfd items[] = {{ends[0], POLLIN, 0}, {ends[1], 0, 0}, {-1, POLLIN, 1}};
+
+    // Act
+    const int ready = poll(items, 3, 0);
+
+    // Assert
+    require(ready == 2 && items[0].revents == (POLLIN | POLLHUP));
+    require(items[1].revents == POLLNVAL && items[2].revents == 0);
+    require(close(ends[0]) == 0);
+}
+
+void loopback_socket_integrates_with_guest_descriptors() {
+    // Arrange
+    const int listener = bionic_socket(BIONIC_AF_INET, BIONIC_SOCK_STREAM, 0);
+    require(listener >= 3);
+    bionic_sockaddr endpoint{};
+    endpoint.sa_family = BIONIC_AF_INET;
+    endpoint.sa_data[2] = 127;
+    endpoint.sa_data[5] = 1;
+    require(bionic_bind(listener, &endpoint, sizeof(endpoint)) == 0);
+    require(bionic_listen(listener, 1) == 0);
+    bionic_socklen_t size = sizeof(endpoint);
+    require(bionic_getsockname(listener, &endpoint, &size) == 0 && size == sizeof(endpoint));
+    const int client = bionic_socket(BIONIC_AF_INET, BIONIC_SOCK_STREAM, 0);
+    require(client >= 3 && bionic_connect(client, &endpoint, size) == 0);
+    const int server = bionic_accept4(listener, nullptr, nullptr, BIONIC_SOCK_CLOEXEC);
+    require(server >= 3);
+    const int duplicate = dup(server);
+    require(duplicate >= 3);
+    struct stat info{};
+    require(fstat(duplicate, &info) == 0);
+
+    // Act
+    const int flags = fcntl(server, F_GETFD);
+    const int closed = close(server);
+    const auto sent = write(client, "x", 1);
+    struct pollfd item{duplicate, POLLIN, 0};
+    const int ready = poll(&item, 1, 1000);
+    char byte = 0;
+    const auto received = read(duplicate, &byte, 1);
+    const int shutdown = bionic_shutdown(client, 1);
+    const auto eof = bionic_recv(duplicate, &byte, 1, 0);
+
+    // Assert
+    require(S_ISSOCK(info.st_mode) && flags == FD_CLOEXEC && closed == 0);
+    require(sent == 1 && ready == 1 && (item.revents & POLLIN) && received == 1 && byte == 'x');
+    require(shutdown == 0 && eof == 0);
+    require(close(duplicate) == 0 && close(client) == 0 && close(listener) == 0);
+}
+
+void epoll_rearms_oneshot_registration_and_preserves_guest_data() {
+    // Arrange
+    const int waiter = epoll_create1(EPOLL_CLOEXEC);
+    const int counter = eventfd(1, EFD_NONBLOCK);
+    require(waiter >= 3 && counter >= 3);
+    epoll_event registration{};
+    registration.events = EPOLLIN | EPOLLONESHOT;
+    registration.data.u64 = 0x1122334455667788ULL;
+    require(epoll_ctl(waiter, EPOLL_CTL_ADD, counter, &registration) == 0);
+    epoll_event first{};
+    epoll_event second{};
+
+    // Act
+    const int ready = epoll_wait(waiter, &first, 1, 0);
+    const int disabled = epoll_wait(waiter, &second, 1, 0);
+    const int rearmed = epoll_ctl(waiter, EPOLL_CTL_MOD, counter, &registration);
+    const int ready_again = epoll_wait(waiter, &second, 1, 0);
+
+    // Assert
+    require(ready == 1 && disabled == 0 && rearmed == 0 && ready_again == 1);
+    require(first.events == EPOLLIN && second.events == EPOLLIN);
+    require(first.data.u64 == registration.data.u64 && second.data.u64 == registration.data.u64);
+    require(close(waiter) == 0 && close(counter) == 0);
+}
+
+void epoll_keeps_registration_until_last_duplicate_closes() {
+    // Arrange
+    const int waiter = epoll_create(1);
+    const int counter = eventfd(0, 0);
+    const int duplicate = dup(counter);
+    require(waiter >= 3 && counter >= 3 && duplicate >= 3);
+    epoll_event registration{};
+    registration.events = EPOLLIN;
+    registration.data.fd = counter;
+    require(epoll_ctl(waiter, EPOLL_CTL_ADD, counter, &registration) == 0);
+    require(close(counter) == 0);
+    std::thread producer([&] {
+        Sleep(15);
+        require(eventfd_write(duplicate, 1) == 0);
+    });
+
+    // Act
+    epoll_event received{};
+    const int ready = epoll_wait(waiter, &received, 1, 1000);
+    producer.join();
+    const int last_closed = close(duplicate);
+    const int removed = epoll_wait(waiter, &received, 1, 0);
+
+    // Assert
+    require(ready == 1 && received.events == EPOLLIN && received.data.fd == counter);
+    require(last_closed == 0 && removed == 0 && close(waiter) == 0);
+}
+
+void udp_reports_source_address_and_discards_truncated_tail() {
+    // Arrange
+    const int receiver = bionic_socket(BIONIC_AF_INET, BIONIC_SOCK_DGRAM | BIONIC_SOCK_NONBLOCK, 0);
+    const int sender = bionic_socket(BIONIC_AF_INET, BIONIC_SOCK_DGRAM, 0);
+    require(receiver >= 3 && sender >= 3);
+    bionic_sockaddr endpoint{};
+    endpoint.sa_family = BIONIC_AF_INET;
+    endpoint.sa_data[2] = 127;
+    endpoint.sa_data[5] = 1;
+    require(bionic_bind(receiver, &endpoint, sizeof(endpoint)) == 0);
+    bionic_socklen_t endpoint_size = sizeof(endpoint);
+    require(bionic_getsockname(receiver, &endpoint, &endpoint_size) == 0);
+    int option = 1;
+    require(bionic_setsockopt(sender, BIONIC_SOL_SOCKET, BIONIC_SO_BROADCAST,
+                              &option, sizeof(option)) == 0);
+
+    // Act
+    bionic_socklen_t option_size = sizeof(option);
+    const int got_option = bionic_getsockopt(sender, BIONIC_SOL_SOCKET, BIONIC_SO_BROADCAST,
+                                             &option, &option_size);
+    const auto sent = bionic_sendto(sender, "abc", 3, 0, &endpoint, endpoint_size);
+    struct pollfd item{receiver, POLLIN, 0};
+    const int ready = poll(&item, 1, 1000);
+    bionic_sockaddr source{};
+    bionic_socklen_t source_size = sizeof(source);
+    char prefix[2]{};
+    const auto received = bionic_recvfrom(receiver, prefix, sizeof(prefix), 0, &source, &source_size);
+    const auto second = bionic_recv(receiver, prefix, sizeof(prefix), 0);
+    const int receive_error = errno;
+
+    // Assert
+    require(got_option == 0 && option != 0 && option_size == sizeof(option));
+    require(sent == 3 && ready == 1 && received == 2 && std::string_view(prefix, 2) == "ab");
+    require(source_size == sizeof(source) && source.sa_family == BIONIC_AF_INET);
+    require(source.sa_data[2] == 127 && source.sa_data[5] == 1);
+    require(second == -1 && receive_error == 11);
+    require(close(sender) == 0 && close(receiver) == 0);
+}
+
+void ipv6_message_io_scatters_data_and_marks_truncation() {
+    // Arrange
+    struct IPv6Address {
+        uint16_t family;
+        uint16_t port;
+        uint32_t flow;
+        unsigned char address[16];
+        uint32_t scope;
+    };
+    static_assert(sizeof(IPv6Address) == 28);
+    const int receiver = bionic_socket(BIONIC_AF_INET6, BIONIC_SOCK_DGRAM | BIONIC_SOCK_NONBLOCK, 0);
+    const int sender = bionic_socket(BIONIC_AF_INET6, BIONIC_SOCK_DGRAM, 0);
+    require(receiver >= 3 && sender >= 3);
+    IPv6Address destination{};
+    destination.family = BIONIC_AF_INET6;
+    destination.address[15] = 1;
+    auto* endpoint = reinterpret_cast<bionic_sockaddr*>(&destination);
+    require(bionic_bind(receiver, endpoint, sizeof(destination)) == 0);
+    bionic_socklen_t endpoint_length = sizeof(destination);
+    require(bionic_getsockname(receiver, endpoint, &endpoint_length) == 0);
+    char first[] = "ab";
+    char second[] = "cd";
+    struct iovec payload[] = {{first, 2}, {second, 2}};
+    bionic_msghdr outgoing{endpoint, endpoint_length, payload, 2, nullptr, 0, 0};
+    char prefix = 0;
+    char body[2]{};
+    struct iovec buffers[] = {{&prefix, 1}, {body, sizeof(body)}};
+    IPv6Address source{};
+    bionic_msghdr incoming{&source, sizeof(source), buffers, 2, nullptr, 0, 0};
+
+    // Act
+    const auto sent = bionic_sendmsg(sender, &outgoing, 0);
+    struct pollfd item{receiver, POLLIN, 0};
+    const int ready = poll(&item, 1, 1000);
+    const auto received = bionic_recvmsg(receiver, &incoming, 0);
+
+    // Assert
+    require(sent == 4 && ready == 1 && received == 3);
+    require(prefix == 'a' && std::string_view(body, 2) == "bc");
+    require(incoming.msg_flags == BIONIC_MSG_TRUNC && incoming.msg_namelen == sizeof(source));
+    require(source.family == BIONIC_AF_INET6 && source.address[15] == 1);
+    require(close(sender) == 0 && close(receiver) == 0);
+}
+
+void vector_io_gathers_and_scatters_a_single_pipe_transfer() {
+    // Arrange
+    int ends[2];
+    require(pipe2(ends, O_NONBLOCK) == 0);
+    char a[] = "ab";
+    char b[] = "cd";
+    const iovec output[] = {{a, 2}, {nullptr, 0}, {b, 2}};
+    char first = '?';
+    char rest[] = "????";
+    const iovec input[] = {{&first, 1}, {rest, 4}};
+
+    // Act
+    const auto written = writev(ends[1], output, 3);
+    const auto received = readv(ends[0], input, 2);
+
+    // Assert
+    require(written == 4 && received == 4);
+    require(first == 'a' && std::string_view(rest, 4) == "bcd?");
+    require(close(ends[0]) == 0 && close(ends[1]) == 0);
+}
+
+void positioned_vector_io_leaves_sequential_offset_unchanged() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto path = directory + "/vector";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    require(fd >= 3 && write(fd, "abcd", 4) == 4);
+    char replacements[] = "XY";
+    const iovec output[] = {{replacements, 1}, {replacements + 1, 1}};
+    char first[2]{};
+    char last[2]{};
+    const iovec input[] = {{first, 2}, {last, 2}};
+
+    // Act
+    const auto written = pwritev(fd, output, 2, 1);
+    const auto received = preadv64v2(fd, input, 2, 0, 0);
+    const auto offset = lseek(fd, 0, FILE_CURRENT);
+
+    // Assert
+    require(written == 2 && received == 4 && offset == 4);
+    require(std::string_view(first, 2) == "aX" && std::string_view(last, 2) == "Yd");
+    require(close(fd) == 0 && unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+int BIONIC_CALL omit_dot_entries(const struct dirent64* entry) {
+    return entry->d_name[0] != '.';
+}
+
+void scandirat_filters_and_sorts_virtual_directory_entries() {
+    // Arrange
+    const int fd = open("/proc", O_RDONLY | O_DIRECTORY);
+    require(fd >= 3);
+    struct dirent64** entries = nullptr;
+
+    // Act
+    const int count = scandirat64(fd, "self", &entries, omit_dot_entries, alphasort64);
+
+    // Assert
+    require(count == 3 && entries);
+    require(std::string_view(entries[0]->d_name) == "cmdline");
+    require(std::string_view(entries[1]->d_name) == "exe");
+    require(std::string_view(entries[2]->d_name) == "maps");
+    for (int i = 0; i < count; ++i) std::free(entries[i]);
+    std::free(entries);
+    require(close(fd) == 0);
+}
+
+void seekdir_restores_cookie_for_reentrant_read() {
+    // Arrange
+    DIR* directory = opendir("/proc/self");
+    require(directory != nullptr);
+    require(readdir(directory) != nullptr);
+    const auto cookie = telldir(directory);
+    require(readdir(directory) != nullptr && readdir(directory) != nullptr);
+    struct dirent entry{};
+    struct dirent* result = nullptr;
+
+    // Act
+    seekdir(directory, cookie);
+    const int error = readdir_r(directory, &entry, &result);
+    const auto next_cookie = telldir(directory);
+
+    // Assert
+    require(error == 0 && result == &entry && std::string_view(entry.d_name) == "..");
+    require(next_cookie == entry.d_off && next_cookie > cookie);
+    require(closedir(directory) == 0);
+}
+
+void proc_maps_reports_file_view_offset_and_identity() {
+    // Arrange
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const auto page = system.dwPageSize;
+    const auto directory = create_test_directory();
+    const auto path = directory + "/maps-view";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    require(fd >= 3 && ftruncate(fd, 2 * page) == 0);
+    struct stat identity{};
+    require(fstat(fd, &identity) == 0);
+    void* view = mmap(nullptr, page, PROT_READ, MAP_PRIVATE, fd, page);
+    require(view != MAP_FAILED && close(fd) == 0);
+
+    // Act
+    const int maps = open("/proc/self/maps", O_RDONLY);
+    require(maps >= 3);
+    std::string contents;
+    char block[4096];
+    int64_t count;
+    while ((count = read(maps, block, sizeof(block))) > 0) {
+        contents.append(block, static_cast<size_t>(count));
+    }
+    const auto path_index = contents.find(path);
+    require(path_index != std::string::npos);
+    const auto line_start = contents.rfind('\n', path_index);
+    unsigned long long start = 0, end = 0, offset = 0, major = 0, minor = 0, inode = 0;
+    char permissions[5]{};
+    const int fields = sscanf_s(contents.c_str() + (line_start == std::string::npos ? 0 : line_start + 1),
+        "%llx-%llx %4s %llx %llx:%llx %llu", &start, &end, permissions, 5u,
+        &offset, &major, &minor, &inode);
+
+    // Assert
+    require(count == 0 && fields == 7 && start == reinterpret_cast<uintptr_t>(view));
+    require(end - start == page && offset == page && inode == identity.st_ino);
+    require(std::string_view(permissions) == "r--p");
+    require(close(maps) == 0 && munmap(view, page) == 0);
+    require(unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+void guest_entropy_apis_validate_flags_and_lengths() {
+    // Arrange
+    unsigned char bytes[256]{};
+
+    // Act
+    const auto random = getrandom(bytes, sizeof(bytes), GRND_NONBLOCK);
+    const int entropy = getentropy(bytes, sizeof(bytes));
+    const int too_large = getentropy(bytes, sizeof(bytes) + 1);
+    const int size_error = errno;
+    const auto invalid = getrandom(bytes, sizeof(bytes), GRND_RANDOM | GRND_INSECURE);
+    const int flags_error = errno;
+
+    // Assert
+    require(random == sizeof(bytes) && entropy == 0);
+    require(too_large == -1 && size_error == 5 && invalid == -1 && flags_error == 22);
+    require(arc4random_uniform(0) == 0 && arc4random_uniform(1) == 0);
+    for (int sample = 0; sample < 16; ++sample) require(arc4random_uniform(7) < 7);
+}
+
+void statvfs_reports_the_same_disk_by_path_and_descriptor() {
+    // Arrange
+    const int fd = open("/proc/self/exe", O_RDONLY);
+    require(fd >= 3);
+    struct statvfs by_path{};
+    struct statvfs64 by_descriptor{};
+
+    // Act
+    const int path_status = statvfs("/proc/self/exe", &by_path);
+    const int fd_status = fstatvfs64(fd, &by_descriptor);
+
+    // Assert
+    require(path_status == 0 && fd_status == 0);
+    require(by_path.f_fsid == by_descriptor.f_fsid && by_path.f_bsize == by_descriptor.f_bsize);
+    require(by_path.f_frsize > 0 && by_path.f_blocks > 0 && by_path.f_namemax > 0);
+    require(by_path.f_bavail <= by_path.f_bfree);
+    require(close(fd) == 0);
+}
+
+void statfs_identifies_proc_pipe_and_disk_filesystems() {
+    // Arrange
+    int ends[2];
+    require(pipe(ends) == 0);
+    struct statfs proc{};
+    struct statfs pipe_fs{};
+    struct statfs64 disk{};
+    struct statvfs disk_capacity{};
+
+    // Act
+    const int proc_status = statfs("/proc/self/maps", &proc);
+    const int pipe_status = fstatfs(ends[0], &pipe_fs);
+    const int disk_status = statfs64("/proc/self/exe", &disk);
+    const int capacity_status = statvfs("/proc/self/exe", &disk_capacity);
+
+    // Assert
+    require(proc_status == 0 && proc.f_type == PROC_SUPER_MAGIC);
+    require(pipe_status == 0 && pipe_fs.f_type == PIPEFS_MAGIC);
+    require(disk_status == 0 && capacity_status == 0);
+    require(disk.f_blocks == disk_capacity.f_blocks && disk.f_namelen == disk_capacity.f_namemax);
+    require(close(ends[0]) == 0 && close(ends[1]) == 0);
+}
+
+void timestamp_updates_preserve_omitted_fields() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto path = directory + "/timestamp";
+    const int directory_fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    require(directory_fd >= 3 && fd >= 3);
+    const bionic_timespec original[] = {{1700000000, 123456700}, {1700000001, 0}};
+    const bionic_timespec changed[] = {{0, UTIME_OMIT}, {1700000010, 765432100}};
+    struct stat info{};
+
+    // Act
+    const int initialized = utimensat(directory_fd, "timestamp", original, 0);
+    const int modified = futimens(fd, changed);
+    const int queried = fstat(fd, &info);
+
+    // Assert
+    require(initialized == 0 && modified == 0 && queried == 0);
+    require(info.st_atim.tv_sec == original[0].tv_sec && info.st_atim.tv_nsec == original[0].tv_nsec);
+    require(info.st_mtim.tv_sec == changed[1].tv_sec && info.st_mtim.tv_nsec == changed[1].tv_nsec);
+    require(close(fd) == 0 && close(directory_fd) == 0);
+    require(unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+} // namespace
+
+void run_vfs_io_tests() {
+    duplicated_disk_descriptors_share_the_file_offset();
+    null_device_discards_writes_and_returns_eof();
+    random_devices_fill_requested_buffers();
+    proc_maps_describes_committed_memory();
+    proc_cmdline_ends_with_nul();
+    proc_exe_readlink_writes_only_target_bytes();
+    fcntl_duplicates_at_lowest_requested_slot();
+    dup3_replaces_destination_and_sets_its_flag();
+    stat_reports_same_identity_by_path_and_descriptor();
+    fstatat_resolves_relative_path_against_directory();
+    vfs_mutations_preserve_open_file_after_unlink();
+    positioned_io_and_truncation_preserve_shared_offset();
+    access_checks_virtual_file_permissions();
+    faccessat_resolves_relative_disk_files();
+    virtual_directory_rewinds_and_owns_descriptor();
+    disk_directory_lists_executable_with_file_identity();
+    anonymous_mapping_tracks_guest_page_protections();
+    private_file_mapping_survives_close_and_preserves_file_contents();
+    ashmem_views_share_pages_after_descriptors_close();
+    ashmem_protection_mask_limits_new_views();
+    guest_working_directory_controls_relative_paths();
+    drives_directory_lists_windows_drive_letters();
+    nonblocking_pipe_tracks_duplicated_writer_lifetime();
+    pipe_reports_broken_write_after_reader_closes();
+    eventfd_wakes_poll_and_shares_semaphore_count();
+    poll_reports_pipe_data_hangup_and_invalid_descriptors();
+    loopback_socket_integrates_with_guest_descriptors();
+    epoll_rearms_oneshot_registration_and_preserves_guest_data();
+    epoll_keeps_registration_until_last_duplicate_closes();
+    udp_reports_source_address_and_discards_truncated_tail();
+    ipv6_message_io_scatters_data_and_marks_truncation();
+    vector_io_gathers_and_scatters_a_single_pipe_transfer();
+    positioned_vector_io_leaves_sequential_offset_unchanged();
+    scandirat_filters_and_sorts_virtual_directory_entries();
+    seekdir_restores_cookie_for_reentrant_read();
+    proc_maps_reports_file_view_offset_and_identity();
+    guest_entropy_apis_validate_flags_and_lengths();
+    statvfs_reports_the_same_disk_by_path_and_descriptor();
+    statfs_identifies_proc_pipe_and_disk_filesystems();
+    timestamp_updates_preserve_omitted_fields();
+}

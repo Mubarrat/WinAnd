@@ -1,0 +1,27 @@
+EXPORTS
+    rename=bionic_rename
+    fcntl=bionic_fcntl_impl
+    ioctl=bionic_ioctl_impl
+    malloc=bionic_malloc PRIVATE
+    calloc=bionic_calloc PRIVATE
+    realloc=bionic_realloc PRIVATE
+    free=bionic_free PRIVATE
+    strdup=bionic_strdup PRIVATE
+    aligned_alloc=bionic_aligned_alloc PRIVATE
+    socket=bionic_socket
+    bind=bionic_bind
+    connect=bionic_connect
+    listen=bionic_listen
+    accept=bionic_accept
+    accept4=bionic_accept4
+    getsockname=bionic_getsockname
+    getpeername=bionic_getpeername
+    shutdown=bionic_shutdown
+    send=bionic_send
+    recv=bionic_recv
+    sendto=bionic_sendto
+    recvfrom=bionic_recvfrom
+    sendmsg=bionic_sendmsg
+    recvmsg=bionic_recvmsg
+    getsockopt=bionic_getsockopt
+    setsockopt=bionic_setsockopt

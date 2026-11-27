@@ -1,0 +1,144 @@
+#include "libc/time/clock.h"
+#include "libc/unistd.h"
+
+#include <algorithm>
+#include <bit>
+#include <limits>
+#include "libc/errno.h"
+
+namespace {
+
+constexpr uint64_t kTicksPerSecond = 10000000;
+constexpr uint64_t kUnixEpoch = 116444736000000000;
+constexpr int64_t kNanosPerSecond = 1000000000;
+
+using PreciseUnbiasedTime = void (WINAPI*)(PULONGLONG);
+
+PreciseUnbiasedTime precise_unbiased_time() {
+    static const auto query = [] {
+        const auto module = GetModuleHandleW(L"kernelbase.dll");
+        return module ? std::bit_cast<PreciseUnbiasedTime>(
+            GetProcAddress(module, "QueryUnbiasedInterruptTimePrecise")) : nullptr;
+    }();
+    return query;
+}
+
+bionic_timespec now(int clock) {
+    uint64_t ticks = 0;
+    if (clock == CLOCK_REALTIME) {
+        FILETIME time;
+        GetSystemTimePreciseAsFileTime(&time);
+        ticks = (uint64_t{time.dwHighDateTime} << 32) | time.dwLowDateTime;
+        if (ticks < kUnixEpoch) {
+            const auto before_epoch = kUnixEpoch - ticks;
+            const auto seconds = (before_epoch + kTicksPerSecond - 1) / kTicksPerSecond;
+            return {-static_cast<int64_t>(seconds),
+                    static_cast<int64_t>((seconds * kTicksPerSecond - before_epoch) * 100)};
+        }
+        ticks -= kUnixEpoch;
+    } else if (const auto precise = precise_unbiased_time()) {
+        precise(&ticks);
+    } else {
+        QueryUnbiasedInterruptTime(&ticks);
+    }
+    return {static_cast<int64_t>(ticks / kTicksPerSecond),
+            static_cast<int64_t>((ticks % kTicksPerSecond) * 100)};
+}
+
+} // namespace
+
+namespace bionic {
+
+bool supported_clock(int clock) {
+    return clock == CLOCK_REALTIME || clock == CLOCK_MONOTONIC;
+}
+
+bool valid_deadline(const bionic_timespec* deadline) {
+    return !deadline || (deadline->tv_nsec >= 0 && deadline->tv_nsec < kNanosPerSecond);
+}
+
+DWORD wait_milliseconds(int clock, const bionic_timespec* deadline) {
+    if (!deadline) return INFINITE;
+    const auto current = now(clock);
+    if (deadline->tv_sec < current.tv_sec ||
+        (deadline->tv_sec == current.tv_sec && deadline->tv_nsec <= current.tv_nsec)) return 0;
+    const auto seconds = static_cast<uint64_t>(deadline->tv_sec) -
+                         static_cast<uint64_t>(current.tv_sec);
+    // Recheck wall-clock deadlines periodically because the system clock may change.
+    const DWORD cap = clock == CLOCK_REALTIME ? 250 : INFINITE - 1;
+    if (seconds > uint64_t{cap} / 1000 + 1) return cap;
+    const auto nanos = static_cast<int64_t>(seconds * kNanosPerSecond) +
+                       deadline->tv_nsec - current.tv_nsec;
+    return static_cast<DWORD>((std::min)(static_cast<uint64_t>((nanos + 999999) / 1000000),
+                                         uint64_t{cap}));
+}
+
+} // namespace bionic
+
+int clock_gettime(int clock, struct bionic_timespec* result) {
+    if (!result || !bionic::supported_clock(clock)) {
+        errno = result ? 22 : 14;
+        return -1;
+    }
+    *result = now(clock);
+    return 0;
+}
+
+int clock_getres(int clock, struct bionic_timespec* resolution) {
+    if (!bionic::supported_clock(clock)) {
+        errno = 22;
+        return -1;
+    }
+    if (resolution) {
+        int64_t nanos = 100;
+        if (clock == CLOCK_MONOTONIC && !precise_unbiased_time()) {
+            DWORD adjustment = 0;
+            DWORD increment = 0;
+            BOOL disabled = FALSE;
+            if (GetSystemTimeAdjustment(&adjustment, &increment, &disabled) && increment) {
+                nanos = static_cast<int64_t>(increment) * 100;
+            }
+        }
+        *resolution = {nanos / kNanosPerSecond, nanos % kNanosPerSecond};
+    }
+    return 0;
+}
+
+int clock_nanosleep(int clock, int flags, const bionic_timespec* duration, bionic_timespec*) {
+    if (!bionic::supported_clock(clock) || (flags & ~TIMER_ABSTIME)) return 22;
+    if (!duration) return 14;
+    if (duration->tv_sec < 0 || !bionic::valid_deadline(duration)) return 22;
+
+    bionic_timespec deadline = *duration;
+    if (!(flags & TIMER_ABSTIME)) {
+        // Relative sleeps remain unaffected by wall-clock changes.
+        clock = CLOCK_MONOTONIC;
+        const auto start = now(clock);
+        deadline.tv_nsec += start.tv_nsec;
+        const auto carry = deadline.tv_nsec / kNanosPerSecond;
+        deadline.tv_nsec %= kNanosPerSecond;
+        const auto seconds = start.tv_sec + carry;
+        if (deadline.tv_sec > (std::numeric_limits<int64_t>::max)() - seconds) return 75;
+        deadline.tv_sec += seconds;
+    }
+    while (const DWORD timeout = bionic::wait_milliseconds(clock, &deadline)) Sleep(timeout);
+    return 0;
+}
+
+int nanosleep(const bionic_timespec* duration, bionic_timespec* remainder) {
+    const int status = clock_nanosleep(CLOCK_MONOTONIC, 0, duration, remainder);
+    if (status == 0) return 0;
+    errno = status;
+    return -1;
+}
+
+unsigned int sleep(unsigned int seconds) {
+    const bionic_timespec duration{seconds, 0};
+    return nanosleep(&duration, nullptr) == 0 ? 0 : seconds;
+}
+
+int usleep(unsigned int microseconds) {
+    const bionic_timespec duration{microseconds / 1000000,
+                                  static_cast<int64_t>(microseconds % 1000000) * 1000};
+    return nanosleep(&duration, nullptr);
+}

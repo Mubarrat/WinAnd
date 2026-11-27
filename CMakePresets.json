@@ -1,0 +1,84 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 24,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "windows-base",
+            "hidden": true,
+            "binaryDir": "${sourceDir}/build/winand",
+            "architecture": {
+                "value": "x64",
+                "strategy": "external"
+            },
+            "toolset": {
+                "value": "host=x64",
+                "strategy": "external"
+            },
+            "environment": {
+                "PATH": "D:/Program Files/Microsoft Visual Studio/18/Insiders/VC/Tools/Llvm/x64/bin;$env{VCToolsInstallDir}/../../Llvm/x64/bin;$env{LLVMInstallDir}/bin;C:/Program Files/LLVM/bin;$penv{PATH}"
+            },
+            "cacheVariables": {
+                "CMAKE_RC_COMPILER": "llvm-rc.exe"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            }
+        },
+        {
+            "name": "ninja-clang-cl-debug",
+            "displayName": "Windows x64 Ninja + clang-cl (Debug)",
+            "description": "Direct Ninja + clang-cl build (bypasses MSBuild cmd.exe PostBuildEvent)",
+            "inherits": "windows-base",
+            "generator": "Ninja",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang-cl.exe",
+                "CMAKE_CXX_COMPILER": "clang-cl.exe",
+                "CMAKE_BUILD_TYPE": "Debug",
+                "WINAND_FETCH_AOSP_PREBUILTS": "OFF"
+            }
+        },
+        {
+            "name": "ninja-clang-cl-release",
+            "displayName": "Windows x64 Ninja + clang-cl (Release)",
+            "description": "Optimized Ninja + clang-cl Release build",
+            "inherits": "windows-base",
+            "generator": "Ninja",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang-cl.exe",
+                "CMAKE_CXX_COMPILER": "clang-cl.exe",
+                "CMAKE_BUILD_TYPE": "Release",
+                "WINAND_FETCH_AOSP_PREBUILTS": "OFF"
+            }
+        },
+        {
+            "name": "ninja-clang-cl-aosp-debug",
+            "displayName": "Windows x64 Debug + Android 17 SDK prebuilts",
+            "inherits": "ninja-clang-cl-debug",
+            "cacheVariables": {
+                "WINAND_FETCH_AOSP_PREBUILTS": "ON"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "build-ninja-clang-debug",
+            "displayName": "Build Ninja clang-cl (Debug)",
+            "configurePreset": "ninja-clang-cl-debug"
+        },
+        {
+            "name": "build-ninja-clang-release",
+            "displayName": "Build Ninja clang-cl (Release)",
+            "configurePreset": "ninja-clang-cl-release"
+        },
+        {
+            "name": "build-ninja-clang-aosp-debug",
+            "configurePreset": "ninja-clang-cl-aosp-debug"
+        }
+    ]
+}

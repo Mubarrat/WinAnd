@@ -1,0 +1,205 @@
+#include "libc/vfs/path.h"
+#include "config.h"
+
+#include <Windows.h>
+#include <algorithm>
+#include <limits>
+
+namespace bionic::vfs {
+namespace {
+
+bool is_at_or_below(std::string_view path, std::string_view mount) {
+    return path == mount || (path.starts_with(mount) && path[mount.size()] == '/');
+}
+
+bool drive_letter(char letter) {
+    return (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z');
+}
+
+bool append_components(std::string& result, std::string_view input) {
+    while (!input.empty()) {
+        const auto slash = input.find('/');
+        const auto component = input.substr(0, slash);
+        input = slash == input.npos ? std::string_view{} : input.substr(slash + 1);
+        if (component.empty() || component == ".") continue;
+        if (component == "..") {
+            if (!result.empty()) result.resize(result.rfind('/'));
+            continue;
+        }
+        if (component.find_first_of(R"(\:*?"<>|)") != component.npos ||
+            std::any_of(component.begin(), component.end(), [](unsigned char c) {
+                return c < 32;
+            })) return false;
+        result.push_back('/');
+        result.append(component);
+    }
+    return true;
+}
+
+std::optional<std::wstring> to_utf16(std::string_view input) {
+    if (input.empty()) return std::wstring{};
+    if (input.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+        return std::nullopt;
+    }
+    const int size = static_cast<int>(input.size());
+    const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), size,
+                                           nullptr, 0);
+    if (length == 0) return std::nullopt;
+    std::wstring output(length, L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), size, output.data(),
+                            length) == 0) return std::nullopt;
+    return output;
+}
+
+std::optional<std::wstring> extended_host_path(std::wstring root, std::string_view suffix) {
+    std::replace(root.begin(), root.end(), L'/', L'\\');
+    const auto tail = to_utf16(suffix);
+    if (root.empty() || !tail) return std::nullopt;
+
+    if (root.starts_with(LR"(\\?\)")) {
+        // An already extended path is absolute and is passed through as configured.
+    } else if (root.starts_with(LR"(\\)") && !root.starts_with(LR"(\\.\)")) {
+        root = LR"(\\?\UNC\)" + root.substr(2);
+    } else if (root.size() >= 3 && root[1] == L':' && root[2] == L'\\' &&
+               ((root[0] >= L'A' && root[0] <= L'Z') || (root[0] >= L'a' && root[0] <= L'z'))) {
+        root.insert(0, LR"(\\?\)");
+    } else {
+        return std::nullopt;
+    }
+
+    if (!tail->empty()) {
+        if (root.back() == L'\\') root.pop_back();
+        const size_t suffix_start = root.size();
+        root.append(*tail);
+        std::replace(root.begin() + suffix_start, root.end(), L'/', L'\\');
+    }
+    return root;
+}
+
+std::wstring environment(const wchar_t* name) {
+    const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+    if (!required) return {};
+    std::wstring value(required, L'\0');
+    const DWORD length = GetEnvironmentVariableW(name, value.data(), required);
+    if (!length || length >= required) return {};
+    value.resize(length);
+    return value;
+}
+
+std::wstring default_root(const wchar_t* base, const wchar_t* suffix) {
+    auto root = environment(base);
+    if (!root.empty()) root.append(suffix);
+    return root;
+}
+
+struct MountSetting {
+    const wchar_t* key;
+    const wchar_t* environment_name;
+    std::wstring Mounts::*field;
+};
+
+constexpr MountSetting settings[] = {
+    {L"sdcard", L"WINAND_SDCARD", &Mounts::sdcard},
+    {L"data", L"WINAND_DATA", &Mounts::data},
+    {L"system", L"WINAND_SYSTEM", &Mounts::system},
+    {L"temp", L"WINAND_TEMP", &Mounts::temp},
+};
+
+std::wstring expand_root(const std::wstring& value) {
+    const DWORD required = ExpandEnvironmentStringsW(value.c_str(), nullptr, 0);
+    if (!required || required > 32768) return {};
+    std::wstring expanded(required, L'\0');
+    const DWORD length = ExpandEnvironmentStringsW(value.c_str(), expanded.data(), required);
+    if (!length || length > required) return {};
+    expanded.resize(length - 1);
+    if (!extended_host_path(expanded, {})) return {};
+    return expanded;
+}
+
+} // namespace
+
+void apply_mount_config(Mounts& mounts, const std::wstring& config_path) {
+    if (config_path.empty()) return;
+    const auto config = winand::load_config(config_path);
+    if (!config) return;
+    for (const auto& setting : settings) {
+        const auto value = config->string({L"vfs", setting.key});
+        if (!value || value->find(L'\0') != value->npos) continue;
+        auto root = expand_root(*value);
+        if (!root.empty()) mounts.*setting.field = std::move(root);
+    }
+}
+
+Mounts load_mounts() {
+    Mounts mounts{
+        default_root(L"USERPROFILE", LR"(\WinAnd\sdcard)"),
+        default_root(L"LOCALAPPDATA", LR"(\WinAnd\data)"),
+        default_root(L"WINAND_SYS_INSTALL_DIR", LR"(\system)"),
+        default_root(L"TEMP", LR"(\WinAnd)"),
+    };
+    auto config = environment(L"WINAND_VFS_CONFIG");
+    if (config.empty()) {
+        wchar_t executable[32768];
+        const DWORD length = GetModuleFileNameW(nullptr, executable, 32768);
+        if (length && length < 32768) {
+            config.assign(executable, length);
+            config.append(L".config");
+        }
+    }
+    apply_mount_config(mounts, config);
+    for (const auto& setting : settings) {
+        const auto value = environment(setting.environment_name);
+        if (value.empty()) continue;
+        auto root = expand_root(value);
+        if (!root.empty()) mounts.*setting.field = std::move(root);
+    }
+    return mounts;
+}
+
+std::optional<RoutedPath> route_path(const Mounts& mounts, std::string_view directory,
+                                     std::string_view path) {
+    if (path.empty()) return std::nullopt;
+
+    std::string guest;
+    if (path.front() != '/' &&
+        (!directory.starts_with('/') || !append_components(guest, directory))) {
+        return std::nullopt;
+    }
+    if (!append_components(guest, path)) return std::nullopt;
+    if (guest.empty()) guest = "/";
+    if (guest == "/" || guest == "/mnt" || guest == "/storage" || guest == "/storage/emulated" ||
+        guest == "/data" || guest == "/data/user" || guest == "/data/local") {
+        return RoutedPath{PathKind::mount_directory, std::move(guest), {}};
+    }
+    if (is_at_or_below(guest, "/proc")) return RoutedPath{PathKind::proc, std::move(guest), {}};
+    if (is_at_or_below(guest, "/dev")) return RoutedPath{PathKind::device, std::move(guest), {}};
+
+    struct Mount {
+        std::string_view guest;
+        const std::wstring& host;
+    };
+    const std::wstring apex = mounts.system.empty() ? L"" : mounts.system + LR"(\apex)";
+    const Mount mappings[] = {
+        {"/sdcard", mounts.sdcard}, {"/storage/emulated/0", mounts.sdcard},
+        {"/data/data", mounts.data}, {"/data/user/0", mounts.data},
+        {"/system", mounts.system}, {"/apex", apex},
+        {"/tmp", mounts.temp}, {"/data/local/tmp", mounts.temp},
+    };
+    std::optional<std::wstring> host;
+    if (guest.starts_with("/mnt/") && guest.size() >= 6 && drive_letter(guest[5]) &&
+        (guest.size() == 6 || guest[6] == '/')) {
+        const char drive = guest[5] >= 'a' ? guest[5] - 'a' + 'A' : guest[5];
+        host = extended_host_path(std::wstring(1, static_cast<wchar_t>(drive)) + LR"(:\)",
+                                  std::string_view(guest).substr(6));
+    } else {
+        for (const auto& mount : mappings) {
+            if (!is_at_or_below(guest, mount.guest)) continue;
+            host = extended_host_path(mount.host, std::string_view(guest).substr(mount.guest.size()));
+            break;
+        }
+    }
+    if (!host) return std::nullopt;
+    return RoutedPath{PathKind::disk, std::move(guest), std::move(*host)};
+}
+
+} // namespace bionic::vfs

@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://winand.dev",
+  "title": "WinAnd Application Configuration",
+  "description": "Hierarchical JSONC configuration for standalone WinAnd Windows executables.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional path or URL to the WinAnd JSON schema."
+    },
+    "parent": {
+      "type": "string",
+      "description": "Relative or absolute path to a base .config file to inherit and deep-merge from."
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "winandsys": {
+          "type": "string",
+          "description": "Path to the WinAndSys runtime directory, absolute or relative to this configuration file."
+        },
+        "webview": {
+          "type": "string",
+          "enum": ["webview2", "aosp"],
+          "default": "webview2",
+          "description": "WebView backend: native Edge WebView2 or upstream AOSP WebView."
+        },
+        "codecs": {
+          "type": "string",
+          "enum": ["mf", "aosp"],
+          "default": "mf",
+          "description": "Hardware media codec backend: Windows Media Foundation or software AOSP."
+        }
+      }
+    },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "width": { "type": "integer", "minimum": 320, "default": 1280 },
+        "height": { "type": "integer", "minimum": 240, "default": 720 },
+        "custom_caption": { "type": "boolean", "default": true }
+      }
+    },
+    "fs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mounts": {
+          "type": "object",
+          "description": "Map of POSIX virtual paths (e.g., '/sdcard/Download') to Windows host directories.",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    }
+  }
+}

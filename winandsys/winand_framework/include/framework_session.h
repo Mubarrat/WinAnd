@@ -1,0 +1,34 @@
+#pragma once
+
+#include "android_engine.h"
+
+#include <string>
+
+#if defined(WINAND_FRAMEWORK_BUILD)
+#define WINAND_FRAMEWORK_API __declspec(dllexport)
+#else
+#define WINAND_FRAMEWORK_API __declspec(dllimport)
+#endif
+
+namespace winand::framework {
+
+class WINAND_FRAMEWORK_API Session {
+public:
+    Session();
+    ~Session();
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+
+    int Start(const WinAndGuestV1& guest, std::wstring& error);
+    void Surface(const WinAndSurfaceV1* surface) const;
+    void Activity(WinAndActivityV1 state) const;
+    void Input(const WinAndInputV1& input) const;
+    int Frame() const;
+
+private:
+    HMODULE module_ = nullptr;
+    const WinAndAndroidEngineV1* engine_ = nullptr;
+    void* session_ = nullptr;
+};
+
+} // namespace winand::framework

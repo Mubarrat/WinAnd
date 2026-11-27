@@ -1,0 +1,163 @@
+#include "libc/vfs/proc.h"
+#include "libc/vfs/mapping.h"
+
+#include <Windows.h>
+#include <Shellapi.h>
+#include <algorithm>
+#include <charconv>
+#include <cstdio>
+#include <cstdint>
+#include <cwchar>
+#include <memory>
+
+namespace bionic::vfs {
+namespace {
+
+std::string_view process_entry(std::string_view path) {
+    path.remove_prefix(6); // "/proc/"
+    const auto slash = path.find('/');
+    if (slash == path.npos) return {};
+    const auto process = path.substr(0, slash);
+    if (process != "self") {
+        DWORD pid = 0;
+        const auto result = std::from_chars(process.data(), process.data() + process.size(), pid);
+        if (result.ec != std::errc{} || result.ptr != process.data() + process.size() ||
+            pid != GetCurrentProcessId()) return {};
+    }
+    return path.substr(slash + 1);
+}
+
+std::string utf8(const wchar_t* text, int length) {
+    const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, length,
+                                           nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) return {};
+    std::string result(bytes, '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, length, result.data(),
+                             bytes, nullptr, nullptr)) return {};
+    return result;
+}
+
+std::optional<std::string> command_line() {
+    int argc = 0;
+    std::unique_ptr<wchar_t*, decltype(&LocalFree)> argv(
+        CommandLineToArgvW(GetCommandLineW(), &argc), LocalFree);
+    if (!argv) return std::nullopt;
+    std::string result;
+    for (int i = 0; i < argc; ++i) {
+        const wchar_t* arg = argv.get()[i];
+        result.append(utf8(arg, static_cast<int>(std::wcslen(arg))));
+        result.push_back('\0');
+    }
+    return result;
+}
+
+std::string memory_maps() {
+    const auto guest_regions = mapping_regions();
+    size_t region_index = 0;
+    std::string result;
+    uintptr_t address = 0;
+    MEMORY_BASIC_INFORMATION info{};
+    while (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != 0) {
+        const auto start = reinterpret_cast<uintptr_t>(info.BaseAddress);
+        const auto end = start + info.RegionSize;
+        if (end <= address) break;
+        address = end;
+        if (info.State != MEM_COMMIT) continue;
+        const DWORD protection = info.Protect & 0xff;
+        const bool guarded = (info.Protect & PAGE_GUARD) != 0;
+        const bool readable = protection == PAGE_READONLY || protection == PAGE_READWRITE ||
+                              protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_READ ||
+                              protection == PAGE_EXECUTE_READWRITE ||
+                              protection == PAGE_EXECUTE_WRITECOPY;
+        const bool writable = protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
+                              protection == PAGE_EXECUTE_READWRITE ||
+                              protection == PAGE_EXECUTE_WRITECOPY;
+        const bool executable = protection == PAGE_EXECUTE || protection == PAGE_EXECUTE_READ ||
+                                protection == PAGE_EXECUTE_READWRITE ||
+                                protection == PAGE_EXECUTE_WRITECOPY;
+        const bool native_shared = info.Type == MEM_MAPPED && protection != PAGE_WRITECOPY &&
+                                   protection != PAGE_EXECUTE_WRITECOPY;
+        for (uintptr_t cursor = start; cursor < end;) {
+            while (region_index < guest_regions.size() && guest_regions[region_index].end <= cursor) {
+                ++region_index;
+            }
+            const auto* region = region_index == guest_regions.size() ? nullptr :
+                                 &guest_regions[region_index];
+            const bool tracked = region && cursor >= region->start;
+            const auto next = region ? (std::min)(end, tracked ? region->end : region->start) : end;
+            const auto device = tracked ? region->device : 0;
+            const auto major = ((device >> 8) & 0xfff) | ((device >> 32) & ~uint64_t{0xfff});
+            const auto minor = (device & 0xff) | ((device >> 12) & ~uint64_t{0xff});
+            const auto offset = tracked && !region->path.empty() ?
+                                region->offset + cursor - region->start : 0;
+            char line[192];
+            const int length = std::snprintf(line, sizeof(line),
+                "%08llx-%08llx %c%c%c%c %08llx %02llx:%02llx %llu",
+                static_cast<unsigned long long>(cursor), static_cast<unsigned long long>(next),
+                readable && !guarded ? 'r' : '-', writable && !guarded ? 'w' : '-',
+                executable && !guarded ? 'x' : '-', (tracked ? region->shared : native_shared) ? 's' : 'p',
+                static_cast<unsigned long long>(offset), static_cast<unsigned long long>(major),
+                static_cast<unsigned long long>(minor),
+                static_cast<unsigned long long>(tracked ? region->inode : 0));
+            result.append(line, static_cast<size_t>(length));
+            if (tracked && !region->path.empty()) {
+                result.push_back(' ');
+                for (char ch : region->path) {
+                    if (ch == '\n') result.append("\\012");
+                    else result.push_back(ch);
+                }
+            }
+            result.push_back('\n');
+            cursor = next;
+        }
+    }
+    return result;
+}
+
+std::string cpu_info() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const DWORD count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    std::string result;
+    for (DWORD cpu = 0; cpu < (count ? count : info.dwNumberOfProcessors); ++cpu) {
+        result.append("processor\t: " + std::to_string(cpu) + "\n\n");
+    }
+    return result;
+}
+
+} // namespace
+
+std::optional<std::string> proc_executable(std::string_view path) {
+    if (!path.starts_with("/proc/") || process_entry(path) != "exe") return std::nullopt;
+    wchar_t path_buffer[32768];
+    const DWORD length = GetModuleFileNameW(nullptr, path_buffer, 32768);
+    if (length == 0 || length >= 32768) return std::nullopt;
+    auto target = utf8(path_buffer, static_cast<int>(length));
+    if (target.starts_with(R"(\\?\)")) target.erase(0, 4);
+    if (target.size() >= 3 && target[1] == ':' && target[2] == '\\') {
+        char drive = target[0];
+        if (drive >= 'A' && drive <= 'Z') drive += 'a' - 'A';
+        target = std::string("/mnt/") + drive + target.substr(2);
+        for (auto& ch : target) if (ch == '\\') ch = '/';
+    }
+    if (target.empty()) return std::nullopt;
+    return target;
+}
+
+std::optional<std::string> proc_snapshot(std::string_view path) {
+    if (!path.starts_with("/proc/")) return std::nullopt;
+    if (path == "/proc/cpuinfo") return cpu_info();
+    if (path == "/proc/meminfo") {
+        MEMORYSTATUSEX info{};
+        info.dwLength = sizeof(info);
+        if (!GlobalMemoryStatusEx(&info)) return std::nullopt;
+        return "MemTotal:       " + std::to_string(info.ullTotalPhys / 1024) +
+               " kB\nMemAvailable:   " + std::to_string(info.ullAvailPhys / 1024) + " kB\n";
+    }
+    const auto entry = process_entry(path);
+    if (entry == "maps") return memory_maps();
+    if (entry == "cmdline") return command_line();
+    return std::nullopt;
+}
+
+} // namespace bionic::vfs

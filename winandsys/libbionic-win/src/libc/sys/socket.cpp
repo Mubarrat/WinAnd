@@ -1,0 +1,478 @@
+#include <WinSock2.h>
+#include <WS2tcpip.h>
+#include <algorithm>
+#include <climits>
+#include <cstring>
+#include <new>
+#include <vector>
+
+#include "libc/sys/socket.h"
+#include "libc/vfs/socket.h"
+#include "libc/errno.h"
+
+namespace {
+
+using bionic::vfs::Socket;
+
+static_assert(sizeof(iovec) == 16 && offsetof(iovec, iov_len) == 8);
+static_assert(sizeof(bionic_msghdr) == 56 && alignof(bionic_msghdr) == 8);
+static_assert(offsetof(bionic_msghdr, msg_iov) == 16);
+static_assert(offsetof(bionic_msghdr, msg_control) == 32);
+static_assert(offsetof(bionic_msghdr, msg_flags) == 48);
+
+int fail(int error) {
+    errno = error;
+    return -1;
+}
+
+int socket_error(int error) {
+    switch (error) {
+    case WSAEINTR: return 4;
+    case WSAEBADF: return 9;
+    case WSAEACCES: return 13;
+    case WSAEFAULT: return 14;
+    case WSAEINVAL: return 22;
+    case WSAEMFILE: return 24;
+    case WSAEWOULDBLOCK: return 11;
+    case WSAEINPROGRESS: return 115;
+    case WSAEALREADY: return 114;
+    case WSAENOTSOCK: return 88;
+    case WSAEDESTADDRREQ: return 89;
+    case WSAEMSGSIZE: return 90;
+    case WSAEPROTOTYPE: return 91;
+    case WSAENOPROTOOPT: return 92;
+    case WSAEPROTONOSUPPORT: return 93;
+    case WSAESOCKTNOSUPPORT: return 94;
+    case WSAEOPNOTSUPP: return 95;
+    case WSAEAFNOSUPPORT: return 97;
+    case WSAEADDRINUSE: return 98;
+    case WSAEADDRNOTAVAIL: return 99;
+    case WSAENETDOWN: return 100;
+    case WSAENETUNREACH: return 101;
+    case WSAENETRESET: return 102;
+    case WSAECONNABORTED: return 103;
+    case WSAECONNRESET: return 104;
+    case WSAENOBUFS: return 105;
+    case WSAEISCONN: return 106;
+    case WSAENOTCONN: return 107;
+    case WSAESHUTDOWN: return 32;
+    case WSAETIMEDOUT: return 110;
+    case WSAECONNREFUSED: return 111;
+    case WSAEHOSTUNREACH: return 113;
+    default: return 5;
+    }
+}
+
+int result(int status) {
+    return status == SOCKET_ERROR ? fail(socket_error(WSAGetLastError())) : status;
+}
+
+int translate_domain(int domain) {
+    if (domain == BIONIC_AF_INET) return AF_INET;
+    if (domain == BIONIC_AF_INET6) return AF_INET6;
+    return AF_UNSPEC;
+}
+
+bool input_address(const bionic_sockaddr* address, bionic_socklen_t length,
+                   sockaddr_storage& native, int& native_length) {
+    if (!address || length < sizeof(uint16_t)) {
+        fail(address ? 22 : 14);
+        return false;
+    }
+    uint16_t family;
+    std::memcpy(&family, address, sizeof(family));
+    const int domain = translate_domain(family);
+    if (domain == AF_UNSPEC) {
+        fail(97);
+        return false;
+    }
+    native_length = domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
+    if (length < static_cast<unsigned>(native_length)) {
+        fail(22);
+        return false;
+    }
+    std::memcpy(&native, address, native_length);
+    native.ss_family = static_cast<ADDRESS_FAMILY>(domain);
+    return true;
+}
+
+void output_address(sockaddr_storage& native, int native_length, bionic_sockaddr* address,
+                    bionic_socklen_t* length) {
+    native.ss_family = native.ss_family == AF_INET6 ? BIONIC_AF_INET6 : BIONIC_AF_INET;
+    const auto actual = static_cast<bionic_socklen_t>(native_length);
+    std::memcpy(address, &native, (std::min)(actual, *length));
+    *length = actual;
+}
+
+int adopt_socket(SOCKET native, int flags) {
+    u_long nonblocking = (flags & BIONIC_SOCK_NONBLOCK) != 0;
+    if (ioctlsocket(native, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+        const int error = WSAGetLastError();
+        closesocket(native);
+        return fail(socket_error(error));
+    }
+    try {
+        return bionic::vfs::install_socket(std::make_shared<Socket>(native), flags);
+    } catch (const std::bad_alloc&) {
+        closesocket(native);
+        return fail(12);
+    }
+}
+
+int socket_name(int fd, bionic_sockaddr* address, bionic_socklen_t* length, bool peer) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    if (!socket) return -1;
+    if (!address || !length) return fail(14);
+    sockaddr_storage native{};
+    int size = sizeof(native);
+    const int status = peer ? getpeername(socket->value, reinterpret_cast<sockaddr*>(&native), &size)
+                            : getsockname(socket->value, reinterpret_cast<sockaddr*>(&native), &size);
+    if (status == SOCKET_ERROR) return fail(socket_error(WSAGetLastError()));
+    output_address(native, size, address, length);
+    return 0;
+}
+
+bool socket_option(int level, int option, int& native_level, int& native_option) {
+    if (level == BIONIC_SOL_SOCKET) {
+        native_level = SOL_SOCKET;
+        switch (option) {
+        case BIONIC_SO_REUSEADDR: native_option = SO_REUSEADDR; return true;
+        case BIONIC_SO_TYPE: native_option = SO_TYPE; return true;
+        case BIONIC_SO_ERROR: native_option = SO_ERROR; return true;
+        case BIONIC_SO_BROADCAST: native_option = SO_BROADCAST; return true;
+        case BIONIC_SO_SNDBUF: native_option = SO_SNDBUF; return true;
+        case BIONIC_SO_RCVBUF: native_option = SO_RCVBUF; return true;
+        case BIONIC_SO_KEEPALIVE: native_option = SO_KEEPALIVE; return true;
+        case BIONIC_SO_ACCEPTCONN: native_option = SO_ACCEPTCONN; return true;
+        }
+    } else if (level == IPPROTO_TCP && option == 1) {
+        native_level = IPPROTO_TCP;
+        native_option = TCP_NODELAY;
+        return true;
+    } else if (level == IPPROTO_IPV6 && option == 26) {
+        native_level = IPPROTO_IPV6;
+        native_option = IPV6_V6ONLY;
+        return true;
+    }
+    return false;
+}
+
+constexpr int guest_send_flags = 0x4000 | MSG_OOB | MSG_DONTROUTE;
+constexpr int guest_receive_flags = MSG_OOB | MSG_PEEK | 0x100;
+
+int receive_flags(int flags) {
+    return (flags & (MSG_OOB | MSG_PEEK)) | (flags & 0x100 ? MSG_WAITALL : 0);
+}
+
+int receive_result(int status, int capacity) {
+    if (status != SOCKET_ERROR) return status;
+    const int error = WSAGetLastError();
+    // WinSock reports truncation as an error after copying the datagram prefix.
+    return error == WSAEMSGSIZE ? capacity : fail(socket_error(error));
+}
+
+struct MessageBuffers {
+    std::vector<WSABUF> buffers;
+    DWORD capacity = 0;
+    char unused = 0;
+
+    bool load(const bionic_msghdr& message) {
+        constexpr size_t max_iov = 1024;
+        constexpr size_t max_bytes = 0x7ffff000;
+        if (message.msg_iovlen > max_iov) {
+            fail(90);
+            return false;
+        }
+        if (message.msg_iovlen && !message.msg_iov) {
+            fail(14);
+            return false;
+        }
+        buffers.reserve(message.msg_iovlen ? message.msg_iovlen : 1);
+        for (size_t i = 0; i < message.msg_iovlen; ++i) {
+            const auto& buffer = message.msg_iov[i];
+            if (!buffer.iov_base && buffer.iov_len) {
+                fail(14);
+                return false;
+            }
+            const auto copied = static_cast<ULONG>((std::min)(buffer.iov_len,
+                                                              max_bytes - capacity));
+            if (copied) buffers.push_back({copied, static_cast<char*>(buffer.iov_base)});
+            capacity += copied;
+            if (capacity == max_bytes) break;
+        }
+        if (buffers.empty()) buffers.push_back({0, &unused});
+        return true;
+    }
+
+    DWORD count() const { return static_cast<DWORD>(buffers.size()); }
+};
+
+} // namespace
+
+namespace bionic::vfs {
+
+Socket::~Socket() {
+    closesocket(value);
+}
+
+int64_t socket_send(const Socket& socket, const void* buffer, size_t length, int flags) {
+    // Linux MSG_NOSIGNAL needs no WinSock action. OOB and DONTROUTE share the same bits.
+    if (flags & ~guest_send_flags) return fail(95);
+    if (!buffer && length) return fail(14);
+    return result(send(socket.value, static_cast<const char*>(buffer),
+                       static_cast<int>((std::min)(length, size_t{INT_MAX})),
+                       flags & (MSG_OOB | MSG_DONTROUTE)));
+}
+
+int64_t socket_receive(const Socket& socket, void* buffer, size_t length, int flags) {
+    if (flags & ~guest_receive_flags) return fail(95);
+    if (!buffer && length) return fail(14);
+    const int capacity = static_cast<int>((std::min)(length, size_t{INT_MAX}));
+    char unused;
+    return receive_result(recv(socket.value, buffer ? static_cast<char*>(buffer) : &unused,
+                               capacity, receive_flags(flags)), capacity);
+}
+
+short socket_poll(const Socket& socket, short requested) {
+    constexpr short read_bits = 0x001 | 0x040;
+    constexpr short write_bits = 0x004 | 0x100;
+    WSAPOLLFD item{socket.value, 0, 0};
+    if (requested & read_bits) item.events |= POLLRDNORM;
+    if (requested & write_bits) item.events |= POLLWRNORM;
+    if (requested & 0x002) item.events |= POLLPRI;
+    if (WSAPoll(&item, 1, 0) == SOCKET_ERROR) return 0x008;
+    short ready = 0;
+    if (item.revents & POLLRDNORM) ready |= requested & read_bits;
+    if (item.revents & POLLWRNORM) ready |= requested & write_bits;
+    if (item.revents & POLLPRI) ready |= 0x002;
+    if (item.revents & POLLERR) ready |= 0x008;
+    if (item.revents & POLLHUP) ready |= 0x010;
+    if (item.revents & POLLNVAL) ready |= 0x020;
+    return ready;
+}
+
+} // namespace bionic::vfs
+
+int bionic_socket(int domain, int type, int protocol) {
+    static const int startup = [] {
+        WSADATA data;
+        return WSAStartup(MAKEWORD(2, 2), &data);
+    }();
+    if (startup != 0) return fail(socket_error(startup));
+    const int native_domain = translate_domain(domain);
+    if (native_domain == AF_UNSPEC) return fail(97);
+    const int flags = type & (BIONIC_SOCK_CLOEXEC | BIONIC_SOCK_NONBLOCK);
+    const int socket_type = type & ~flags;
+    if (socket_type != BIONIC_SOCK_STREAM && socket_type != BIONIC_SOCK_DGRAM) return fail(94);
+    const SOCKET native = WSASocketW(native_domain, socket_type, protocol, nullptr, 0,
+                                    WSA_FLAG_NO_HANDLE_INHERIT);
+    if (native == INVALID_SOCKET) return fail(socket_error(WSAGetLastError()));
+    return adopt_socket(native, flags);
+}
+
+int bionic_bind(int fd, const bionic_sockaddr* address, bionic_socklen_t length) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    if (!socket) return -1;
+    sockaddr_storage native{};
+    int size;
+    if (!input_address(address, length, native, size)) return -1;
+    return result(bind(socket->value, reinterpret_cast<const sockaddr*>(&native), size));
+}
+
+int bionic_connect(int fd, const bionic_sockaddr* address, bionic_socklen_t length) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    if (!socket) return -1;
+    sockaddr_storage native{};
+    int size;
+    if (!input_address(address, length, native, size)) return -1;
+    if (connect(socket->value, reinterpret_cast<const sockaddr*>(&native), size) == 0) return 0;
+    const int error = WSAGetLastError();
+    return fail(error == WSAEWOULDBLOCK ? 115 : socket_error(error));
+}
+
+int bionic_listen(int fd, int backlog) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    return socket ? result(listen(socket->value, backlog)) : -1;
+}
+
+int bionic_accept4(int fd, bionic_sockaddr* address, bionic_socklen_t* length, int flags) {
+    if (flags & ~(BIONIC_SOCK_CLOEXEC | BIONIC_SOCK_NONBLOCK)) return fail(22);
+    const auto listener = bionic::vfs::lookup_socket(fd);
+    if (!listener) return -1;
+    if (address && !length) return fail(14);
+    sockaddr_storage native{};
+    int size = sizeof(native);
+    const SOCKET accepted = accept(listener->value, reinterpret_cast<sockaddr*>(&native), &size);
+    if (accepted == INVALID_SOCKET) return fail(socket_error(WSAGetLastError()));
+    const int result_fd = adopt_socket(accepted, flags);
+    if (result_fd >= 0 && address) output_address(native, size, address, length);
+    return result_fd;
+}
+
+int bionic_accept(int fd, bionic_sockaddr* address, bionic_socklen_t* length) {
+    return bionic_accept4(fd, address, length, 0);
+}
+
+int bionic_getsockname(int fd, bionic_sockaddr* address, bionic_socklen_t* length) {
+    return socket_name(fd, address, length, false);
+}
+
+int bionic_getpeername(int fd, bionic_sockaddr* address, bionic_socklen_t* length) {
+    return socket_name(fd, address, length, true);
+}
+
+int bionic_shutdown(int fd, int how) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    return socket ? result(shutdown(socket->value, how)) : -1;
+}
+
+int64_t bionic_send(int fd, const void* buffer, size_t length, int flags) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    return socket ? bionic::vfs::socket_send(*socket, buffer, length, flags) : -1;
+}
+
+int64_t bionic_recv(int fd, void* buffer, size_t length, int flags) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    return socket ? bionic::vfs::socket_receive(*socket, buffer, length, flags) : -1;
+}
+
+int64_t bionic_sendto(int fd, const void* buffer, size_t length, int flags,
+                       const bionic_sockaddr* address, bionic_socklen_t address_length) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    if (!socket) return -1;
+    if (!address) return bionic::vfs::socket_send(*socket, buffer, length, flags);
+    if (flags & ~guest_send_flags) return fail(95);
+    if (!buffer && length) return fail(14);
+    if (length > INT_MAX) return fail(90);
+    sockaddr_storage native{};
+    int size;
+    if (!input_address(address, address_length, native, size)) return -1;
+    const char unused = 0;
+    return result(sendto(socket->value, buffer ? static_cast<const char*>(buffer) : &unused,
+                         static_cast<int>(length), flags & (MSG_OOB | MSG_DONTROUTE),
+                         reinterpret_cast<const sockaddr*>(&native), size));
+}
+
+int64_t bionic_recvfrom(int fd, void* buffer, size_t length, int flags,
+                         bionic_sockaddr* address, bionic_socklen_t* address_length) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    if (!socket) return -1;
+    if (!address) return bionic::vfs::socket_receive(*socket, buffer, length, flags);
+    if (!address_length || (!buffer && length)) return fail(14);
+    if (flags & ~guest_receive_flags) return fail(95);
+    const int capacity = static_cast<int>((std::min)(length, size_t{INT_MAX}));
+    sockaddr_storage native{};
+    int size = sizeof(native);
+    char unused;
+    const int received = receive_result(recvfrom(socket->value,
+        buffer ? static_cast<char*>(buffer) : &unused, capacity, receive_flags(flags),
+        reinterpret_cast<sockaddr*>(&native), &size), capacity);
+    if (received >= 0) {
+        if (native.ss_family == AF_INET || native.ss_family == AF_INET6) {
+            output_address(native, size, address, address_length);
+        } else {
+            *address_length = 0;
+        }
+    }
+    return received;
+}
+
+int64_t bionic_sendmsg(int fd, const bionic_msghdr* message, int flags) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    if (!socket) return -1;
+    if (!message) return fail(14);
+    if ((flags & ~guest_send_flags) || message->msg_controllen) return fail(95);
+    try {
+        MessageBuffers buffers;
+        if (!buffers.load(*message)) return -1;
+        DWORD sent = 0;
+        const DWORD native_flags = flags & (MSG_OOB | MSG_DONTROUTE);
+        int status;
+        if (message->msg_name) {
+            sockaddr_storage address{};
+            int length;
+            if (!input_address(static_cast<const bionic_sockaddr*>(message->msg_name),
+                               message->msg_namelen, address, length)) return -1;
+            status = WSASendTo(socket->value, buffers.buffers.data(), buffers.count(), &sent,
+                               native_flags, reinterpret_cast<const sockaddr*>(&address),
+                               length, nullptr, nullptr);
+        } else {
+            status = WSASend(socket->value, buffers.buffers.data(), buffers.count(), &sent,
+                             native_flags, nullptr, nullptr);
+        }
+        return status == SOCKET_ERROR ? fail(socket_error(WSAGetLastError())) : sent;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int64_t bionic_recvmsg(int fd, bionic_msghdr* message, int flags) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    if (!socket) return -1;
+    if (!message) return fail(14);
+    if (flags & ~guest_receive_flags) return fail(95);
+    try {
+        MessageBuffers buffers;
+        if (!buffers.load(*message)) return -1;
+        DWORD received = 0;
+        DWORD native_flags = receive_flags(flags);
+        sockaddr_storage address{};
+        int length = sizeof(address);
+        const int status = message->msg_name ?
+            WSARecvFrom(socket->value, buffers.buffers.data(), buffers.count(), &received,
+                        &native_flags, reinterpret_cast<sockaddr*>(&address), &length,
+                        nullptr, nullptr) :
+            WSARecv(socket->value, buffers.buffers.data(), buffers.count(), &received,
+                    &native_flags, nullptr, nullptr);
+        bool truncated = (native_flags & MSG_PARTIAL) != 0;
+        if (status == SOCKET_ERROR) {
+            const int error = WSAGetLastError();
+            if (error != WSAEMSGSIZE) return fail(socket_error(error));
+            truncated = true;
+            received = buffers.capacity;
+        }
+        if (message->msg_name && (address.ss_family == AF_INET || address.ss_family == AF_INET6)) {
+            output_address(address, length, static_cast<bionic_sockaddr*>(message->msg_name),
+                           &message->msg_namelen);
+        } else {
+            message->msg_namelen = 0;
+        }
+        message->msg_controllen = 0;
+        message->msg_flags = truncated ? BIONIC_MSG_TRUNC : 0;
+        if (native_flags & MSG_OOB) message->msg_flags |= MSG_OOB;
+        return received;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int bionic_getsockopt(int fd, int level, int option, void* value, bionic_socklen_t* length) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    if (!socket) return -1;
+    if (!length || (!value && *length)) return fail(14);
+    int native_level, native_option;
+    if (!socket_option(level, option, native_level, native_option)) return fail(92);
+    int data = 0;
+    int size = sizeof(data);
+    const int status = getsockopt(socket->value, native_level, native_option,
+                                   reinterpret_cast<char*>(&data), &size);
+    if (status == SOCKET_ERROR) return fail(socket_error(WSAGetLastError()));
+    if (native_level == SOL_SOCKET && native_option == SO_ERROR && data) data = socket_error(data);
+    const auto copied = (std::min)(*length, static_cast<bionic_socklen_t>(sizeof(data)));
+    if (copied) std::memcpy(value, &data, copied);
+    *length = copied;
+    return 0;
+}
+
+int bionic_setsockopt(int fd, int level, int option, const void* value, bionic_socklen_t length) {
+    const auto socket = bionic::vfs::lookup_socket(fd);
+    if (!socket) return -1;
+    int native_level, native_option;
+    if (!socket_option(level, option, native_level, native_option)) return fail(92);
+    if (!value) return fail(14);
+    if (length < sizeof(int)) return fail(22);
+    int data;
+    std::memcpy(&data, value, sizeof(data));
+    return result(setsockopt(socket->value, native_level, native_option,
+                             reinterpret_cast<const char*>(&data), sizeof(data)));
+}

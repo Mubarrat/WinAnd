@@ -1,0 +1,548 @@
+#include "libc/pthread.h"
+
+#include <Windows.h>
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <source_location>
+#include <thread>
+#include "libc/semaphore.h"
+#include "libc/unistd.h"
+#include "libc/errno.h"
+
+namespace {
+
+int initializations = 0;
+
+void BIONIC_CALL initialize() {
+    ++initializations;
+}
+
+void require(bool success, std::source_location location = std::source_location::current()) {
+    if (success) return;
+    std::fprintf(stderr, "%s:%u: check failed\n", location.file_name(), location.line());
+    std::abort();
+}
+
+void recursive_mutex_tracks_lock_depth() {
+    // Arrange
+    pthread_mutex_t mutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    require(pthread_mutex_lock(&mutex) == 0);
+
+    // Act
+    const int trylock = pthread_mutex_trylock(&mutex);
+    const int first_unlock = pthread_mutex_unlock(&mutex);
+    const int destroy_while_locked = pthread_mutex_destroy(&mutex);
+    const int last_unlock = pthread_mutex_unlock(&mutex);
+
+    // Assert
+    require(trylock == 0);
+    require(first_unlock == 0);
+    require(destroy_while_locked == 16);
+    require(last_unlock == 0);
+    require(pthread_mutex_destroy(&mutex) == 0);
+}
+
+void errorcheck_mutex_rejects_invalid_operations() {
+    // Arrange
+    pthread_mutex_t mutex = PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP;
+    require(pthread_mutex_lock(&mutex) == 0);
+
+    // Act
+    const int relock = pthread_mutex_lock(&mutex);
+    const int trylock = pthread_mutex_trylock(&mutex);
+    const int unlock = pthread_mutex_unlock(&mutex);
+    const int extra_unlock = pthread_mutex_unlock(&mutex);
+
+    // Assert
+    require(relock == 35);
+    require(trylock == 16);
+    require(unlock == 0);
+    require(extra_unlock == 1);
+    require(pthread_mutex_destroy(&mutex) == 0);
+}
+
+void mutex_serializes_concurrent_updates() {
+    // Arrange
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    int counter = 0;
+    auto work = [&] {
+        for (int i = 0; i < 10000; ++i) {
+            require(pthread_mutex_lock(&mutex) == 0);
+            ++counter;
+            require(pthread_mutex_unlock(&mutex) == 0);
+        }
+    };
+
+    // Act
+    std::thread first(work);
+    std::thread second(work);
+    first.join();
+    second.join();
+
+    // Assert
+    require(counter == 20000);
+    require(pthread_mutex_destroy(&mutex) == 0);
+}
+
+void condition_broadcast_releases_waiters() {
+    // Arrange
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t started = PTHREAD_COND_INITIALIZER;
+    int waiting = 0;
+    int resumed = 0;
+    bool ready = false;
+    auto work = [&] {
+        require(pthread_mutex_lock(&mutex) == 0);
+        ++waiting;
+        require(pthread_cond_signal(&started) == 0);
+        while (!ready) require(pthread_cond_wait(&cond, &mutex) == 0);
+        ++resumed;
+        require(pthread_mutex_unlock(&mutex) == 0);
+    };
+    std::thread first(work);
+    std::thread second(work);
+    require(pthread_mutex_lock(&mutex) == 0);
+    while (waiting != 2) require(pthread_cond_wait(&started, &mutex) == 0);
+
+    // Act
+    ready = true;
+    const int broadcast = pthread_cond_broadcast(&cond);
+    require(pthread_mutex_unlock(&mutex) == 0);
+    first.join();
+    second.join();
+
+    // Assert
+    require(broadcast == 0);
+    require(resumed == 2);
+    require(pthread_cond_destroy(&started) == 0);
+    require(pthread_cond_destroy(&cond) == 0);
+    require(pthread_mutex_destroy(&mutex) == 0);
+}
+
+void once_publishes_initialization_to_each_caller() {
+    // Arrange
+    pthread_once_t once = PTHREAD_ONCE_INIT;
+    initializations = 0;
+    std::array<int, 2> observed{};
+    auto work = [&](size_t index) {
+        require(pthread_once(&once, initialize) == 0);
+        observed[index] = initializations;
+    };
+
+    // Act
+    std::thread first(work, 0);
+    std::thread second(work, 1);
+    first.join();
+    second.join();
+
+    // Assert
+    require((observed == std::array{1, 1}));
+}
+
+void barrier_releases_all_participants_each_round() {
+    // Arrange
+    constexpr size_t rounds = 100;
+    pthread_barrier_t barrier;
+    require(pthread_barrier_init(&barrier, nullptr, 2) == 0);
+    std::array<int, rounds> first_results{};
+    std::array<int, rounds> second_results{};
+    auto work = [&](auto& results) {
+        for (auto& result : results) result = pthread_barrier_wait(&barrier);
+    };
+
+    // Act
+    std::thread first([&] { work(first_results); });
+    work(second_results);
+    first.join();
+
+    // Assert
+    for (size_t i = 0; i < rounds; ++i) {
+        const int a = first_results[i];
+        const int b = second_results[i];
+        require((a == 0 && b == PTHREAD_BARRIER_SERIAL_THREAD) ||
+                (b == 0 && a == PTHREAD_BARRIER_SERIAL_THREAD));
+    }
+    require(pthread_barrier_destroy(&barrier) == 0);
+}
+
+void spinlock_trylock_reports_contention() {
+    // Arrange
+    pthread_spinlock_t lock;
+    require(pthread_spin_init(&lock, PTHREAD_PROCESS_PRIVATE) == 0);
+    require(pthread_spin_lock(&lock) == 0);
+
+    // Act
+    int contended = 0;
+    std::thread other([&] { contended = pthread_spin_trylock(&lock); });
+    other.join();
+    const int unlock = pthread_spin_unlock(&lock);
+    const int acquired = pthread_spin_trylock(&lock);
+
+    // Assert
+    require(contended == 16);
+    require(unlock == 0);
+    require(acquired == 0);
+    require(pthread_spin_unlock(&lock) == 0);
+    require(pthread_spin_destroy(&lock) == 0);
+}
+
+struct ThreadObservation {
+    pthread_t self = 0;
+    int self_join = 0;
+};
+
+void* BIONIC_CALL observe_thread(void* argument) {
+    auto& observation = *static_cast<ThreadObservation*>(argument);
+    observation.self = pthread_self();
+    observation.self_join = pthread_join(observation.self, nullptr);
+    return argument;
+}
+
+void pthread_join_returns_guest_callback_result() {
+    // Arrange
+    ThreadObservation observation{};
+    pthread_attr_t attr;
+    require(pthread_attr_init(&attr) == 0);
+    require(pthread_attr_setstacksize(&attr, 2 * 1024 * 1024) == 0);
+    pthread_t thread = 0;
+    void* result = nullptr;
+
+    // Act
+    const int created = pthread_create(&thread, &attr, observe_thread, &observation);
+    require(created == 0);
+    const int joined = pthread_join(thread, &result);
+
+    // Assert
+    require(joined == 0 && result == &observation);
+    require(pthread_equal(thread, observation.self) && !pthread_equal(thread, pthread_self()));
+    require(observation.self_join == 35);
+    require(pthread_join(thread, nullptr) == 3 && pthread_attr_destroy(&attr) == 0);
+}
+
+void* BIONIC_CALL wait_for_release(void* argument) {
+    auto* events = static_cast<HANDLE*>(argument);
+    require(WaitForSingleObject(events[0], INFINITE) == WAIT_OBJECT_0);
+    require(SetEvent(events[1]));
+    return nullptr;
+}
+
+void pthread_detach_prevents_joining_a_running_thread() {
+    // Arrange
+    HANDLE events[] = {CreateEventW(nullptr, TRUE, FALSE, nullptr),
+                       CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    require(events[0] && events[1]);
+    pthread_t thread = 0;
+    require(pthread_create(&thread, nullptr, wait_for_release, events) == 0);
+
+    // Act
+    const int detached = pthread_detach(thread);
+    const int joined = pthread_join(thread, nullptr);
+    require(SetEvent(events[0]));
+    require(WaitForSingleObject(events[1], INFINITE) == WAIT_OBJECT_0);
+
+    // Assert
+    require(detached == 0 && joined == 22);
+    require(CloseHandle(events[0]) && CloseHandle(events[1]));
+}
+
+struct KeyObservation {
+    pthread_key_t key;
+    int calls = 0;
+};
+
+void BIONIC_CALL observe_key_destruction(void* argument) {
+    auto& observation = *static_cast<KeyObservation*>(argument);
+    require(pthread_getspecific(observation.key) == nullptr);
+    ++observation.calls;
+    require(pthread_setspecific(observation.key, argument) == 0);
+}
+
+void* BIONIC_CALL exit_with_thread_local_value(void* argument) {
+    auto& observation = *static_cast<KeyObservation*>(argument);
+    require(pthread_setspecific(observation.key, argument) == 0);
+    pthread_exit(argument);
+}
+
+void pthread_exit_runs_key_destructors_before_join() {
+    // Arrange
+    KeyObservation observation{};
+    require(pthread_key_create(&observation.key, observe_key_destruction) == 0);
+    pthread_t thread;
+    void* result = nullptr;
+
+    // Act
+    require(pthread_create(&thread, nullptr, exit_with_thread_local_value, &observation) == 0);
+    const int joined = pthread_join(thread, &result);
+
+    // Assert
+    require(joined == 0 && result == &observation);
+    require(observation.calls == PTHREAD_DESTRUCTOR_ITERATIONS);
+    require(pthread_getspecific(observation.key) == nullptr);
+    require(pthread_key_delete(observation.key) == 0);
+}
+
+void recreated_pthread_key_does_not_reuse_the_old_value() {
+    // Arrange
+    pthread_key_t old_key;
+    int data = 1;
+    require(pthread_key_create(&old_key, nullptr) == 0);
+    require(pthread_setspecific(old_key, &data) == 0);
+
+    // Act
+    const int deleted = pthread_key_delete(old_key);
+    pthread_key_t new_key;
+    const int created = pthread_key_create(&new_key, nullptr);
+
+    // Assert
+    require(deleted == 0 && created == 0 && new_key == old_key);
+    require(pthread_getspecific(new_key) == nullptr);
+    require(pthread_key_delete(new_key) == 0);
+}
+
+void rwlock_allows_concurrent_readers_and_excludes_writers() {
+    // Arrange
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    require(pthread_rwlock_rdlock(&lock) == 0);
+    int reader = -1;
+    int writer = -1;
+
+    // Act
+    std::thread second([&] {
+        reader = pthread_rwlock_tryrdlock(&lock);
+        writer = pthread_rwlock_trywrlock(&lock);
+        if (reader == 0) require(pthread_rwlock_unlock(&lock) == 0);
+    });
+    second.join();
+    const int destroy_while_held = pthread_rwlock_destroy(&lock);
+    const int unlock = pthread_rwlock_unlock(&lock);
+    const int exclusive = pthread_rwlock_wrlock(&lock);
+    const int read_while_exclusive = pthread_rwlock_tryrdlock(&lock);
+
+    // Assert
+    require(reader == 0 && writer == 16 && destroy_while_held == 16);
+    require(unlock == 0 && exclusive == 0 && read_while_exclusive == 16);
+    require(pthread_rwlock_unlock(&lock) == 0 && pthread_rwlock_destroy(&lock) == 0);
+}
+
+void rwlock_serializes_contending_writers() {
+    // Arrange
+    pthread_rwlockattr_t attr;
+    require(pthread_rwlockattr_init(&attr) == 0);
+    require(pthread_rwlockattr_setkind_np(&attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP) == 0);
+    pthread_rwlock_t lock;
+    require(pthread_rwlock_init(&lock, &attr) == 0);
+    int counter = 0;
+    auto increment = [&] {
+        for (int i = 0; i < 5000; ++i) {
+            require(pthread_rwlock_wrlock(&lock) == 0);
+            ++counter;
+            require(pthread_rwlock_unlock(&lock) == 0);
+        }
+    };
+
+    // Act
+    std::thread first(increment);
+    std::thread second(increment);
+    increment();
+    first.join();
+    second.join();
+
+    // Assert
+    require(counter == 15000);
+    require(pthread_rwlock_destroy(&lock) == 0 && pthread_rwlockattr_destroy(&attr) == 0);
+}
+
+bionic_timespec deadline_soon() {
+    bionic_timespec deadline{};
+    require(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0);
+    deadline.tv_nsec += 20'000'000;
+    deadline.tv_sec += deadline.tv_nsec / 1'000'000'000;
+    deadline.tv_nsec %= 1'000'000'000;
+    return deadline;
+}
+
+void timed_mutex_returns_timeout_while_another_thread_holds_it() {
+    // Arrange
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    require(pthread_mutex_lock(&mutex) == 0);
+    int result = 0;
+
+    // Act
+    std::thread waiter([&] {
+        const auto deadline = deadline_soon();
+        result = pthread_mutex_clocklock(&mutex, CLOCK_MONOTONIC, &deadline);
+    });
+    waiter.join();
+
+    // Assert
+    require(result == 110);
+    require(pthread_mutex_unlock(&mutex) == 0 && pthread_mutex_destroy(&mutex) == 0);
+}
+
+void timed_condition_reacquires_mutex_before_returning() {
+    // Arrange
+    pthread_condattr_t attr;
+    require(pthread_condattr_init(&attr) == 0);
+    require(pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0);
+    pthread_cond_t cond;
+    require(pthread_cond_init(&cond, &attr) == 0);
+    pthread_mutex_t mutex = PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP;
+    require(pthread_mutex_lock(&mutex) == 0);
+
+    // Act
+    const auto deadline = deadline_soon();
+    int result;
+    do {
+        result = pthread_cond_timedwait(&cond, &mutex, &deadline);
+    } while (result == 0);
+    const int unlocked = pthread_mutex_unlock(&mutex);
+
+    // Assert
+    require(result == 110 && unlocked == 0);
+    require(pthread_cond_destroy(&cond) == 0 && pthread_condattr_destroy(&attr) == 0);
+    require(pthread_mutex_destroy(&mutex) == 0);
+}
+
+void timed_rwlock_removes_expired_writer_from_queue() {
+    // Arrange
+    pthread_rwlockattr_t attr;
+    require(pthread_rwlockattr_init(&attr) == 0);
+    require(pthread_rwlockattr_setkind_np(&attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP) == 0);
+    pthread_rwlock_t lock;
+    require(pthread_rwlock_init(&lock, &attr) == 0);
+    require(pthread_rwlock_rdlock(&lock) == 0);
+    int result = 0;
+
+    // Act
+    std::thread writer([&] {
+        const auto deadline = deadline_soon();
+        result = pthread_rwlock_timedwrlock_monotonic_np(&lock, &deadline);
+    });
+    writer.join();
+    const int reader = pthread_rwlock_tryrdlock(&lock);
+
+    // Assert
+    require(result == 110 && reader == 0);
+    require(pthread_rwlock_unlock(&lock) == 0 && pthread_rwlock_unlock(&lock) == 0);
+    require(pthread_rwlock_destroy(&lock) == 0 && pthread_rwlockattr_destroy(&attr) == 0);
+}
+
+void semaphore_posts_publish_data_to_waiters() {
+    // Arrange
+    sem_t semaphore;
+    require(sem_init(&semaphore, 0, 0) == 0);
+    int payload = 0;
+    int observed = 0;
+    std::thread consumer([&] {
+        require(sem_wait(&semaphore) == 0);
+        observed = payload;
+    });
+
+    // Act
+    payload = 42;
+    const int posted = sem_post(&semaphore);
+    consumer.join();
+    int remaining = -1;
+    const int queried = sem_getvalue(&semaphore, &remaining);
+
+    // Assert
+    require(posted == 0 && queried == 0 && remaining == 0 && observed == 42);
+    require(sem_destroy(&semaphore) == 0);
+}
+
+void semaphore_reports_timeouts_and_overflow() {
+    // Arrange
+    sem_t empty;
+    sem_t full;
+    require(sem_init(&empty, 0, 0) == 0);
+    require(sem_init(&full, 0, SEM_VALUE_MAX) == 0);
+    const auto deadline = deadline_soon();
+
+    // Act
+    const int unavailable = sem_trywait(&empty);
+    const int unavailable_error = errno;
+    const int expired = sem_timedwait_monotonic_np(&empty, &deadline);
+    const int expired_error = errno;
+    const int overflow = sem_post(&full);
+    const int overflow_error = errno;
+
+    // Assert
+    require(unavailable == -1 && unavailable_error == 11);
+    require(expired == -1 && expired_error == 110);
+    require(overflow == -1 && overflow_error == 75);
+    require(sem_destroy(&empty) == 0 && sem_destroy(&full) == 0);
+}
+
+void nanosleep_waits_through_requested_monotonic_interval() {
+    // Arrange
+    constexpr bionic_timespec duration{0, 5'000'000};
+    bionic_timespec start{};
+    bionic_timespec finish{};
+    bionic_timespec resolution{};
+    require(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+
+    // Act
+    const int waited = nanosleep(&duration, nullptr);
+    const int read_end = clock_gettime(CLOCK_MONOTONIC, &finish);
+    const int read_resolution = clock_getres(CLOCK_MONOTONIC, &resolution);
+    const auto elapsed = (finish.tv_sec - start.tv_sec) * 1'000'000'000 +
+                         finish.tv_nsec - start.tv_nsec;
+
+    // Assert
+    require(waited == 0 && read_end == 0 && elapsed >= duration.tv_nsec);
+    require(read_resolution == 0 && resolution.tv_sec == 0 && resolution.tv_nsec > 0);
+}
+
+void clock_nanosleep_returns_status_without_changing_errno() {
+    // Arrange
+    const bionic_timespec past{0, 0};
+    const bionic_timespec invalid{0, 1'000'000'000};
+    errno = 77;
+
+    // Act
+    const int expired = clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &past, nullptr);
+    const int direct_error = clock_nanosleep(CLOCK_MONOTONIC, 0, &invalid, nullptr);
+    const int retained_errno = errno;
+    const int sleep_error = nanosleep(&invalid, nullptr);
+    const int sleep_errno = errno;
+
+    // Assert
+    require(expired == 0 && direct_error == 22 && retained_errno == 77);
+    require(sleep_error == -1 && sleep_errno == 22);
+    require(usleep(0) == 0 && sleep(0) == 0);
+}
+
+} // namespace
+
+void run_string_tests();
+void run_vfs_path_tests();
+void run_vfs_io_tests();
+
+int main() {
+    recursive_mutex_tracks_lock_depth();
+    errorcheck_mutex_rejects_invalid_operations();
+    mutex_serializes_concurrent_updates();
+    condition_broadcast_releases_waiters();
+    once_publishes_initialization_to_each_caller();
+    barrier_releases_all_participants_each_round();
+    spinlock_trylock_reports_contention();
+    pthread_join_returns_guest_callback_result();
+    pthread_detach_prevents_joining_a_running_thread();
+    pthread_exit_runs_key_destructors_before_join();
+    recreated_pthread_key_does_not_reuse_the_old_value();
+    rwlock_allows_concurrent_readers_and_excludes_writers();
+    rwlock_serializes_contending_writers();
+    timed_mutex_returns_timeout_while_another_thread_holds_it();
+    timed_condition_reacquires_mutex_before_returning();
+    timed_rwlock_removes_expired_writer_from_queue();
+    semaphore_posts_publish_data_to_waiters();
+    semaphore_reports_timeouts_and_overflow();
+    nanosleep_waits_through_requested_monotonic_interval();
+    clock_nanosleep_returns_status_without_changing_errno();
+    run_string_tests();
+    run_vfs_path_tests();
+    run_vfs_io_tests();
+}

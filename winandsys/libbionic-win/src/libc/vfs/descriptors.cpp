@@ -1,0 +1,2056 @@
+#include <Windows.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <span>
+#include <vector>
+
+#include "libc/fcntl.h"
+#include "libc/dirent.h"
+#include "libc/linux/ashmem.h"
+#include "libc/poll.h"
+#include "libc/stdio.h"
+#include "libc/sys/eventfd.h"
+#include "libc/sys/epoll.h"
+#include "libc/sys/mman.h"
+#include "libc/sys/random.h"
+#include "libc/sys/socket.h"
+#include "libc/sys/stat.h"
+#include "libc/unistd.h"
+#include "libc/vfs/path.h"
+#include "libc/vfs/mapping.h"
+#include "libc/vfs/proc.h"
+#include "libc/vfs/socket.h"
+#include "libc/vfs/volume.h"
+
+struct DIR {
+    std::mutex mutex;
+    int fd = -1;
+    HANDLE scan = INVALID_HANDLE_VALUE;
+    bool restart = true;
+    bool eof = false;
+    size_t next = 0;
+    int64_t index = 0;
+    int virtual_directory = 0;
+    DWORD drives = 0;
+    alignas(FILE_ID_BOTH_DIR_INFO) std::array<unsigned char, 64 * 1024> buffer;
+    struct dirent entry{};
+    struct dirent64 entry64{};
+
+    ~DIR() {
+        if (scan != INVALID_HANDLE_VALUE) CloseHandle(scan);
+    }
+};
+
+namespace {
+
+thread_local int guest_errno;
+
+int fail(int error) {
+    guest_errno = error;
+    return -1;
+}
+
+int windows_error(DWORD error) {
+    switch (error) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_INVALID_DRIVE: return 2;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION: return 13;
+    case ERROR_INVALID_HANDLE: return 9;
+    case ERROR_NOT_ENOUGH_MEMORY:
+    case ERROR_OUTOFMEMORY: return 12;
+    case ERROR_FILE_EXISTS:
+    case ERROR_ALREADY_EXISTS: return 17;
+    case ERROR_NOT_SAME_DEVICE: return 18;
+    case ERROR_DIRECTORY: return 20;
+    case ERROR_INVALID_NAME:
+    case ERROR_INVALID_PARAMETER:
+    case ERROR_NEGATIVE_SEEK: return 22;
+    case ERROR_TOO_MANY_OPEN_FILES: return 24;
+    case ERROR_DISK_FULL: return 28;
+    case ERROR_BROKEN_PIPE:
+    case ERROR_NO_DATA: return 32;
+    case ERROR_FILENAME_EXCED_RANGE: return 36;
+    case ERROR_DIR_NOT_EMPTY: return 39;
+    default: return 5;
+    }
+}
+
+enum class NodeKind {
+    handle, null_device, random, snapshot, virtual_directory, ashmem, pipe, event, socket, epoll
+};
+
+uint32_t poll_revision = 0;
+
+void notify_poll() {
+    std::atomic_ref(poll_revision).fetch_add(1, std::memory_order_release);
+    WakeByAddressAll(&poll_revision);
+}
+
+enum VirtualDirectory {
+    no_directory, proc_root, proc_process, dev_root, guest_root, drives_root,
+    storage_root, emulated_root, data_root, user_root, local_root
+};
+
+VirtualDirectory virtual_directory(std::string_view path) {
+    if (path == "/") return guest_root;
+    if (path == "/mnt") return drives_root;
+    if (path == "/storage") return storage_root;
+    if (path == "/storage/emulated") return emulated_root;
+    if (path == "/data") return data_root;
+    if (path == "/data/user") return user_root;
+    if (path == "/data/local") return local_root;
+    if (path == "/dev") return dev_root;
+    if (path == "/proc") return proc_root;
+    if (path == "/proc/self" ||
+        (path.starts_with("/proc/") && path.substr(6) == std::to_string(GetCurrentProcessId()))) {
+        return proc_process;
+    }
+    return no_directory;
+}
+
+// Duplicates share this object, including the Win32 file pointer and access flags.
+struct Ashmem {
+    uint64_t size = 0;
+    int protection = PROT_READ | PROT_WRITE | PROT_EXEC;
+    std::array<char, ASHMEM_NAME_LEN> name = {"dev/ashmem"};
+};
+
+struct Pipe {
+    static constexpr size_t capacity = 65536;
+    static constexpr size_t atomic_write = 4096;
+    std::array<unsigned char, capacity> buffer;
+    std::mutex mutex;
+    std::condition_variable changed;
+    size_t head = 0;
+    size_t size = 0;
+    bool reader = true;
+    bool writer = true;
+    uint64_t inode = 0;
+};
+
+struct EventCounter {
+    std::mutex mutex;
+    std::condition_variable changed;
+    eventfd_t count = 0;
+    bool semaphore = false;
+};
+
+struct FileDescription;
+
+struct EpollRegistration {
+    int fd;
+    std::weak_ptr<FileDescription> file;
+    epoll_event event;
+    bool enabled = true;
+};
+
+struct Epoll {
+    std::mutex mutex;
+    std::vector<EpollRegistration> registered;
+    size_t cursor = 0;
+};
+
+struct FileDescription {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    NodeKind kind = NodeKind::handle;
+    int flags = O_RDONLY;
+    bool directory = false;
+    std::string guest_path;
+    std::string snapshot;
+    int64_t position = 0;
+    std::mutex io;
+    std::unique_ptr<Ashmem> ashmem;
+    std::shared_ptr<Pipe> pipe;
+    std::unique_ptr<EventCounter> event;
+    std::shared_ptr<bionic::vfs::Socket> socket;
+    std::unique_ptr<Epoll> epoll;
+
+    ~FileDescription() {
+        if (pipe) {
+            {
+                std::lock_guard lock(pipe->mutex);
+                if ((flags & O_ACCMODE) == O_RDONLY) pipe->reader = false;
+                else pipe->writer = false;
+            }
+            pipe->changed.notify_all();
+            notify_poll();
+        }
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+};
+
+class Descriptors {
+    struct Entry {
+        std::shared_ptr<FileDescription> file;
+        int flags = 0;
+    };
+
+public:
+    Descriptors() {
+        const DWORD standard[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+        for (int fd = 0; fd < 3; ++fd) {
+            auto& entry = files_[fd];
+            const HANDLE original = GetStdHandle(standard[fd]);
+            if (original == nullptr || original == INVALID_HANDLE_VALUE) continue;
+            auto file = std::make_shared<FileDescription>();
+            if (!DuplicateHandle(GetCurrentProcess(), original, GetCurrentProcess(), &file->handle,
+                                 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                file->handle = INVALID_HANDLE_VALUE;
+                continue;
+            }
+            file->flags = fd == 0 ? O_RDONLY : O_WRONLY;
+            entry.file = std::move(file);
+        }
+    }
+
+    std::shared_ptr<FileDescription> get(int fd) {
+        std::lock_guard lock(mutex_);
+        const auto entry = files_.find(fd);
+        return entry == files_.end() ? nullptr : entry->second.file;
+    }
+
+    int insert(std::shared_ptr<FileDescription> file) {
+        const int flags = file->flags & O_CLOEXEC ? FD_CLOEXEC : 0;
+        std::lock_guard lock(mutex_);
+        return insert_locked(std::move(file), 0, flags);
+    }
+
+    int insert_pair(const std::shared_ptr<FileDescription>& reader,
+                    const std::shared_ptr<FileDescription>& writer, int* fds) {
+        const int flags = reader->flags & O_CLOEXEC ? FD_CLOEXEC : 0;
+        std::lock_guard lock(mutex_);
+        const int first = insert_locked(reader, 0, flags);
+        if (first < 0) return -1;
+        try {
+            const int second = insert_locked(writer, 0, flags);
+            if (second >= 0) {
+                fds[0] = first;
+                fds[1] = second;
+                return 0;
+            }
+        } catch (...) {
+            files_.erase(first);
+            throw;
+        }
+        files_.erase(first);
+        return -1;
+    }
+
+    int duplicate_at_least(int fd, int minimum, int flags) {
+        std::lock_guard lock(mutex_);
+        const auto entry = files_.find(fd);
+        if (entry == files_.end() || !entry->second.file) return fail(9);
+        if (minimum < 0) return fail(22);
+        return insert_locked(entry->second.file, minimum, flags);
+    }
+
+    int duplicate_to(int fd, int destination, int flags) {
+        std::shared_ptr<FileDescription> replaced;
+        std::lock_guard lock(mutex_);
+        const auto entry = files_.find(fd);
+        if (entry == files_.end() || !entry->second.file) return fail(9);
+        if (fd != destination) {
+            auto& target = files_[destination];
+            replaced = std::move(target.file);
+            target = {entry->second.file, flags};
+        }
+        return destination;
+    }
+
+    int descriptor_flags(int fd, bool set, int flags = 0) {
+        std::lock_guard lock(mutex_);
+        const auto entry = files_.find(fd);
+        if (entry == files_.end() || !entry->second.file) return fail(9);
+        if (!set) return entry->second.flags;
+        entry->second.flags = flags & FD_CLOEXEC;
+        return 0;
+    }
+
+    int remove(int fd) {
+        std::map<int, Entry>::node_type removed;
+        {
+            std::lock_guard lock(mutex_);
+            const auto entry = files_.find(fd);
+            if (entry == files_.end() || !entry->second.file) return fail(9);
+            removed = files_.extract(entry);
+        }
+        return 0;
+    }
+
+private:
+    int insert_locked(std::shared_ptr<FileDescription> file, int minimum, int flags) {
+        int fd = minimum;
+        for (auto entry = files_.lower_bound(fd); entry != files_.end(); ++entry) {
+            if (entry->first != fd) break;
+            if (fd == (std::numeric_limits<int>::max)()) return fail(24);
+            ++fd;
+        }
+        files_.emplace(fd, Entry{std::move(file), flags});
+        return fd;
+    }
+
+    std::mutex mutex_;
+    std::map<int, Entry> files_;
+};
+
+Descriptors& descriptors() {
+    static Descriptors table;
+    return table;
+}
+
+const bionic::vfs::Mounts& mounts() {
+    static const auto configured = bionic::vfs::load_mounts();
+    return configured;
+}
+
+std::mutex cwd_mutex;
+std::string guest_cwd = "/";
+
+std::optional<bionic::vfs::RoutedPath> resolve_path(int dirfd, const char* path) {
+    std::string_view directory = "/";
+    std::string current;
+    std::shared_ptr<FileDescription> parent;
+    if (*path != '/') {
+        if (dirfd == AT_FDCWD) {
+            std::lock_guard lock(cwd_mutex);
+            current = guest_cwd;
+            directory = current;
+        } else {
+            parent = descriptors().get(dirfd);
+            if (!parent || !parent->directory) {
+                fail(parent ? 20 : 9);
+                return std::nullopt;
+            }
+            directory = parent->guest_path;
+        }
+    }
+    auto routed = bionic::vfs::route_path(mounts(), directory, path);
+    if (!routed) fail(2);
+    return routed;
+}
+
+std::optional<bionic::vfs::RoutedPath> resolve_disk_mutation(int dirfd, const char* path) {
+    if (!path || *path == '\0') {
+        fail(path ? 2 : 14);
+        return std::nullopt;
+    }
+    auto routed = resolve_path(dirfd, path);
+    if (routed && routed->kind != bionic::vfs::PathKind::disk) {
+        fail(30);
+        return std::nullopt;
+    }
+    return routed;
+}
+
+int open_path(int dirfd, const char* path, int flags) {
+    if (!path) return fail(14);
+    if (*path == '\0') return fail(2);
+    constexpr int supported = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND |
+                              O_DIRECTORY | O_CLOEXEC;
+    if ((flags & O_ACCMODE) == O_ACCMODE || (flags & ~supported)) return fail(22);
+
+    auto routed = resolve_path(dirfd, path);
+    if (!routed) return -1;
+
+    auto file = std::make_shared<FileDescription>();
+    file->flags = flags;
+    file->guest_path = std::move(routed->guest);
+    if (routed->kind != bionic::vfs::PathKind::disk && virtual_directory(file->guest_path)) {
+        if ((flags & O_CREAT) && (flags & O_EXCL)) return fail(17);
+        if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_TRUNC | O_CREAT))) return fail(21);
+        file->directory = true;
+        file->kind = NodeKind::virtual_directory;
+        return descriptors().insert(std::move(file));
+    }
+    if (routed->kind == bionic::vfs::PathKind::device) {
+        if (file->guest_path == "/dev/null") file->kind = NodeKind::null_device;
+        else if (file->guest_path == "/dev/random" || file->guest_path == "/dev/urandom") {
+            file->kind = NodeKind::random;
+        } else if (file->guest_path == "/dev/ashmem") {
+            file->kind = NodeKind::ashmem;
+            file->ashmem = std::make_unique<Ashmem>();
+        } else return fail(2);
+        if ((flags & O_DIRECTORY) || std::string_view(path).ends_with('/')) return fail(20);
+        if ((flags & O_CREAT) && (flags & O_EXCL)) return fail(17);
+        return descriptors().insert(std::move(file));
+    }
+    if (routed->kind == bionic::vfs::PathKind::proc) {
+        if ((flags & O_CREAT) && (flags & O_EXCL)) return fail(17);
+        if (auto target = bionic::vfs::proc_executable(file->guest_path)) {
+            if (std::string_view(path).ends_with('/')) return fail(20);
+            if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC)) return fail(26);
+            if (!target->starts_with("/mnt/")) return fail(2);
+            return open_path(AT_FDCWD, target->c_str(), flags & ~O_CREAT);
+        }
+        auto snapshot = bionic::vfs::proc_snapshot(file->guest_path);
+        if (!snapshot) return fail(2);
+        if ((flags & O_DIRECTORY) || std::string_view(path).ends_with('/')) return fail(20);
+        if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC)) return fail(13);
+        file->kind = NodeKind::snapshot;
+        file->snapshot = std::move(*snapshot);
+        return descriptors().insert(std::move(file));
+    }
+
+    const int access_mode = flags & O_ACCMODE;
+    DWORD desired = 0;
+    if (access_mode != O_WRONLY) desired |= GENERIC_READ;
+    if (access_mode != O_RDONLY) desired |= GENERIC_WRITE;
+    const bool directory_required = (flags & O_DIRECTORY) || std::string_view(path).ends_with('/');
+    if (directory_required && (flags & O_CREAT)) return fail(22);
+    DWORD disposition = OPEN_EXISTING;
+    if (flags & O_CREAT) {
+        disposition = (flags & O_EXCL) ? CREATE_NEW : ((flags & O_TRUNC) ? CREATE_ALWAYS : OPEN_ALWAYS);
+    } else if (flags & O_TRUNC) {
+        disposition = TRUNCATE_EXISTING;
+    }
+    file->handle = CreateFileW(routed->host.c_str(), desired,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               disposition, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS,
+                               nullptr);
+    if (file->handle == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
+
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file->handle, &info)) return fail(windows_error(GetLastError()));
+    file->directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (directory_required && !file->directory) return fail(20);
+    if (file->directory && access_mode != O_RDONLY) return fail(21);
+    return descriptors().insert(std::move(file));
+}
+
+constexpr size_t max_io = 0x7ffff000;
+std::mutex append_mutex;
+std::atomic<uint64_t> next_pipe_inode{1};
+
+int64_t read_pipe(const FileDescription& file, void* buffer, size_t length) {
+    auto& pipe = *file.pipe;
+    std::unique_lock lock(pipe.mutex);
+    const auto ready = [&] { return pipe.size != 0 || !pipe.writer; };
+    if ((file.flags & O_NONBLOCK) && !ready()) return fail(11);
+    pipe.changed.wait(lock, ready);
+    if (pipe.size == 0) return 0;
+    const size_t copied = (std::min)(pipe.size, length);
+    const size_t segment = (std::min)(copied, Pipe::capacity - pipe.head);
+    std::memcpy(buffer, pipe.buffer.data() + pipe.head, segment);
+    std::memcpy(static_cast<unsigned char*>(buffer) + segment, pipe.buffer.data(), copied - segment);
+    pipe.head = (pipe.head + copied) % Pipe::capacity;
+    pipe.size -= copied;
+    lock.unlock();
+    pipe.changed.notify_all();
+    notify_poll();
+    return static_cast<int64_t>(copied);
+}
+
+int64_t write_pipe(const FileDescription& file, const void* buffer, size_t length) {
+    auto& pipe = *file.pipe;
+    const bool nonblocking = (file.flags & O_NONBLOCK) != 0;
+    const size_t required = length <= Pipe::atomic_write ? length : 1;
+    size_t written = 0;
+    std::unique_lock lock(pipe.mutex);
+    while (written < length) {
+        const auto ready = [&] { return !pipe.reader || Pipe::capacity - pipe.size >= required; };
+        if (nonblocking && !ready()) {
+            return written ? static_cast<int64_t>(written) : fail(11);
+        }
+        pipe.changed.wait(lock, ready);
+        if (!pipe.reader) return written ? static_cast<int64_t>(written) : fail(32);
+        const size_t tail = (pipe.head + pipe.size) % Pipe::capacity;
+        const size_t copied = (std::min)(length - written, Pipe::capacity - pipe.size);
+        const size_t segment = (std::min)(copied, Pipe::capacity - tail);
+        const auto* source = static_cast<const unsigned char*>(buffer) + written;
+        std::memcpy(pipe.buffer.data() + tail, source, segment);
+        std::memcpy(pipe.buffer.data(), source + segment, copied - segment);
+        pipe.size += copied;
+        written += copied;
+        pipe.changed.notify_all();
+        notify_poll();
+        if (nonblocking) break;
+    }
+    return static_cast<int64_t>(written);
+}
+
+constexpr eventfd_t event_maximum = UINT64_MAX - 1;
+
+int64_t read_event(const FileDescription& file, void* buffer, size_t length) {
+    if (length < sizeof(eventfd_t)) return fail(22);
+    auto& event = *file.event;
+    std::unique_lock lock(event.mutex);
+    const auto ready = [&] { return event.count != 0; };
+    if ((file.flags & O_NONBLOCK) && !ready()) return fail(11);
+    event.changed.wait(lock, ready);
+    const eventfd_t value = event.semaphore ? 1 : event.count;
+    event.count -= value;
+    std::memcpy(buffer, &value, sizeof(value));
+    lock.unlock();
+    event.changed.notify_all();
+    notify_poll();
+    return sizeof(value);
+}
+
+int64_t write_event(const FileDescription& file, const void* buffer, size_t length) {
+    if (length < sizeof(eventfd_t)) return fail(22);
+    eventfd_t value;
+    std::memcpy(&value, buffer, sizeof(value));
+    if (value > event_maximum) return fail(22);
+    auto& event = *file.event;
+    std::unique_lock lock(event.mutex);
+    const auto ready = [&] { return value <= event_maximum - event.count; };
+    if ((file.flags & O_NONBLOCK) && !ready()) return fail(11);
+    event.changed.wait(lock, ready);
+    event.count += value;
+    lock.unlock();
+    event.changed.notify_all();
+    notify_poll();
+    return sizeof(value);
+}
+
+short poll_events(const FileDescription& file, short requested, bool& native_wait);
+
+static_assert(sizeof(epoll_event) == 12 && alignof(epoll_event) == 1);
+static_assert(offsetof(epoll_event, data) == 4);
+
+uint32_t registration_events(const EpollRegistration& registration, bool& native_wait) {
+    if (!registration.enabled) return 0;
+    const auto file = registration.file.lock();
+    if (!file) return 0;
+    return static_cast<uint32_t>(poll_events(*file, static_cast<short>(registration.event.events),
+                                             native_wait));
+}
+
+short poll_events(const FileDescription& file, short requested, bool& native_wait) {
+    constexpr short readable = POLLIN | POLLRDNORM;
+    constexpr short writable = POLLOUT | POLLWRNORM;
+    short events = 0;
+    if (file.epoll) {
+        if (!(requested & readable)) return 0;
+        std::lock_guard lock(file.epoll->mutex);
+        for (const auto& registration : file.epoll->registered) {
+            if (registration_events(registration, native_wait)) return requested & readable;
+        }
+        return 0;
+    }
+    if (file.socket) {
+        native_wait = true;
+        return bionic::vfs::socket_poll(*file.socket, requested);
+    }
+    if (file.pipe) {
+        std::lock_guard lock(file.pipe->mutex);
+        if ((file.flags & O_ACCMODE) == O_RDONLY) {
+            if (file.pipe->size) events |= readable;
+            if (!file.pipe->writer) events |= POLLHUP;
+        } else {
+            if (file.pipe->size < Pipe::capacity) events |= writable;
+            if (!file.pipe->reader) events |= POLLERR;
+        }
+    } else if (file.event) {
+        std::lock_guard lock(file.event->mutex);
+        if (file.event->count) events |= readable;
+        if (file.event->count < event_maximum) events |= writable;
+    } else if (file.kind == NodeKind::handle && GetFileType(file.handle) == FILE_TYPE_PIPE) {
+        if ((file.flags & O_ACCMODE) != O_WRONLY) {
+            native_wait = true;
+            DWORD available = 0;
+            if (PeekNamedPipe(file.handle, nullptr, 0, nullptr, &available, nullptr)) {
+                if (available) events |= readable;
+            } else if (GetLastError() == ERROR_BROKEN_PIPE) {
+                events |= POLLHUP;
+            } else {
+                events |= POLLERR;
+            }
+        }
+        if ((file.flags & O_ACCMODE) != O_RDONLY) events |= writable;
+    } else {
+        events = readable | writable;
+    }
+    return events & (requested | POLLERR | POLLHUP | POLLNVAL);
+}
+
+int wait_for_poll_change(uint32_t& revision, ULONGLONG started, int timeout, bool native_wait) {
+    DWORD remaining = INFINITE;
+    if (timeout >= 0) {
+        const auto elapsed = GetTickCount64() - started;
+        if (elapsed >= static_cast<uint64_t>(timeout)) return 0;
+        remaining = static_cast<DWORD>(timeout - elapsed);
+    }
+    if (native_wait) remaining = (std::min)(remaining, DWORD{25});
+    if (!WaitOnAddress(&poll_revision, &revision, sizeof(revision), remaining) &&
+        GetLastError() != ERROR_TIMEOUT) return fail(22);
+    return 1;
+}
+
+size_t copy_snapshot(const FileDescription& file, void* buffer, size_t length, int64_t offset) {
+    const auto position = static_cast<size_t>(offset);
+    if (position >= file.snapshot.size()) return 0;
+    const size_t copied = (std::min)(length, file.snapshot.size() - position);
+    std::memcpy(buffer, file.snapshot.data() + position, copied);
+    return copied;
+}
+
+int64_t positioned_io(int fd, void* output, const void* input, size_t size, int64_t offset,
+                       bool writing) {
+    if (offset < 0) return fail(22);
+    const auto file = descriptors().get(fd);
+    if (!file || (file->flags & O_ACCMODE) == (writing ? O_RDONLY : O_WRONLY)) return fail(9);
+    if (file->directory) return fail(21);
+    const auto length = static_cast<DWORD>((std::min)(size, max_io));
+    if (length && !(writing ? input : output)) return fail(14);
+    if (file->kind == NodeKind::null_device) return writing ? static_cast<int64_t>(length) : 0;
+    if (file->kind == NodeKind::random) {
+        if (writing || length == 0) return length;
+        return getrandom(output, length, 0);
+    }
+    if (file->kind == NodeKind::snapshot) {
+        return length ? static_cast<int64_t>(copy_snapshot(*file, output, length, offset)) : 0;
+    }
+    if (file->kind != NodeKind::handle || GetFileType(file->handle) != FILE_TYPE_DISK) {
+        return fail(29);
+    }
+    if (!length) return 0;
+
+    // Synchronous Win32 handles have one file pointer. Serialize the temporary
+    // seek with every sequential operation on the shared open description.
+    std::lock_guard lock(file->io);
+    std::unique_lock append(append_mutex, std::defer_lock);
+    const bool at_end = writing && (file->flags & O_APPEND);
+    if (at_end) append.lock();
+    LARGE_INTEGER saved;
+    LARGE_INTEGER target;
+    target.QuadPart = at_end ? 0 : offset;
+    if (!SetFilePointerEx(file->handle, {}, &saved, FILE_CURRENT) ||
+        !SetFilePointerEx(file->handle, target, nullptr, at_end ? FILE_END : FILE_BEGIN)) {
+        return fail(windows_error(GetLastError()));
+    }
+    DWORD transferred = 0;
+    const BOOL ok = writing ? WriteFile(file->handle, input, length, &transferred, nullptr) :
+                              ReadFile(file->handle, output, length, &transferred, nullptr);
+    const DWORD io_error = ok ? ERROR_SUCCESS : GetLastError();
+    if (!SetFilePointerEx(file->handle, saved, nullptr, FILE_BEGIN)) {
+        return fail(windows_error(GetLastError()));
+    }
+    if (ok) return transferred;
+    if (!writing && io_error == ERROR_HANDLE_EOF) return 0;
+    return fail(windows_error(io_error));
+}
+
+static_assert(sizeof(struct stat) == 144 && alignof(struct stat) == 8);
+static_assert(sizeof(struct stat64) == sizeof(struct stat));
+static_assert(offsetof(struct stat, st_mode) == 24);
+static_assert(offsetof(struct stat, st_rdev) == 40);
+static_assert(offsetof(struct stat, st_size) == 48);
+static_assert(offsetof(struct stat, st_atim) == 72);
+static_assert(offsetof(struct stat, st_mtim) == 88);
+static_assert(offsetof(struct stat, st_ctim) == 104);
+
+bionic_timespec guest_time(LARGE_INTEGER time) {
+    constexpr int64_t epoch = 116444736000000000;
+    constexpr int64_t ticks_per_second = 10000000;
+    const int64_t ticks = time.QuadPart - epoch;
+    auto seconds = ticks / ticks_per_second;
+    auto remainder = ticks % ticks_per_second;
+    if (remainder < 0) {
+        --seconds;
+        remainder += ticks_per_second;
+    }
+    return {seconds, remainder * 100};
+}
+
+struct FileTimes {
+    FILETIME values[2]{};
+    bool omit[2]{};
+
+    int load(const bionic_timespec* times) {
+        constexpr int64_t epoch_seconds = 11644473600;
+        constexpr uint64_t ticks_per_second = 10000000;
+        FILETIME now{};
+        if (!times || times[0].tv_nsec == UTIME_NOW || times[1].tv_nsec == UTIME_NOW) {
+            GetSystemTimePreciseAsFileTime(&now);
+        }
+        for (int index = 0; index < 2; ++index) {
+            if (!times || times[index].tv_nsec == UTIME_NOW) {
+                values[index] = now;
+            } else if (times[index].tv_nsec == UTIME_OMIT) {
+                omit[index] = true;
+            } else {
+                const auto& time = times[index];
+                if (time.tv_nsec < 0 || time.tv_nsec >= 1000000000) return fail(22);
+                const auto ticks = static_cast<uint64_t>(time.tv_nsec / 100);
+                if (time.tv_sec < -epoch_seconds ||
+                    time.tv_sec > static_cast<int64_t>((uint64_t{INT64_MAX} - ticks) /
+                                                       ticks_per_second) - epoch_seconds) {
+                    return fail(75);
+                }
+                const auto windows_time = static_cast<uint64_t>(time.tv_sec + epoch_seconds) *
+                                          ticks_per_second + ticks;
+                values[index] = {static_cast<DWORD>(windows_time),
+                                 static_cast<DWORD>(windows_time >> 32)};
+            }
+        }
+        return 0;
+    }
+
+    bool apply(HANDLE handle) const {
+        return SetFileTime(handle, nullptr, omit[0] ? nullptr : &values[0],
+                           omit[1] ? nullptr : &values[1]) != FALSE;
+    }
+};
+
+int stat_handle(HANDLE handle, struct stat& result) {
+    switch (GetFileType(handle)) {
+    case FILE_TYPE_CHAR:
+        result.st_mode = S_IFCHR | 0666;
+        return 0;
+    case FILE_TYPE_PIPE:
+        result.st_mode = S_IFIFO | 0600;
+        return 0;
+    case FILE_TYPE_DISK:
+        break;
+    default:
+        return fail(9);
+    }
+
+    BY_HANDLE_FILE_INFORMATION identity{};
+    FILE_BASIC_INFO basic{};
+    FILE_STANDARD_INFO standard{};
+    if (!GetFileInformationByHandle(handle, &identity) ||
+        !GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) ||
+        !GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard))) {
+        return fail(windows_error(GetLastError()));
+    }
+    result.st_dev = identity.dwVolumeSerialNumber;
+    result.st_ino = (uint64_t{identity.nFileIndexHigh} << 32) | identity.nFileIndexLow;
+    result.st_nlink = standard.NumberOfLinks;
+    result.st_mode = standard.Directory ? S_IFDIR | 0555 : S_IFREG | 0444;
+    if (!(basic.FileAttributes & FILE_ATTRIBUTE_READONLY)) result.st_mode |= 0222;
+    if (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        FILE_ATTRIBUTE_TAG_INFO tag{};
+        if (GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+            tag.ReparseTag == IO_REPARSE_TAG_SYMLINK) {
+            result.st_mode = S_IFLNK | 0777;
+        }
+    }
+    result.st_size = standard.EndOfFile.QuadPart;
+    result.st_blksize = 4096;
+    result.st_blocks = standard.AllocationSize.QuadPart / 512;
+    result.st_atim = guest_time(basic.LastAccessTime);
+    result.st_mtim = guest_time(basic.LastWriteTime);
+    result.st_ctim = guest_time(basic.ChangeTime);
+    return 0;
+}
+
+int stat_virtual(std::string_view path, NodeKind kind, struct stat& result) {
+    result.st_nlink = 1;
+    result.st_blksize = 4096;
+    if (kind == NodeKind::socket) {
+        result.st_mode = S_IFSOCK | 0777;
+    } else if (kind == NodeKind::event || kind == NodeKind::epoll) {
+        result.st_mode = 0600;
+    } else if (kind == NodeKind::pipe) {
+        result.st_mode = S_IFIFO | 0600;
+    } else if (kind == NodeKind::virtual_directory) {
+        result.st_mode = S_IFDIR | 0555;
+        result.st_nlink = 2;
+    } else if (kind == NodeKind::snapshot) {
+        result.st_mode = S_IFREG | 0444;
+    } else {
+        result.st_mode = S_IFCHR | 0666;
+        // Linux's memory devices use major 1.
+        if (kind != NodeKind::ashmem) {
+            result.st_rdev = 0x100 | (path == "/dev/null" ? 3 : path == "/dev/random" ? 8 : 9);
+        }
+    }
+    return 0;
+}
+
+int stat_descriptor(int fd, struct stat& result) {
+    const auto file = descriptors().get(fd);
+    if (!file) return fail(9);
+    if (file->kind == NodeKind::handle) return stat_handle(file->handle, result);
+    if (file->pipe) result.st_ino = file->pipe->inode;
+    return stat_virtual(file->guest_path, file->kind, result);
+}
+
+int stat_path(int dirfd, const char* path, struct stat& result, int flags) {
+    if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) return fail(22);
+    if ((!path || *path == '\0') && (flags & AT_EMPTY_PATH) && dirfd != AT_FDCWD) {
+        return stat_descriptor(dirfd, result);
+    }
+    if (path && *path == '\0' && (flags & AT_EMPTY_PATH)) {
+        return stat_path(AT_FDCWD, ".", result, flags & ~AT_EMPTY_PATH);
+    }
+    if (!path) return fail(14);
+    if (*path == '\0') return fail(2);
+    auto routed = resolve_path(dirfd, path);
+    if (!routed) return -1;
+    const bool must_be_directory = std::string_view(path).ends_with('/');
+    if (routed->kind != bionic::vfs::PathKind::disk && virtual_directory(routed->guest)) {
+        return stat_virtual(routed->guest, NodeKind::virtual_directory, result);
+    }
+    if (routed->kind == bionic::vfs::PathKind::proc) {
+        if (const auto target = bionic::vfs::proc_executable(routed->guest)) {
+            if (must_be_directory) return fail(20);
+            if (!(flags & AT_SYMLINK_NOFOLLOW)) return stat_path(AT_FDCWD, target->c_str(), result, 0);
+            result.st_mode = S_IFLNK | 0777;
+            result.st_nlink = 1;
+            result.st_size = static_cast<int64_t>(target->size());
+            result.st_blksize = 4096;
+            return 0;
+        }
+        if (!bionic::vfs::proc_snapshot(routed->guest)) return fail(2);
+        if (must_be_directory) return fail(20);
+        return stat_virtual(routed->guest, NodeKind::snapshot, result);
+    }
+    if (routed->kind == bionic::vfs::PathKind::device) {
+        const bool is_null = routed->guest == "/dev/null";
+        const bool is_ashmem = routed->guest == "/dev/ashmem";
+        if (!is_null && !is_ashmem && routed->guest != "/dev/random" &&
+            routed->guest != "/dev/urandom") {
+            return fail(2);
+        }
+        if (must_be_directory) return fail(20);
+        return stat_virtual(routed->guest, is_ashmem ? NodeKind::ashmem :
+                            is_null ? NodeKind::null_device : NodeKind::random, result);
+    }
+
+    FileDescription file;
+    DWORD attributes = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS;
+    if (!must_be_directory && (flags & AT_SYMLINK_NOFOLLOW)) {
+        attributes |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    file.handle = CreateFileW(routed->host.c_str(), FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, attributes, nullptr);
+    if (file.handle == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
+    const int status = stat_handle(file.handle, result);
+    if (status == 0 && must_be_directory && !S_ISDIR(result.st_mode)) return fail(20);
+    return status;
+}
+
+int check_virtual_access(const struct stat& info, int mode) {
+    return (static_cast<unsigned>(mode) & ~(info.st_mode >> 6)) ? fail(13) : 0;
+}
+
+int access_path(int dirfd, const char* path, int mode, int flags) {
+    if ((mode & ~(R_OK | W_OK | X_OK)) ||
+        (flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))) return fail(22);
+    if (!path) return fail(14);
+
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    DWORD desired = FILE_READ_ATTRIBUTES;
+    if (mode & R_OK) desired |= FILE_READ_DATA;
+    if (mode & W_OK) desired |= FILE_WRITE_DATA;
+    if (mode & X_OK) desired |= FILE_EXECUTE;
+
+    FileDescription checked;
+    bool must_be_directory = false;
+    if (*path == '\0') {
+        if (!(flags & AT_EMPTY_PATH)) return fail(2);
+        if (dirfd == AT_FDCWD) return access_path(AT_FDCWD, ".", mode, flags & ~AT_EMPTY_PATH);
+        const auto file = descriptors().get(dirfd);
+        if (!file) return fail(9);
+        if (mode == F_OK) return 0;
+        if (file->kind != NodeKind::handle) {
+            struct stat info{};
+            stat_virtual(file->guest_path, file->kind, info);
+            return check_virtual_access(info, mode);
+        }
+        checked.handle = ReOpenFile(file->handle, desired, share, FILE_FLAG_BACKUP_SEMANTICS);
+    } else {
+        const auto routed = resolve_path(dirfd, path);
+        if (!routed) return -1;
+        must_be_directory = std::string_view(path).ends_with('/');
+        if (routed->kind != bionic::vfs::PathKind::disk) {
+            if (routed->kind == bionic::vfs::PathKind::proc && !must_be_directory &&
+                !(flags & AT_SYMLINK_NOFOLLOW)) {
+                if (const auto target = bionic::vfs::proc_executable(routed->guest)) {
+                    return access_path(AT_FDCWD, target->c_str(), mode, flags);
+                }
+            }
+            struct stat info{};
+            const int status = stat_path(dirfd, path, info, flags & AT_SYMLINK_NOFOLLOW);
+            return status == 0 ? check_virtual_access(info, mode) : status;
+        }
+        DWORD attributes = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS;
+        if (!must_be_directory && (flags & AT_SYMLINK_NOFOLLOW)) {
+            FileDescription link;
+            attributes |= FILE_FLAG_OPEN_REPARSE_POINT;
+            link.handle = CreateFileW(routed->host.c_str(), FILE_READ_ATTRIBUTES, share, nullptr,
+                                      OPEN_EXISTING, attributes, nullptr);
+            if (link.handle == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
+            FILE_ATTRIBUTE_TAG_INFO tag{};
+            if (GetFileInformationByHandleEx(link.handle, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+                tag.ReparseTag == IO_REPARSE_TAG_SYMLINK) return 0;
+        }
+        checked.handle = CreateFileW(routed->host.c_str(), desired, share, nullptr, OPEN_EXISTING,
+                                     attributes, nullptr);
+    }
+    if (checked.handle == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
+    FILE_BASIC_INFO info{};
+    if (!GetFileInformationByHandleEx(checked.handle, FileBasicInfo, &info, sizeof(info))) {
+        return fail(windows_error(GetLastError()));
+    }
+    const bool directory = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (must_be_directory && !directory) return fail(20);
+    if (!directory && (mode & W_OK) && (info.FileAttributes & FILE_ATTRIBUTE_READONLY)) {
+        return fail(13);
+    }
+    return 0;
+}
+
+static_assert(sizeof(struct dirent) == 280 && alignof(struct dirent) == 8);
+static_assert(sizeof(struct dirent64) == sizeof(struct dirent));
+static_assert(offsetof(struct dirent, d_name) == 19);
+
+void finish_dirent(DIR& directory, size_t length, uint64_t inode, unsigned char type) {
+    auto& entry = directory.entry;
+    entry.d_ino = inode;
+    entry.d_off = ++directory.index;
+    entry.d_reclen = static_cast<uint16_t>((offsetof(struct dirent, d_name) + length + 8) & ~size_t{7});
+    entry.d_type = type;
+    entry.d_name[length] = '\0';
+}
+
+bool read_virtual_dirent(DIR& directory) {
+    struct Item {
+        const char* name;
+        unsigned char type;
+    };
+    const Item proc[] = {{"self", DT_LNK}, {"cpuinfo", DT_REG}, {"meminfo", DT_REG}};
+    const Item process[] = {{"maps", DT_REG}, {"cmdline", DT_REG}, {"exe", DT_LNK}};
+    const Item devices[] = {{"null", DT_CHR}, {"random", DT_CHR}, {"urandom", DT_CHR},
+                            {"ashmem", DT_CHR}};
+    const Item root[] = {{"mnt", DT_DIR}, {"storage", DT_DIR}, {"sdcard", DT_DIR},
+                         {"data", DT_DIR}, {"system", DT_DIR}, {"apex", DT_DIR},
+                         {"tmp", DT_DIR}, {"proc", DT_DIR}, {"dev", DT_DIR}};
+    const Item storage[] = {{"emulated", DT_DIR}};
+    const Item emulated[] = {{"0", DT_DIR}};
+    const Item data[] = {{"data", DT_DIR}, {"user", DT_DIR}, {"local", DT_DIR}};
+    const Item local[] = {{"tmp", DT_DIR}};
+    const auto index = directory.index;
+    Item item{};
+    char drive_name[2]{};
+    if (index < 2) {
+        item = {index == 0 ? "." : "..", DT_DIR};
+    } else if (index == 5 && directory.virtual_directory == proc_root) {
+        auto& name = directory.entry.d_name;
+        const auto pid = GetCurrentProcessId();
+        const int length = std::snprintf(name, sizeof(name), "%lu", pid);
+        finish_dirent(directory, static_cast<size_t>(length), index + 1, DT_DIR);
+        return true;
+    } else {
+        const auto offset = static_cast<size_t>(index - 2);
+        std::span<const Item> files;
+        switch (directory.virtual_directory) {
+        case proc_root: files = proc; break;
+        case proc_process: files = process; break;
+        case dev_root: files = devices; break;
+        case guest_root: files = root; break;
+        case storage_root: files = storage; break;
+        case emulated_root:
+        case user_root: files = emulated; break;
+        case data_root: files = data; break;
+        case local_root: files = local; break;
+        case drives_root: {
+            size_t ordinal = 0;
+            for (unsigned drive = 0; drive < 26; ++drive) {
+                if ((directory.drives & (1UL << drive)) && ordinal++ == offset) {
+                    drive_name[0] = static_cast<char>('a' + drive);
+                    break;
+                }
+            }
+            if (!drive_name[0]) return false;
+            item = {drive_name, DT_DIR};
+            break;
+        }
+        }
+        if (directory.virtual_directory != drives_root) {
+            if (offset >= files.size()) return false;
+            item = files[offset];
+        }
+    }
+    const size_t length = std::strlen(item.name);
+    std::memcpy(directory.entry.d_name, item.name, length);
+    finish_dirent(directory, length, index + 1, item.type);
+    return true;
+}
+
+bool read_disk_dirent(DIR& directory) {
+    if (directory.eof) return false;
+    if (directory.next == 0) {
+        const auto type = directory.restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
+        if (!GetFileInformationByHandleEx(directory.scan, type, directory.buffer.data(),
+                                          static_cast<DWORD>(directory.buffer.size()))) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND) {
+                directory.eof = true;
+            } else {
+                fail(windows_error(error));
+            }
+            return false;
+        }
+        directory.restart = false;
+    }
+    const auto* record = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(
+        directory.buffer.data() + directory.next);
+    directory.next = record->NextEntryOffset ? directory.next + record->NextEntryOffset : 0;
+    auto& name = directory.entry.d_name;
+    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, record->FileName,
+        static_cast<int>(record->FileNameLength / sizeof(wchar_t)), name,
+        static_cast<int>(sizeof(name) - 1), nullptr, nullptr);
+    if (length == 0) {
+        fail(GetLastError() == ERROR_INSUFFICIENT_BUFFER ? 36 : 84);
+        return false;
+    }
+    const DWORD attributes = record->FileAttributes;
+    const unsigned char type = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) ? DT_UNKNOWN :
+                               (attributes & FILE_ATTRIBUTE_DIRECTORY) ? DT_DIR : DT_REG;
+    finish_dirent(directory, static_cast<size_t>(length), record->FileId.QuadPart, type);
+    return true;
+}
+
+bool next_dirent(DIR& directory) {
+    return directory.virtual_directory ? read_virtual_dirent(directory) : read_disk_dirent(directory);
+}
+
+void reset_dirent(DIR& directory) {
+    directory.restart = true;
+    directory.eof = false;
+    directory.next = 0;
+    directory.index = 0;
+}
+
+template<typename Entry>
+int read_dirent_copy(DIR* directory, Entry* entry, Entry** result) {
+    if (!directory || !entry || !result) return 22;
+    std::lock_guard lock(directory->mutex);
+    const int saved = guest_errno;
+    guest_errno = 0;
+    const bool found = next_dirent(*directory);
+    const int error = guest_errno;
+    guest_errno = saved;
+    *result = nullptr;
+    if (found) {
+        std::memcpy(entry, &directory->entry, sizeof(*entry));
+        *result = entry;
+    }
+    return error;
+}
+
+} // namespace
+
+extern "C" BIONIC_API int* __errno(void) {
+    return &guest_errno;
+}
+
+namespace bionic::vfs {
+
+int install_socket(std::shared_ptr<Socket> socket, int flags) {
+    try {
+        auto file = std::make_shared<FileDescription>();
+        file->kind = NodeKind::socket;
+        file->flags = O_RDWR | flags;
+        file->socket = std::move(socket);
+        return descriptors().insert(std::move(file));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+std::shared_ptr<Socket> lookup_socket(int fd) {
+    try {
+        const auto file = descriptors().get(fd);
+        if (!file || !file->socket) {
+            fail(file ? 88 : 9);
+            return {};
+        }
+        return file->socket;
+    } catch (const std::bad_alloc&) {
+        fail(12);
+        return {};
+    }
+}
+
+HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size, int& section_protection,
+                               uint64_t offset, uint64_t length, int protection, std::string& path) {
+    try {
+        const auto file = descriptors().get(fd);
+        auto error = [](int number) {
+            fail(number);
+            return INVALID_HANDLE_VALUE;
+        };
+        if (!file) return error(9);
+        std::lock_guard lock(file->io);
+        if (file->ashmem) {
+            const auto& region = *file->ashmem;
+            SYSTEM_INFO system{};
+            GetSystemInfo(&system);
+            const uint64_t mask = system.dwPageSize - 1;
+            const uint64_t rounded = (region.size + mask) & ~mask;
+            if (offset >= region.size || length > rounded - offset) return error(22);
+            if (protection & ~region.protection) return error(13);
+            path = "/dev/ashmem/";
+            path.append(region.name.data());
+            path.append(" (deleted)");
+            if (file->handle == INVALID_HANDLE_VALUE) {
+                const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+                    PAGE_EXECUTE_READWRITE, static_cast<DWORD>(region.size >> 32),
+                    static_cast<DWORD>(region.size), nullptr);
+                if (!section) return error(windows_error(GetLastError()));
+                file->handle = section;
+            }
+            section_size = region.size;
+            section_protection = region.protection;
+        } else if (file->directory || file->kind != NodeKind::handle ||
+                   GetFileType(file->handle) != FILE_TYPE_DISK) {
+            return error(19);
+        } else {
+            path = file->guest_path;
+        }
+        HANDLE duplicate = INVALID_HANDLE_VALUE;
+        if (!DuplicateHandle(GetCurrentProcess(), file->handle, GetCurrentProcess(), &duplicate,
+                             0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            fail(windows_error(GetLastError()));
+            return INVALID_HANDLE_VALUE;
+        }
+        flags = file->flags;
+        return duplicate;
+    } catch (const std::bad_alloc&) {
+        fail(12);
+        return INVALID_HANDLE_VALUE;
+    }
+}
+
+int errno_from_windows(DWORD error) {
+    return windows_error(error);
+}
+
+} // namespace bionic::vfs
+
+DIR* fdopendir(int fd) {
+    try {
+        const auto file = descriptors().get(fd);
+        if (!file || !file->directory) {
+            fail(file ? 20 : 9);
+            return nullptr;
+        }
+        auto directory = std::make_unique<DIR>();
+        directory->fd = fd;
+        if (file->kind == NodeKind::virtual_directory) {
+            directory->virtual_directory = virtual_directory(file->guest_path);
+            if (directory->virtual_directory == drives_root) directory->drives = GetLogicalDrives();
+        } else {
+            if (!DuplicateHandle(GetCurrentProcess(), file->handle, GetCurrentProcess(),
+                                 &directory->scan, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                directory->scan = INVALID_HANDLE_VALUE;
+                fail(windows_error(GetLastError()));
+                return nullptr;
+            }
+        }
+        return directory.release();
+    } catch (const std::bad_alloc&) {
+        fail(12);
+        return nullptr;
+    }
+}
+
+DIR* opendir(const char* path) {
+    const int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return nullptr;
+    DIR* directory = fdopendir(fd);
+    if (!directory) {
+        const int error = guest_errno;
+        close(fd);
+        guest_errno = error;
+    }
+    return directory;
+}
+
+struct dirent* readdir(DIR* directory) {
+    if (!directory) {
+        fail(9);
+        return nullptr;
+    }
+    std::lock_guard lock(directory->mutex);
+    return next_dirent(*directory) ? &directory->entry : nullptr;
+}
+
+struct dirent64* readdir64(DIR* directory) {
+    if (!directory) {
+        fail(9);
+        return nullptr;
+    }
+    std::lock_guard lock(directory->mutex);
+    if (!next_dirent(*directory)) return nullptr;
+    std::memcpy(&directory->entry64, &directory->entry, sizeof(directory->entry));
+    return &directory->entry64;
+}
+
+int readdir_r(DIR* directory, struct dirent* entry, struct dirent** result) {
+    return read_dirent_copy(directory, entry, result);
+}
+
+int readdir64_r(DIR* directory, struct dirent64* entry, struct dirent64** result) {
+    return read_dirent_copy(directory, entry, result);
+}
+
+int dirfd(DIR* directory) {
+    return directory ? directory->fd : fail(9);
+}
+
+void rewinddir(DIR* directory) {
+    if (!directory) return;
+    std::lock_guard lock(directory->mutex);
+    reset_dirent(*directory);
+}
+
+int64_t telldir(DIR* directory) {
+    if (!directory) return fail(9);
+    std::lock_guard lock(directory->mutex);
+    return directory->index;
+}
+
+void seekdir(DIR* directory, int64_t location) {
+    if (!directory || location < 0) {
+        fail(directory ? 22 : 9);
+        return;
+    }
+    std::lock_guard lock(directory->mutex);
+    if (directory->index == location) return;
+    if (directory->index > location) reset_dirent(*directory);
+    while (directory->index < location && next_dirent(*directory)) {
+    }
+}
+
+int closedir(DIR* directory) {
+    if (!directory) return fail(9);
+    const int fd = directory->fd;
+    delete directory;
+    return close(fd);
+}
+
+int fstat(int fd, struct stat* result) {
+    if (!result) return fail(14);
+    try {
+        struct stat metadata{};
+        const int status = stat_descriptor(fd, metadata);
+        if (status == 0) *result = metadata;
+        return status;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int fstatat(int dirfd, const char* path, struct stat* result, int flags) {
+    if (!result) return fail(14);
+    try {
+        struct stat metadata{};
+        const int status = stat_path(dirfd, path, metadata, flags);
+        if (status == 0) *result = metadata;
+        return status;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int stat(const char* path, struct stat* result) {
+    return fstatat(AT_FDCWD, path, result, 0);
+}
+
+int lstat(const char* path, struct stat* result) {
+    return fstatat(AT_FDCWD, path, result, AT_SYMLINK_NOFOLLOW);
+}
+
+int fstat64(int fd, struct stat64* result) {
+    if (!result) return fail(14);
+    struct stat metadata;
+    const int status = fstat(fd, &metadata);
+    if (status == 0) std::memcpy(result, &metadata, sizeof(metadata));
+    return status;
+}
+
+int fstatat64(int dirfd, const char* path, struct stat64* result, int flags) {
+    if (!result) return fail(14);
+    struct stat metadata;
+    const int status = fstatat(dirfd, path, &metadata, flags);
+    if (status == 0) std::memcpy(result, &metadata, sizeof(metadata));
+    return status;
+}
+
+int stat64(const char* path, struct stat64* result) {
+    return fstatat64(AT_FDCWD, path, result, 0);
+}
+
+int lstat64(const char* path, struct stat64* result) {
+    return fstatat64(AT_FDCWD, path, result, AT_SYMLINK_NOFOLLOW);
+}
+
+static void virtual_volume(bionic::vfs::Volume& volume, uint64_t type) {
+    volume.type = type;
+    volume.info.f_bsize = volume.info.f_frsize = 4096;
+    volume.info.f_namemax = 255;
+    volume.info.f_flag = ST_NOSUID;
+}
+
+int bionic::vfs::volume_for_fd(int fd, Volume& volume) {
+    try {
+        const auto file = descriptors().get(fd);
+        if (!file) return fail(9);
+        const auto native_type = file->kind == NodeKind::handle ? GetFileType(file->handle) : 0;
+        if (native_type == FILE_TYPE_DISK) {
+            const int error = query_volume(file->handle, volume);
+            return error ? fail(error) : 0;
+        }
+        uint64_t type = TMPFS_MAGIC;
+        if (file->kind == NodeKind::pipe || native_type == FILE_TYPE_PIPE) type = PIPEFS_MAGIC;
+        else if (file->kind == NodeKind::socket) type = SOCKFS_MAGIC;
+        else if (file->kind == NodeKind::epoll || file->kind == NodeKind::event) {
+            type = ANON_INODE_FS_MAGIC;
+        } else if (file->guest_path == "/proc" || file->guest_path.starts_with("/proc/")) {
+            type = PROC_SUPER_MAGIC;
+        }
+        virtual_volume(volume, type);
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int bionic::vfs::volume_for_path(const char* path, Volume& volume) {
+    if (!path) return fail(14);
+    if (*path == '\0') return fail(2);
+    try {
+        const auto routed = resolve_path(AT_FDCWD, path);
+        if (!routed) return -1;
+        if (routed->kind == bionic::vfs::PathKind::proc) {
+            if (const auto target = bionic::vfs::proc_executable(routed->guest)) {
+                if (std::string_view(path).ends_with('/')) return fail(20);
+                return volume_for_path(target->c_str(), volume);
+            }
+        }
+        if (routed->kind == bionic::vfs::PathKind::disk) {
+            FileDescription file;
+            file.handle = CreateFileW(routed->host.c_str(), FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS, nullptr);
+            if (file.handle == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
+            if (std::string_view(path).ends_with('/')) {
+                FILE_BASIC_INFO attributes{};
+                if (!GetFileInformationByHandleEx(file.handle, FileBasicInfo, &attributes,
+                                                  sizeof(attributes))) {
+                    return fail(windows_error(GetLastError()));
+                }
+                if (!(attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return fail(20);
+            }
+            if (const int error = query_volume(file.handle, volume)) return fail(error);
+        } else {
+            struct stat metadata{};
+            if (stat_path(AT_FDCWD, path, metadata, 0)) return -1;
+            virtual_volume(volume, routed->kind == PathKind::proc ? PROC_SUPER_MAGIC : TMPFS_MAGIC);
+        }
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int faccessat(int dirfd, const char* path, int mode, int flags) {
+    try {
+        return access_path(dirfd, path, mode, flags);
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int access(const char* path, int mode) {
+    return faccessat(AT_FDCWD, path, mode, 0);
+}
+
+int mkdirat(int dirfd, const char* path, uint32_t) {
+    try {
+        const auto routed = resolve_disk_mutation(dirfd, path);
+        if (!routed) return -1;
+        if (CreateDirectoryW(routed->host.c_str(), nullptr)) return 0;
+        return fail(windows_error(GetLastError()));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int mkdir(const char* path, uint32_t mode) {
+    return mkdirat(AT_FDCWD, path, mode);
+}
+
+int futimens(int fd, const bionic_timespec times[2]) {
+    FileTimes timestamps;
+    if (timestamps.load(times)) return -1;
+    try {
+        const auto file = descriptors().get(fd);
+        if (!file) return fail(9);
+        if (timestamps.omit[0] && timestamps.omit[1]) return 0;
+        if (file->kind != NodeKind::handle || GetFileType(file->handle) != FILE_TYPE_DISK) {
+            return fail(30);
+        }
+        if (timestamps.apply(file->handle)) return 0;
+        const DWORD error = GetLastError();
+        if (error != ERROR_ACCESS_DENIED) return fail(windows_error(error));
+        FileDescription attributes;
+        attributes.handle = ReOpenFile(file->handle, FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
+        if (attributes.handle == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
+        return timestamps.apply(attributes.handle) ? 0 : fail(windows_error(GetLastError()));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int utimensat(int dirfd, const char* path, const bionic_timespec times[2], int flags) {
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return fail(22);
+    if (!path || ((*path == '\0') && (flags & AT_EMPTY_PATH) && dirfd != AT_FDCWD)) {
+        return futimens(dirfd, times);
+    }
+    if (*path == '\0' && (flags & AT_EMPTY_PATH)) {
+        return utimensat(AT_FDCWD, ".", times, flags & ~AT_EMPTY_PATH);
+    }
+    FileTimes timestamps;
+    if (timestamps.load(times)) return -1;
+    try {
+        if (timestamps.omit[0] && timestamps.omit[1]) return 0;
+        const auto routed = resolve_disk_mutation(dirfd, path);
+        if (!routed) return -1;
+        const bool trailing_slash = std::string_view(path).ends_with('/');
+        DWORD attributes = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS;
+        if ((flags & AT_SYMLINK_NOFOLLOW) && !trailing_slash) attributes |= FILE_FLAG_OPEN_REPARSE_POINT;
+        FileDescription file;
+        file.handle = CreateFileW(routed->host.c_str(), FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            attributes, nullptr);
+        if (file.handle == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
+        if (trailing_slash) {
+            FILE_BASIC_INFO info{};
+            if (!GetFileInformationByHandleEx(file.handle, FileBasicInfo, &info, sizeof(info))) {
+                return fail(windows_error(GetLastError()));
+            }
+            if (!(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return fail(20);
+        }
+        return timestamps.apply(file.handle) ? 0 : fail(windows_error(GetLastError()));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int unlinkat(int dirfd, const char* path, int flags) {
+    if (flags & ~AT_REMOVEDIR) return fail(22);
+    try {
+        const auto routed = resolve_disk_mutation(dirfd, path);
+        if (!routed) return -1;
+        FileDescription file;
+        file.handle = CreateFileW(routed->host.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+                                  FILE_FLAG_POSIX_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file.handle == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
+        struct stat info{};
+        if (stat_handle(file.handle, info) != 0) return -1;
+        if (flags & AT_REMOVEDIR) {
+            if (!S_ISDIR(info.st_mode)) return fail(20);
+        } else if (S_ISDIR(info.st_mode)) {
+            return fail(21);
+        } else if (std::string_view(path).ends_with('/')) {
+            return fail(20);
+        }
+        FILE_DISPOSITION_INFO_EX disposition{
+            FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+            FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+        };
+        if (SetFileInformationByHandle(file.handle, FileDispositionInfoEx, &disposition,
+                                      sizeof(disposition))) return 0;
+        return fail(windows_error(GetLastError()));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int unlink(const char* path) {
+    return unlinkat(AT_FDCWD, path, 0);
+}
+
+int rmdir(const char* path) {
+    return unlinkat(AT_FDCWD, path, AT_REMOVEDIR);
+}
+
+int renameat(int old_dirfd, const char* old_path, int new_dirfd, const char* new_path) {
+    try {
+        const auto source = resolve_disk_mutation(old_dirfd, old_path);
+        if (!source) return -1;
+        const auto destination = resolve_disk_mutation(new_dirfd, new_path);
+        if (!destination) return -1;
+        if (std::string_view(old_path).ends_with('/') || std::string_view(new_path).ends_with('/')) {
+            struct stat info{};
+            if (stat_path(old_dirfd, old_path, info, 0) != 0) return -1;
+            if (!S_ISDIR(info.st_mode)) return fail(20);
+        }
+        FileDescription file;
+        file.handle = CreateFileW(source->host.c_str(), DELETE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+                                  FILE_FLAG_POSIX_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file.handle == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
+        if (destination->host.size() >= 32768) return fail(36);
+        const auto name_bytes = static_cast<DWORD>(destination->host.size() * sizeof(wchar_t));
+        const auto size = static_cast<DWORD>(sizeof(FILE_RENAME_INFO) + name_bytes);
+        auto storage = std::make_unique<unsigned char[]>(size);
+        auto* info = reinterpret_cast<FILE_RENAME_INFO*>(storage.get());
+        info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        info->FileNameLength = name_bytes;
+        std::memcpy(storage.get() + offsetof(FILE_RENAME_INFO, FileName),
+                    destination->host.c_str(), name_bytes);
+        if (SetFileInformationByHandle(file.handle, FileRenameInfoEx, info, size)) return 0;
+        return fail(windows_error(GetLastError()));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int bionic_rename(const char* old_path, const char* new_path) {
+    return renameat(AT_FDCWD, old_path, AT_FDCWD, new_path);
+}
+
+int open(const char* path, int flags, ...) {
+    return openat(AT_FDCWD, path, flags, 0);
+}
+
+int openat(int dirfd, const char* path, int flags, ...) {
+    try {
+        return open_path(dirfd, path, flags);
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int pipe2(int fds[2], int flags) {
+    if (!fds) return fail(14);
+    if (flags & ~(O_CLOEXEC | O_NONBLOCK)) return fail(22);
+    try {
+        auto pipe = std::make_shared<Pipe>();
+        pipe->inode = next_pipe_inode.fetch_add(1, std::memory_order_relaxed);
+        auto reader = std::make_shared<FileDescription>();
+        auto writer = std::make_shared<FileDescription>();
+        reader->kind = writer->kind = NodeKind::pipe;
+        reader->flags = O_RDONLY | flags;
+        writer->flags = O_WRONLY | flags;
+        reader->pipe = writer->pipe = std::move(pipe);
+        return descriptors().insert_pair(reader, writer, fds);
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int pipe(int fds[2]) {
+    return pipe2(fds, 0);
+}
+
+int eventfd(unsigned int initial_value, int flags) {
+    if (flags & ~(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC)) return fail(22);
+    try {
+        auto file = std::make_shared<FileDescription>();
+        file->kind = NodeKind::event;
+        file->flags = O_RDWR | (flags & (EFD_NONBLOCK | EFD_CLOEXEC));
+        file->event = std::make_unique<EventCounter>();
+        file->event->count = initial_value;
+        file->event->semaphore = (flags & EFD_SEMAPHORE) != 0;
+        return descriptors().insert(std::move(file));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int eventfd_read(int fd, eventfd_t* value) {
+    return read(fd, value, sizeof(*value)) == sizeof(*value) ? 0 : -1;
+}
+
+int eventfd_write(int fd, eventfd_t value) {
+    return write(fd, &value, sizeof(value)) == sizeof(value) ? 0 : -1;
+}
+
+int epoll_create1(int flags) {
+    if (flags & ~EPOLL_CLOEXEC) return fail(22);
+    try {
+        auto file = std::make_shared<FileDescription>();
+        file->kind = NodeKind::epoll;
+        file->flags = O_RDWR | flags;
+        file->epoll = std::make_unique<Epoll>();
+        return descriptors().insert(std::move(file));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int epoll_create(int size) {
+    return size > 0 ? epoll_create1(0) : fail(22);
+}
+
+int epoll_ctl(int epoll_fd, int operation, int fd, epoll_event* event) {
+    if (operation != EPOLL_CTL_ADD && operation != EPOLL_CTL_MOD && operation != EPOLL_CTL_DEL) {
+        return fail(22);
+    }
+    if (operation != EPOLL_CTL_DEL &&
+        (!event || (event->events & (EPOLLET | EPOLLEXCLUSIVE)))) {
+        return fail(event ? 95 : 14);
+    }
+    try {
+        const auto poller = descriptors().get(epoll_fd);
+        const auto target = descriptors().get(fd);
+        if (!poller || !target) return fail(9);
+        if (!poller->epoll || poller == target) return fail(22);
+        if (target->epoll) return fail(95);
+        const bool native_pipe = target->kind == NodeKind::handle &&
+                                 GetFileType(target->handle) == FILE_TYPE_PIPE;
+        if (!target->pipe && !target->event && !target->socket && !native_pipe) return fail(1);
+        auto& state = *poller->epoll;
+        {
+            std::lock_guard lock(state.mutex);
+            std::erase_if(state.registered, [](const EpollRegistration& entry) {
+                return entry.file.expired();
+            });
+            const auto entry = std::find_if(state.registered.begin(), state.registered.end(),
+                [&](const EpollRegistration& item) { return item.fd == fd && item.file.lock() == target; });
+            if (operation == EPOLL_CTL_ADD) {
+                if (entry != state.registered.end()) return fail(17);
+                state.registered.push_back({fd, target, *event});
+            } else {
+                if (entry == state.registered.end()) return fail(2);
+                if (operation == EPOLL_CTL_MOD) {
+                    entry->event = *event;
+                    entry->enabled = true;
+                } else {
+                    state.registered.erase(entry);
+                }
+            }
+        }
+        notify_poll();
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int epoll_wait(int epoll_fd, epoll_event* events, int count, int timeout) {
+    if (count <= 0 || count > INT_MAX / static_cast<int>(sizeof(epoll_event))) return fail(22);
+    if (!events) return fail(14);
+    try {
+        const auto poller = descriptors().get(epoll_fd);
+        if (!poller) return fail(9);
+        if (!poller->epoll) return fail(22);
+        auto& state = *poller->epoll;
+        const auto started = GetTickCount64();
+        for (;;) {
+            auto revision = std::atomic_ref(poll_revision).load(std::memory_order_acquire);
+            bool native_wait = false;
+            int ready = 0;
+            {
+                std::lock_guard lock(state.mutex);
+                std::erase_if(state.registered, [](const EpollRegistration& entry) {
+                    return entry.file.expired();
+                });
+                const auto total = state.registered.size();
+                for (size_t checked = 0; checked < total && ready < count; ++checked) {
+                    state.cursor %= total;
+                    auto& entry = state.registered[state.cursor++];
+                    const auto available = registration_events(entry, native_wait);
+                    if (!available) continue;
+                    events[ready++] = {available, entry.event.data};
+                    if (entry.event.events & EPOLLONESHOT) entry.enabled = false;
+                }
+            }
+            if (ready || timeout == 0) return ready;
+            const int waited = wait_for_poll_change(revision, started, timeout, native_wait);
+            if (waited <= 0) return waited;
+        }
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int poll(struct pollfd* fds, nfds_t count, int timeout) {
+    if (count > INT_MAX) return fail(22);
+    if (count && !fds) return fail(14);
+    const auto started = GetTickCount64();
+    try {
+        for (;;) {
+            auto revision = std::atomic_ref(poll_revision).load(std::memory_order_acquire);
+            int ready = 0;
+            bool native_wait = false;
+            for (nfds_t i = 0; i < count; ++i) {
+                auto& item = fds[i];
+                item.revents = 0;
+                if (item.fd < 0) continue;
+                const auto file = descriptors().get(item.fd);
+                item.revents = file ? poll_events(*file, item.events, native_wait) : POLLNVAL;
+                if (item.revents) ++ready;
+            }
+            if (ready || timeout == 0) return ready;
+            const int waited = wait_for_poll_change(revision, started, timeout, native_wait);
+            if (waited <= 0) return waited;
+        }
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int close(int fd) {
+    try {
+        return descriptors().remove(fd);
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int dup(int fd) {
+    try {
+        return descriptors().duplicate_at_least(fd, 0, 0);
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int dup2(int old_fd, int new_fd) {
+    if (new_fd < 0) return fail(9);
+    try {
+        return descriptors().duplicate_to(old_fd, new_fd, 0);
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int dup3(int old_fd, int new_fd, int flags) {
+    if (old_fd == new_fd || (flags & ~O_CLOEXEC)) return fail(22);
+    if (new_fd < 0) return fail(9);
+    try {
+        return descriptors().duplicate_to(old_fd, new_fd, flags & O_CLOEXEC ? FD_CLOEXEC : 0);
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+// The SysV x64 ABI places the optional integer argument in the third argument
+// register. The export alias keeps the public variadic declaration.
+extern "C" BIONIC_CALL int bionic_fcntl_impl(int fd, int command, int argument) {
+    try {
+        switch (command) {
+        case F_DUPFD:
+        case F_DUPFD_CLOEXEC:
+            return descriptors().duplicate_at_least(fd, argument,
+                                                     command == F_DUPFD_CLOEXEC ? FD_CLOEXEC : 0);
+        case F_GETFD:
+        case F_SETFD:
+            return descriptors().descriptor_flags(fd, command == F_SETFD, argument);
+        case F_GETFL: {
+            const auto file = descriptors().get(fd);
+            return file ? file->flags & (O_ACCMODE | O_APPEND | O_DIRECTORY | O_NONBLOCK) : fail(9);
+        }
+        default:
+            return fail(descriptors().get(fd) ? 22 : 9);
+        }
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+// Like fcntl, the variadic guest entry point forwards its third SysV register.
+extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argument) {
+    try {
+        const auto file = descriptors().get(fd);
+        if (!file) return fail(9);
+        if (!file->ashmem) return fail(25);
+        std::lock_guard lock(file->io);
+        auto& region = *file->ashmem;
+        switch (static_cast<unsigned>(request)) {
+        case ASHMEM_SET_SIZE:
+            if (file->handle != INVALID_HANDLE_VALUE || argument > INT64_MAX) return fail(22);
+            region.size = argument;
+            return 0;
+        case ASHMEM_GET_SIZE:
+            if (region.size > INT_MAX) return fail(75);
+            return static_cast<int>(region.size);
+        case ASHMEM_SET_PROT_MASK:
+            if (argument & ~static_cast<uintptr_t>(region.protection)) return fail(22);
+            region.protection = static_cast<int>(argument);
+            return 0;
+        case ASHMEM_GET_PROT_MASK:
+            return region.protection;
+        case ASHMEM_SET_NAME: {
+            if (file->handle != INVALID_HANDLE_VALUE) return fail(22);
+            if (!argument) return fail(14);
+            const auto* name = reinterpret_cast<const char*>(argument);
+            const auto length = strnlen(name, region.name.size() - 1);
+            region.name.fill('\0');
+            std::memcpy(region.name.data(), name, length);
+            return 0;
+        }
+        case ASHMEM_GET_NAME:
+            if (!argument) return fail(14);
+            std::memcpy(reinterpret_cast<void*>(argument), region.name.data(), region.name.size());
+            return 0;
+        default:
+            return fail(25);
+        }
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int64_t read(int fd, void* buffer, size_t size) {
+    try {
+        auto file = descriptors().get(fd);
+        if (!file || (file->flags & O_ACCMODE) == O_WRONLY) return fail(9);
+        if (file->kind == NodeKind::ashmem) return fail(22);
+        if (file->directory) return fail(21);
+        if (file->epoll) return fail(22);
+        if (file->socket) return bionic::vfs::socket_receive(*file->socket, buffer, size, 0);
+        if (file->event) {
+            if (size < sizeof(eventfd_t)) return fail(22);
+            return buffer ? read_event(*file, buffer, size) : fail(14);
+        }
+        if (size == 0 || file->kind == NodeKind::null_device) return 0;
+        if (!buffer) return fail(14);
+        const auto length = static_cast<DWORD>((std::min)(size, max_io));
+        if (file->kind == NodeKind::random) {
+            return getrandom(buffer, length, 0);
+        }
+        if (file->pipe) return read_pipe(*file, buffer, length);
+        std::lock_guard lock(file->io);
+        if (file->kind == NodeKind::snapshot) {
+            const size_t copied = copy_snapshot(*file, buffer, length, file->position);
+            file->position += copied;
+            return static_cast<int64_t>(copied);
+        }
+        DWORD received;
+        if (ReadFile(file->handle, buffer, length, &received, nullptr)) return received;
+        const DWORD error = GetLastError();
+        if (error == ERROR_HANDLE_EOF || error == ERROR_BROKEN_PIPE) return 0;
+        return fail(windows_error(error));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int64_t write(int fd, const void* buffer, size_t size) {
+    try {
+        auto file = descriptors().get(fd);
+        if (!file || (file->flags & O_ACCMODE) == O_RDONLY) return fail(9);
+        if (file->kind == NodeKind::ashmem) return fail(22);
+        if (file->epoll) return fail(22);
+        if (file->socket) return bionic::vfs::socket_send(*file->socket, buffer, size, 0);
+        if (file->event) {
+            if (size < sizeof(eventfd_t)) return fail(22);
+            return buffer ? write_event(*file, buffer, size) : fail(14);
+        }
+        const auto length = static_cast<DWORD>((std::min)(size, max_io));
+        if (length == 0 || file->kind == NodeKind::null_device) return length;
+        if (!buffer) return fail(14);
+        if (file->kind == NodeKind::random) return length;
+        if (file->pipe) return write_pipe(*file, buffer, length);
+        std::lock_guard lock(file->io);
+        std::unique_lock append(append_mutex, std::defer_lock);
+        if (file->flags & O_APPEND) {
+            append.lock();
+            if (!SetFilePointerEx(file->handle, {}, nullptr, FILE_END)) {
+                return fail(windows_error(GetLastError()));
+            }
+        }
+        DWORD written;
+        if (WriteFile(file->handle, buffer, length, &written, nullptr)) return written;
+        return fail(windows_error(GetLastError()));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int64_t pread64(int fd, void* buffer, size_t size, int64_t offset) {
+    try {
+        return positioned_io(fd, buffer, nullptr, size, offset, false);
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int64_t pread(int fd, void* buffer, size_t size, int64_t offset) {
+    return pread64(fd, buffer, size, offset);
+}
+
+int64_t pwrite64(int fd, const void* buffer, size_t size, int64_t offset) {
+    try {
+        return positioned_io(fd, nullptr, buffer, size, offset, true);
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int64_t pwrite(int fd, const void* buffer, size_t size, int64_t offset) {
+    return pwrite64(fd, buffer, size, offset);
+}
+
+int ftruncate64(int fd, int64_t length) {
+    if (length < 0) return fail(22);
+    try {
+        const auto file = descriptors().get(fd);
+        if (!file) return fail(9);
+        if ((file->flags & O_ACCMODE) == O_RDONLY) return fail(22);
+        if (file->directory || file->kind != NodeKind::handle ||
+            GetFileType(file->handle) != FILE_TYPE_DISK) return fail(22);
+        std::lock_guard lock(file->io);
+        FILE_END_OF_FILE_INFO target{};
+        target.EndOfFile.QuadPart = length;
+        return SetFileInformationByHandle(file->handle, FileEndOfFileInfo, &target, sizeof(target)) ?
+               0 : fail(windows_error(GetLastError()));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int ftruncate(int fd, int64_t length) {
+    return ftruncate64(fd, length);
+}
+
+int truncate64(const char* path, int64_t length) {
+    if (length < 0) return fail(22);
+    const int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    const int result = ftruncate64(fd, length);
+    const int error = guest_errno;
+    close(fd);
+    guest_errno = error;
+    return result;
+}
+
+int truncate(const char* path, int64_t length) {
+    return truncate64(path, length);
+}
+
+int fsync(int fd) {
+    try {
+        const auto file = descriptors().get(fd);
+        if (!file) return fail(9);
+        if (file->kind != NodeKind::handle || GetFileType(file->handle) != FILE_TYPE_DISK) {
+            return fail(22);
+        }
+        std::lock_guard lock(file->io);
+        return FlushFileBuffers(file->handle) ? 0 : fail(windows_error(GetLastError()));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int fdatasync(int fd) {
+    return fsync(fd);
+}
+
+int64_t lseek(int fd, int64_t offset, int whence) {
+    try {
+        auto file = descriptors().get(fd);
+        if (!file) return fail(9);
+        if (file->kind == NodeKind::ashmem || file->pipe || file->socket) return fail(29);
+        if (whence < FILE_BEGIN || whence > FILE_END) return fail(22);
+        if (file->kind == NodeKind::snapshot) {
+            std::lock_guard lock(file->io);
+            int64_t base = 0;
+            if (whence == FILE_CURRENT) base = file->position;
+            if (whence == FILE_END) base = static_cast<int64_t>(file->snapshot.size());
+            if (offset < -base) return fail(22);
+            if (offset > (std::numeric_limits<int64_t>::max)() - base) return fail(75);
+            file->position = base + offset;
+            return file->position;
+        }
+        if (file->kind != NodeKind::handle) return 0;
+        if (GetFileType(file->handle) != FILE_TYPE_DISK) return fail(29);
+        std::lock_guard lock(file->io);
+        LARGE_INTEGER distance;
+        distance.QuadPart = offset;
+        LARGE_INTEGER result;
+        if (!SetFilePointerEx(file->handle, distance, &result, static_cast<DWORD>(whence))) {
+            return fail(windows_error(GetLastError()));
+        }
+        return result.QuadPart;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int64_t readlinkat(int dirfd, const char* path, char* buffer, size_t size) {
+    if (!path || !buffer) return fail(14);
+    if (size == 0) return fail(22);
+    try {
+        if (*path == '\0') return fail(2);
+        const auto routed = resolve_path(dirfd, path);
+        if (!routed) return -1;
+        if (routed->kind != bionic::vfs::PathKind::proc) return fail(2);
+        const auto target = bionic::vfs::proc_executable(routed->guest);
+        if (!target) return fail(2);
+        if (std::string_view(path).ends_with('/')) return fail(20);
+        const auto length = (std::min)(size, target->size());
+        std::memcpy(buffer, target->data(), length);
+        return static_cast<int64_t>(length);
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int64_t readlink(const char* path, char* buffer, size_t size) {
+    return readlinkat(AT_FDCWD, path, buffer, size);
+}
+
+int fchdir(int fd) {
+    try {
+        const auto file = descriptors().get(fd);
+        if (!file) return fail(9);
+        if (!file->directory) return fail(20);
+        std::lock_guard lock(cwd_mutex);
+        guest_cwd = file->guest_path;
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int chdir(const char* path) {
+    const int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    const int result = fchdir(fd);
+    const int error = guest_errno;
+    close(fd);
+    guest_errno = error;
+    return result;
+}
+
+char* getcwd(char* buffer, size_t size) {
+    std::lock_guard lock(cwd_mutex);
+    const size_t required = guest_cwd.size() + 1;
+    if (buffer && size == 0) {
+        fail(22);
+        return nullptr;
+    }
+    if (size != 0 && size < required) {
+        fail(34);
+        return nullptr;
+    }
+    if (!buffer) {
+        buffer = static_cast<char*>(std::malloc(size ? size : required));
+        if (!buffer) {
+            fail(12);
+            return nullptr;
+        }
+    }
+    std::memcpy(buffer, guest_cwd.c_str(), required);
+    return buffer;
+}
