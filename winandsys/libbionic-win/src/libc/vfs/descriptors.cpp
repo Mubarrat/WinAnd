@@ -1987,6 +1987,10 @@ int64_t lseek(int fd, int64_t offset, int whence) {
     }
 }
 
+int64_t lseek64(int fd, int64_t offset, int whence) {
+    return lseek(fd, offset, whence);
+}
+
 int64_t readlinkat(int dirfd, const char* path, char* buffer, size_t size) {
     if (!path || !buffer) return fail(14);
     if (size == 0) return fail(22);

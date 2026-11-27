@@ -27,6 +27,11 @@ add_library(winand_elf STATIC src/elf_image.cpp)
 winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
+add_library(winand_art_bridge SHARED src/art_bridge.cpp)
+winand_apply_defaults(winand_art_bridge)
+target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common)
+add_dependencies(winand_runtime winand_art_bridge)
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
    CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
     get_filename_component(compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -51,7 +56,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
             COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
                 "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
                 -DWINAND_BIONIC_FIXTURE -fPIC -fvisibility=hidden -nostdlib -shared
-                "-Wl,--hash-style=sysv,-z,separate-code"
+                "-Wl,--hash-style=sysv,-z,separate-code,--pack-dyn-relocs=relr,--use-android-relr-tags"
                 -o "${bionic_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/elf_fixture.c"
             DEPENDS tests/elf_fixture.c VERBATIM)
         add_custom_target(winand_bionic_fixture DEPENDS "${bionic_fixture}")

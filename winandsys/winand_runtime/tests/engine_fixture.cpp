@@ -10,11 +10,11 @@ namespace {
 
 #ifdef WINAND_TEST_ELF_ENGINE
 void* ResolveBionic(std::string_view name) {
-    if (name != "strlcpy")
+    if (name != "strlcpy" && name != "getauxval")
         return nullptr;
     // BIONIC_API exports this function with the guest System V convention.
     const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
-    return bionic ? reinterpret_cast<void*>(GetProcAddress(bionic, "strlcpy")) : nullptr;
+    return bionic ? reinterpret_cast<void*>(GetProcAddress(bionic, name.data())) : nullptr;
 }
 
 struct NativeGuest {

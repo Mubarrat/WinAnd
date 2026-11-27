@@ -82,8 +82,8 @@ struct File {
             switch (Number(dynamic, index, 8)) {
             case 0: return;
             case 1: case 12: case 13: case 17: case 18:
-            case 22: case 25: case 26: case 32: case 35: case 36:
-            case 0x6000000f: case 0x60000011: case 0x6fffe000:
+            case 22: case 25: case 26: case 32:
+            case 0x6000000f: case 0x60000011:
                 throw std::runtime_error("ELF module requires imports, initialization, or unsupported relocations");
             }
         }
@@ -163,6 +163,44 @@ Image::Image(Bytes bytes, ResolveFunction resolve) {
                     throw std::runtime_error("Unsupported ELF relocation");
                 const auto relocated = reinterpret_cast<std::uintptr_t>(base + addend);
                 std::memcpy(base + address, &relocated, sizeof(relocated));
+            }
+        }
+
+        const auto relr_address = file.Tag(36);
+        const auto android_relr_address = file.Tag(0x6fffe000);
+        if (relr_address || android_relr_address) {
+            const auto size = file.Tag(relr_address ? 35 : 0x6fffe001);
+            const auto width = file.Tag(relr_address ? 37 : 0x6fffe003);
+            if ((relr_address && android_relr_address) || width != 8 || !size || size % 8)
+                throw std::runtime_error("Invalid ELF RELR table");
+            const auto entries = file.At(relr_address ? relr_address : android_relr_address, size);
+            std::uint64_t next = 0;
+            const auto relocate = [&](std::uint64_t address) {
+                if (address % 8 || !segment_at(address, 8, 2))
+                    throw std::runtime_error("Invalid ELF RELR target");
+                std::uint64_t addend;
+                std::memcpy(&addend, base + address, sizeof(addend));
+                if (!segment_at(addend, 1, 0))
+                    throw std::runtime_error("Invalid ELF RELR addend");
+                const auto value = reinterpret_cast<std::uintptr_t>(base + addend);
+                std::memcpy(base + address, &value, sizeof(value));
+            };
+            for (size_t offset = 0; offset < entries.size(); offset += 8) {
+                const auto entry = Number(entries, offset, 8);
+                if (!(entry & 1)) {
+                    if (entry < next)
+                        throw std::runtime_error("Unordered ELF RELR target");
+                    relocate(entry);
+                    next = entry + 8;
+                    continue;
+                }
+                if (!next || next > limit)
+                    throw std::runtime_error("Invalid ELF RELR bitmap");
+                for (unsigned bit = 1; bit < 64; ++bit) {
+                    if ((entry >> bit) & 1)
+                        relocate(next + (bit - 1) * 8);
+                }
+                next += 63 * 8;
             }
         }
 

@@ -1,7 +1,9 @@
 #include "libc/time/clock.h"
+#include "libc/sys/time.h"
 #include "libc/unistd.h"
 
 #include <algorithm>
+#include <cstring>
 #include <bit>
 #include <limits>
 #include "libc/errno.h"
@@ -82,6 +84,25 @@ int clock_gettime(int clock, struct bionic_timespec* result) {
     }
     *result = now(clock);
     return 0;
+}
+
+int gettimeofday(bionic_timeval* value, void* timezone) {
+    if (value) {
+        const auto current = now(CLOCK_REALTIME);
+        *value = {current.tv_sec, current.tv_nsec / 1000};
+    }
+    if (timezone) {
+        // The legacy kernel timezone is independent of local civil-time settings.
+        const int32_t utc[2]{};
+        std::memcpy(timezone, utc, sizeof(utc));
+    }
+    return 0;
+}
+
+extern "C" BIONIC_API int64_t bionic_time(int64_t* output) {
+    const auto seconds = now(CLOCK_REALTIME).tv_sec;
+    if (output) *output = seconds;
+    return seconds;
 }
 
 int clock_getres(int clock, struct bionic_timespec* resolution) {

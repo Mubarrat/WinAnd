@@ -9,6 +9,7 @@
 #include <thread>
 #include "libc/semaphore.h"
 #include "libc/unistd.h"
+#include "libc/sys/time.h"
 #include "libc/errno.h"
 
 namespace {
@@ -515,6 +516,42 @@ void clock_nanosleep_returns_status_without_changing_errno() {
     require(usleep(0) == 0 && sleep(0) == 0);
 }
 
+void guest_system_queries_report_host_page_and_thread_identity() {
+    // Arrange
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+
+    // Act
+    const auto page_size = sysconf(_SC_PAGESIZE);
+    const auto process = getpid();
+    const auto thread = gettid();
+    const auto invalid = sysconf(-1);
+    const auto error = errno;
+
+    // Assert
+    require(page_size == info.dwPageSize && page_size == getpagesize());
+    require(process == static_cast<int>(GetCurrentProcessId()));
+    require(thread == static_cast<int>(GetCurrentThreadId()));
+    require(invalid == -1 && error == 22);
+}
+
+void guest_gettimeofday_reports_unix_seconds_and_microseconds() {
+    // Arrange
+    bionic_timeval value{};
+    int timezone[] = {-1, -1};
+    bionic_timespec before{}, after{};
+    require(clock_gettime(CLOCK_REALTIME, &before) == 0);
+
+    // Act
+    const int status = gettimeofday(&value, timezone);
+    require(clock_gettime(CLOCK_REALTIME, &after) == 0);
+
+    // Assert
+    require(status == 0 && value.tv_sec >= before.tv_sec && value.tv_sec <= after.tv_sec);
+    require(value.tv_usec >= 0 && value.tv_usec < 1000000);
+    require(timezone[0] == 0 && timezone[1] == 0);
+}
+
 } // namespace
 
 void run_string_tests();
@@ -522,6 +559,8 @@ void run_vfs_path_tests();
 void run_vfs_io_tests();
 
 int main() {
+    guest_gettimeofday_reports_unix_seconds_and_microseconds();
+    guest_system_queries_report_host_page_and_thread_identity();
     recursive_mutex_tracks_lock_depth();
     errorcheck_mutex_rejects_invalid_operations();
     mutex_serializes_concurrent_updates();

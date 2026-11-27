@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "export.h"
+#include "libc/bits/sysconf.h"
 
 #define F_OK 0
 #define X_OK 1
@@ -14,12 +15,17 @@ extern "C" {
 #endif
 
 BIONIC_API int close(int fd);
+BIONIC_API int getpid(void);
+BIONIC_API int gettid(void);
+BIONIC_API int getpagesize(void);
+BIONIC_API int64_t sysconf(int name);
 BIONIC_API int dup(int fd);
 BIONIC_API int dup2(int old_fd, int new_fd);
 BIONIC_API int dup3(int old_fd, int new_fd, int flags);
 BIONIC_API int64_t read(int fd, void* buffer, size_t size);
 BIONIC_API int64_t write(int fd, const void* buffer, size_t size);
 BIONIC_API int64_t lseek(int fd, int64_t offset, int whence);
+BIONIC_API int64_t lseek64(int fd, int64_t offset, int whence);
 BIONIC_API int64_t pread(int fd, void* buffer, size_t size, int64_t offset);
 BIONIC_API int64_t pread64(int fd, void* buffer, size_t size, int64_t offset);
 BIONIC_API int64_t pwrite(int fd, const void* buffer, size_t size, int64_t offset);
