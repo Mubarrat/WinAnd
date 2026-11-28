@@ -6,12 +6,27 @@ __attribute__((visibility("default"), naked)) int fixture_fault(const void* addr
     __asm__("movl (%rdi), %eax\n\tretq");
 }
 
+extern __attribute__((visibility("hidden"))) __UINTPTR_TYPE__ fixture_read_stack_guard(void);
+
+__asm__(".pushsection .text.fixture_read_stack_guard,\"ax\",@progbits\n"
+        ".balign 4096\n"
+        ".space 4090, 0x90\n"
+        ".type fixture_read_stack_guard,@function\n"
+        "fixture_read_stack_guard:\n"
+        "movq %fs:0x28, %rax\n"
+        "retq\n"
+        ".size fixture_read_stack_guard, .-fixture_read_stack_guard\n"
+        ".popsection\n");
+
 __attribute__((visibility("default"))) int fixture_stack_guard(void (*transition)(void)) {
     __UINTPTR_TYPE__ before, after;
     __asm__ volatile("movq %%fs:0x28, %0" : "=r"(before));
     transition();
-    __asm__ volatile("movq %%fs:0x28, %0" : "=r"(after));
-    return before != 0 && before == after;
+    after = fixture_read_stack_guard();
+    __UINTPTR_TYPE__ self;
+    __asm__ volatile("movq %%fs:0, %0" : "=r"(self));
+    return before != 0 && before == after && self != 0 &&
+           ((__UINTPTR_TYPE__*)self)[5] == before;
 }
 
 extern int fixture_dependency_value;

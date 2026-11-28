@@ -314,7 +314,7 @@ public:
             if (entry == files_.end() || !entry->second.file) return fail(9);
             if (tag && *tag != entry->second.owner_tag) {
                 std::fputs("fdsan: closing a guest descriptor with the wrong owner tag\n", stderr);
-                std::abort();
+                bionic_abort();
             }
             removed = files_.extract(entry);
         }
@@ -1141,6 +1141,56 @@ std::shared_ptr<Socket> lookup_socket(int fd) {
         fail(12);
         return {};
     }
+}
+
+HANDLE open_ea_path(const char* path, DWORD access, bool nofollow) {
+    if (!path) { fail(14); return INVALID_HANDLE_VALUE; }
+    try {
+        const auto routed = resolve_path(AT_FDCWD, path);
+        if (!routed) return INVALID_HANDLE_VALUE;
+        if (routed->kind != PathKind::disk) {
+            struct stat info{};
+            if (stat_path(AT_FDCWD, path, info, nofollow) == 0) fail(95);
+            return INVALID_HANDLE_VALUE;
+        }
+        const bool directory = std::string_view(path).ends_with('/');
+        DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS;
+        if (nofollow && !directory) flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        HANDLE result = CreateFileW(routed->host.c_str(), access | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, flags, nullptr);
+        if (result == INVALID_HANDLE_VALUE) fail(windows_error(GetLastError()));
+        else if (directory) {
+            FILE_BASIC_INFO info{};
+            if (!GetFileInformationByHandleEx(result, FileBasicInfo, &info, sizeof(info))) {
+                fail(windows_error(GetLastError()));
+                CloseHandle(result);
+                return INVALID_HANDLE_VALUE;
+            }
+            if (!(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                CloseHandle(result);
+                fail(20);
+                return INVALID_HANDLE_VALUE;
+            }
+        }
+        return result;
+    } catch (const std::bad_alloc&) {
+        fail(12);
+        return INVALID_HANDLE_VALUE;
+    }
+}
+
+HANDLE open_ea_descriptor(int fd, DWORD access) {
+    const auto file = descriptors().get(fd);
+    if (!file || file->kind != NodeKind::handle || GetFileType(file->handle) != FILE_TYPE_DISK) {
+        fail(file ? 95 : 9);
+        return INVALID_HANDLE_VALUE;
+    }
+    const DWORD flags = FILE_FLAG_BACKUP_SEMANTICS |
+        ((file->flags & O_NOFOLLOW) ? FILE_FLAG_OPEN_REPARSE_POINT : 0);
+    const HANDLE result = ReOpenFile(file->handle, access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, flags);
+    if (result == INVALID_HANDLE_VALUE) fail(windows_error(GetLastError()));
+    return result;
 }
 
 HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size, int& section_protection,
@@ -2063,7 +2113,7 @@ uint64_t android_fdsan_get_owner_tag(int fd) {
 
 uint64_t android_fdsan_create_owner_tag(int type, uint64_t value) {
     if (!value) return 0;
-    if (type < 0 || type > 255) std::abort();
+    if (type < 0 || type > 255) bionic_abort();
     return (static_cast<uint64_t>(type) << 56) | (value & UINT64_C(0x00ffffffffffffff));
 }
 
@@ -2076,7 +2126,7 @@ int android_fdsan_close_with_tag(int fd, uint64_t tag) {
 void android_fdsan_exchange_owner_tag(int fd, uint64_t expected, uint64_t replacement) {
     if (!descriptors().exchange_owner_tag(fd, expected, replacement)) {
         std::fputs("fdsan: guest descriptor ownership mismatch\n", stderr);
-        std::abort();
+        bionic_abort();
     }
 }
 

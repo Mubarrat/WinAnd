@@ -97,21 +97,24 @@ ThreadState& thread_state() {
 alignas(16) thread_local uintptr_t guest_slots[11]{};
 thread_local unsigned guest_fs_depth;
 
-LONG CALLBACK recover_guest_stack_guard(EXCEPTION_POINTERS* pointers) {
+LONG CALLBACK recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
     const auto& fault = *pointers->ExceptionRecord;
     auto& cpu = *pointers->ContextRecord;
     if (!guest_fs_depth || fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
-        fault.NumberParameters < 2 || fault.ExceptionInformation[0] != 0 ||
-        fault.ExceptionInformation[1] != 0x28 || (cpu.Rip & 4095) > 4096 - 9 ||
+        fault.NumberParameters < 2 || fault.ExceptionInformation[0] != 0)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const auto offset = fault.ExceptionInformation[1];
+    if (offset >= sizeof(guest_slots) || offset % sizeof(uintptr_t) ||
+        (fault.ExceptionFlags & EXCEPTION_NONCONTINUABLE) ||
         !winand_is_guest_code(cpu.Rip) || !winand_is_guest_code(cpu.Rip + 8))
         return EXCEPTION_CONTINUE_SEARCH;
 
     // Windows can reset FS on a kernel transition. Recover the canonical
-    // Android x86-64 stack guard load without changing the Windows TEB in GS.
+    // Android x86-64 fixed TLS slot load without changing the Windows TEB in GS.
     const auto* instruction = reinterpret_cast<const unsigned char*>(cpu.Rip);
     if (instruction[0] != 0x64 || (instruction[1] & 0xfb) != 0x48 ||
         instruction[2] != 0x8b || (instruction[3] & 0xc7) != 4 ||
-        instruction[4] != 0x25 || instruction[5] != 0x28 ||
+        instruction[4] != 0x25 || instruction[5] != offset ||
         instruction[6] || instruction[7] || instruction[8])
         return EXCEPTION_CONTINUE_SEARCH;
     DWORD64* registers[] = {&cpu.Rax, &cpu.Rcx, &cpu.Rdx, &cpu.Rbx, &cpu.Rsp, &cpu.Rbp,
@@ -119,13 +122,13 @@ LONG CALLBACK recover_guest_stack_guard(EXCEPTION_POINTERS* pointers) {
                             &cpu.R12, &cpu.R13, &cpu.R14, &cpu.R15};
     const unsigned destination = ((instruction[3] >> 3) & 7) | ((instruction[1] & 4) << 1);
     if (destination == 4) return EXCEPTION_CONTINUE_SEARCH;
-    *registers[destination] = guest_slots[5];
+    *registers[destination] = guest_slots[offset / sizeof(uintptr_t)];
     cpu.Rip += 9;
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
 struct StackGuardRecovery {
-    void* handler = AddVectoredExceptionHandler(1, recover_guest_stack_guard);
+    void* handler = AddVectoredExceptionHandler(1, recover_guest_tls_load);
     ~StackGuardRecovery() { if (handler) RemoveVectoredExceptionHandler(handler); }
 };
 
@@ -142,6 +145,10 @@ bool set_guest_fs(uintptr_t address, uintptr_t* previous) {
 }
 
 } // namespace
+
+LONG winand_recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
+    return recover_guest_tls_load(pointers);
+}
 
 int winand_enter_guest_fs(uintptr_t* previous) {
     if (!previous) return -1;

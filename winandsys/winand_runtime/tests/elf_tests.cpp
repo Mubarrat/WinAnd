@@ -320,7 +320,13 @@ static void check_guest_cpp_unwind(const wchar_t* fixture_path, const wchar_t* l
     if (result != 42) throw std::runtime_error("Guest C++ exception did not unwind its cleanup frame");
 }
 
-static void BIONIC_CALL cross_windows_kernel() { Sleep(1); }
+static void BIONIC_CALL clear_fs_base() {
+    __asm__ volatile("wrfsbase %0" : : "r"(uintptr_t{0}) : "memory");
+}
+
+static void BIONIC_CALL unexpected_stack_guard_signal(int) {
+    std::terminate();
+}
 
 static void check_stack_guard_after_kernel_transition(const winand::elf::Image& module) {
     // Arrange
@@ -329,9 +335,16 @@ static void check_stack_guard_after_kernel_transition(const winand::elf::Image& 
     const winand::GuestFsScope tls;
     if (!tls.active()) return;
 
-    // Act and assert
-    if (!probe || probe(cross_windows_kernel) != 1)
-        throw std::runtime_error("Guest stack guard changed across a Windows kernel transition");
+    bionic_sigaction action{};
+    bionic_sigaction previous{};
+    action.sa_handler = unexpected_stack_guard_signal;
+    if (!probe || sigaction(BIONIC_SIGSEGV, &action, &previous) != 0)
+        throw std::runtime_error("Unable to set up the guest stack guard test");
+
+    const int result = probe(clear_fs_base);
+
+    if (sigaction(BIONIC_SIGSEGV, &previous, nullptr) != 0 || result != 1)
+        throw std::runtime_error("Guest stack guard recovery failed after FS was cleared");
 }
 
 int wmain(int argc, wchar_t** argv) {

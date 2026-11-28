@@ -193,9 +193,13 @@ The ELF fixtures verify SysV variadic scanning and discovery of mapped
 With the guest unwinder configured, the main build resolves the initial ART
 import graph and runs its ELF constructors. Set `WINAND_ART_VM_PROBE=1` in
 the launch environment to attempt VM initialization with the same build.
-On AOSP CI build 16968706, the latest probe reached
-`libartpalette-system.so` and reported 15 unresolved imports, including
-extended attributes, file-tree traversal, and stdio helpers. The stream
+On AOSP CI build 16968706, the probe loads `libartpalette-system.so`
+and passes ART's anonymous mapping tail trim and the observed x86-64 TLS
+loads. The next observed failure is Windows `STATUS_STACK_OVERFLOW`
+(`0xC00000FD`) during VM initialization.
+Guest `user.*` extended attributes use Windows filesystem extended attributes.
+The host filesystem must support them, and privileged Linux namespaces are
+unavailable. The stream
 scanner currently supports decimal integer conversions with field widths,
 length modifiers, and assignment suppression. Before claiming ART startup, verify that
 `JNI_CreateJavaVM` succeeds with matching boot artifacts and that the VM

@@ -47,7 +47,7 @@ void arc4random_buf(void* buffer, size_t size) {
     auto* output = static_cast<unsigned char*>(buffer);
     while (size) {
         const auto written = getrandom(output, size, 0);
-        if (written <= 0) std::abort();
+        if (written <= 0) bionic_abort();
         output += written;
         size -= static_cast<size_t>(written);
     }

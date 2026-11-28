@@ -145,6 +145,12 @@ EXPORTS
     feof=bionic_feof PRIVATE
     clearerr=bionic_clearerr PRIVATE
     fgetc=bionic_fgetc PRIVATE
+    flockfile=bionic_flockfile PRIVATE
+    ftrylockfile=bionic_ftrylockfile PRIVATE
+    funlockfile=bionic_funlockfile PRIVATE
+    rewind=bionic_rewind PRIVATE
+    perror=bionic_perror PRIVATE
+    qsort=bionic_qsort PRIVATE
     fseek=bionic_fseek PRIVATE
     ftell=bionic_ftell PRIVATE
     fopen64=bionic_fopen PRIVATE

@@ -1,3 +1,4 @@
+#include <intrin.h>
 #include <Windows.h>
 #include <cstdlib>
 #include <cstdio>
@@ -32,12 +33,14 @@ extern "C" [[noreturn]] BIONIC_CALL void bionic_abort() {
         }
         ReleaseSRWLockShared(&message_lock);
     }
-    std::abort();
+    std::fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 134);
+    __fastfail(FAST_FAIL_FATAL_APP_EXIT);
 }
 
 extern "C" [[noreturn]] BIONIC_CALL void bionic_immediate_exit(int status) {
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(status) & 0xff);
-    std::abort();
+    __fastfail(FAST_FAIL_FATAL_APP_EXIT);
 }
 
 extern "C" [[noreturn]] BIONIC_CALL void bionic_exit(int status) {

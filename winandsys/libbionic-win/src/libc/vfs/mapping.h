@@ -10,6 +10,8 @@ namespace bionic::vfs {
 // A nonzero section_size identifies an ashmem section rather than a disk file.
 HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size, int& section_protection,
                                uint64_t offset, uint64_t length, int protection, std::string& path);
+HANDLE open_ea_path(const char* path, DWORD access, bool nofollow);
+HANDLE open_ea_descriptor(int fd, DWORD access);
 int errno_from_windows(DWORD error);
 
 struct MappingRegion {

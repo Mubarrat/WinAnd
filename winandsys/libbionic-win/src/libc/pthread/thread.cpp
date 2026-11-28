@@ -326,7 +326,7 @@ int pthread_setname_np(pthread_t id, const char* name) {
 void pthread_exit(void* result) {
     finish_thread(result);
     _endthreadex(0);
-    std::abort();
+    bionic_abort();
 }
 
 int pthread_join(pthread_t id, void** result) {

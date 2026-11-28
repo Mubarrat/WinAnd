@@ -1,3 +1,5 @@
+#include <crtdbg.h>
+#include <stdlib.h>
 #include "app_commands.h"
 #include "cli_output.h"
 #include "doctor.h"
@@ -22,6 +24,11 @@ void EnableGlobalOptions(CLI::App& parent) {
 } // namespace
 
 int main(int argc, char** argv) {
+    _set_error_mode(_OUT_TO_STDERR);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#ifdef _DEBUG
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_DEBUG);
+#endif
     using namespace winand;
     using namespace winand::cli;
 

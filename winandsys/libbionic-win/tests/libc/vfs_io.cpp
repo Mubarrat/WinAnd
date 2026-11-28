@@ -23,6 +23,9 @@
 #include "libc/android/fdsan.h"
 #include "libc/fnmatch.h"
 #include "libc/mntent.h"
+#include "libc/stdio_ext.h"
+#include "libc/fts.h"
+#include "libc/sys/xattr.h"
 #include "libc/ftw.h"
 #include "libc/pwd.h"
 #include "libc/signal.h"
@@ -1799,6 +1802,130 @@ static void guest_fnmatch_applies_character_classes_and_path_rules() {
     require(fnmatch("*.TXT", "record.txt", FNM_CASEFOLD) == 0);
 }
 
+static void guest_munmap_trims_anonymous_mapping_tail() {
+    constexpr size_t page = 4096;
+    auto* memory = static_cast<char*>(mmap(nullptr, page * 3, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(memory != MAP_FAILED);
+    memory[0] = 'A';
+
+    const int trim = munmap(memory + page, page * 2);
+    const int tail_protect = mprotect(memory + page, page, PROT_READ);
+
+    require(trim == 0 && tail_protect == -1 && memory[0] == 'A');
+    require(munmap(memory, page) == 0);
+}
+
+static int BIONIC_CALL compare_tree_entries(const FTSENT** left, const FTSENT** right) {
+    return std::strcmp((*left)->fts_name, (*right)->fts_name);
+}
+
+static void guest_fts_reports_sorted_children_and_skips_subtrees() {
+    auto root = create_test_directory();
+    const auto directory = root + "/a-directory";
+    const auto file = root + "/z-file";
+    const auto hidden = directory + "/hidden";
+    require(mkdir(directory.c_str(), 0700) == 0);
+    const int child_fd = open(hidden.c_str(), O_CREAT | O_WRONLY, 0600);
+    const int file_fd = open(file.c_str(), O_CREAT | O_WRONLY, 0600);
+    require(child_fd >= 0 && file_fd >= 0);
+    require(close(child_fd) == 0 && close(file_fd) == 0);
+    char* paths[] = {root.data(), nullptr};
+
+    FTS* tree = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, compare_tree_entries);
+    require(tree != nullptr);
+    auto* entry = fts_read(tree);
+    require(entry && entry->fts_info == FTS_D && entry->fts_level == 0);
+    const auto* children = fts_children(tree, 0);
+    require(children && std::string_view(children->fts_name) == "a-directory");
+    entry = fts_read(tree);
+    require(entry && entry->fts_info == FTS_D && entry->fts_level == 1);
+    require(fts_set(tree, entry, FTS_SKIP) == 0);
+    entry = fts_read(tree);
+    require(entry && entry->fts_info == FTS_DP && entry->fts_level == 1);
+    entry = fts_read(tree);
+    require(entry && entry->fts_info == FTS_F && std::string_view(entry->fts_name) == "z-file");
+    entry = fts_read(tree);
+
+    require(entry && entry->fts_info == FTS_DP && entry->fts_level == 0);
+    require(fts_read(tree) == nullptr && errno == 0);
+    require(fts_close(tree) == 0);
+    require(bionic_remove(hidden.c_str()) == 0 && bionic_remove(file.c_str()) == 0);
+    require(bionic_remove(directory.c_str()) == 0 && bionic_remove(root.c_str()) == 0);
+}
+
+
+static void guest_xattrs_persist_and_preserve_case() {
+    const auto root = create_test_directory();
+    auto path = root + "/xattr-XXXXXX";
+    const int fd = mkstemp(path.data());
+    require(fd >= 3);
+    constexpr char payload[] = {'A', '\0', 'B'};
+
+    const int create = setxattr(path.c_str(), "user.Name", payload, sizeof(payload), XATTR_CREATE);
+    const int duplicate = fsetxattr(fd, "user.Name", payload, sizeof(payload), XATTR_CREATE);
+    const int duplicate_error = errno;
+    char buffer[sizeof(payload)]{};
+    const auto query = fgetxattr(fd, "user.Name", nullptr, 0);
+    const auto read = lgetxattr(path.c_str(), "user.Name", buffer, sizeof(buffer));
+    const auto missing = getxattr(path.c_str(), "user.name", nullptr, 0);
+    const int missing_error = errno;
+    const int replace = lsetxattr(path.c_str(), "user.Name", nullptr, 0, XATTR_REPLACE);
+
+    require(create == 0 && duplicate == -1 && duplicate_error == 17);
+    require(query == sizeof(payload) && read == sizeof(payload));
+    require(std::memcmp(buffer, payload, sizeof(payload)) == 0);
+    require(missing == -1 && missing_error == 61);
+    require(replace == 0 && fgetxattr(fd, "user.Name", nullptr, 0) == 0);
+    require(close(fd) == 0 && bionic_remove(path.c_str()) == 0 && bionic_remove(root.c_str()) == 0);
+}
+
+
+static void guest_stdio_locking_mode_and_explicit_lock() {
+    auto* stream = bionic_tmpfile();
+    require(stream != nullptr);
+    require(__fsetlocking(stream, FSETLOCKING_QUERY) == FSETLOCKING_INTERNAL);
+
+    const int previous = __fsetlocking(stream, FSETLOCKING_BYCALLER);
+    bionic_flockfile(stream);
+    const int recursive_lock = bionic_ftrylockfile(stream);
+    require(recursive_lock == 0);
+    bionic_funlockfile(stream);
+    const int written = bionic_fputc('A', stream);
+    bionic_funlockfile(stream);
+
+    require(previous == FSETLOCKING_INTERNAL && written == 'A');
+    require(__fsetlocking(stream, FSETLOCKING_INTERNAL) == FSETLOCKING_BYCALLER);
+    require(bionic_fclose(stream) == 0);
+}
+
+static void guest_rewind_clears_eof_and_restores_position() {
+    auto* stream = bionic_tmpfile();
+    require(stream != nullptr);
+    require(bionic_fputs("A", stream) >= 0);
+    require(bionic_fseek(stream, 0, SEEK_END) == 0);
+    require(bionic_fgetc(stream) == -1 && bionic_feof(stream));
+
+    bionic_rewind(stream);
+
+    require(!bionic_feof(stream) && bionic_fgetc(stream) == 'A');
+    require(bionic_fclose(stream) == 0);
+}
+
+static int BIONIC_CALL compare_guest_ints(const void* lhs, const void* rhs) {
+    const int left = *static_cast<const int*>(lhs);
+    const int right = *static_cast<const int*>(rhs);
+    return (left > right) - (left < right);
+}
+
+static void guest_qsort_calls_sysv_comparator() {
+    int values[] = {4, -1, 3, 3, 0};
+
+    bionic_qsort(values, std::size(values), sizeof(int), compare_guest_ints);
+
+    require(values[0] == -1 && values[1] == 0 && values[2] == 3 && values[3] == 3 && values[4] == 4);
+}
+
 static void guest_fscanf_preserves_the_first_unmatched_character() {
     auto* stream = bionic_tmpfile();
     require(stream != nullptr);
@@ -1834,6 +1961,12 @@ static void guest_mount_table_decodes_escaped_fields() {
 }
 
 void run_vfs_io_tests() {
+    guest_munmap_trims_anonymous_mapping_tail();
+    guest_fts_reports_sorted_children_and_skips_subtrees();
+    guest_xattrs_persist_and_preserve_case();
+    guest_stdio_locking_mode_and_explicit_lock();
+    guest_rewind_clears_eof_and_restores_position();
+    guest_qsort_calls_sysv_comparator();
     guest_fscanf_preserves_the_first_unmatched_character();
     guest_mount_table_decodes_escaped_fields();
     guest_fd_tag_belongs_to_the_descriptor();

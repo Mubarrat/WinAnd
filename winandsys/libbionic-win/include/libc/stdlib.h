@@ -10,6 +10,7 @@
 extern "C" {
 #endif
 
+BIONIC_API __attribute__((noreturn)) void bionic_abort(void);
 BIONIC_API uint32_t arc4random(void);
 BIONIC_API void arc4random_buf(void* buffer, size_t size);
 BIONIC_API uint32_t arc4random_uniform(uint32_t bound);
@@ -29,6 +30,8 @@ BIONIC_API float bionic_strtof_l(const char* text, char** end, bionic_locale_t l
 BIONIC_API char* bionic_getenv(const char* name);
 BIONIC_API char* secure_getenv(const char* name);
 BIONIC_API const char* getprogname(void);
+typedef int (BIONIC_CALL *bionic_compare_fn)(const void*, const void*);
+BIONIC_API void bionic_qsort(void* base, size_t count, size_t size, bionic_compare_fn compare);
 BIONIC_API int bionic_rand(void);
 BIONIC_API int rand_r(unsigned* seed);
 BIONIC_API void bionic_srand(unsigned seed);

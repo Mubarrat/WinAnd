@@ -1,3 +1,5 @@
+#include <crtdbg.h>
+#include <stdlib.h>
 #include "libc/pthread.h"
 #include "libc/signal.h"
 #include "libc/sched.h"
@@ -13,6 +15,9 @@
 #include <source_location>
 #include <string_view>
 #include <thread>
+#include <string>
+
+extern "C" BIONIC_API void __assert2(const char*, int, const char*, const char*);
 #include "libc/semaphore.h"
 #include "libc/unistd.h"
 #include "libc/sys/time.h"
@@ -865,7 +870,34 @@ void run_string_tests();
 void run_vfs_path_tests();
 void run_vfs_io_tests();
 
-int main() {
+void guest_assert_exits_without_a_dialog() {
+    wchar_t executable[32768];
+    const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+    require(length > 0 && length < ARRAYSIZE(executable));
+    std::wstring command = L"\"" + std::wstring(executable, length) + L"\" --assert-child";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+
+    require(CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                           nullptr, nullptr, &startup, &process));
+    const DWORD wait = WaitForSingleObject(process.hProcess, 5000);
+    if (wait != WAIT_OBJECT_0) TerminateProcess(process.hProcess, 1);
+    DWORD exit_code = 0;
+    const BOOL read = GetExitCodeProcess(process.hProcess, &exit_code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+
+    require(wait == WAIT_OBJECT_0 && read && exit_code == 134);
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--assert-child") __assert2(__FILE__, __LINE__, __func__, "intentional test failure");
+    _set_error_mode(_OUT_TO_STDERR);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#ifdef _DEBUG
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_DEBUG);
+#endif
     guest_signal_mask_defers_software_delivery_until_unblocked();
     directed_signals_wake_a_guest_thread_waiting_with_sigwaitinfo();
     guest_signal_handler_runs_on_its_registered_alternate_stack();
@@ -878,6 +910,7 @@ int main() {
     guest_signal_sets_cover_the_android_signal_number_range();
     guest_gettimeofday_reports_unix_seconds_and_microseconds();
     guest_system_queries_report_host_page_and_thread_identity();
+    guest_assert_exits_without_a_dialog();
     recursive_mutex_tracks_lock_depth();
     errorcheck_mutex_rejects_invalid_operations();
     mutex_serializes_concurrent_updates();

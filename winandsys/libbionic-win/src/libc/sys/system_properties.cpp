@@ -76,6 +76,11 @@ int copy_value(const prop_info* property, char* output) {
 
 } // namespace
 
+int __system_properties_init() {
+    // The runtime seeds the process-wide property area before loading guests.
+    return 0;
+}
+
 int winand_property_seed(const char* name, const char* value) {
     return set_property(name, value, true);
 }

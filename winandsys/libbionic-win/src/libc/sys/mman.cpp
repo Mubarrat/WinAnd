@@ -351,9 +351,21 @@ int munmap(void* address, size_t length) {
     const auto start = reinterpret_cast<uintptr_t>(address);
     if (start % system_info().dwPageSize || !round_length(length, rounded)) return fail(22);
     std::lock_guard lock(mapping_mutex);
-    const auto entry = mappings.find(start);
-    if (entry == mappings.end() || entry->second.length != rounded) return fail(22);
-    if (!release(entry->second)) return fail(memory_error(GetLastError()));
+    auto entry = mappings.upper_bound(start);
+    if (entry == mappings.begin()) return fail(22);
+    --entry;
+    auto& mapping = entry->second;
+    const size_t offset = start - entry->first;
+    if (offset >= mapping.length || rounded != mapping.length - offset) return fail(22);
+    if (offset) {
+        if (mapping.section) return fail(95);
+        if (!VirtualFree(address, rounded, MEM_DECOMMIT)) return fail(memory_error(GetLastError()));
+        // The host reservation remains until the guest unmaps the surviving prefix.
+        mapping.length = offset;
+        mapping.region.end = start;
+        return 0;
+    }
+    if (!release(mapping)) return fail(memory_error(GetLastError()));
     mappings.erase(entry);
     return 0;
 }

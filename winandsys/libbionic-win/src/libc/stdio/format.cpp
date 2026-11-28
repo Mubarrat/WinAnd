@@ -501,7 +501,7 @@ BIONIC_API int __vsnprintf_chk(char* out, size_t size, int, size_t capacity,
                                const char* text, const GuestArguments* args) {
     if (size > capacity) {
         std::fputs("FORTIFY: vsnprintf destination overflow\n", stderr);
-        std::abort();
+        bionic_abort();
     }
     return format(out, size, text, *args);
 }

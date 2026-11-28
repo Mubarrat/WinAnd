@@ -1,3 +1,4 @@
+#include "libc/stdlib.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,7 +14,7 @@ namespace {
 
 [[noreturn]] void fail(const char* message) {
     std::fputs(message, stderr);
-    std::abort();
+    bionic_abort();
 }
 
 void check_size(size_t size, size_t capacity, const char* message) {
@@ -46,13 +47,13 @@ BIONIC_API void __FD_SET_chk(int fd, bionic_fd_set* set, size_t capacity) {
 
 [[noreturn]] BIONIC_API void __assert(const char* file, int line, const char* expression) {
     std::fprintf(stderr, "%s:%d: assertion failed: %s\n", file, line, expression);
-    std::abort();
+    bionic_abort();
 }
 
 [[noreturn]] BIONIC_API void __assert2(const char* file, int line, const char* function,
                                      const char* expression) {
     std::fprintf(stderr, "%s:%d: %s: assertion failed: %s\n", file, line, function, expression);
-    std::abort();
+    bionic_abort();
 }
 
 BIONIC_API void __stack_chk_fail() {

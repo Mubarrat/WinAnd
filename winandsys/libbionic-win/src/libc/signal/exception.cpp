@@ -7,6 +7,7 @@
 #include <mutex>
 #include "libc/errno.h"
 
+LONG winand_recover_guest_tls_load(EXCEPTION_POINTERS* pointers);
 bool winand_is_guest_code(uintptr_t pc) noexcept;
 using StackCallback = void (BIONIC_CALL *)(void*);
 extern "C" BIONIC_CALL void winand_signal_on_stack(void* top, StackCallback callback, void* data);
@@ -125,6 +126,9 @@ int deliver_software_signal(int signal) {
 }
 
 LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
+    // Guest SIGSEGV handlers are registered after TLS recovery and run first.
+    if (winand_recover_guest_tls_load(exception) == EXCEPTION_CONTINUE_EXECUTION)
+        return EXCEPTION_CONTINUE_EXECUTION;
     const auto& record = *exception->ExceptionRecord;
     auto& context = *exception->ContextRecord;
     if (handling || (blocked & bit(BIONIC_SIGSEGV)) || record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||

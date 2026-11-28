@@ -1,3 +1,5 @@
+#include <crtdbg.h>
+#include <stdlib.h>
 #include "stub/app_info.h"
 #include "stub/args.h"
 #include "stub/locator.h"
@@ -84,6 +86,11 @@ int Launch(HINSTANCE instance) {
 } // namespace winand::stub
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    _set_error_mode(_OUT_TO_STDERR);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#ifdef _DEBUG
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_DEBUG);
+#endif
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     int result = 1;
     try {
