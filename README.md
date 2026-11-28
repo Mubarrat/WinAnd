@@ -4,7 +4,7 @@ WinAnd is an independent Android application packager and an in-development nati
 
 ## Project status
 
-The package builder, launcher, and native Windows host build on x64 Windows. Tests execute x86-64 ELF fixtures through the native host. The ART import audit for AOSP CI build 16968706 (Android 17, x86-64) found 34 unresolved imports, including eight exception-unwinding functions. ART startup stops during import resolution. Starting the ART VM and launching a real Android Activity remain open. See the [support matrix](winand/SUPPORT.md#support-matrix) for current verification.
+The package builder, launcher, and native Windows host build on x64 Windows. Tests execute x86-64 ELF fixtures through the native host. The ART import audit for AOSP CI build 16968706 (Android 17, x86-64) found 31 unresolved imports, including eight exception-unwinding functions. ART startup stops during import resolution. Starting the ART VM and launching a real Android Activity remain open. See the [support matrix](winand/SUPPORT.md#support-matrix) for current verification.
 
 If startup reports unresolved ELF symbols, open the **Full report** path near the top of the dialog. It contains the complete list and the libraries that import each symbol. See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics).
 
@@ -40,6 +40,9 @@ The project uses C++20 alongside C and x64-specific code, with CMake, Ninja, and
 ## Project scope
 
 WinAnd packages existing Android binaries for local Windows use. Android packages keep their compiled code and remain in Android formats inside the EXE. The project does not transpile Android source into a Windows app or produce a replacement artifact for Google Play. The runtime design implements the Android APIs apps need on Windows, with phone hardware stacks and a full Android system environment outside its scope. Google Play Store, Google Mobile Services, and microG compatibility are unverified.
+
+Use `winand runtime default --clear` to clear the preferred runtime while
+keeping registered folders.
 
 ## Build and test on Windows
 

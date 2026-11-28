@@ -1,6 +1,8 @@
 #include "libc/stdio.h"
 #include "libc/fcntl.h"
 #include "libc/malloc.h"
+#include "libc/stdlib.h"
+#include "libc/sys/stat.h"
 #include "libc/unistd.h"
 #include "libc/wchar.h"
 
@@ -131,6 +133,35 @@ int bionic_fclose(bionic_stream* stream) {
     const int result = close(stream->fd);
     if (stream->owned) delete stream;
     return result;
+}
+
+bionic_stream* bionic_tmpfile() {
+    try {
+        const char* temp = bionic_getenv("TMPDIR");
+        if (!temp) {
+            const int saved = errno;
+            if (mkdir("/data/local/tmp", 0700) != 0 && errno != 17) return nullptr;
+            errno = saved;
+        }
+        std::string path = temp ? temp : "/data/local/tmp";
+        path += "/tmp.XXXXXX";
+        const int fd = mkstemp(path.data());
+        if (fd < 0) return nullptr;
+        if (unlink(path.c_str()) == 0) {
+            if (auto* stream = bionic_fdopen(fd, "w+")) return stream;
+        }
+        const int saved = errno;
+        close(fd);
+        errno = saved;
+        return nullptr;
+    } catch (const std::bad_alloc&) {
+        errno = 12;
+        return nullptr;
+    }
+}
+
+bionic_stream* bionic_tmpfile64() {
+    return bionic_tmpfile();
 }
 
 int bionic_feof(bionic_stream* stream) {

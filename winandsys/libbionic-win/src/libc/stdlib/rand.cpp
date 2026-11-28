@@ -18,3 +18,8 @@ int bionic_rand() {
 void bionic_srand(unsigned seed) {
     state.store(seed, std::memory_order_relaxed);
 }
+
+int rand_r(unsigned* seed) {
+    *seed = *seed * 1103515245u + 12345u;
+    return static_cast<int>(*seed & 0x7fffffffu);
+}

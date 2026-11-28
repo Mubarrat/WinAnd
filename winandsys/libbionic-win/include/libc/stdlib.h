@@ -30,6 +30,7 @@ BIONIC_API char* bionic_getenv(const char* name);
 BIONIC_API char* secure_getenv(const char* name);
 BIONIC_API const char* getprogname(void);
 BIONIC_API int bionic_rand(void);
+BIONIC_API int rand_r(unsigned* seed);
 BIONIC_API void bionic_srand(unsigned seed);
 BIONIC_API char* mkdtemp(char* pattern);
 BIONIC_API char* realpath(const char* path, char* resolved);

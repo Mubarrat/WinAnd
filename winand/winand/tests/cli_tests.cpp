@@ -98,6 +98,8 @@ void TestJsonCommands(const std::filesystem::path& cli, const std::filesystem::p
     const auto doctor = Run(cli, {L"doctor", L"--json", L"--winandsys", runtime.wstring()}, log);
     const auto services = Run(cli, {L"service", L"list", L"--json"}, log);
     const auto runtimes = Run(cli, {L"runtime", L"list", L"--json"}, log);
+    const auto missing_default = Run(cli, {L"runtime", L"default", L"--json"}, log);
+    const auto conflicting_default = Run(cli, {L"runtime", L"default", L"--clear", runtime.wstring(), L"--json"}, log);
     const auto apps = Run(cli, {L"app", L"--json", L"list"}, log);
     const auto run = Run(cli, {L"--json", L"app", L"run", base, L"--package", split, L"--winandsys",
         runtime.wstring(), L"--", L"--", L"--json", L"--guest"}, log, 15000, true);
@@ -117,6 +119,8 @@ void TestJsonCommands(const std::filesystem::path& cli, const std::filesystem::p
         "Doctor did not report the runtime ABI");
     Require(services.code == 0 && parse(services).array_size({L"services"}).has_value(), "Service list was not structured");
     Require(runtimes.code == 0 && parse(runtimes).array_size({L"folders"}).has_value(), "Runtime list broke the stub protocol");
+    Require(missing_default.code != 0 && conflicting_default.code != 0,
+        "Runtime default must accept exactly one of a folder or --clear");
     Require(apps.code == 0 && parse(apps).array_size({L"apps"}).has_value(), "App list was not structured");
     Require(run.code == 42 && parse(run).number({L"exit_code"}) == 42 &&
         run.error.find("guest CRT output") != std::string::npos &&

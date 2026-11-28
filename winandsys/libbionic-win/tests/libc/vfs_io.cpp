@@ -1529,9 +1529,29 @@ void file_allocation_preserves_data_and_descriptor_offset() {
     require(unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
 }
 
+void temporary_stream_supports_readback_and_closes_its_descriptor() {
+    // Arrange
+    auto* stream = bionic_tmpfile();
+    require(stream);
+    const int fd = bionic_fileno(stream);
+    char buffer[4]{};
+
+    // Act
+    const auto written = bionic_fwrite("temp", 1, 4, stream);
+    const int seek = bionic_fseek(stream, 0, SEEK_SET);
+    const auto received = bionic_fread(buffer, 1, sizeof(buffer), stream);
+    const int closed = bionic_fclose(stream);
+
+    // Assert
+    require(written == 4 && seek == 0 && received == 4);
+    require(std::string_view(buffer, sizeof(buffer)) == "temp");
+    require(closed == 0 && read(fd, buffer, sizeof(buffer)) == -1 && errno == 9);
+}
+
 } // namespace
 
 void run_vfs_io_tests() {
+    temporary_stream_supports_readback_and_closes_its_descriptor();
     sendfile_preserves_explicit_offset_and_reports_partial_pipe_writes();
     file_mode_updates_are_visible_by_path_and_descriptor();
     file_allocation_preserves_data_and_descriptor_offset();

@@ -306,6 +306,8 @@ int scan(const char* input, const char* pattern, GuestArguments args) {
 
 extern "C" {
 
+extern bionic_stream* bionic_stdout;
+
 int bionic_vsscanf(const char* input, const char* pattern, const void* args) {
     try {
         return scan(input, pattern, *static_cast<const GuestArguments*>(args));
@@ -340,6 +342,10 @@ BIONIC_API int bionic_vfprintf(bionic_stream* stream, const char* text, const Gu
     const auto written = bionic_fwrite(data, 1, size, stream);
     bionic_free(data);
     return written == size ? length : -1;
+}
+
+int bionic_vprintf(const char* text, const void* args) {
+    return bionic_vfprintf(bionic_stdout, text, static_cast<const GuestArguments*>(args));
 }
 
 void openlog(const char* ident, int options, int facility) {

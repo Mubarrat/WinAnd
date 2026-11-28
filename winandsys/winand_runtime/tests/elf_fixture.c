@@ -52,6 +52,8 @@ extern int snprintf(char*, __SIZE_TYPE__, const char*, ...);
 extern int sscanf(const char*, const char*, ...);
 extern int vsscanf(const char*, const char*, __builtin_va_list);
 extern int fprintf(struct guest_stream*, const char*, ...);
+extern int printf(const char*, ...);
+extern int rand_r(unsigned*);
 extern struct guest_stream* fopen(const char*, const char*);
 extern int fclose(struct guest_stream*);
 
@@ -116,6 +118,18 @@ static int check_guest_scan(void) {
         text[3] == 0 && consumed == 29 && sscanf("", "%d", &first) == -1 &&
         sscanf("x", "%d", &first) == 0;
 }
+
+static int check_guest_rand_r(void) {
+    /* Arrange */
+    unsigned seed = 1;
+
+    /* Act */
+    const int first = rand_r(&seed);
+    const int second = rand_r(&seed);
+
+    /* Assert */
+    return first == 1103527590 && second == 377401575 && seed == 2524885223u;
+}
 struct AStatsEvent;
 extern struct AStatsEvent* AStatsEvent_obtain(void);
 extern void AStatsEvent_writeInt64(struct AStatsEvent*, long long);
@@ -149,6 +163,8 @@ __attribute__((visibility("default"))) int fixture_answer(int tens, int ones) {
     if (!check_guest_format()) return 102;
     if (!check_direct_format()) return 103;
     if (!check_guest_scan()) return 109;
+    if (!check_guest_rand_r()) return 110;
+    if (printf("%.*s", 0, "unused") != 0) return 111;
 #endif
     return tens * 10 + ones + *value;
 }

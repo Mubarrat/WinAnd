@@ -49,6 +49,10 @@ EXPORTS
     srand=bionic_srand PRIVATE
     puts=bionic_puts PRIVATE
     snprintf=bionic_snprintf PRIVATE
+    printf=bionic_printf PRIVATE
+    vprintf=bionic_vprintf PRIVATE
+    tmpfile=bionic_tmpfile PRIVATE
+    tmpfile64=bionic_tmpfile64 PRIVATE
     sscanf=bionic_sscanf PRIVATE
     vsscanf=bionic_vsscanf PRIVATE
     fprintf=bionic_fprintf PRIVATE

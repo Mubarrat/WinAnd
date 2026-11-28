@@ -219,7 +219,28 @@ void AddRuntimeCommands(CLI::App& app) {
     };
     add_command("add", "Register an existing WinAndSys installation", Action::Add);
     add_command("remove", "Unregister a WinAndSys installation", Action::Remove);
-    add_command("default", "Mark a registered WinAndSys runtime as the default", Action::Default);
+    auto* preferred = runtime->add_subcommand("default", "Set or clear the default WinAndSys runtime");
+    auto* folder = preferred->add_option("folder", "Registered WinAndSys runtime folder");
+    auto* clear = preferred->add_flag("--clear", "Clear the default runtime preference");
+    folder->excludes(clear);
+    preferred->callback([folder, clear] {
+        if (clear->count()) {
+            const auto file = RegistryPath();
+            const RegistryLock lock(file);
+            auto registry = LoadRegistry(file);
+            if (registry.preferred) {
+                registry.preferred.reset();
+                SaveRegistry(file, registry);
+            }
+            if (JsonMode()) SetResult({{L"default", Value{}}});
+            return;
+        }
+        if (!folder->count())
+            throw CLI::RequiredError("folder or --clear");
+        const auto input = folder->as<std::string>();
+        UpdateRuntime(Action::Default, input);
+        if (JsonMode()) SetResult({{L"folder", Value{utf16(input)}}});
+    });
 }
 
 } // namespace winand::cli
