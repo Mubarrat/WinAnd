@@ -4,8 +4,10 @@
 #include "libc/malloc.h"
 #include "libc/netdb.h"
 #include "libc/poll.h"
+#include "libc/sys/sendfile.h"
 #include "libc/sys/eventfd.h"
 #include "libc/sys/epoll.h"
+#include "libc/sys/file.h"
 #include "libc/sys/ioctl.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -267,6 +269,56 @@ void vfs_mutations_preserve_open_file_after_unlink() {
     require(unlinked == 0 && missing == -1 && offset == 0 && count == 1 && byte == 'x');
     require(close(fd) == 0 && close(directory) == 0);
     require(rmdir(directory_path.c_str()) == 0);
+}
+
+void guest_hard_links_share_identity_and_flock_follows_duplicates() {
+    // Arrange
+    const auto path = create_test_directory();
+    const int directory = open(path.c_str(), O_RDONLY | O_DIRECTORY);
+    require(directory >= 3);
+    const int source = openat(directory, "source", O_RDWR | O_CREAT | O_EXCL, 0600);
+    require(source >= 3 && write(source, "x", 1) == 1);
+    require(linkat(directory, "source", directory, "alias", 0) == 0);
+    const int duplicate = dup(source);
+    const int alias = openat(directory, "alias", O_RDWR);
+    require(duplicate >= 3 && alias >= 3);
+
+    // Act
+    const int first = flock(source, LOCK_EX);
+    const int conflict = flock(alias, LOCK_EX | LOCK_NB);
+    const int conflict_error = errno;
+    const int released = flock(duplicate, LOCK_UN);
+    const int acquired = flock(alias, LOCK_EX | LOCK_NB);
+    require(flock(alias, LOCK_UN) == 0);
+    struct stat a{}, b{};
+    require(fstat(source, &a) == 0 && fstat(alias, &b) == 0);
+
+    // Assert
+    require(first == 0 && conflict == -1 && conflict_error == 11 && released == 0 && acquired == 0);
+    require(a.st_ino == b.st_ino && a.st_nlink == 2);
+    require(close(duplicate) == 0 && close(source) == 0 && close(alias) == 0);
+    require(unlinkat(directory, "source", 0) == 0 && unlinkat(directory, "alias", 0) == 0);
+    require(close(directory) == 0 && rmdir(path.c_str()) == 0);
+}
+
+void pathconf_reports_vfs_limits_and_distinguishes_indeterminate_values() {
+    // Arrange
+    const int fd = open("/proc/self/maps", O_RDONLY);
+    require(fd >= 3);
+    constexpr int sentinel = 16;
+    errno = sentinel;
+
+    // Act
+    const auto limit = pathconf("/proc/self/maps", _PC_PATH_MAX);
+    const auto name = fpathconf(fd, _PC_NAME_MAX);
+    const auto unset = fpathconf(fd, _PC_SYMLINK_MAX);
+    const int preserved = errno;
+    const auto invalid = fpathconf(fd, -1);
+    const int error = errno;
+
+    // Assert
+    require(limit == 4096 && name > 0 && unset == -1 && preserved == sentinel);
+    require(invalid == -1 && error == 22 && close(fd) == 0);
 }
 
 void temporary_vfs_entries_preserve_suffix_and_are_canonicalized() {
@@ -1394,9 +1446,95 @@ void timestamp_updates_preserve_omitted_fields() {
     require(unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
 }
 
+void sendfile_preserves_explicit_offset_and_reports_partial_pipe_writes() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto path = directory + "/source";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    require(fd >= 3);
+    int pipe_fds[2]{};
+    require(pipe2(pipe_fds, O_NONBLOCK) == 0);
+    const std::string payload = "abc" + std::string(70000, 'x');
+    require(write(fd, payload.data(), payload.size()) == static_cast<int64_t>(payload.size()));
+    require(lseek(fd, 1, SEEK_SET) == 1);
+    int64_t offset = 2;
+    char bytes[2]{};
+
+    // Act
+    const auto written = sendfile(pipe_fds[1], fd, &offset, payload.size());
+    const auto original = lseek(fd, 0, SEEK_CUR);
+    const auto received = read(pipe_fds[0], bytes, sizeof(bytes));
+    const int sink = open("/dev/null", O_WRONLY);
+    require(sink >= 3);
+    const auto sequential = sendfile64(sink, fd, nullptr, 3);
+
+    // Assert
+    require(written > 2 && written < static_cast<int64_t>(payload.size()));
+    require(offset == written + 2 && original == 1 && received == 2);
+    require(bytes[0] == 'c' && bytes[1] == 'x');
+    require(sequential == 3 && lseek(fd, 0, SEEK_CUR) == 4);
+    require(close(sink) == 0 && close(pipe_fds[1]) == 0 && close(pipe_fds[0]) == 0);
+    require(close(fd) == 0 && unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+void file_mode_updates_are_visible_by_path_and_descriptor() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto path = directory + "/mode";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    const int parent = open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+    require(fd >= 3 && parent >= 3);
+    struct stat readonly{};
+    struct stat writable{};
+
+    // Act
+    const int cleared = fchmodat(parent, "mode", 0444, 0);
+    const int queried_readonly = fstat(fd, &readonly);
+    const int restored = fchmod(fd, 0644);
+    const int queried_writable = stat(path.c_str(), &writable);
+
+    // Assert
+    require(cleared == 0 && queried_readonly == 0 && (readonly.st_mode & 0222) == 0);
+    require(restored == 0 && queried_writable == 0 && (writable.st_mode & 0200) != 0);
+    require(close(fd) == 0 && close(parent) == 0);
+    require(unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+void file_allocation_preserves_data_and_descriptor_offset() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto path = directory + "/allocation";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    require(fd >= 3);
+    require(write(fd, "abc", 3) == 3 && lseek(fd, 1, SEEK_SET) == 1);
+    struct stat before{};
+    struct stat after{};
+    char contents[4]{};
+    char last_byte = 'x';
+
+    // Act
+    const int reserved = fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, 8192);
+    const int queried_before = fstat(fd, &before);
+    const int extended = posix_fallocate64(fd, 0, 8192);
+    const int queried_after = fstat(fd, &after);
+    const auto original = pread(fd, contents, 3, 0);
+    const auto tail = pread(fd, &last_byte, 1, 8191);
+
+    // Assert
+    require(reserved == 0 && queried_before == 0 && before.st_size == 3);
+    require(extended == 0 && queried_after == 0 && after.st_size == 8192);
+    require(original == 3 && contents[0] == 'a' && contents[1] == 'b' && contents[2] == 'c');
+    require(tail == 1 && last_byte == 0 && lseek(fd, 0, SEEK_CUR) == 1);
+    require(close(fd) == 0);
+    require(unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
 } // namespace
 
 void run_vfs_io_tests() {
+    sendfile_preserves_explicit_offset_and_reports_partial_pipe_writes();
+    file_mode_updates_are_visible_by_path_and_descriptor();
+    file_allocation_preserves_data_and_descriptor_offset();
     duplicated_disk_descriptors_share_the_file_offset();
     null_device_discards_writes_and_returns_eof();
     random_devices_fill_requested_buffers();
@@ -1421,6 +1559,8 @@ void run_vfs_io_tests() {
     numeric_address_lookup_uses_android_ipv6_layout();
     ancillary_headers_reject_truncated_and_overflowing_lengths();
     temporary_vfs_entries_preserve_suffix_and_are_canonicalized();
+    pathconf_reports_vfs_limits_and_distinguishes_indeterminate_values();
+    guest_hard_links_share_identity_and_flock_follows_duplicates();
     positioned_io_and_truncation_preserve_shared_offset();
     access_checks_virtual_file_permissions();
     faccessat_resolves_relative_disk_files();

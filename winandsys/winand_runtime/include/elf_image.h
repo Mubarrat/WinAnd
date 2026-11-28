@@ -35,6 +35,7 @@ public:
     bool DescribeAddress(const void* address, AddressInfo& result) const noexcept;
 
 private:
+    void Release() noexcept;
     struct Symbol {
         std::string name;
         void* address;

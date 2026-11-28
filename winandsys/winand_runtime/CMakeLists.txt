@@ -44,7 +44,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
         add_custom_command(OUTPUT "${elf_dependency}"
             COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
                 "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
-                -fPIC -nostdlib -shared "-Wl,--hash-style=sysv,-soname,elf_dependency.so"
+                -fPIC -fasynchronous-unwind-tables -nostdlib -shared
+                "-Wl,--hash-style=sysv,--eh-frame-hdr,-soname,elf_dependency.so"
                 -o "${elf_dependency}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/elf_dependency.c"
             DEPENDS tests/elf_dependency.c VERBATIM)
         add_custom_command(OUTPUT "${elf_fixture}"

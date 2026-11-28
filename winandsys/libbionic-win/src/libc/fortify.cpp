@@ -158,6 +158,78 @@ BIONIC_API int __open_2(const char* path, int flags) {
     return open(path, flags);
 }
 
+BIONIC_API size_t __strlcat_chk(char* destination, const char* source, size_t size, size_t capacity) {
+    check_size(size, capacity, "FORTIFY: strlcat destination overflow\n");
+    return strlcat(destination, source, size);
+}
+
+BIONIC_API char* __strncpy_chk(char* destination, const char* source, size_t count, size_t capacity) {
+    check_size(count, capacity, "FORTIFY: strncpy destination overflow\n");
+    stpncpy(destination, source, count);
+    return destination;
+}
+
+BIONIC_API char* __strcat_chk(char* destination, const char* source, size_t capacity) {
+    const auto used = __strlen_chk(destination, capacity);
+    const auto length = std::strlen(source) + 1;
+    check_size(length, capacity - used, "FORTIFY: strcat destination overflow\n");
+    std::memcpy(destination + used, source, length);
+    return destination;
+}
+
+BIONIC_API char* __strncat_chk(char* destination, const char* source, size_t count, size_t capacity) {
+    if (!count) return destination;
+    const auto used = __strlen_chk(destination, capacity);
+    const auto length = strnlen(source, count);
+    check_size(length + 1, capacity - used, "FORTIFY: strncat destination overflow\n");
+    std::memcpy(destination + used, source, length);
+    destination[used + length] = '\0';
+    return destination;
+}
+
+BIONIC_API char* __stpcpy_chk(char* destination, const char* source, size_t capacity) {
+    const auto length = std::strlen(source);
+    check_size(length + 1, capacity, "FORTIFY: stpcpy destination overflow\n");
+    std::memcpy(destination, source, length + 1);
+    return destination + length;
+}
+
+BIONIC_API char* __stpncpy_chk(char* destination, const char* source, size_t count, size_t capacity) {
+    check_size(count, capacity, "FORTIFY: stpncpy destination overflow\n");
+    return stpncpy(destination, source, count);
+}
+
+BIONIC_API void* __memchr_chk(const void* source, int value, size_t size, size_t capacity) {
+    check_size(size, capacity, "FORTIFY: memchr source overflow\n");
+    return const_cast<void*>(std::memchr(source, value, size));
+}
+
+BIONIC_API void* __memrchr_chk(const void* source, int value, size_t size, size_t capacity) {
+    check_size(size, capacity, "FORTIFY: memrchr source overflow\n");
+    return memrchr(source, value, size);
+}
+
+BIONIC_API char* __fgets_chk(char* destination, int size, bionic_stream* stream, size_t capacity) {
+    check_size(static_cast<size_t>(size), capacity, "FORTIFY: fgets destination overflow\n");
+    return bionic_fgets(destination, size, stream);
+}
+
+BIONIC_API char* __getcwd_chk(char* destination, size_t size, size_t capacity) {
+    check_size(size, capacity, "FORTIFY: getcwd destination overflow\n");
+    return getcwd(destination, size);
+}
+
+BIONIC_API int64_t __readlink_chk(const char* path, char* destination, size_t size, size_t capacity) {
+    check_size(size, capacity, "FORTIFY: readlink destination overflow\n");
+    return readlink(path, destination, size);
+}
+
+BIONIC_API int64_t __readlinkat_chk(int dirfd, const char* path, char* destination,
+                                    size_t size, size_t capacity) {
+    check_size(size, capacity, "FORTIFY: readlinkat destination overflow\n");
+    return readlinkat(dirfd, path, destination, size);
+}
+
 BIONIC_API int __openat_2(int fd, const char* path, int flags) {
     check_open_flags(flags);
     return openat(fd, path, flags);

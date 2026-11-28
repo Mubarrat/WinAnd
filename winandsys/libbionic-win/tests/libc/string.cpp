@@ -171,6 +171,24 @@ void guest_memory_exports_use_the_system_v_calling_convention() {
     require(length(buffer) == 4 && std::string_view(buffer) == "xabc");
 }
 
+void fortified_string_append_and_search_accept_exact_sizes() {
+    // Arrange
+    const auto module = GetModuleHandleW(L"libbionic-win.dll");
+    using Append = char* (BIONIC_CALL *)(char*, const char*, size_t, size_t);
+    using Search = void* (BIONIC_CALL *)(const void*, int, size_t, size_t);
+    const auto append = std::bit_cast<Append>(GetProcAddress(module, "__strncat_chk"));
+    const auto search = std::bit_cast<Search>(GetProcAddress(module, "__memrchr_chk"));
+    require(append && search);
+    char text[5] = "ab";
+
+    // Act
+    const auto* destination = append(text, "bx!", 2, sizeof(text));
+    const auto* last = search(text, 'b', sizeof(text), sizeof(text));
+
+    // Assert
+    require(destination == text && std::string_view(text) == "abbx" && last == text + 2);
+}
+
 void fortified_copy_and_length_accept_buffers_at_their_boundary() {
     // Arrange
     const auto module = GetModuleHandleW(L"libbionic-win.dll");
@@ -419,6 +437,23 @@ void guest_wide_classification_uses_unicode_scalar_values() {
     require(whitespace && digit && !bionic_iswalpha(0xd800) && !bionic_iswprint(UINT32_MAX));
 }
 
+void guest_wide_copy_preserves_codepoints_and_returns_padding_start() {
+    // Arrange
+    const bionic_wchar_t input[]{0x1f600, 'x', 0};
+    bionic_wchar_t output[]{9, 9, 9, 9, 9};
+
+    // Act
+    const auto* terminator = bionic_wcpncpy(output, input, 4);
+    const auto* found = bionic_wcsstr(output, input + 1);
+    const bool before_move = !output[2] && !output[3] && output[4] == 9;
+    bionic_wmemmove(output + 1, output, 3);
+
+    // Assert
+    require(terminator == output + 2 && found == output + 1 && before_move);
+    require(output[1] == 0x1f600 && output[2] == 'x' && output[3] == 0);
+    require(bionic_wcscmp(output + 1, input) == 0 && bionic_wcsrchr(output + 1, 0) == output + 3);
+}
+
 void guest_wide_string_operations_use_four_byte_elements() {
     // Arrange
     const bionic_wchar_t text[] = {0x10400, 0x20ac, 0};
@@ -584,14 +619,57 @@ void guest_locale_overrides_are_thread_local() {
     require(std::string_view(conventions->decimal_point) == "." && !unsupported && error == 2);
 }
 
+void long_double_conversion_preserves_binary128_precision() {
+    // Arrange
+    const char input[] = "0x1.0000000000000000000000000001p0!";
+    const bionic_wchar_t wide[] = {'-', '2', '!', 0};
+    char* end = nullptr;
+    bionic_wchar_t* wide_end = nullptr;
+    struct Words { uint64_t low, high; };
+
+    // Act
+    const auto precise = std::bit_cast<Words>(bionic_strtold_l(input, &end, nullptr));
+    const auto negative = std::bit_cast<Words>(bionic_wcstold(wide, &wide_end));
+
+    // Assert
+    require(precise.high == 0x3fff000000000000ULL && precise.low == 1 && *end == '!');
+    require(negative.high == 0xc000000000000000ULL && negative.low == 0 && wide_end == wide + 2);
+}
+
+void heap_statistics_track_live_bytes_across_resize_and_free() {
+    // Arrange
+    const auto before = mallinfo();
+    auto* pointer = memalign(64, 256);
+    require(pointer);
+    const auto initial_size = malloc_usable_size(pointer);
+    const auto allocated = mallinfo2();
+
+    // Act
+    pointer = bionic_realloc(pointer, 1024);
+    require(pointer);
+    const auto resized_size = malloc_usable_size(pointer);
+    const auto resized = mallinfo();
+    bionic_free(pointer);
+    const auto released = mallinfo2();
+
+    // Assert
+    require(allocated.uordblks == before.uordblks + initial_size);
+    require(resized.uordblks == before.uordblks + resized_size);
+    require(released.uordblks == before.uordblks);
+    require(released.usmblks >= resized.uordblks);
+}
+
 } // namespace
 
 void run_string_tests() {
+    long_double_conversion_preserves_binary128_precision();
+    heap_statistics_track_live_bytes_across_resize_and_free();
     guest_log_mask_reports_previous_state();
     guest_environment_exports_a_terminated_entry_list();
     guest_wide_numbers_preserve_lp64_ranges_and_input_positions();
     guest_wide_classification_uses_unicode_scalar_values();
     guest_wide_string_operations_use_four_byte_elements();
+    guest_wide_copy_preserves_codepoints_and_returns_padding_start();
     guest_multibyte_conversion_resumes_utf8_and_rejects_surrogates();
     guest_wide_string_conversion_preserves_cursor_at_capacity();
     guest_path_and_process_names_match_their_sources();
@@ -607,6 +685,7 @@ void run_string_tests() {
     guest_error_messages_use_android_errno_values();
     guest_destructors_finalize_in_reverse_order_once_per_dso();
     fortified_copy_and_length_accept_buffers_at_their_boundary();
+    fortified_string_append_and_search_accept_exact_sizes();
     guest_memory_exports_use_the_system_v_calling_convention();
     strlcpy_reports_source_length_when_truncated();
     strlcat_respects_capacity_and_reports_attempted_length();

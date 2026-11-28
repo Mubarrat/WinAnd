@@ -25,7 +25,12 @@ struct VehRegistration {
 } registration;
 thread_local bool handling;
 thread_local bionic_sigset_t blocked;
-thread_local bionic_sigset_t pending;
+thread_local bionic::ThreadSignals local_signals;
+thread_local bionic::ThreadSignals* attached_signals;
+
+bionic::ThreadSignals& thread_signals() {
+    return attached_signals ? *attached_signals : local_signals;
+}
 
 constexpr bionic_sigset_t bit(int signal) { return uint64_t{1} << (signal - 1); }
 constexpr auto unblockable = bit(9) | bit(19);
@@ -39,6 +44,14 @@ void call_action(int signal, const bionic_sigaction& action, bionic_siginfo_t& i
     if (action.sa_flags & BIONIC_SA_SIGINFO) action.sa_sigaction(signal, &info, context);
     else action.sa_handler(signal);
     blocked = (context ? context->uc_sigmask : before) & ~unblockable;
+}
+
+void fill_software_info(int signal, bionic_siginfo_t& info) {
+    info = {};
+    info.si_signo = signal;
+    info.si_code = -6; // SI_TKILL
+    const auto pid = GetCurrentProcessId();
+    std::memcpy(&info.si_addr, &pid, sizeof(pid));
 }
 
 int deliver_software_signal(int signal) {
@@ -56,10 +69,7 @@ int deliver_software_signal(int signal) {
         if (static_cast<unsigned>(action.sa_flags) & BIONIC_SA_RESETHAND) actions[signal] = {};
     }
     bionic_siginfo_t info{};
-    info.si_signo = signal;
-    info.si_code = -6; // SI_TKILL
-    const auto pid = GetCurrentProcessId();
-    std::memcpy(&info.si_addr, &pid, sizeof(pid));
+    fill_software_info(signal, info);
     call_action(signal, action, info, nullptr);
     return 0;
 }
@@ -147,7 +157,22 @@ int sigaction64(int signal, const bionic_sigaction* action, bionic_sigaction* ol
 
 namespace bionic {
 bionic_sigset_t thread_signal_mask() noexcept { return blocked; }
-void inherit_signal_mask(bionic_sigset_t mask) noexcept { blocked = mask; }
+void attach_thread_signals(ThreadSignals* state) noexcept {
+    attached_signals = state;
+    blocked = state ? state->blocked : 0;
+}
+
+int queue_thread_signal(ThreadSignals& state, int signal) {
+    if (signal < 0 || signal > 64) return 22;
+    if (!signal) return 0;
+    {
+        std::lock_guard lock(state.mutex);
+        if (!(state.blocked & bit(signal))) return 95;
+        state.pending |= bit(signal);
+    }
+    state.changed.notify_one();
+    return 0;
+}
 }
 
 int pthread_sigmask64(int how, const bionic_sigset64_t* mask, bionic_sigset64_t* old) {
@@ -165,9 +190,20 @@ int pthread_sigmask64(int how, const bionic_sigset64_t* mask, bionic_sigset64_t*
     blocked &= ~unblockable;
     if (old) *old = previous;
     const int saved = errno;
-    while (const auto ready = pending & ~blocked) {
-        const int signal = std::countr_zero(ready) + 1;
-        pending &= ~bit(signal);
+    auto& state = thread_signals();
+    {
+        std::lock_guard lock(state.mutex);
+        state.blocked = blocked;
+    }
+    for (;;) {
+        int signal;
+        {
+            std::lock_guard lock(state.mutex);
+            const auto ready = state.pending & ~blocked;
+            if (!ready) break;
+            signal = std::countr_zero(ready) + 1;
+            state.pending &= ~bit(signal);
+        }
         deliver_software_signal(signal);
     }
     errno = saved;
@@ -195,8 +231,29 @@ int bionic_raise(int signal) {
         return -1;
     }
     if (blocked & bit(signal)) {
-        pending |= bit(signal);
+        auto& state = thread_signals();
+        std::lock_guard lock(state.mutex);
+        state.pending |= bit(signal);
         return 0;
     }
     return deliver_software_signal(signal);
+}
+
+int sigwaitinfo64(const bionic_sigset64_t* mask, bionic_siginfo_t* info) {
+    if (!mask || !(*mask & ~unblockable)) {
+        errno = 22;
+        return -1;
+    }
+    const auto wanted = *mask & ~unblockable;
+    auto& state = thread_signals();
+    std::unique_lock lock(state.mutex);
+    state.changed.wait(lock, [&] { return (state.pending & wanted) != 0; });
+    const int signal = std::countr_zero(state.pending & wanted) + 1;
+    state.pending &= ~bit(signal);
+    if (info) fill_software_info(signal, *info);
+    return signal;
+}
+
+int sigwaitinfo(const bionic_sigset_t* mask, bionic_siginfo_t* info) {
+    return sigwaitinfo64(mask, info);
 }

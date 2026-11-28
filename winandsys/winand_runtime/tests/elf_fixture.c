@@ -49,6 +49,8 @@ extern int fileno(struct guest_stream*);
 extern int fflush(struct guest_stream*);
 extern int vsnprintf(char*, __SIZE_TYPE__, const char*, __builtin_va_list);
 extern int snprintf(char*, __SIZE_TYPE__, const char*, ...);
+extern int sscanf(const char*, const char*, ...);
+extern int vsscanf(const char*, const char*, __builtin_va_list);
 extern int fprintf(struct guest_stream*, const char*, ...);
 extern struct guest_stream* fopen(const char*, const char*);
 extern int fclose(struct guest_stream*);
@@ -87,6 +89,33 @@ static int check_direct_format(void) {
     const int printed = fprintf(sink, "%s/%d/%.1f", "ok", 42, 1.5);
     return fclose(sink) == 0 && printed == 9;
 }
+
+static int scan_guest(const char* input, const char* format, ...) {
+    __builtin_va_list args;
+    __builtin_va_start(args, format);
+    const int result = vsscanf(input, format, args);
+    __builtin_va_end(args);
+    return result;
+}
+
+static int check_guest_scan(void) {
+    /* Arrange */
+    long wide = 0, consumed = -1;
+    int first = 0, second = 0, third = 0;
+    double fraction = 0;
+    char text[4] = {0};
+
+    /* Act */
+    const int direct = sscanf("4294967297 1 2 3 skip 1.5 yes!", "%ld%d%d%d%*s%lf %3[a-z]%ln",
+                              &wide, &first, &second, &third, &fraction, text, &consumed);
+    const int forwarded = scan_guest("10%", "%d%%", &first);
+
+    /* Assert */
+    return direct == 6 && wide == 4294967297L && forwarded == 1 && first == 10 &&
+        second == 2 && third == 3 && fraction == 1.5 && text[0] == 'y' && text[2] == 's' &&
+        text[3] == 0 && consumed == 29 && sscanf("", "%d", &first) == -1 &&
+        sscanf("x", "%d", &first) == 0;
+}
 struct AStatsEvent;
 extern struct AStatsEvent* AStatsEvent_obtain(void);
 extern void AStatsEvent_writeInt64(struct AStatsEvent*, long long);
@@ -119,6 +148,7 @@ __attribute__((visibility("default"))) int fixture_answer(int tens, int ones) {
         return 101;
     if (!check_guest_format()) return 102;
     if (!check_direct_format()) return 103;
+    if (!check_guest_scan()) return 109;
 #endif
     return tens * 10 + ones + *value;
 }

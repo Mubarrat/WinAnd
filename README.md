@@ -4,7 +4,7 @@ WinAnd is an independent Android application packager and an in-development nati
 
 ## Project status
 
-The package builder, launcher, and native Windows host build on x64 Windows. Tests execute x86-64 ELF fixtures through the native host. The experimental ART bridge can inspect the staged Android 17 dependency graph, where startup currently stops at unresolved guest imports before ELF initializers run. Starting the ART VM and launching a real Android Activity are the next runtime milestones. See the [support matrix](winand/SUPPORT.md#support-matrix) for current verification.
+The package builder, launcher, and native Windows host build on x64 Windows. Tests execute x86-64 ELF fixtures through the native host. The latest audit of the staged Android 17 x86-64 image found 31 unresolved imports, including eight exception-unwinding functions. ART stops before ELF initializers run. Starting the ART VM and launching a real Android Activity remain open. See the [support matrix](winand/SUPPORT.md#support-matrix) for current verification.
 
 If startup reports unresolved ELF symbols, open the **Full report** path near the top of the dialog. It contains the complete list and the libraries that import each symbol. See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics).
 
@@ -24,7 +24,7 @@ For a trusted package that exceeds the ZIP-bomb thresholds, pass `--no-scan` to 
 | Component | Current role and limits |
 | --- | --- |
 | `winand_runtime.dll` | Exposes `WinAndLaunchV1`, creates a Win32 window and DirectComposition swapchain, and supplies a Windows message loop and normalized mouse and keyboard input. ANGLE, Vulkan, and app-specific Windows desktop integrations are future work. |
-| `libbionic-win.dll` and ELF loading | Provides part of Android's libc, libm, and libdl interfaces. Tests cover linked ELF images, SysV imports, GNU and SysV hash tables, Android relocations, module-local TLS, and recovery from a guest access violation. Direct Linux `%fs` TLS, full signal delivery, and DWARF unwinding remain open. |
+| `libbionic-win.dll` and ELF loading | Provides part of Android's libc, libm, and libdl interfaces. Tests cover linked ELF images, SysV imports and variadic calls, GNU and SysV hash tables, Android relocations, module-local TLS, and recovery from a guest access violation. Guests can discover DWARF unwind metadata through `dl_iterate_phdr`. Direct Linux `%fs` TLS, full signal delivery, and C++ exception unwinding remain open. |
 | `winand_framework.dll` and `winand_art_bridge.dll` | Define and implement the experimental engine handoff. The ART bridge prefers `bin/android/libart.so` and falls back to the staged ART APEX. It audits strong ELF imports before running constructors. Booting the VM with `JNI_CreateJavaVM` and hosting the Android Activity lifecycle remain open. |
 | Android SDK artifacts | Optional CMake presets stage an official Android 17 x86-64 SDK image for local development without a local Soong build. The staged ART libraries are Android ELF binaries and need a compatible loader, native dependencies, and matching boot artifacts. |
 

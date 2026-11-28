@@ -34,6 +34,7 @@ SOFTWARE.
 | --- | --- | --- |
 | CLI11 bundled header | BSD 3-Clause | [CLI11.hpp](winand/winand/include/CLI11.hpp) |
 | Imported `memmem` implementation | MIT | [memmem.c](winandsys/libbionic-win/src/libc/string/memmem.c) |
+| AOSP Bionic's OpenBSD-derived `gdtoa` conversion sources and Android NaN constants | See per-file notices, including Apache-2.0 for the Android NaN constants | [gdtoa sources](winandsys/libbionic-win/src/libc/stdlib/gdtoa) |
 
 Keep the applicable copyright, permission, disclaimer, and attribution notices with any redistribution as required by the corresponding license. Check notices in the source files and vendored components before redistributing a build.
 

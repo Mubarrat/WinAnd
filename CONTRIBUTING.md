@@ -14,9 +14,16 @@ Use a small, redistributable reproduction when possible. Remove credentials and 
 
 1. Build and run the existing tests using the [README](README.md).
 2. Keep public headers under the owning project's `include/` directory and implementations in `src/`. Follow the surrounding project's conventions.
-3. Write tests in C++ using Arrange–Act–Assert and follow the test style in the nearest project. Cover affected failure paths as well as the expected behavior.
+3. Write separate Arrange–Act–Assert test functions and follow the test style in the nearest project. Cover affected failure paths as well as the expected behavior. Use CRLF line endings for edited source and documentation.
 4. Preserve compatibility with existing package overlays, configuration files, and launch ABIs. If a change touches one of these contracts, describe how you verified it against previously built artifacts.
 5. Run `ctest --test-dir build/winand --output-on-failure`. For Windows registration, services, elevation, or signing changes, use the relevant checks in the [support guide](winand/SUPPORT.md).
+
+For libc changes, compare the declarations, struct layout, and behavior with
+the corresponding AOSP Bionic source. Exercise guest-facing ABI changes
+with a compiled x86-64 ELF fixture when applicable. For changes to ART
+imports, rerun the staged-image audit and record the image revision, the
+remaining imports, and how far startup progressed. See the
+[focused test commands and ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics).
 
 ## Submit a change
 

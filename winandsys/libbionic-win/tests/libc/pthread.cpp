@@ -603,6 +603,73 @@ void guest_thread_attributes_report_windows_stack_and_identity() {
     require(tid > 0 && tid == state.tid && joined == 0 && pthread_gettid_np(thread) == -1);
 }
 
+void guest_cpu_clocks_report_live_thread_and_process_time() {
+    // Arrange
+    ThreadInspection state;
+    pthread_t thread{};
+    require(pthread_create(&thread, nullptr, wait_for_inspection, &state) == 0);
+    int worker_clock = 0;
+    bionic_timespec worker{}, process{}, self{}, resolution{};
+
+    // Act
+    const int lookup = pthread_getcpuclockid(thread, &worker_clock);
+    const int worker_read = clock_gettime(worker_clock, &worker);
+    const int process_read = clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &process);
+    const int self_read = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &self);
+    const int precision = clock_getres(worker_clock, &resolution);
+    state.release.store(true);
+    state.release.notify_one();
+    const int joined = pthread_join(thread, nullptr);
+    errno = 99;
+    const int stale = pthread_getcpuclockid(thread, &worker_clock);
+    const int saved_errno = errno;
+
+    // Assert
+    require(lookup == 0 && worker_clock < 0 && (worker_clock & 7) == 6);
+    require((~static_cast<uint32_t>(worker_clock) >> 3) == static_cast<uint32_t>(state.tid));
+    require(worker_read == 0 && process_read == 0 && self_read == 0);
+    require(worker.tv_nsec >= 0 && worker.tv_nsec < 1000000000);
+    require(process.tv_sec >= self.tv_sec && process.tv_sec >= worker.tv_sec);
+    require(precision == 0 && resolution.tv_nsec > 0);
+    require(joined == 0 && stale == 3 && saved_errno == 99);
+}
+
+struct SignalWait {
+    bionic_sigset_t mask;
+    int signal = 0;
+    bionic_siginfo_t info{};
+};
+
+void* BIONIC_CALL wait_for_thread_signal(void* argument) {
+    auto& wait = *static_cast<SignalWait*>(argument);
+    wait.signal = sigwaitinfo64(&wait.mask, &wait.info);
+    return nullptr;
+}
+
+void directed_signals_wake_a_guest_thread_waiting_with_sigwaitinfo() {
+    // Arrange
+    constexpr int signal = 10;
+    SignalWait wait{};
+    require(sigaddset(&wait.mask, signal) == 0);
+    bionic_sigset_t old{};
+    require(pthread_sigmask64(BIONIC_SIG_BLOCK, &wait.mask, &old) == 0);
+    pthread_t thread{};
+    require(pthread_create(&thread, nullptr, wait_for_thread_signal, &wait) == 0);
+    require(pthread_sigmask64(BIONIC_SIG_SETMASK, &old, nullptr) == 0);
+
+    // Act
+    const int tid = pthread_gettid_np(thread);
+    const int probe = tgkill(getpid(), tid, 0);
+    const int sent = pthread_kill(thread, signal);
+    require(sent == 0);
+    const int joined = pthread_join(thread, nullptr);
+
+    // Assert
+    require(probe == 0 && joined == 0);
+    require(wait.signal == signal && wait.info.si_signo == signal && wait.info.si_code == -6);
+    require(pthread_kill(thread, 0) == 3);
+}
+
 int raised_signal = 0;
 bionic_sigset_t handler_mask = 0;
 
@@ -743,10 +810,12 @@ void run_vfs_io_tests();
 
 int main() {
     guest_signal_mask_defers_software_delivery_until_unblocked();
+    directed_signals_wake_a_guest_thread_waiting_with_sigwaitinfo();
     guest_syscall_dispatch_wakes_futex_waiters_and_reports_errors();
     guest_resource_queries_report_windows_cpu_time_and_identity();
     guest_calendar_formats_time_zone_from_android_tm();
     guest_thread_attributes_report_windows_stack_and_identity();
+    guest_cpu_clocks_report_live_thread_and_process_time();
     guest_signal_sets_cover_the_android_signal_number_range();
     guest_gettimeofday_reports_unix_seconds_and_microseconds();
     guest_system_queries_report_host_page_and_thread_identity();

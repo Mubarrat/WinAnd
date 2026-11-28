@@ -9,6 +9,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <locale.h>
 #include <mutex>
 #include <type_traits>
 
@@ -194,9 +195,125 @@ int allocate_format(char** result, const char* text, const GuestArguments& args)
     return written;
 }
 
+enum class ScanLength { standard, byte, short_word, long_word, extended, quad };
+
+bool scan_space(char ch) {
+    return ch == ' ' || (ch >= '\t' && ch <= '\r');
+}
+
+void scan_count(GuestArguments& args, ScanLength length, ptrdiff_t count) {
+    switch (length) {
+        case ScanLength::byte: *args.next<signed char*>() = static_cast<signed char>(count); break;
+        case ScanLength::short_word: *args.next<short*>() = static_cast<short>(count); break;
+        case ScanLength::long_word:
+        case ScanLength::extended: *args.next<int64_t*>() = count; break;
+        default: *args.next<int*>() = static_cast<int>(count); break;
+    }
+}
+
+int scan(const char* input, const char* pattern, GuestArguments args) {
+    struct ScanLocale {
+        _locale_t value = _create_locale(LC_ALL, "C");
+        ~ScanLocale() { if (value) _free_locale(value); }
+    };
+    static const ScanLocale locale;
+    if (!locale.value) {
+        errno = 12;
+        return -1;
+    }
+    const char* start = input;
+    int assigned = 0;
+    bool converted = false;
+    while (*pattern) {
+        if (scan_space(*pattern)) {
+            while (scan_space(*pattern)) ++pattern;
+            while (scan_space(*input)) ++input;
+            continue;
+        }
+        if (*pattern != '%' || pattern[1] == '%') {
+            if (!*input) return converted ? assigned : -1;
+            if (*input != *pattern) return assigned;
+            pattern += *pattern == '%' ? 2 : 1;
+            ++input;
+            continue;
+        }
+        ++pattern;
+        const bool suppressed = *pattern == '*';
+        if (suppressed) ++pattern;
+        const char* width = pattern;
+        while (is_digit(*pattern)) ++pattern;
+        const auto width_size = pattern - width;
+        ScanLength length = ScanLength::standard;
+        switch (*pattern) {
+            case 'h':
+                length = *++pattern == 'h' ? ScanLength::byte : ScanLength::short_word;
+                if (length == ScanLength::byte) ++pattern;
+                break;
+            case 'l':
+                length = *++pattern == 'l' ? ScanLength::extended : ScanLength::long_word;
+                if (length == ScanLength::extended) ++pattern;
+                break;
+            case 'j': case 'z': case 't': length = ScanLength::extended; ++pattern; break;
+            case 'L': length = ScanLength::quad; ++pattern; break;
+        }
+        const char type = *pattern;
+        if (type == 'n') {
+            if (!suppressed) scan_count(args, length, input - start);
+            ++pattern;
+            continue;
+        }
+        const bool integer = type && std::strchr("diouxX", type);
+        const bool floating = type && std::strchr("aAeEfFgG", type);
+        const bool text = type && std::strchr("cs[", type);
+        if ((!integer && !floating && !text && type != 'p') ||
+            (text && length != ScanLength::standard) || length == ScanLength::quad ||
+            width_size > 9 || (width_size && *width == '0')) {
+            errno = 22;
+            return assigned;
+        }
+        const char* conversion = pattern++;
+        if (type == '[') {
+            if (*pattern == '^') ++pattern;
+            if (*pattern == ']') ++pattern;
+            while (*pattern && *pattern != ']') ++pattern;
+            if (!*pattern) {
+                errno = 22;
+                return assigned;
+            }
+            ++pattern;
+        }
+        std::string spec = suppressed ? "%*" : "%";
+        spec.append(width, width_size);
+        if (integer && length == ScanLength::byte) spec += "hh";
+        if (integer && length == ScanLength::short_word) spec += 'h';
+        if (integer && (length == ScanLength::long_word || length == ScanLength::extended)) spec += "ll";
+        if (floating && length == ScanLength::long_word) spec += 'l';
+        spec.append(conversion, pattern);
+        spec += "%n";
+        int consumed = -1;
+        const int result = suppressed ? _sscanf_l(input, spec.c_str(), locale.value, &consumed)
+                                      : _sscanf_l(input, spec.c_str(), locale.value,
+                                                  args.next<void*>(), &consumed);
+        if (consumed < 0) return result < 0 && !converted ? -1 : assigned;
+        input += consumed;
+        converted = true;
+        if (!suppressed) ++assigned;
+    }
+    return assigned;
+}
+
 } // namespace
 
 extern "C" {
+
+int bionic_vsscanf(const char* input, const char* pattern, const void* args) {
+    try {
+        return scan(input, pattern, *static_cast<const GuestArguments*>(args));
+    } catch (const std::bad_alloc&) {
+        errno = 12;
+        return -1;
+    }
+}
 
 BIONIC_API int bionic_vsnprintf(char* out, size_t size, const char* text, const GuestArguments* args) {
     return format(out, size, text, *args);

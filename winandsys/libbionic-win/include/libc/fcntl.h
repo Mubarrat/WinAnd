@@ -20,6 +20,7 @@
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR 0x200
 #define AT_EACCESS 0x200
+#define AT_SYMLINK_FOLLOW 0x400
 #define AT_EMPTY_PATH 0x1000
 #define F_DUPFD 0
 #define F_GETFD 1
@@ -28,6 +29,7 @@
 #define F_SETFL 4
 #define F_DUPFD_CLOEXEC 1030
 #define FD_CLOEXEC 1
+#define FALLOC_FL_KEEP_SIZE 1
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +42,10 @@ BIONIC_API int openat64(int dirfd, const char* path, int flags, ...);
 BIONIC_API int creat(const char* path, uint32_t mode);
 BIONIC_API int creat64(const char* path, uint32_t mode);
 BIONIC_API int fcntl(int fd, int command, ...);
+BIONIC_API int fallocate(int fd, int mode, int64_t offset, int64_t length);
+BIONIC_API int fallocate64(int fd, int mode, int64_t offset, int64_t length);
+BIONIC_API int posix_fallocate(int fd, int64_t offset, int64_t length);
+BIONIC_API int posix_fallocate64(int fd, int64_t offset, int64_t length);
 
 #ifdef __cplusplus
 }

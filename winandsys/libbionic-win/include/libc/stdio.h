@@ -34,6 +34,8 @@ BIONIC_API int64_t bionic_ftell(bionic_stream* stream);
 BIONIC_API int bionic_fileno(bionic_stream* stream);
 BIONIC_API int bionic_ferror(bionic_stream* stream);
 BIONIC_API int bionic_fflush(bionic_stream* stream);
+BIONIC_API int bionic_sscanf(const char* input, const char* pattern, ...);
+BIONIC_API int bionic_vsscanf(const char* input, const char* pattern, const void* args);
 BIONIC_API size_t bionic_fwrite(const void* data, size_t size, size_t count, bionic_stream* stream);
 BIONIC_API int bionic_fputs(const char* text, bionic_stream* stream);
 BIONIC_API int bionic_fputc(int ch, bionic_stream* stream);

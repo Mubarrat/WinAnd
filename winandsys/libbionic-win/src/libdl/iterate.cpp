@@ -1,6 +1,9 @@
 #include "libc/link.h"
 #include "libc/tls.h"
 #include "winand/mapped_image.h"
+#include "image_lifetime.h"
+
+#include <Windows.h>
 
 #include <algorithm>
 #include <cstring>
@@ -16,6 +19,15 @@ struct Image {
     std::string path;
     std::vector<Elf64_Phdr> headers;
     uint64_t tls_module;
+    bool owns_mapping = false;
+
+    ~Image() {
+        if (!owns_mapping) return;
+        const auto* address = reinterpret_cast<const void*>(base);
+        winand_unregister_image(address);
+        if (tls_module) winand_tls_unregister(tls_module);
+        VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
+    }
 };
 
 std::mutex images_mutex;
@@ -24,6 +36,19 @@ unsigned long long loads = 0;
 unsigned long long unloads = 0;
 
 } // namespace
+
+std::shared_ptr<const void> bionic::pin_elf_image(uintptr_t address) {
+    std::lock_guard lock(images_mutex);
+    for (const auto& image : images) {
+        if (address < image->base) continue;
+        const auto offset = address - image->base;
+        for (const auto& header : image->headers) {
+            if (header.p_type == 1 && offset >= header.p_vaddr &&
+                offset - header.p_vaddr < header.p_memsz) return image;
+        }
+    }
+    return {};
+}
 
 bool winand_is_guest_code(uintptr_t pc) noexcept {
     std::unique_lock lock(images_mutex, std::try_to_lock);
@@ -43,11 +68,12 @@ bool winand_is_guest_code(uintptr_t pc) noexcept {
 int winand_register_phdrs(const void* base, const char* path, const void* headers,
                           uint16_t count, uint64_t tls_module) {
     try {
-        auto image = std::make_shared<Image>(Image{reinterpret_cast<uintptr_t>(base), path,
-            std::vector<Elf64_Phdr>(count), tls_module});
+        auto image = std::make_shared<Image>(reinterpret_cast<uintptr_t>(base), std::string(path),
+            std::vector<Elf64_Phdr>(count), tls_module);
         std::memcpy(image->headers.data(), headers, count * sizeof(Elf64_Phdr));
         std::lock_guard lock(images_mutex);
-        images.push_back(std::move(image));
+        images.push_back(image);
+        image->owns_mapping = true;
         ++loads;
         return 0;
     } catch (const std::bad_alloc&) {
@@ -56,10 +82,17 @@ int winand_register_phdrs(const void* base, const char* path, const void* header
 }
 
 void winand_unregister_phdrs(const void* base) {
-    std::lock_guard lock(images_mutex);
-    unloads += std::erase_if(images, [&](const auto& image) {
-        return image->base == reinterpret_cast<uintptr_t>(base);
-    });
+    std::shared_ptr<const Image> previous;
+    {
+        std::lock_guard lock(images_mutex);
+        const auto entry = std::ranges::find_if(images, [&](const auto& image) {
+            return image->base == reinterpret_cast<uintptr_t>(base);
+        });
+        if (entry == images.end()) return;
+        previous = std::move(*entry);
+        images.erase(entry);
+        ++unloads;
+    }
 }
 
 int dl_iterate_phdr(winand_phdr_callback callback, void* data) {

@@ -56,6 +56,9 @@ BIONIC_API int fstat64(int fd, struct stat64* result);
 BIONIC_API int fstatat64(int dirfd, const char* path, struct stat64* result, int flags);
 BIONIC_API int mkdir(const char* path, uint32_t mode);
 BIONIC_API int mkdirat(int dirfd, const char* path, uint32_t mode);
+BIONIC_API int chmod(const char* path, uint32_t mode);
+BIONIC_API int fchmod(int fd, uint32_t mode);
+BIONIC_API int fchmodat(int dirfd, const char* path, uint32_t mode, int flags);
 BIONIC_API int utimensat(int dirfd, const char* path, const struct bionic_timespec times[2], int flags);
 BIONIC_API int futimens(int fd, const struct bionic_timespec times[2]);
 

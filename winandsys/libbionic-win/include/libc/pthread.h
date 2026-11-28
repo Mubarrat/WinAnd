@@ -122,6 +122,8 @@ BIONIC_API int pthread_detach(pthread_t thread);
 BIONIC_API pthread_t pthread_self(void);
 BIONIC_API int pthread_getattr_np(pthread_t thread, pthread_attr_t* attr);
 BIONIC_API int pthread_gettid_np(pthread_t thread);
+BIONIC_API int pthread_getcpuclockid(pthread_t thread, int* clock);
+BIONIC_API int pthread_kill(pthread_t thread, int signal);
 BIONIC_API int pthread_getname_np(pthread_t thread, char* name, size_t size);
 BIONIC_API int pthread_setname_np(pthread_t thread, const char* name);
 BIONIC_API int pthread_equal(pthread_t left, pthread_t right);

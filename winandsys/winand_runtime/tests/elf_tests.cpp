@@ -25,8 +25,20 @@ static_assert(offsetof(dl_phdr_info, dlpi_adds) == 32);
 static int BIONIC_CALL inspect_program_headers(dl_phdr_info* info, size_t size, void* data) {
     if (std::string_view(info->dlpi_name) != static_cast<const char*>(data)) return 0;
     if (size != sizeof(*info) || !info->dlpi_addr || !info->dlpi_adds) return -1;
-    for (uint16_t index = 0; index < info->dlpi_phnum; ++index)
-        if (info->dlpi_phdr[index].p_type == 1) return 23;
+    constexpr uint32_t pt_gnu_eh_frame = 0x6474e550;
+    for (uint16_t index = 0; index < info->dlpi_phnum; ++index) {
+        const auto& header = info->dlpi_phdr[index];
+        if (header.p_type != pt_gnu_eh_frame) continue;
+        if (header.p_filesz < 4) return -1;
+        for (uint16_t segment = 0; segment < info->dlpi_phnum; ++segment) {
+            const auto& load = info->dlpi_phdr[segment];
+            if (load.p_type != 1 || !(load.p_flags & 4) || header.p_vaddr < load.p_vaddr) continue;
+            const auto offset = header.p_vaddr - load.p_vaddr;
+            if (offset > load.p_filesz || header.p_filesz > load.p_filesz - offset) continue;
+            const auto* version = reinterpret_cast<const uint8_t*>(info->dlpi_addr + header.p_vaddr);
+            return *version == 1 ? 23 : -1;
+        }
+    }
     return -1;
 }
 
@@ -44,7 +56,7 @@ static void check_program_header_iteration(const winand::PackageFile& dependency
 
     // Assert
     if (loaded != 23 || unloaded != 0)
-        throw std::runtime_error("Guest dl_iterate_phdr did not reflect the ELF image lifetime");
+        throw std::runtime_error("Guest dl_iterate_phdr did not expose mapped unwind metadata");
 }
 
 static void check_android_dlopen_ext() {
@@ -87,6 +99,42 @@ static void check_proc_maps(std::string_view path, bool present) {
     // Assert
     if (size < 0 || closed != 0 || (snapshot.find(path) != std::string::npos) != present)
         throw std::runtime_error("Guest proc maps did not reflect the ELF image lifetime");
+}
+
+static void check_thread_destructors_pin_guest_image(const winand::PackageFile& dependency) {
+    // Arrange
+    using Destructor = void (BIONIC_CALL *)(void*);
+    using Register = int (BIONIC_CALL *)(Destructor, void*, void*);
+    const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
+    const auto register_destructor = reinterpret_cast<Register>(
+        GetProcAddress(bionic, "__cxa_thread_atexit_impl"));
+    if (!register_destructor) throw std::runtime_error("Guest TLS destructor export is missing");
+    int result = 0, first = 1, second = 2;
+    int* first_args[]{&result, &first};
+    int* second_args[]{&result, &second};
+    bool registered = false;
+    bool pinned = false;
+    void* address = nullptr;
+
+    // Act
+    std::thread worker([&] {
+        {
+            const winand::elf::Image image(dependency.bytes());
+            address = image.FindFunction("fixture_tls_destructor");
+            const auto callback = reinterpret_cast<Destructor>(address);
+            registered = callback && !register_destructor(callback, first_args, address) &&
+                !register_destructor(callback, second_args, address);
+        }
+        MEMORY_BASIC_INFORMATION region{};
+        pinned = VirtualQuery(address, &region, sizeof(region)) && region.State == MEM_COMMIT;
+    });
+    worker.join();
+    MEMORY_BASIC_INFORMATION region{};
+    const bool released = VirtualQuery(address, &region, sizeof(region)) && region.State != MEM_COMMIT;
+
+    // Assert
+    if (!registered || !pinned || result != 21 || !released)
+        throw std::runtime_error("Guest TLS destructors did not preserve executable image lifetime");
 }
 
 static void check_image_mapping_lifetime(const winand::PackageFile& dependency) {
@@ -230,6 +278,7 @@ int wmain(int argc, wchar_t** argv) {
         check_missing_import_audit(file);
         const winand::PackageFile dependency_file(argv[2]);
         check_image_mapping_lifetime(dependency_file);
+        check_thread_destructors_pin_guest_image(dependency_file);
         check_dynamic_linker(dependency_file);
         check_android_dlopen_ext();
         check_program_header_iteration(dependency_file);

@@ -58,6 +58,9 @@ BIONIC_API int pthread_sigmask64(int how, const bionic_sigset64_t* mask, bionic_
 BIONIC_API int sigprocmask(int how, const bionic_sigset_t* mask, bionic_sigset_t* old);
 BIONIC_API int sigprocmask64(int how, const bionic_sigset64_t* mask, bionic_sigset64_t* old);
 BIONIC_API int bionic_raise(int signal);
+BIONIC_API int sigwaitinfo(const bionic_sigset_t* mask, bionic_siginfo_t* info);
+BIONIC_API int sigwaitinfo64(const bionic_sigset64_t* mask, bionic_siginfo_t* info);
+BIONIC_API int tgkill(int process, int tid, int signal);
 
 #ifdef __cplusplus
 }

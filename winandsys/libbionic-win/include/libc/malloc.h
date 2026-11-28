@@ -18,6 +18,14 @@ BIONIC_API int posix_memalign(void** pointer, size_t alignment, size_t size);
 BIONIC_API void* bionic_aligned_alloc(size_t alignment, size_t size);
 BIONIC_API void* memalign(size_t alignment, size_t size);
 
+#define BIONIC_MALLINFO_FIELDS \
+    size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost
+struct mallinfo { BIONIC_MALLINFO_FIELDS; };
+struct mallinfo2 { BIONIC_MALLINFO_FIELDS; };
+#undef BIONIC_MALLINFO_FIELDS
+BIONIC_API struct mallinfo mallinfo(void);
+BIONIC_API struct mallinfo2 mallinfo2(void);
+
 #ifdef __cplusplus
 }
 #endif

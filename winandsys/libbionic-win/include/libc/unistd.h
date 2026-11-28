@@ -10,6 +10,27 @@
 #define W_OK 2
 #define R_OK 4
 
+#define _PC_FILESIZEBITS 0
+#define _PC_LINK_MAX 1
+#define _PC_MAX_CANON 2
+#define _PC_MAX_INPUT 3
+#define _PC_NAME_MAX 4
+#define _PC_PATH_MAX 5
+#define _PC_PIPE_BUF 6
+#define _PC_2_SYMLINKS 7
+#define _PC_ALLOC_SIZE_MIN 8
+#define _PC_REC_INCR_XFER_SIZE 9
+#define _PC_REC_MAX_XFER_SIZE 10
+#define _PC_REC_MIN_XFER_SIZE 11
+#define _PC_REC_XFER_ALIGN 12
+#define _PC_SYMLINK_MAX 13
+#define _PC_CHOWN_RESTRICTED 14
+#define _PC_NO_TRUNC 15
+#define _PC_VDISABLE 16
+#define _PC_ASYNC_IO 17
+#define _PC_PRIO_IO 18
+#define _PC_SYNC_IO 19
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -20,6 +41,8 @@ BIONIC_API int gettid(void);
 BIONIC_API int isatty(int fd);
 BIONIC_API int getpagesize(void);
 BIONIC_API int64_t sysconf(int name);
+BIONIC_API int64_t pathconf(const char* path, int name);
+BIONIC_API int64_t fpathconf(int fd, int name);
 BIONIC_API int dup(int fd);
 BIONIC_API int dup2(int old_fd, int new_fd);
 BIONIC_API int dup3(int old_fd, int new_fd, int flags);
@@ -49,6 +72,9 @@ BIONIC_API int fchdir(int fd);
 BIONIC_API char* getcwd(char* buffer, size_t size);
 BIONIC_API int unlink(const char* path);
 BIONIC_API int unlinkat(int dirfd, const char* path, int flags);
+BIONIC_API int link(const char* source, const char* destination);
+BIONIC_API int linkat(int source_fd, const char* source, int destination_fd,
+                      const char* destination, int flags);
 BIONIC_API int rmdir(const char* path);
 BIONIC_API int access(const char* path, int mode);
 BIONIC_API int faccessat(int dirfd, const char* path, int mode, int flags);

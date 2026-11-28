@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Windows SCM registration, startup, recovery, status, start, stop, restart, and removal. The elevated lifecycle test below is opt-in |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | Native ELF fixtures execute on the Windows host. The staged Android 17 image reaches the ART import audit. ART VM startup and Android Activity rendering remain open |
+| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. The latest staged Android 17 audit found 31 unresolved imports. ART VM startup and Android Activity rendering remain open |
 
 ## Windows services
 
@@ -53,6 +53,7 @@ process tree if needed.
   again if needed.
 - Use `winand doctor` to inspect registered runtimes, or pass
   `--winandsys <directory>` to check one DLL without loading its code.
+
 ## Package fuzzing
 
 From an x64 Visual Studio developer prompt with clang-cl on PATH, build the
@@ -176,9 +177,24 @@ ctest --test-dir build/winand --output-on-failure -R 'libbionic-win\.all|winand_
 ```
 
 The ELF and native-window tests use locally built fixtures. The staged ART
-audit exercises the real Android library graph. The next execution check is
-to boot ART and invoke a small DEX method, then launch an offline APK with a
-visible Activity.
+audit exercises the real Android library graph. All four focused CTest
+suites passed in the latest verification. They cover libc behavior, the
+framework handoff, ELF execution, and a native guest window.
+
+The libc tests cover file allocation and transfer, allocator statistics,
+binary128 conversion, and thread CPU time. The signal tests exercise
+blocked signals directed to a guest thread waiting in `sigwaitinfo64`.
+Asynchronous delivery to an unblocked remote thread remains unsupported.
+The ELF fixtures verify SysV variadic scanning and discovery of mapped
+`PT_GNU_EH_FRAME` metadata through `dl_iterate_phdr`.
+
+The Android 17 x86-64 revision 8 audit found 31 unresolved imports, including
+eight `_Unwind_*` functions. The remaining imports also include process
+management, identity, filesystem, and signal APIs. Use the audit from your
+own launch for the exact list. Before claiming ART startup, verify that
+`JNI_CreateJavaVM` succeeds with matching boot artifacts and that the VM
+can invoke a small DEX method. A visible Activity in an offline APK is the
+next app-level check.
 
 If the linker reports permission denied when writing a runtime DLL, close
 the WinAnd app using that DLL before rebuilding. A separate CMake build

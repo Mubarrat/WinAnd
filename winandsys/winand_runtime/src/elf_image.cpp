@@ -514,16 +514,20 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
         using Init = void (__attribute__((sysv_abi)) *)();
         for (const auto entry : initializers) reinterpret_cast<Init>(entry)();
     } catch (...) {
-        if (phdrs_registered_) winand_unregister_phdrs(memory_);
-        if (registered_) winand_unregister_image(memory_);
-        if (tls_module_) winand_tls_unregister(tls_module_);
-        VirtualFree(memory_, 0, MEM_RELEASE);
+        Release();
         throw;
     }
 }
 
 Image::~Image() {
-    if (phdrs_registered_) winand_unregister_phdrs(memory_);
+    Release();
+}
+
+void Image::Release() noexcept {
+    if (phdrs_registered_) {
+        winand_unregister_phdrs(memory_);
+        return;
+    }
     if (registered_) winand_unregister_image(memory_);
     if (tls_module_) winand_tls_unregister(tls_module_);
     VirtualFree(memory_, 0, MEM_RELEASE);

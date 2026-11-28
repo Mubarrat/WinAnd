@@ -1,4 +1,17 @@
 EXPORTS
+    wcsnlen=bionic_wcsnlen PRIVATE
+    wcscmp=bionic_wcscmp PRIVATE
+    wcsncmp=bionic_wcsncmp PRIVATE
+    wcscpy=bionic_wcscpy PRIVATE
+    wcsncpy=bionic_wcsncpy PRIVATE
+    wcpcpy=bionic_wcpcpy PRIVATE
+    wcpncpy=bionic_wcpncpy PRIVATE
+    wcschr=bionic_wcschr PRIVATE
+    wcsrchr=bionic_wcsrchr PRIVATE
+    wcsstr=bionic_wcsstr PRIVATE
+    wmemcpy=bionic_wmemcpy PRIVATE
+    wmemmove=bionic_wmemmove PRIVATE
+    wmemset=bionic_wmemset PRIVATE
     raise=bionic_raise PRIVATE
     syscall=bionic_syscall_dispatch PRIVATE
     fgetws=bionic_fgetws PRIVATE
@@ -26,6 +39,7 @@ EXPORTS
     strftime_l=bionic_strftime_l PRIVATE
     remove=bionic_remove PRIVATE
     wcstod=bionic_wcstod PRIVATE
+    wcstold=bionic_wcstold PRIVATE
     wcstof=bionic_wcstof PRIVATE
     wcstol=bionic_wcstol PRIVATE
     wcstoll=bionic_wcstoll PRIVATE
@@ -35,6 +49,8 @@ EXPORTS
     srand=bionic_srand PRIVATE
     puts=bionic_puts PRIVATE
     snprintf=bionic_snprintf PRIVATE
+    sscanf=bionic_sscanf PRIVATE
+    vsscanf=bionic_vsscanf PRIVATE
     fprintf=bionic_fprintf PRIVATE
     vsnprintf=bionic_vsnprintf PRIVATE
     vfprintf=bionic_vfprintf PRIVATE
@@ -91,6 +107,8 @@ EXPORTS
     strtod=bionic_strtod PRIVATE
     strtof=bionic_strtof PRIVATE
     strtod_l=bionic_strtod_l PRIVATE
+    strtold=bionic_strtold PRIVATE
+    strtold_l=bionic_strtold_l PRIVATE
     strtof_l=bionic_strtof_l PRIVATE
     strcoll=bionic_strcoll PRIVATE
     strcoll_l=bionic_strcoll_l PRIVATE

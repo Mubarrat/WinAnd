@@ -42,6 +42,7 @@ __asm__(R"(
     .endm
 
     format_entry bionic_snprintf, bionic_vsnprintf, 24, %rcx
+    format_entry bionic_sscanf, bionic_vsscanf, 16, %rdx
     format_entry bionic_fprintf, bionic_vfprintf, 16, %rdx
     format_entry bionic_syslog, vsyslog, 16, %rdx
     .intel_syntax noprefix

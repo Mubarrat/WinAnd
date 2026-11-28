@@ -25,12 +25,51 @@ PreciseUnbiasedTime precise_unbiased_time() {
     return query;
 }
 
+uint64_t file_ticks(const FILETIME& time) {
+    return (uint64_t{time.dwHighDateTime} << 32) | time.dwLowDateTime;
+}
+
+bionic_timespec from_ticks(uint64_t ticks) {
+    return {static_cast<int64_t>(ticks / kTicksPerSecond),
+            static_cast<int64_t>((ticks % kTicksPerSecond) * 100)};
+}
+
+bool is_cpu_clock(int clock) {
+    return clock == CLOCK_PROCESS_CPUTIME_ID || clock == CLOCK_THREAD_CPUTIME_ID ||
+        (clock < 0 && (clock & 3) < 3);
+}
+
+int read_cpu_clock(int clock, bionic_timespec* result) {
+    const bool thread = clock == CLOCK_THREAD_CPUTIME_ID || (clock < 0 && (clock & 4));
+    const DWORD id = clock < 0 ? (~static_cast<uint32_t>(clock) >> 3) : 0;
+    HANDLE handle = thread ? GetCurrentThread() : GetCurrentProcess();
+    if (id) {
+        handle = thread ? OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, id)
+                        : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+        if (!handle) return GetLastError() == ERROR_ACCESS_DENIED ? 13 : 22;
+        if (thread && GetProcessIdOfThread(handle) != GetCurrentProcessId()) {
+            CloseHandle(handle);
+            return 22;
+        }
+    }
+    FILETIME created{}, exited{}, kernel{}, user{};
+    const BOOL read = thread ? GetThreadTimes(handle, &created, &exited, &kernel, &user)
+                             : GetProcessTimes(handle, &created, &exited, &kernel, &user);
+    if (id) CloseHandle(handle);
+    if (!read) return 22;
+    if (result) {
+        const bool user_only = clock < 0 && (clock & 3) == 1;
+        *result = from_ticks(file_ticks(user) + (user_only ? 0 : file_ticks(kernel)));
+    }
+    return 0;
+}
+
 bionic_timespec now(int clock) {
     uint64_t ticks = 0;
     if (clock == CLOCK_REALTIME) {
         FILETIME time;
         GetSystemTimePreciseAsFileTime(&time);
-        ticks = (uint64_t{time.dwHighDateTime} << 32) | time.dwLowDateTime;
+        ticks = file_ticks(time);
         if (ticks < kUnixEpoch) {
             const auto before_epoch = kUnixEpoch - ticks;
             const auto seconds = (before_epoch + kTicksPerSecond - 1) / kTicksPerSecond;
@@ -43,8 +82,7 @@ bionic_timespec now(int clock) {
     } else {
         QueryUnbiasedInterruptTime(&ticks);
     }
-    return {static_cast<int64_t>(ticks / kTicksPerSecond),
-            static_cast<int64_t>((ticks % kTicksPerSecond) * 100)};
+    return from_ticks(ticks);
 }
 
 } // namespace
@@ -78,6 +116,12 @@ DWORD wait_milliseconds(int clock, const bionic_timespec* deadline) {
 } // namespace bionic
 
 int clock_gettime(int clock, struct bionic_timespec* result) {
+    if (result && is_cpu_clock(clock)) {
+        const int error = read_cpu_clock(clock, result);
+        if (!error) return 0;
+        errno = error;
+        return -1;
+    }
     if (!result || !bionic::supported_clock(clock)) {
         errno = result ? 22 : 14;
         return -1;
@@ -106,6 +150,15 @@ extern "C" BIONIC_API int64_t bionic_time(int64_t* output) {
 }
 
 int clock_getres(int clock, struct bionic_timespec* resolution) {
+    if (is_cpu_clock(clock)) {
+        const int error = read_cpu_clock(clock, nullptr);
+        if (error) {
+            errno = error;
+            return -1;
+        }
+        if (resolution) *resolution = {0, 100};
+        return 0;
+    }
     if (!bionic::supported_clock(clock)) {
         errno = 22;
         return -1;

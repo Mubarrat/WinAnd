@@ -21,6 +21,7 @@
 
 namespace bionic {
 void cleanup_pthread_keys();
+void finalize_thread_destructors();
 }
 
 namespace {
@@ -44,7 +45,7 @@ struct Thread {
     bool joining = false;
     bool finished = false;
     bool stack_ready = false;
-    bionic_sigset_t signal_mask = 0;
+    bionic::ThreadSignals signals;
     pthread_attr_t stack{};
 
     ~Thread() {
@@ -92,11 +93,13 @@ std::shared_ptr<Thread> find_live_thread(pthread_t id) {
 }
 
 void finish_thread(void* result) {
+    bionic::finalize_thread_destructors();
     bionic::cleanup_pthread_keys();
     std::lock_guard lock(threads_mutex);
     auto* thread = current_thread;
     current_thread = nullptr;
     if (!thread) return;
+    bionic::attach_thread_signals(nullptr);
     thread->result = result;
     thread->finished = true;
     if (thread->detached) threads.erase(thread->id);
@@ -106,7 +109,7 @@ unsigned __stdcall start_thread(void* context) {
     auto* thread = static_cast<Thread*>(context);
     current_thread = thread;
     current_id = thread->id;
-    bionic::inherit_signal_mask(thread->signal_mask);
+    bionic::attach_thread_signals(&thread->signals);
     const auto stack = current_stack();
     {
         std::lock_guard lock(threads_mutex);
@@ -184,7 +187,7 @@ int pthread_create(pthread_t* output, const pthread_attr_t* attr,
         thread->start = start;
         thread->argument = argument;
         thread->detached = attr && (attr->flags & kDetached);
-        thread->signal_mask = bionic::thread_signal_mask();
+        thread->signals.blocked = bionic::thread_signal_mask();
         std::lock_guard lock(threads_mutex);
         threads.emplace(thread->id, thread);
         const auto handle = _beginthreadex(nullptr, static_cast<unsigned>(stack), start_thread,
@@ -233,6 +236,53 @@ int pthread_gettid_np(pthread_t id) {
     const DWORD tid = thread ? GetThreadId(thread->handle) : 0;
     if (tid) return static_cast<int>(tid);
     errno = kNoThread;
+    return -1;
+}
+
+int pthread_getcpuclockid(pthread_t id, int* clock) {
+    if (!clock) return kInvalid;
+    const int saved = errno;
+    const int tid = pthread_gettid_np(id);
+    errno = saved;
+    if (tid < 0) return kNoThread;
+    if (tid > 0x0fffffff) return 75;
+    *clock = static_cast<int>((~static_cast<uint32_t>(tid) << 3) | 6);
+    return 0;
+}
+
+int pthread_kill(pthread_t id, int signal) {
+    if (signal < 0 || signal > 64) return kInvalid;
+    if (id == pthread_self()) {
+        if (!signal) return 0;
+        const int saved = errno;
+        const int status = bionic_raise(signal);
+        const int error = status == 0 ? 0 : errno;
+        errno = saved;
+        return error;
+    }
+    const auto target = find_live_thread(id);
+    return target ? bionic::queue_thread_signal(target->signals, signal) : kNoThread;
+}
+
+int tgkill(int process, int tid, int signal) {
+    int error = kNoThread;
+    if (process <= 0 || tid <= 0 || signal < 0 || signal > 64) {
+        error = kInvalid;
+    } else if (process == getpid()) {
+        if (tid == gettid()) {
+            error = pthread_kill(pthread_self(), signal);
+        } else {
+            std::lock_guard lock(threads_mutex);
+            for (const auto& [id, thread] : threads) {
+                if (thread->finished || GetThreadId(thread->handle) != static_cast<DWORD>(tid))
+                    continue;
+                error = bionic::queue_thread_signal(thread->signals, signal);
+                break;
+            }
+        }
+    }
+    if (!error) return 0;
+    errno = error;
     return -1;
 }
 

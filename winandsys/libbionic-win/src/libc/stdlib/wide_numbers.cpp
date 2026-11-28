@@ -31,6 +31,10 @@ double bionic_wcstod(const bionic_wchar_t* text, bionic_wchar_t** end) {
     return parse_ascii(text, end, bionic_strtod);
 }
 
+bionic_long_double bionic_wcstold(const bionic_wchar_t* text, bionic_wchar_t** end) {
+    return parse_ascii(text, end, bionic_strtold);
+}
+
 float bionic_wcstof(const bionic_wchar_t* text, bionic_wchar_t** end) {
     return parse_ascii(text, end, bionic_strtof);
 }

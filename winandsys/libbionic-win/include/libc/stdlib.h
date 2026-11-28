@@ -20,6 +20,11 @@ BIONIC_API uint64_t bionic_strtoull_l(const char* text, char** end, int base, bi
 BIONIC_API double bionic_strtod(const char* text, char** end);
 BIONIC_API float bionic_strtof(const char* text, char** end);
 BIONIC_API double bionic_strtod_l(const char* text, char** end, bionic_locale_t locale);
+#if defined(_WIN32)
+typedef unsigned char bionic_long_double __attribute__((vector_size(16)));
+BIONIC_API bionic_long_double bionic_strtold(const char* text, char** end);
+BIONIC_API bionic_long_double bionic_strtold_l(const char* text, char** end, bionic_locale_t locale);
+#endif
 BIONIC_API float bionic_strtof_l(const char* text, char** end, bionic_locale_t locale);
 BIONIC_API char* bionic_getenv(const char* name);
 BIONIC_API char* secure_getenv(const char* name);

@@ -16,7 +16,8 @@ void* ResolveBionic(std::string_view name) {
         name != "isalpha" && name != "tolower_l" && name != "_ctype_" &&
         name != "stdin" && name != "stdout" && name != "stderr" &&
         name != "fileno" && name != "fflush" && name != "vsnprintf" &&
-        name != "snprintf" && name != "fprintf" && name != "fopen" && name != "fclose")
+        name != "snprintf" && name != "fprintf" && name != "fopen" && name != "fclose" &&
+        name != "sscanf" && name != "vsscanf" && name != "memset")
         return nullptr;
     // BIONIC_API exports this function with the guest System V convention.
     const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
