@@ -275,7 +275,7 @@ std::vector<std::string> Image::NeededLibraries(Bytes bytes) {
 
 Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependency,
              std::string_view guest_path, ReportMissingImport report_missing,
-             Initialization initialization) : path_(guest_path) {
+             Initialization initialization, ResolveTls resolve_tls) : path_(guest_path) {
     File file(bytes);
     const auto strings = file.At(file.Tag(5), file.Tag(10));
     for (const auto& dependency : ReadNeededLibraries(file)) {
@@ -361,7 +361,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
         }
         for (const auto& [address, info, addend] : rela) {
             const auto kind = static_cast<std::uint32_t>(info);
-            if (file.tls && (kind == 16 || kind == 17)) continue;
+            if (kind == 16 || kind == 17) continue;
             if (!segment_at(address, 8, 2))
                 throw std::runtime_error("ELF relocation target is not writable");
             std::uintptr_t relocated;
@@ -421,25 +421,38 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             tls_module_ = winand_tls_register(tls.initialized ? base + tls.address : nullptr,
                                               tls.initialized, tls.size, tls.alignment);
             if (!tls_module_) throw std::runtime_error("Cannot register ELF TLS module");
-            for (const auto& [address, info, addend] : rela) {
-                const auto kind = static_cast<std::uint32_t>(info);
-                if (kind != 16 && kind != 17) continue;
-                const auto index = info >> 32;
-                if (!segment_at(address, 8, 2) || index >= count)
-                    throw std::runtime_error("Invalid ELF TLS relocation");
-                std::uint64_t symbol_offset = 0;
-                if (index) {
-                    const auto symbol = symbols.subspan(static_cast<size_t>(index) * 24, 24);
-                    if ((Number(symbol, 4, 1) & 0xf) != 6 || !Number(symbol, 6, 2))
-                        throw std::runtime_error("ELF TLS imports from other modules are unsupported");
-                    symbol_offset = Number(symbol, 8, 8);
+            tls_size_ = tls.size;
+        }
+        for (const auto& [address, info, addend] : rela) {
+            constexpr std::uint32_t dtpmod = 16, dtpoff = 17;
+            const auto kind = static_cast<std::uint32_t>(info);
+            if (kind != dtpmod && kind != dtpoff) continue;
+            const auto index = info >> 32;
+            if (!segment_at(address, 8, 2) || index >= count || (kind == dtpmod && addend))
+                throw std::runtime_error("Invalid ELF TLS relocation");
+            std::optional<TlsSymbol> definition = TlsSymbol{tls_module_, 0, tls_size_};
+            if (index) {
+                const auto symbol = symbols.subspan(static_cast<size_t>(index) * 24, 24);
+                const auto symbol_info = Number(symbol, 4, 1);
+                if ((symbol_info & 0xf) != 6)
+                    throw std::runtime_error("ELF TLS relocation references a non-TLS symbol");
+                if (Number(symbol, 6, 2)) {
+                    definition->offset = Number(symbol, 8, 8);
+                } else {
+                    const auto name = Text(strings, Number(symbol, 0, 4));
+                    definition = resolve_tls ? resolve_tls(name) : std::nullopt;
+                    if (!definition && (symbol_info >> 4) != 2) missing_symbols.insert(name);
                 }
-                if ((kind == 16 && addend != 0) ||
-                    (kind == 17 && (symbol_offset >= tls.size || addend >= tls.size - symbol_offset)))
-                    throw std::runtime_error("Invalid ELF TLS relocation addend");
-                const auto value = kind == 16 ? tls_module_ : symbol_offset + addend;
-                std::memcpy(base + address, &value, sizeof(value));
             }
+            std::uint64_t value = kind == dtpoff ? addend : 0;
+            if (definition) {
+                if (!definition->module || definition->offset >= definition->block_size)
+                    throw std::runtime_error("ELF TLS relocation has no valid TLS block");
+                value = kind == dtpmod ? definition->module : definition->offset + addend;
+                if (kind == dtpoff && value >= definition->block_size)
+                    throw std::runtime_error("Invalid ELF TLS relocation addend");
+            }
+            std::memcpy(base + address, &value, sizeof(value));
         }
         const auto plt_size = file.Tag(2);
         if (plt_size) {
@@ -469,10 +482,16 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             const auto kind = info & 0xf;
             const auto binding = info >> 4;
             const auto visibility = Number(symbols, offset + 5, 1) & 3;
-            if ((kind != 1 && kind != 2) || (binding != 1 && binding != 2) ||
+            if ((kind != 1 && kind != 2 && kind != 6) || (binding != 1 && binding != 2) ||
                 (visibility != 0 && visibility != 3) || !Number(symbols, offset + 6, 2))
                 continue;
             const auto address = Number(symbols, offset + 8, 8);
+            if (kind == 6) {
+                if (!tls_module_ || address >= tls_size_)
+                    throw std::runtime_error("ELF TLS export is outside its TLS block");
+                tls_symbols_.emplace_back(Text(strings, Number(symbols, offset, 4)), address);
+                continue;
+            }
             if (!segment_at(address, 1, kind == 2 ? 1 : 0))
                 throw std::runtime_error("ELF export is outside loadable memory");
             auto& exports = kind == 2 ? functions_ : objects_;
@@ -593,6 +612,13 @@ void* Image::FindSymbol(std::string_view name) const {
         if (symbol.name == name) return symbol.address;
     }
     return nullptr;
+}
+
+std::optional<Image::TlsSymbol> Image::FindTlsSymbol(std::string_view name) const {
+    for (const auto& [symbol, offset] : tls_symbols_) {
+        if (symbol == name) return TlsSymbol{tls_module_, offset, tls_size_};
+    }
+    return std::nullopt;
 }
 
 bool Image::DescribeAddress(const void* address, AddressInfo& result) const noexcept {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <span>
+#include <optional>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -10,18 +11,25 @@
 namespace winand::elf {
 
 // Loads a trusted x86-64 ELF shared object. The optional resolver supplies
-// System V function addresses for named imports. Dynamic TLS is module-local.
+// System V function addresses and dynamic TLS definitions for named imports.
 class Image {
 public:
     using ResolveFunction = std::function<void*(std::string_view)>;
     using LoadDependency = std::function<void(std::string_view)>;
     using ReportMissingImport = std::function<void(std::string_view)>;
+    struct TlsSymbol {
+        std::uint64_t module;
+        std::uint64_t offset;
+        std::uint64_t block_size;
+    };
+    using ResolveTls = std::function<std::optional<TlsSymbol>(std::string_view)>;
     enum class Initialization { immediate, deferred };
     static std::vector<std::string> NeededLibraries(std::span<const char> bytes);
     explicit Image(std::span<const char> file, ResolveFunction resolve = {},
                    LoadDependency load_dependency = {}, std::string_view guest_path = {},
                    ReportMissingImport report_missing = {},
-                   Initialization initialization = Initialization::immediate);
+                   Initialization initialization = Initialization::immediate,
+                   ResolveTls resolve_tls = {});
     ~Image();
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;
@@ -29,6 +37,7 @@ public:
     void* FindFunction(std::string_view name) const;
     void Initialize();
     void* FindSymbol(std::string_view name) const;
+    std::optional<TlsSymbol> FindTlsSymbol(std::string_view name) const;
     struct AddressInfo {
         const char* path;
         void* base;
@@ -46,6 +55,8 @@ private:
     };
     void* memory_ = nullptr;
     std::uint64_t tls_module_ = 0;
+    std::uint64_t tls_size_ = 0;
+    std::vector<std::pair<std::string, std::uint64_t>> tls_symbols_;
     bool registered_ = false;
     bool phdrs_registered_ = false;
     std::string path_;

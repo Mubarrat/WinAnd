@@ -184,7 +184,13 @@ public:
                     if (dependency.empty())
                         throw std::runtime_error("Missing ELF dependency: " + std::string(name));
                     dependencies.push_back(&Load(dependency));
-                }, guest_path, std::move(report), winand::elf::Image::Initialization::deferred);
+                }, guest_path, std::move(report), winand::elf::Image::Initialization::deferred,
+                [&](std::string_view name) -> std::optional<winand::elf::Image::TlsSymbol> {
+                    for (const auto* dependency : dependencies) {
+                        if (auto symbol = dependency->FindTlsSymbol(name)) return symbol;
+                    }
+                    return std::nullopt;
+                });
             entry->second->Initialize();
             return *entry->second;
         } catch (...) {
@@ -303,8 +309,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             return Fail(error, capacity, L"ART is missing. Expected the staged x86-64 library at:\n" +
                 bundled.wstring() + L"\n" + staged.wstring(), ERROR_FILE_NOT_FOUND);
 
+        auto selected = art;
         try {
-            const winand::PackageFile library(art);
             std::vector<std::filesystem::path> library_dirs{
                 android, staged.parent_path(), system / L"lib64"};
             if (std::filesystem::is_directory(system / L"apex")) {
@@ -315,8 +321,23 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             }
             std::sort(library_dirs.begin() + 3, library_dirs.end());
             ArtLibraries::MissingImports imports;
+            wchar_t audit_name[MAX_PATH]{};
+            const DWORD audit_length = GetEnvironmentVariableW(
+                L"WINAND_ANDROID_SO_AUDIT", audit_name, MAX_PATH);
+            if (audit_length >= MAX_PATH)
+                return Fail(error, capacity, L"The Android library audit name is too long.",
+                            ERROR_INVALID_PARAMETER);
             {
                 ArtLibraries audit(system, library_dirs, &imports);
+                if (audit_length) {
+                    const auto name = winand::encode_text(
+                        std::wstring_view(audit_name, audit_length), winand::Encoding::Utf8);
+                    selected = audit.Find(name);
+                    if (selected.empty())
+                        return Fail(error, capacity, L"Android audit library was not staged: " +
+                            std::wstring(audit_name), ERROR_MOD_NOT_FOUND);
+                }
+                const winand::PackageFile library(selected);
                 audit.LoadGuestUnwinder();
                 std::wstring missing;
                 for (const auto& name : winand::elf::Image::NeededLibraries(library.bytes())) {
@@ -324,9 +345,9 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                         missing += L"\n" + winand::decode_text(name);
                 }
                 if (!missing.empty())
-                    return Fail(error, capacity, L"The staged Android image is missing ART dependencies:\n" +
-                        art.wstring() + missing, ERROR_MOD_NOT_FOUND);
-                audit.Load(art);
+                    return Fail(error, capacity, L"The staged Android image is missing library dependencies:\n" +
+                        selected.wstring() + missing, ERROR_MOD_NOT_FOUND);
+                audit.Load(selected);
             }
             if (!imports.empty()) {
                 std::string message = "Unresolved ELF symbols (" + std::to_string(imports.size()) + "):\n";
@@ -348,6 +369,10 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 }
                 return Fail(error, capacity, dialog, ERROR_PROC_NOT_FOUND);
             }
+            if (audit_length) {
+                const auto message = L"ELF import audit passed for " + selected.filename().wstring() + L".";
+                return Fail(error, capacity, message, ERROR_NOT_SUPPORTED);
+            }
             ArtLibraries libraries(system, library_dirs);
             libraries.LoadGuestUnwinder();
             SeedBuildProperties(system);
@@ -361,11 +386,16 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             if (GetEnvironmentVariableW(L"WINAND_ART_VM_PROBE", probe, 2) == 1 && probe[0] == L'1')
                 return Fail(error, capacity, ProbeJavaVm(system, create), ERROR_NOT_SUPPORTED);
         } catch (const std::exception& failure) {
-            return Fail(error, capacity, L"ART could not be loaded:\n" + art.wstring() + L"\n" +
+            return Fail(error, capacity, L"Android library could not be loaded:\n" + selected.wstring() + L"\n" +
                 winand::decode_text(failure.what()), ERROR_NOT_SUPPORTED);
         }
-        return Fail(error, capacity, L"ART loaded, but Android VM startup is not implemented.",
-                    ERROR_NOT_SUPPORTED);
+        return Fail(error, capacity,
+            L"ART loaded from:\n" + art.wstring() +
+            L"\n\nThe initial ELF import audit passed and ART's library initializers ran."
+            L"\nAndroid VM startup and Activity launch are unavailable in this build."
+            L"\n\nThe staged x86-64 AOSP ART probe has stalled at Linux guest GS thread setup."
+            L"\nTo audit a staged library, set WINAND_ANDROID_SO_AUDIT to its filename before launching WinAnd.",
+            ERROR_NOT_SUPPORTED);
     } catch (...) {
         return Fail(error, capacity, L"Unable to inspect the staged ART library.", ERROR_INVALID_DATA);
     }

@@ -31,6 +31,12 @@ __attribute__((visibility("default"))) int fixture_stack_guard(void (*transition
 
 extern int fixture_dependency_value;
 extern int fixture_dependency_read(void);
+extern _Thread_local int fixture_dependency_tls;
+extern int fixture_dependency_tls_read(void);
+__attribute__((visibility("default"))) int fixture_imported_tls_step(void) {
+    ++fixture_dependency_tls;
+    return fixture_dependency_tls_read();
+}
 extern int fixture_optional(void) __attribute__((weak));
 static int initialized;
 

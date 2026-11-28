@@ -141,6 +141,16 @@ BIONIC_API char* __strchr_chk(const char* text, int ch, size_t capacity) {
     fail("FORTIFY: strchr read past end of buffer\n");
 }
 
+BIONIC_API char* __strrchr_chk(const char* text, int ch, size_t capacity) {
+    const auto byte = static_cast<char>(ch);
+    const char* last = nullptr;
+    for (size_t index = 0; index < capacity; ++index) {
+        if (text[index] == byte) last = text + index;
+        if (text[index] == '\0') return const_cast<char*>(last);
+    }
+    fail("FORTIFY: strrchr read past end of buffer\n");
+}
+
 BIONIC_API char* __strcpy_chk(char* destination, const char* source, size_t capacity) {
     const size_t length = std::strlen(source) + 1;
     check_size(length, capacity, "FORTIFY: strcpy destination overflow\n");

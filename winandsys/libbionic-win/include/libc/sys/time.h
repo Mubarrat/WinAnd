@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 BIONIC_API int gettimeofday(struct bionic_timeval* value, void* timezone);
+BIONIC_API int utimes(const char* path, const struct bionic_timeval times[2]);
 
 #ifdef __cplusplus
 }

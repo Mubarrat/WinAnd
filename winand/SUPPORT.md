@@ -166,10 +166,21 @@ images will accept a replacement boot JAR.
 The bridge first looks for `android/libart.so` beside its DLL, then for
 `system/apex/com.android.art/lib64/libart.so` in the staged runtime. The
 import audit walks the dependency graph before running ELF constructors.
-If it reports unresolved symbols, open the **Full report** path at the top
+On a normal launch, the bridge reports the loaded ART path, the completed
+import and initializer checks, and the observed VM startup blocker.
+If an audit reports unresolved symbols, open the **Full report** path at the top
 of the dialog. The complete report is also written to stderr and Windows
 debug output. An import listed with multiple libraries needs to be available
 to each of those callers.
+
+To audit one staged library before running its constructors, set
+`WINAND_ANDROID_SO_AUDIT` to its filename in the launch environment.
+For AOSP CI build 16968706, the `libart.so` and `libsqlite.so` import
+audits pass. The current audit reports 13 unresolved imports for
+`libandroidfw.so`, 12 for `libopenjdk.so`, and 47 for `libhwui.so`.
+Timezone exports use the Windows CRT timezone rules. The staging script
+extracts the Android ICU APEX alongside ART so the loader can find its
+native libraries.
 
 Run the focused suite from a configured x64 clang-cl build directory.
 
@@ -179,12 +190,14 @@ ctest --test-dir build/winand --output-on-failure -R 'libbionic-win\.all|winand_
 ```
 
 The ELF and native-window tests use locally built fixtures. The staged ART
-audit exercises the real Android library graph. All four focused CTest
-suites passed in the latest verification. They cover libc behavior, the
-framework handoff, ELF execution, and a native guest window.
+audit exercises the real Android library graph. All eight configured
+CTest suites passed in `build/winand`, including the four focused suites
+for libc, framework handoff, ELF execution, and a native guest window.
 
 The libc tests cover file allocation and transfer, allocator statistics,
-binary128 conversion, and thread CPU time. The signal tests exercise
+binary128 conversion, thread CPU time, reentrant user and group lookups,
+caller-owned mount records from `getmntent_r`, and hostname lookup. The
+account lookups use WinAnd's guest account table. The signal tests exercise
 blocked signals directed to a guest thread waiting in `sigwaitinfo64`.
 Asynchronous delivery to an unblocked remote thread remains unsupported.
 The ELF fixtures verify SysV variadic scanning and discovery of mapped

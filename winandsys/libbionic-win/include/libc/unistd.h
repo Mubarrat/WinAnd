@@ -84,6 +84,7 @@ BIONIC_API int pipe2(int fds[2], int flags);
 BIONIC_API int64_t readlink(const char* path, char* buffer, size_t size);
 BIONIC_API int64_t readlinkat(int dirfd, const char* path, char* buffer, size_t size);
 BIONIC_API int chdir(const char* path);
+BIONIC_API int bionic_gethostname(char* name, size_t capacity);
 BIONIC_API int fchdir(int fd);
 BIONIC_API char* getcwd(char* buffer, size_t size);
 BIONIC_API int unlink(const char* path);

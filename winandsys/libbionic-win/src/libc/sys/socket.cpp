@@ -5,6 +5,7 @@
 #include <cstring>
 #include <new>
 #include <vector>
+#include "libc/arpa/inet.h"
 
 #include "libc/sys/socket.h"
 #include "libc/netdb.h"
@@ -303,6 +304,78 @@ void bionic_freeaddrinfo(bionic_addrinfo* entry) {
         bionic_free(entry);
         entry = next;
     }
+}
+
+const char* bionic_gai_strerror(int error) {
+    static constexpr const char* messages[] = {"Success", "Address family for hostname not supported",
+        "Temporary failure in name resolution", "Invalid address flags", "Non-recoverable name resolution failure",
+        "Address family not supported", "Memory allocation failure", "No address associated with hostname",
+        "Name or service not known", "Service not supported for socket type", "Socket type not supported",
+        "System error", "Invalid hints", "Unknown protocol", "Argument buffer overflow"};
+    return error >= 0 && error < 15 ? messages[error] : "Unknown address resolution error";
+}
+
+int bionic_inet_pton(int family, const char* text, void* address) {
+    if (family != BIONIC_AF_INET && family != BIONIC_AF_INET6) return fail(97);
+    if (!text || !address) return fail(14);
+    const int status = InetPtonA(family == BIONIC_AF_INET ? AF_INET : AF_INET6, text, address);
+    return status < 0 ? fail(socket_error(WSAGetLastError())) : status;
+}
+
+const char* bionic_inet_ntop(int family, const void* address, char* text, bionic_socklen_t capacity) {
+    if (family != BIONIC_AF_INET && family != BIONIC_AF_INET6) { fail(97); return nullptr; }
+    if (!text || !address) { fail(14); return nullptr; }
+    char formatted[INET6_ADDRSTRLEN];
+    if (!InetNtopA(family == BIONIC_AF_INET ? AF_INET : AF_INET6, address, formatted, sizeof(formatted))) {
+        fail(socket_error(WSAGetLastError()));
+        return nullptr;
+    }
+    const auto length = std::strlen(formatted) + 1;
+    if (length > capacity) { fail(28); return nullptr; }
+    std::memcpy(text, formatted, length);
+    return text;
+}
+
+char* bionic_inet_ntoa(bionic_in_addr address) {
+    thread_local char text[INET_ADDRSTRLEN];
+    return bionic_inet_ntop(BIONIC_AF_INET, &address, text, sizeof(text)) ? text : nullptr;
+}
+
+int bionic_inet_aton(const char* text, bionic_in_addr* address) {
+    if (!text) return 0;
+    uint32_t prefix = 0;
+    for (unsigned part = 0; part < 4; ++part) {
+        if (*text < '0' || *text > '9') return 0;
+        const char* next = text;
+        unsigned base = 10;
+        if (*next == '0') {
+            base = 8;
+            if (next[1] == 'x' || next[1] == 'X') { base = 16; next += 2; }
+        }
+        const char* digits = next;
+        uint32_t value = 0;
+        for (;; ++next) {
+            const unsigned char ch = *next;
+            const unsigned digit = ch >= '0' && ch <= '9' ? ch - '0'
+                : (ch | 32) >= 'a' && (ch | 32) <= 'f' ? (ch | 32) - 'a' + 10 : 16;
+            if (digit >= base) break;
+            if (value > (UINT32_MAX - digit) / base) return 0;
+            value = value * base + digit;
+        }
+        if (next == digits) return 0;
+        if (*next == '.') {
+            if (part == 3 || value > 255) return 0;
+            prefix = (prefix << 8) | value;
+            text = next + 1;
+            continue;
+        }
+        while (*next == ' ' || (*next >= '\t' && *next <= '\r')) ++next;
+        if (*next || (part && value > (UINT32_MAX >> (part * 8)))) return 0;
+        const uint32_t result = part ? (prefix << ((4 - part) * 8)) | value : value;
+        if (address) address->s_addr = htonl(result);
+        return 1;
+    }
+    return 0;
 }
 
 int bionic_getaddrinfo(const char* node, const char* service,

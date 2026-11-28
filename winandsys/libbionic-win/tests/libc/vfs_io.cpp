@@ -24,6 +24,9 @@
 #include "libc/fnmatch.h"
 #include "libc/mntent.h"
 #include "libc/stdio_ext.h"
+#include "libc/grp.h"
+#include "libc/pwd.h"
+#include "libc/arpa/inet.h"
 #include "libc/fts.h"
 #include "libc/sys/xattr.h"
 #include "libc/ftw.h"
@@ -1855,6 +1858,42 @@ static void guest_fts_reports_sorted_children_and_skips_subtrees() {
 }
 
 
+static void guest_inet_converts_legacy_ipv4_and_strict_ipv6() {
+    bionic_in_addr ipv4{};
+    unsigned char ipv6[16]{};
+    char text[46]{};
+
+    const int legacy = bionic_inet_aton("0177.0x1", &ipv4);
+    const int strict = bionic_inet_pton(BIONIC_AF_INET6, "2001:db8::1", ipv6);
+    const auto* rendered = bionic_inet_ntop(BIONIC_AF_INET6, ipv6, text, sizeof(text));
+
+    require(legacy == 1 && std::string_view(bionic_inet_ntoa(ipv4)) == "127.0.0.1");
+    require(strict == 1 && rendered == text && std::string_view(text) == "2001:db8::1");
+    require(bionic_inet_pton(BIONIC_AF_INET, "127.1", &ipv4) == 0);
+    require(bionic_inet_aton("4294967296", &ipv4) == 0);
+    require(bionic_inet_ntop(BIONIC_AF_INET6, ipv6, text, 4) == nullptr && errno == 28);
+}
+
+static void guest_utimes_sets_microsecond_timestamps() {
+    const auto root = create_test_directory();
+    auto path = root + "/utimes-XXXXXX";
+    const int fd = mkstemp(path.data());
+    require(fd >= 3);
+    const bionic_timeval times[] = {{1700000000, 123456}, {1700000001, 654321}};
+    const bionic_timeval invalid[] = {{1700000000, -1}, {1700000001, 0}};
+    struct stat metadata{};
+
+    const int updated = utimes(path.c_str(), times);
+    const int read = fstat(fd, &metadata);
+    const int rejected = utimes(path.c_str(), invalid);
+    const int error = errno;
+
+    require(updated == 0 && read == 0 && rejected == -1 && error == 22);
+    require(metadata.st_atim.tv_sec == times[0].tv_sec && metadata.st_atim.tv_nsec == 123456000);
+    require(metadata.st_mtim.tv_sec == times[1].tv_sec && metadata.st_mtim.tv_nsec == 654321000);
+    require(close(fd) == 0 && bionic_remove(path.c_str()) == 0 && bionic_remove(root.c_str()) == 0);
+}
+
 static void guest_xattrs_persist_and_preserve_case() {
     const auto root = create_test_directory();
     auto path = root + "/xattr-XXXXXX";
@@ -1926,6 +1965,22 @@ static void guest_qsort_calls_sysv_comparator() {
     require(values[0] == -1 && values[1] == 0 && values[2] == 3 && values[3] == 3 && values[4] == 4);
 }
 
+static void guest_bsearch_uses_the_sysv_comparator() {
+    const auto library = GetModuleHandleW(L"libbionic-win.dll");
+    require(library != nullptr);
+    using Search = void* (BIONIC_CALL *)(const void*, const void*, size_t, size_t, bionic_compare_fn);
+    const auto search = reinterpret_cast<Search>(GetProcAddress(library, "bsearch"));
+    require(search != nullptr);
+    const int values[] = {-4, 0, 3, 19};
+    const int key = 3;
+    const int absent = 4;
+
+    const auto* match = search(&key, values, std::size(values), sizeof(int), compare_guest_ints);
+    const auto* miss = search(&absent, values, std::size(values), sizeof(int), compare_guest_ints);
+
+    require(match == &values[2] && miss == nullptr);
+}
+
 static void guest_fscanf_preserves_the_first_unmatched_character() {
     auto* stream = bionic_tmpfile();
     require(stream != nullptr);
@@ -1942,6 +1997,44 @@ static void guest_fscanf_preserves_the_first_unmatched_character() {
     require(bionic_fgetc(stream) == 'X');
     require(bionic_fscanf(stream, "%d", &number) == -1);
     require(bionic_fclose(stream) == 0);
+}
+
+static void guest_identity_lookups_use_caller_owned_storage() {
+    passwd account{}, *user = nullptr;
+    group primary{}, *group_result = nullptr;
+    char user_buffer[64]{};
+    char group_buffer[65]{};
+    char hostname[256]{};
+
+    const int user_status = getpwuid_r(getuid(), &account, user_buffer, sizeof(user_buffer), &user);
+    const int group_status = getgrnam_r("u0_a0", &primary, group_buffer + 1,
+                                      sizeof(group_buffer) - 1, &group_result);
+    const int host_status = bionic_gethostname(hostname, sizeof(hostname));
+
+    require(user_status == 0 && user == &account && account.pw_name == user_buffer);
+    require(std::string_view(account.pw_name) == "u0_a0");
+    require(group_status == 0 && group_result == &primary && primary.gr_gid == getgid());
+    require(primary.gr_mem && !primary.gr_mem[0] &&
+            reinterpret_cast<uintptr_t>(primary.gr_mem) % alignof(char*) == 0);
+    require(host_status == 0 && hostname[0] != '\0');
+    require(getgrgid_r(getgid(), &primary, group_buffer, 1, &group_result) == 34 && !group_result);
+    require(getpwnam_r("missing-user", &account, user_buffer, sizeof(user_buffer), &user) == 0 && !user);
+}
+
+static void guest_mount_table_reentrant_read_preserves_prior_records() {
+    auto* stream = bionic_tmpfile();
+    require(stream != nullptr);
+    require(bionic_fputs("one /first\\040path tmpfs rw 0 0\ntwo /second tmpfs ro 1 2\n", stream) == 0);
+    require(bionic_fseek(stream, 0, SEEK_SET) == 0);
+    mntent first{}, second{};
+    char first_buffer[64]{}, second_buffer[64]{};
+
+    const auto* first_result = getmntent_r(stream, &first, first_buffer, sizeof(first_buffer));
+    const auto* second_result = getmntent_r(stream, &second, second_buffer, sizeof(second_buffer));
+
+    require(first_result == &first && std::string_view(first.mnt_dir) == "/first path");
+    require(second_result == &second && std::string_view(second.mnt_fsname) == "two");
+    require(second.mnt_freq == 1 && second.mnt_passno == 2 && endmntent(stream) == 1);
 }
 
 static void guest_mount_table_decodes_escaped_fields() {
@@ -1963,11 +2056,16 @@ static void guest_mount_table_decodes_escaped_fields() {
 void run_vfs_io_tests() {
     guest_munmap_trims_anonymous_mapping_tail();
     guest_fts_reports_sorted_children_and_skips_subtrees();
+    guest_inet_converts_legacy_ipv4_and_strict_ipv6();
+    guest_utimes_sets_microsecond_timestamps();
     guest_xattrs_persist_and_preserve_case();
     guest_stdio_locking_mode_and_explicit_lock();
     guest_rewind_clears_eof_and_restores_position();
     guest_qsort_calls_sysv_comparator();
+    guest_bsearch_uses_the_sysv_comparator();
     guest_fscanf_preserves_the_first_unmatched_character();
+    guest_identity_lookups_use_caller_owned_storage();
+    guest_mount_table_reentrant_read_preserves_prior_records();
     guest_mount_table_decodes_escaped_fields();
     guest_fd_tag_belongs_to_the_descriptor();
     guest_fnmatch_applies_character_classes_and_path_rules();

@@ -18,6 +18,12 @@ BIONIC_API void* bionic_memset(void* destination, int value, size_t size) {
     return memset(destination, value, size);
 }
 
+BIONIC_API void* memset_explicit(void* destination, int value, size_t size) {
+    auto* bytes = static_cast<volatile unsigned char*>(destination);
+    for (size_t i = 0; i < size; ++i) bytes[i] = static_cast<unsigned char>(value);
+    return destination;
+}
+
 BIONIC_API void* bionic_memmove(void* destination, const void* source, size_t size) {
     return memmove(destination, source, size);
 }

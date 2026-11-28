@@ -1,7 +1,22 @@
 #include <Windows.h>
 #include <cstdio>
+#include <cstring>
+#include "libc/unistd.h"
 #include "libc/sys/utsname.h"
 #include "libc/errno.h"
+
+int bionic_gethostname(char* name, size_t capacity) {
+    if (!name) { errno = 14; return -1; }
+    char hostname[256]{};
+    DWORD length = sizeof(hostname);
+    if (!GetComputerNameExA(ComputerNameDnsHostname, hostname, &length)) {
+        errno = 5;
+        return -1;
+    }
+    if (capacity <= length) { errno = 36; return -1; }
+    std::memcpy(name, hostname, length + 1);
+    return 0;
+}
 
 int uname(utsname* info) {
     static_assert(sizeof(utsname) == 390);
@@ -20,8 +35,9 @@ int uname(utsname* info) {
     std::snprintf(info->release, SYS_NMLN, "4.13.0-winand");
     std::snprintf(info->version, SYS_NMLN, "WinAnd on Windows build %lu", version.dwBuildNumber);
     DWORD size = SYS_NMLN;
-    GetComputerNameExA(ComputerNameDnsHostname, info->nodename, &size);
-    size = SYS_NMLN;
+    const int saved = errno;
+    bionic_gethostname(info->nodename, sizeof(info->nodename));
+    errno = saved;
     GetComputerNameExA(ComputerNameDnsDomain, info->domainname, &size);
     return 0;
 }

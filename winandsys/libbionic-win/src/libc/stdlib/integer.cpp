@@ -1,4 +1,12 @@
 #include "libc/stdlib.h"
+
+extern "C" BIONIC_CALL int64_t bionic_atol(const char* text) {
+    return bionic_strtoll(text, nullptr, 10);
+}
+
+extern "C" BIONIC_CALL div_t bionic_div(int numerator, int denominator) {
+    return {numerator / denominator, numerator % denominator};
+}
 #include "libc/errno.h"
 
 namespace {

@@ -1,4 +1,5 @@
 #include "libc/pwd.h"
+#include "libc/grp.h"
 #include "libc/signal.h"
 #include "libc/unistd.h"
 #include "libc/errno.h"
@@ -11,16 +12,64 @@ constexpr uint32_t guest_app_id = 10000;
 struct Account { const char* name; uint32_t id; };
 constexpr Account accounts[] = {{"root", 0}, {"system", 1000}, {"shell", 2000}, {"u0_a0", guest_app_id}};
 
-static_assert(sizeof(passwd) == 48);
+static_assert(sizeof(passwd) == 48 && sizeof(group) == 32);
 
-passwd* describe(const Account& account) {
-    thread_local char name[16];
-    thread_local char directory[] = "/";
-    thread_local char shell[] = "/system/bin/sh";
-    thread_local passwd entry;
-    std::strcpy(name, account.name);
-    entry = {name, nullptr, account.id, account.id, nullptr, directory, shell};
-    return &entry;
+const Account* find_account(const char* name) {
+    if (name) {
+        for (const auto& account : accounts)
+            if (std::strcmp(name, account.name) == 0) return &account;
+    }
+    return nullptr;
+}
+
+const Account* find_account(uint32_t id) {
+    for (const auto& account : accounts)
+        if (id == account.id) return &account;
+    return nullptr;
+}
+
+int describe(const Account* account, passwd* entry, char* buffer, size_t size, passwd** result) {
+    if (!result) return 22;
+    *result = nullptr;
+    if (!account) return 0;
+    if (!entry || !buffer) return 22;
+    constexpr char directory[] = "/", shell[] = "/system/bin/sh";
+    const size_t name_size = std::strlen(account->name) + 1;
+    if (size < name_size + sizeof(directory) + sizeof(shell)) return 34;
+    auto* home = buffer + name_size;
+    auto* command = home + sizeof(directory);
+    std::memcpy(buffer, account->name, name_size);
+    std::memcpy(home, directory, sizeof(directory));
+    std::memcpy(command, shell, sizeof(shell));
+    *entry = {buffer, nullptr, account->id, account->id, nullptr, home, command};
+    *result = entry;
+    return 0;
+}
+
+int describe(const Account* account, group* entry, char* buffer, size_t size, group** result) {
+    if (!result) return 22;
+    *result = nullptr;
+    if (!account) return 0;
+    if (!entry || !buffer) return 22;
+    const auto padding = -reinterpret_cast<uintptr_t>(buffer) & (alignof(char*) - 1);
+    const auto name_size = std::strlen(account->name) + 1;
+    if (size < padding + sizeof(char*) + name_size) return 34;
+    auto** members = reinterpret_cast<char**>(buffer + padding);
+    char* name = buffer + padding + sizeof(char*);
+    *members = nullptr;
+    std::memcpy(name, account->name, name_size);
+    *entry = {name, nullptr, account->id, members};
+    *result = entry;
+    return 0;
+}
+
+template<typename Entry>
+Entry* describe_account(const Account* account) {
+    thread_local Entry entry{};
+    thread_local char buffer[64];
+    Entry* result = nullptr;
+    describe(account, &entry, buffer, sizeof(buffer), &result);
+    return result;
 }
 
 int fail(int error) {
@@ -40,15 +89,35 @@ int getgroups(int count, uint32_t*) {
 }
 
 passwd* getpwnam(const char* name) {
-    for (const auto& account : accounts)
-        if (std::strcmp(name, account.name) == 0) return describe(account);
-    return nullptr;
+    return describe_account<passwd>(find_account(name));
 }
 
 passwd* getpwuid(uint32_t id) {
-    for (const auto& account : accounts)
-        if (id == account.id) return describe(account);
-    return nullptr;
+    return describe_account<passwd>(find_account(id));
+}
+
+int getpwnam_r(const char* name, passwd* entry, char* buffer, size_t size, passwd** result) {
+    return describe(find_account(name), entry, buffer, size, result);
+}
+
+int getpwuid_r(uint32_t id, passwd* entry, char* buffer, size_t size, passwd** result) {
+    return describe(find_account(id), entry, buffer, size, result);
+}
+
+group* getgrnam(const char* name) {
+    return describe_account<group>(find_account(name));
+}
+
+group* getgrgid(uint32_t id) {
+    return describe_account<group>(find_account(id));
+}
+
+int getgrnam_r(const char* name, group* entry, char* buffer, size_t size, group** result) {
+    return describe(find_account(name), entry, buffer, size, result);
+}
+
+int getgrgid_r(uint32_t id, group* entry, char* buffer, size_t size, group** result) {
+    return describe(find_account(id), entry, buffer, size, result);
 }
 
 int getpgid(int pid) {

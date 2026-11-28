@@ -6,6 +6,8 @@ WinAnd is an independent Android application packager and an in-development nati
 
 The package builder, launcher, and native Windows host build on x64 Windows. Tests execute x86-64 ELF fixtures through the native host. The main build loads `libart.so` from AOSP CI build 16968706 (Android 17, x86-64) with the Android guest unwinder. The opt-in VM startup probe loads `libartpalette-system.so` and passes the observed x86-64 TLS loads and stack-guard setup. The current probe stalls during x86-64 ART thread setup, which expects a Linux guest GS base. Starting the ART VM and launching a real Android Activity remain open. See the [support matrix](winand/SUPPORT.md#support-matrix) for current verification.
 
+On AOSP CI build 16968706, the `libart.so` and `libsqlite.so` import audits pass. The `libandroidfw.so`, `libopenjdk.so`, and `libhwui.so` audits report 13, 12, and 47 unresolved imports respectively. All eight CTest suites passed in `build/winand`.
+
 If startup reports unresolved ELF symbols, open the **Full report** path near the top of the dialog. It contains the complete list and the libraries that import each symbol. See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics).
 
 ## Packaging and portability
@@ -24,7 +26,7 @@ For a trusted package that exceeds the ZIP-bomb thresholds, pass `--no-scan` to 
 | Component | Current role and limits |
 | --- | --- |
 | `winand_runtime.dll` | Exposes `WinAndLaunchV1`, creates a Win32 window and DirectComposition swapchain, and supplies a Windows message loop and normalized mouse and keyboard input. ANGLE, Vulkan, and app-specific Windows desktop integrations are future work. |
-| `libbionic-win.dll` and ELF loading | Provides part of Android's libc, libm, and libdl interfaces. Tests cover linked ELF images, SysV imports and variadic calls, GNU and SysV hash tables, Android relocations, module-local TLS, and recovery from a guest access violation. Guests can discover DWARF unwind metadata through `dl_iterate_phdr`. Direct Linux `%fs` TLS, full signal delivery, and C++ exception unwinding remain open. |
+| `libbionic-win.dll` and ELF loading | Provides part of Android's libc, libm, and libdl interfaces. Tests cover linked ELF images, SysV imports and variadic calls, GNU and SysV hash tables, Android relocations, cross-library dynamic TLS, and guest access-violation recovery. Guests can discover DWARF unwind metadata through `dl_iterate_phdr` and use the optional Android guest unwinder. Guest `%gs` and full signal delivery remain open. |
 | `winand_framework.dll` and `winand_art_bridge.dll` | Define and implement the experimental engine handoff. The ART bridge prefers `bin/android/libart.so` and falls back to the staged ART APEX. It audits strong ELF imports before running constructors. Booting the VM with `JNI_CreateJavaVM` and hosting the Android Activity lifecycle remain open. |
 | AOSP runtime artifacts | The optional Android-enabled preset stages framework and ART files from an x86-64 non-GMS image from AOSP CI or a local AOSP build. The staged libraries need a compatible loader, native dependencies, and matching boot artifacts. |
 

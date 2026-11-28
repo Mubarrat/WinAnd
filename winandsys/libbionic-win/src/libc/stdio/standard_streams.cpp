@@ -549,6 +549,10 @@ int bionic_fputs(const char* text, bionic_stream* stream) {
     return bionic_fwrite(text, 1, size, stream) == size ? 0 : EOF;
 }
 
+extern "C" BIONIC_CALL int bionic_putchar(int ch) {
+    return bionic_fputc(ch, bionic_stdout);
+}
+
 int bionic_fputc(int ch, bionic_stream* stream) {
     const auto byte = static_cast<unsigned char>(ch);
     return bionic_fwrite(&byte, 1, 1, stream) == 1 ? byte : EOF;

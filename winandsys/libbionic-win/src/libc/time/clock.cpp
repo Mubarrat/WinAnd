@@ -149,6 +149,11 @@ extern "C" BIONIC_API int64_t bionic_time(int64_t* output) {
     return seconds;
 }
 
+extern "C" BIONIC_CALL int bionic_timespec_get(bionic_timespec* result, int base) {
+    constexpr int time_utc = 1;
+    return base == time_utc && clock_gettime(CLOCK_REALTIME, result) == 0 ? time_utc : 0;
+}
+
 int clock_getres(int clock, struct bionic_timespec* resolution) {
     if (is_cpu_clock(clock)) {
         const int error = read_cpu_clock(clock, nullptr);

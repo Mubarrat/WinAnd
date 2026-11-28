@@ -40,6 +40,10 @@ double bionic_strtod(const char* text, char** end) {
     return parse(text, end, _strtod_l);
 }
 
+extern "C" BIONIC_CALL double bionic_atof(const char* text) {
+    return bionic_strtod(text, nullptr);
+}
+
 float bionic_strtof(const char* text, char** end) {
     return parse(text, end, _strtof_l);
 }

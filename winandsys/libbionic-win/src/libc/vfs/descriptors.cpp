@@ -35,6 +35,7 @@
 #include "libc/sys/sendfile.h"
 #include "libc/sys/socket.h"
 #include "libc/sys/stat.h"
+#include "libc/sys/time.h"
 #include "libc/unistd.h"
 #include "libc/vfs/path.h"
 #include "libc/vfs/mapping.h"
@@ -1640,6 +1641,17 @@ int utimensat(int dirfd, const char* path, const bionic_timespec times[2], int f
     } catch (const std::bad_alloc&) {
         return fail(12);
     }
+}
+
+int utimes(const char* path, const bionic_timeval times[2]) {
+    if (!path) return fail(14);
+    if (!times) return utimensat(AT_FDCWD, path, nullptr, 0);
+    bionic_timespec converted[2]{};
+    for (size_t i = 0; i < 2; ++i) {
+        if (times[i].tv_usec < 0 || times[i].tv_usec >= 1000000) return fail(22);
+        converted[i] = {times[i].tv_sec, times[i].tv_usec * 1000};
+    }
+    return utimensat(AT_FDCWD, path, converted, 0);
 }
 
 int unlinkat(int dirfd, const char* path, int flags) {

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <locale.h>
+#include <mutex>
 #include <new>
 #include <string>
 
@@ -14,6 +15,9 @@ namespace {
 static_assert(sizeof(bionic_tm) == 56 && offsetof(bionic_tm, tm_gmtoff) == 40);
 thread_local bionic_tm calendar;
 thread_local char zone_name[128];
+char standard_zone[128];
+char daylight_zone[128];
+std::mutex timezone_mutex;
 
 void ignore_invalid_format(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {}
 
@@ -23,6 +27,32 @@ void copy_calendar(bionic_tm& out, const std::tm& tm, int64_t offset, const char
 }
 
 } // namespace
+
+extern "C" {
+int64_t bionic_timezone;
+int bionic_daylight;
+char* bionic_tzname[2]{standard_zone, daylight_zone};
+}
+
+void bionic_tzset() {
+    std::lock_guard lock(timezone_mutex);
+    _tzset();
+    long seconds_west = 0;
+    int observes_daylight = 0;
+    _get_timezone(&seconds_west);
+    _get_daylight(&observes_daylight);
+    bionic_timezone = seconds_west;
+    bionic_daylight = observes_daylight;
+    size_t required;
+    if (_get_tzname(&required, standard_zone, sizeof(standard_zone), 0)) standard_zone[0] = '\0';
+    if (_get_tzname(&required, daylight_zone, sizeof(daylight_zone), 1)) daylight_zone[0] = '\0';
+}
+
+namespace {
+struct InitializeTimezone {
+    InitializeTimezone() { bionic_tzset(); }
+} initialize_timezone;
+}
 
 bionic_tm* bionic_gmtime_r(const int64_t* seconds, bionic_tm* out) {
     std::tm value{};

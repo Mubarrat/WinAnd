@@ -2,6 +2,14 @@
 
 #include <cmath>
 
+extern "C" BIONIC_CALL double bionic_frexp(double value, int* exponent) {
+    return std::frexp(value, exponent);
+}
+
+extern "C" BIONIC_CALL float bionic_frexpf(float value, int* exponent) {
+    return std::frexp(value, exponent);
+}
+
 extern "C" BIONIC_CALL double bionic_modf(double value, double* integral) {
     return std::modf(value, integral);
 }

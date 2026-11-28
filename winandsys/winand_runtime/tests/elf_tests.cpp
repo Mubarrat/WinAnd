@@ -279,7 +279,8 @@ static void check_missing_import_audit(const winand::PackageFile& file) {
         [&](std::string_view name) { missing.emplace_back(name); });
 
     // Assert
-    const std::vector<std::string> expected{"fixture_dependency_read", "fixture_dependency_value"};
+    const std::vector<std::string> expected{"fixture_dependency_read", "fixture_dependency_tls",
+        "fixture_dependency_tls_read", "fixture_dependency_value"};
     if (missing != expected || !audit.FindFunction("fixture_answer"))
         throw std::runtime_error("ELF import audit did not report all missing strong symbols");
 }
@@ -347,6 +348,21 @@ static void check_stack_guard_after_kernel_transition(const winand::elf::Image& 
         throw std::runtime_error("Guest stack guard recovery failed after FS was cleared");
 }
 
+static void check_imported_dynamic_tls(const winand::elf::Image& module) {
+    using Step = int (BIONIC_CALL *)();
+    const auto step = reinterpret_cast<Step>(module.FindFunction("fixture_imported_tls_step"));
+    if (!step) throw std::runtime_error("Missing imported TLS fixture");
+
+    const int first = step();
+    int other = 0;
+    std::thread worker([&] { other = step(); });
+    worker.join();
+    const int second = step();
+
+    if (first != 24 || other != 24 || second != 25)
+        throw std::runtime_error("Imported TLS did not share its dependency's per-thread block");
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc != 3 && argc != 6)
         return 1;
@@ -368,7 +384,8 @@ int wmain(int argc, wchar_t** argv) {
                 if (name != "elf_dependency.so" || dependency)
                     throw std::runtime_error("Unexpected ELF dependency");
                 dependency = std::make_unique<winand::elf::Image>(dependency_file.bytes());
-            });
+            }, {}, {}, winand::elf::Image::Initialization::immediate,
+            [&](std::string_view name) { return dependency->FindTlsSymbol(name); });
         using Answer = int (__attribute__((sysv_abi)) *)(int, int);
         const auto answer = reinterpret_cast<Answer>(module.FindFunction("fixture_answer"));
 
@@ -385,6 +402,7 @@ int wmain(int argc, wchar_t** argv) {
         if (result != 42 || module.FindFunction("absent") || !truncated_rejected)
             throw std::runtime_error("ELF handoff, relocation, or rejection failed");
         check_dynamic_tls(module);
+        check_imported_dynamic_tls(module);
         check_guest_exception_bridge(module);
         check_initializers(module);
         check_stack_guard_after_kernel_transition(module);

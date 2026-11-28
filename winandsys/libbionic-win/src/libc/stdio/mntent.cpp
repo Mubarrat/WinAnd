@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <string>
+#include <cstring>
 
 namespace {
 
@@ -32,6 +33,18 @@ char* mount_field(char*& cursor) {
     return field;
 }
 
+bool parse_mount(char* cursor, mntent& entry) {
+    entry = {};
+    entry.mnt_fsname = mount_field(cursor);
+    entry.mnt_dir = mount_field(cursor);
+    entry.mnt_type = mount_field(cursor);
+    entry.mnt_opts = mount_field(cursor);
+    if (!entry.mnt_opts) return false;
+    if (const auto* frequency = mount_field(cursor)) entry.mnt_freq = atoi(frequency);
+    if (const auto* pass = mount_field(cursor)) entry.mnt_passno = atoi(pass);
+    return true;
+}
+
 } // namespace
 
 bionic_stream* setmntent(const char* path, const char* mode) {
@@ -54,20 +67,29 @@ mntent* getmntent(bionic_stream* stream) {
             const std::unique_ptr<char, decltype(&bionic_free)> owned(line, bionic_free);
             if (length < 0) return nullptr;
             storage.assign(line, static_cast<size_t>(length));
-            char* cursor = storage.data();
-            mntent entry{};
-            entry.mnt_fsname = mount_field(cursor);
-            entry.mnt_dir = mount_field(cursor);
-            entry.mnt_type = mount_field(cursor);
-            entry.mnt_opts = mount_field(cursor);
-            if (!entry.mnt_opts) continue;
-            if (const auto* frequency = mount_field(cursor)) entry.mnt_freq = atoi(frequency);
-            if (const auto* pass = mount_field(cursor)) entry.mnt_passno = atoi(pass);
-            result = entry;
-            return &result;
+            if (parse_mount(storage.data(), result)) return &result;
         }
     } catch (const std::bad_alloc&) {
         errno = 12;
         return nullptr;
+    }
+}
+
+mntent* getmntent_r(bionic_stream* stream, mntent* entry, char* buffer, int size) {
+    if (!stream || !entry || !buffer || size <= 0) { errno = 22; return nullptr; }
+    for (;;) {
+        char* line = nullptr;
+        size_t capacity = 0;
+        const auto length = getline(&line, &capacity, stream);
+        const std::unique_ptr<char, decltype(&bionic_free)> owned(line, bionic_free);
+        if (length < 0) return nullptr;
+        mntent parsed{};
+        if (!parse_mount(line, parsed)) continue;
+        if (length >= size) { errno = 34; return nullptr; }
+        std::memcpy(buffer, line, static_cast<size_t>(length) + 1);
+        const auto rebase = [&](const char* field) { return buffer + (field - line); };
+        *entry = {rebase(parsed.mnt_fsname), rebase(parsed.mnt_dir), rebase(parsed.mnt_type),
+                  rebase(parsed.mnt_opts), parsed.mnt_freq, parsed.mnt_passno};
+        return entry;
     }
 }
