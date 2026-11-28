@@ -4,6 +4,8 @@
 #include "libc/signal.h"
 #include "libc/sched.h"
 #include "libc/sys/resource.h"
+#include "libc/sys/mman.h"
+#include "libc/tls.h"
 #include "libc/sys/utsname.h"
 #include "libc/linux/futex.h"
 
@@ -870,6 +872,50 @@ void run_string_tests();
 void run_vfs_path_tests();
 void run_vfs_io_tests();
 
+void guest_arch_prctl_reports_managed_fs_and_rejects_windows_gs() {
+    const auto library = GetModuleHandleW(L"libbionic-win.dll");
+    require(library != nullptr);
+    using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
+    const auto syscall = reinterpret_cast<Syscall>(GetProcAddress(library, "syscall"));
+    require(syscall != nullptr);
+    const winand::GuestFsScope tls;
+    require(tls.active());
+    constexpr int arch_prctl = 158;
+    uintptr_t base = 0;
+
+    const auto get = syscall(arch_prctl, 0x1003, &base);
+    const auto set = syscall(arch_prctl, 0x1002, base);
+    const auto set_gs = syscall(arch_prctl, 0x1001, base);
+    const int gs_error = errno;
+
+    require(get == 0 && base && *reinterpret_cast<uintptr_t*>(base) == base);
+    require(set == 0 && set_gs == -1 && gs_error == 95);
+}
+
+void guest_mprotect_can_install_a_guard_below_the_windows_stack_guard() {
+    pthread_attr_t attr{};
+    require(pthread_getattr_np(pthread_self(), &attr) == 0);
+    void* base = nullptr;
+    size_t stack_size = 0;
+    size_t guard_size = 0;
+    require(pthread_attr_getstack(&attr, &base, &stack_size) == 0);
+    require(pthread_attr_getguardsize(&attr, &guard_size) == 0);
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const size_t page = system.dwPageSize;
+    require(stack_size > guard_size + page);
+    auto* target = static_cast<char*>(base) + guard_size;
+
+    const int protected_result = mprotect(target, page, PROT_NONE);
+    MEMORY_BASIC_INFORMATION region{};
+    const auto queried = VirtualQuery(target, &region, sizeof(region));
+    const int restored = mprotect(target, page, PROT_READ | PROT_WRITE);
+
+    require(protected_result == 0 && queried && region.State == MEM_COMMIT);
+    require(region.Protect == PAGE_NOACCESS && restored == 0);
+    require(VirtualFree(target, page, MEM_DECOMMIT));
+}
+
 void guest_assert_exits_without_a_dialog() {
     wchar_t executable[32768];
     const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
@@ -910,6 +956,8 @@ int main(int argc, char** argv) {
     guest_signal_sets_cover_the_android_signal_number_range();
     guest_gettimeofday_reports_unix_seconds_and_microseconds();
     guest_system_queries_report_host_page_and_thread_identity();
+    guest_arch_prctl_reports_managed_fs_and_rejects_windows_gs();
+    guest_mprotect_can_install_a_guard_below_the_windows_stack_guard();
     guest_assert_exits_without_a_dialog();
     recursive_mutex_tracks_lock_depth();
     errorcheck_mutex_rejects_invalid_operations();

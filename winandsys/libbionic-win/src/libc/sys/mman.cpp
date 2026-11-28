@@ -78,6 +78,37 @@ DWORD page_protection(int protection, bool copy) {
     return protection & PROT_READ ? PAGE_READONLY : PAGE_NOACCESS;
 }
 
+bool protect_current_stack_reserve(void* address, size_t length, int protection) {
+    if (protection != PROT_NONE && protection != (PROT_READ | PROT_WRITE)) return false;
+    MEMORY_BASIC_INFORMATION current{}, target{};
+    if (!VirtualQuery(&current, &current, sizeof(current)) ||
+        !VirtualQuery(address, &target, sizeof(target)) ||
+        target.AllocationBase != current.AllocationBase || !target.AllocationBase ||
+        (target.Protect & PAGE_GUARD)) return false;
+
+    const auto start = reinterpret_cast<uintptr_t>(address);
+    const auto region_end = reinterpret_cast<uintptr_t>(target.BaseAddress) + target.RegionSize;
+    if (length > region_end - start) return false;
+
+    // Only touch pages below the native growth guard. Windows continues to
+    // manage the live stack and its guard as the thread uses more room.
+    const auto current_page = reinterpret_cast<uintptr_t>(current.BaseAddress);
+    for (auto cursor = region_end; cursor < current_page;) {
+        MEMORY_BASIC_INFORMATION next{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &next, sizeof(next)) ||
+            next.AllocationBase != current.AllocationBase) break;
+        if (next.Protect & PAGE_GUARD) {
+            const DWORD access = page_protection(protection, false);
+            if (target.State == MEM_RESERVE)
+                return VirtualAlloc(address, length, MEM_COMMIT, access) != nullptr;
+            DWORD previous;
+            return target.State == MEM_COMMIT && VirtualProtect(address, length, access, &previous);
+        }
+        cursor = reinterpret_cast<uintptr_t>(next.BaseAddress) + next.RegionSize;
+    }
+    return false;
+}
+
 bool release(const Mapping& mapping) {
     if (mapping.section) return UnmapViewOfFile(mapping.base) != FALSE;
     return VirtualFree(mapping.base, 0, MEM_RELEASE) != FALSE;
@@ -380,7 +411,7 @@ int mprotect(void* address, size_t length, int protection) {
     if (!round_length(length, rounded)) return fail(12);
     std::lock_guard lock(mapping_mutex);
     const auto* mapping = containing(start, rounded);
-    if (!mapping) return fail(12);
+    if (!mapping) return protect_current_stack_reserve(address, rounded, protection) ? 0 : fail(12);
     if (((protection & PROT_READ) && !mapping->readable) ||
         ((protection & PROT_WRITE) && !mapping->writable) ||
         ((protection & PROT_EXEC) && !mapping->executable)) return fail(13);

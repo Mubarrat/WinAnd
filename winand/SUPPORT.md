@@ -195,8 +195,13 @@ import graph and runs its ELF constructors. Set `WINAND_ART_VM_PROBE=1` in
 the launch environment to attempt VM initialization with the same build.
 On AOSP CI build 16968706, the probe loads `libartpalette-system.so`
 and passes ART's anonymous mapping tail trim and the observed x86-64 TLS
-loads. The next observed failure is Windows `STATUS_STACK_OVERFLOW`
-(`0xC00000FD`) during VM initialization.
+loads. WinAnd allows ART to protect inactive pages below the Windows stack
+growth guard. A stack sample places the current startup stall in the
+abort path of ART's `Thread::InitCpu`. The staged x86-64 binary calls
+`arch_prctl(ARCH_SET_GS, ...)` and then reads the ART thread pointer
+through GS. Windows uses GS for its Thread Environment Block. WinAnd
+currently supports querying and restoring its managed guest FS base.
+Guest GS operations return `ENOTSUP`.
 Guest `user.*` extended attributes use Windows filesystem extended attributes.
 The host filesystem must support them, and privileged Linux namespaces are
 unavailable. The stream

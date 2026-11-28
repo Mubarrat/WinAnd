@@ -11,6 +11,7 @@
 #include "libc/errno.h"
 
 extern "C" BIONIC_CALL int bionic_prctl(int option, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d);
+int winand_guest_arch_prctl(int operation, uintptr_t argument);
 
 // x86-64 Linux syscall numbers with the guest SysV C calling convention.
 // The register and stack arguments have the same locations as integer varargs.
@@ -36,6 +37,7 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
     case 59: return execve(reinterpret_cast<const char*>(a), reinterpret_cast<char* const*>(b),
                            reinterpret_cast<char* const*>(c));
     case 157: return bionic_prctl(static_cast<int>(a), b, c, d, e);
+    case 158: return winand_guest_arch_prctl(static_cast<int>(a), b);
     case 186: return gettid();
     case 202: return guest_futex(reinterpret_cast<uint32_t*>(a), static_cast<int>(b),
         static_cast<uint32_t>(c), reinterpret_cast<const bionic_timespec*>(d),

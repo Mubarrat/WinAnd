@@ -13,6 +13,7 @@
 #include <mutex>
 #include <new>
 #include <vector>
+#include "libc/errno.h"
 
 extern "C" uintptr_t winand_read_fs();
 extern "C" void winand_write_fs(uintptr_t);
@@ -167,6 +168,36 @@ int winand_enter_guest_fs(uintptr_t* previous) {
 void winand_leave_guest_fs(uintptr_t previous) {
     --guest_fs_depth;
     winand_write_fs(previous);
+}
+
+int winand_guest_arch_prctl(int operation, uintptr_t argument) {
+    constexpr int set_gs = 0x1001;
+    constexpr int set_fs = 0x1002;
+    constexpr int get_fs = 0x1003;
+    constexpr int get_gs = 0x1004;
+    switch (operation) {
+        case get_fs:
+            if (!argument) {
+                errno = 14;
+                return -1;
+            }
+            *reinterpret_cast<uintptr_t*>(argument) = guest_fs_depth ? guest_slots[0] : 0;
+            return 0;
+        case set_fs:
+            if (guest_fs_depth && argument == guest_slots[0]) {
+                winand_write_fs(argument);
+                return 0;
+            }
+            [[fallthrough]];
+        case set_gs:
+        case get_gs:
+            // GS belongs to the Windows TEB. Guest FS is managed by GuestFsScope.
+            errno = 95;
+            return -1;
+        default:
+            errno = 22;
+            return -1;
+    }
 }
 
 uint64_t winand_tls_register(const void* initialization, size_t initialized_size, size_t size,
