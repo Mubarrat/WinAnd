@@ -4,7 +4,7 @@ WinAnd is an independent Android application packager and an in-development nati
 
 ## Project status
 
-The package builder, launcher, and native Windows host build on x64 Windows. Tests execute x86-64 ELF fixtures through the native host. The previous Android 17 import audit found 31 unresolved imports, including eight exception-unwinding functions. The new AOSP-only input still needs an import audit. Starting the ART VM and launching a real Android Activity remain open. See the [support matrix](winand/SUPPORT.md#support-matrix) for current verification.
+The package builder, launcher, and native Windows host build on x64 Windows. Tests execute x86-64 ELF fixtures through the native host. The ART import audit for AOSP CI build 16968706 (Android 17, x86-64) found 34 unresolved imports, including eight exception-unwinding functions. ART startup stops during import resolution. Starting the ART VM and launching a real Android Activity remain open. See the [support matrix](winand/SUPPORT.md#support-matrix) for current verification.
 
 If startup reports unresolved ELF symbols, open the **Full report** path near the top of the dialog. It contains the complete list and the libraries that import each symbol. See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics).
 

@@ -213,7 +213,9 @@ int wmain(int argc, wchar_t** argv) {
             output.close();
             return 0;
         }
-        const auto extents = SystemExtents(GptPartition(image, L"super"));
+        const auto super = image.size() >= 4100 && Number(image, 4096, 4) == 0x616c4467
+            ? image : GptPartition(image, L"super");
+        const auto extents = SystemExtents(super);
         const std::array<char, 65536> zeros{};
         for (const auto& extent : extents) {
             Write(output, extent.source);
