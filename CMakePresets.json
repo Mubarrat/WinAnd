@@ -58,7 +58,7 @@
         },
         {
             "name": "ninja-clang-cl-aosp-debug",
-            "displayName": "Windows x64 Debug + Android 17 SDK prebuilts",
+            "displayName": "Windows x64 Debug + local AOSP system image",
             "inherits": "ninja-clang-cl-debug",
             "cacheVariables": {
                 "WINAND_FETCH_AOSP_PREBUILTS": "ON"

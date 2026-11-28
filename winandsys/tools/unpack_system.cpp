@@ -153,16 +153,67 @@ std::vector<Extent> SystemExtents(Bytes super) {
     throw std::runtime_error("Android super image has no populated system partition");
 }
 
+void WriteSparseSystem(Bytes image, std::ofstream& output) {
+    const auto header_size = Number(image, 8, 2);
+    const auto chunk_header_size = Number(image, 10, 2);
+    const auto block_size = Number(image, 12, 4);
+    const auto blocks = Number(image, 16, 4);
+    const auto chunks = Number(image, 20, 4);
+    if (Number(image, 4, 2) != 1 || header_size < 28 || chunk_header_size < 12 ||
+        !block_size || block_size % 4 || header_size > image.size() ||
+        chunks > (image.size() - header_size) / chunk_header_size ||
+        blocks * block_size > 64ULL * 1024 * 1024 * 1024)
+        throw std::runtime_error("Invalid Android sparse image header");
+
+    auto offset = header_size;
+    auto remaining = blocks;
+    std::array<char, 65536> buffer{};
+    for (std::uint64_t index = 0; index < chunks; ++index) {
+        const auto header = Slice(image, offset, chunk_header_size);
+        const auto type = Number(header, 0, 2);
+        const auto chunk_blocks = Number(header, 4, 4);
+        const auto total = Number(header, 8, 4);
+        if (total < chunk_header_size || chunk_blocks > remaining)
+            throw std::runtime_error("Invalid Android sparse chunk header");
+        const auto payload = Slice(image, offset + chunk_header_size, total - chunk_header_size);
+        offset += total;
+        remaining -= chunk_blocks;
+        auto length = chunk_blocks * block_size;
+        if (type == 0xcac1 && payload.size() == length) {
+            Write(output, payload);
+        } else if ((type == 0xcac2 && payload.size() == 4) ||
+                   (type == 0xcac3 && payload.empty())) {
+            for (size_t position = 0; position < buffer.size(); ++position)
+                buffer[position] = payload.empty() ? 0 : payload[position % 4];
+            while (length) {
+                const auto count = (std::min)(length, std::uint64_t{buffer.size()});
+                Write(output, Bytes(buffer).first(static_cast<size_t>(count)));
+                length -= count;
+            }
+        } else if (type != 0xcac4 || length || payload.size() != 4) {
+            throw std::runtime_error("Invalid Android sparse chunk");
+        }
+    }
+    if (remaining || offset != image.size())
+        throw std::runtime_error("Android sparse image length does not match its header");
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc != 3)
-            throw std::runtime_error("Usage: winand_unpack_system <disk-image> <system-partition>");
+            throw std::runtime_error("Usage: winand_unpack_system <sparse-or-disk-image> <system-partition>");
         const winand::PackageFile disk(argv[1]);
-        const auto extents = SystemExtents(GptPartition(disk.bytes(), L"super"));
+        const auto image = disk.bytes();
         std::ofstream output(std::filesystem::path(argv[2]), std::ios::binary | std::ios::trunc);
         output.exceptions(std::ios::badbit | std::ios::failbit);
+        if (Number(image, 0, 4) == 0xed26ff3a) {
+            WriteSparseSystem(image, output);
+            output.close();
+            return 0;
+        }
+        const auto extents = SystemExtents(GptPartition(image, L"super"));
         const std::array<char, 65536> zeros{};
         for (const auto& extent : extents) {
             Write(output, extent.source);

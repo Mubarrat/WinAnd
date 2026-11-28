@@ -16,6 +16,7 @@
 
 //
 // The values in this file came from reading the bits of <math.h>'s NAN back from a union.
+// WinAnd makes the binary128 NaN constants available on Windows x64 (LLP64).
 //
 
 #define f_QNAN 0x7fc00000

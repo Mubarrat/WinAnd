@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Windows SCM registration, startup, recovery, status, start, stop, restart, and removal. The elevated lifecycle test below is opt-in |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. The latest staged Android 17 audit found 31 unresolved imports. ART VM startup and Android Activity rendering remain open |
+| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. The previous SDK image audit found 31 unresolved imports. AOSP-only image verification, ART VM startup, and Android Activity rendering remain open |
 
 ## Windows services
 
@@ -108,27 +108,29 @@ vector renderer supports basic filled paths. Gradients, clipping groups,
 and theme-dependent drawables may still require a raster icon in the APK or
 its density split. WebP decoding depends on the Windows WIC codec.
 
-## Android 17 SDK prebuilts
+## AOSP image staging
 
-Use the opt-in CMake preset to download and stage Google's Android 17 x86-64
-Google APIs SDK image, revision 8. The archive is about 2.14 GB and extraction
-uses additional disk space. Review the Android SDK system image terms before
-enabling it. The staged artifacts are for local development.
+Download the system image artifact from a successful x86-64 non-GMS build
+on [AOSP CI](https://ci.android.com/), such as the `gsi_x86_64-user` target
+on an AOSP GSI branch. Record the branch, target, build ID, artifact name,
+and SHA-256. Extract `system.img` if the artifact comes in a ZIP. WinAnd
+accepts raw ext4 and EROFS images and expands Android sparse images
+automatically. A local build from AOSP source is also supported. Use the
+optional notices argument to stage notices from the matching build.
 
 ```powershell
-cmake --preset ninja-clang-cl-aosp-debug
+cmake --preset ninja-clang-cl-aosp-debug -DWINAND_AOSP_SYSTEM_IMAGE=C:/aosp/system.img -DWINAND_AOSP_IMAGE_NOTICES=C:/aosp/NOTICE.txt
 cmake --build --preset build-ninja-clang-aosp-debug --target aosp_prebuilts
 ```
 
-CMake verifies downloads and unpacks the SDK ZIP. A small native Windows
-tool reads the GPT and Android logical partition tables. The build then
-invokes pinned portable Windows filesystem tools for the system partition
-and the ART APEX.
-The latter can contain either EROFS or ext4. No installer, Soong build,
-Linux environment, or PowerShell script is required by the build.
+CMake verifies the downloaded extraction tools. The Windows staging step
+extracts the system filesystem and ART APEX using those portable tools.
+It checks the ART ELF architecture and rejects recognized Google app and
+APEX names in the system image. Verify the image's provenance and shipped
+file licenses separately.
 All Windows presets share `build/winand`. Reconfigure with the desired
 preset before switching between Debug, Release, and the Android-enabled build.
-Android downloads and staged files live under `build/winand/winandsys`.
+Extraction tools and staged files live under `build/winand/winandsys`.
 The extracted system goes to `build/winand/winandsys/system`. The system
 framework stays under `framework/`. ART retains its APEX paths under
 `apex/com.android.art/`, including `lib64/libart.so` and
@@ -143,8 +145,8 @@ These files are ELF modules. The copy does not resolve their dependencies
 or register them as Windows DLLs.
 
 On a machine that cannot download from CMake, set
-`WINAND_AOSP_DOWNLOAD_CACHE` to a directory containing the original archives
-and tool files. CMake checks cached files against the same pinned hashes.
+`WINAND_AOSP_DOWNLOAD_CACHE` to a directory containing the extraction tool
+archives and executables. CMake checks cached tools against pinned hashes.
 
 These are Linux Android binaries. The first execution milestone is an
 ART adapter that can load ELF and resolve its Bionic dependencies, then
@@ -188,7 +190,7 @@ Asynchronous delivery to an unblocked remote thread remains unsupported.
 The ELF fixtures verify SysV variadic scanning and discovery of mapped
 `PT_GNU_EH_FRAME` metadata through `dl_iterate_phdr`.
 
-The Android 17 x86-64 revision 8 audit found 31 unresolved imports, including
+The previous Android 17 x86-64 SDK image audit found 31 unresolved imports, including
 eight `_Unwind_*` functions. The remaining imports also include process
 management, identity, filesystem, and signal APIs. Use the audit from your
 own launch for the exact list. Before claiming ART startup, verify that

@@ -6,7 +6,7 @@ add_subdirectory(libbionic-win)
 add_subdirectory(winand_framework)
 add_subdirectory(winand_runtime)
 
-option(WINAND_FETCH_AOSP_PREBUILTS "Fetch and stage Google's Android 17 x86-64 SDK image" OFF)
+option(WINAND_FETCH_AOSP_PREBUILTS "Stage a locally supplied x86-64 AOSP system image" OFF)
 if(WINAND_FETCH_AOSP_PREBUILTS)
     include(cmake/FetchAospPrebuilts.cmake)
     add_dependencies(winand_runtime aosp_prebuilts)
