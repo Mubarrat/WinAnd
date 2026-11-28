@@ -1,10 +1,12 @@
 #include "libc/sys/uio.h"
 #include "libc/unistd.h"
 
+#include <Windows.h>
 #include <algorithm>
 #include <cstring>
 #include <memory>
 #include <new>
+#include <span>
 
 #include "libc/errno.h"
 
@@ -80,6 +82,45 @@ int64_t readv(int fd, const iovec* buffers, int count) {
 
 int64_t writev(int fd, const iovec* buffers, int count) {
     return vector_io(fd, buffers, count, true, false, 0);
+}
+
+int64_t process_vm_readv(int pid, const iovec* local, unsigned long long local_count,
+                         const iovec* remote, unsigned long long remote_count, unsigned long long flags) {
+    if (flags || local_count > kMaxVectors || remote_count > kMaxVectors) return fail(22);
+    if (!local_count || !remote_count) return 0;
+    if (!local || !remote) return fail(14);
+    if (pid != getpid()) return fail(pid <= 0 ? 3 : 1);
+    for (const auto vectors : {std::span(local, static_cast<size_t>(local_count)),
+                               std::span(remote, static_cast<size_t>(remote_count))}) {
+        size_t length = 0;
+        for (const auto& vector : vectors) {
+            if (vector.iov_len > static_cast<size_t>(INT64_MAX) - length) return fail(22);
+            length += vector.iov_len;
+        }
+    }
+
+    size_t in_index = 0, out_index = 0, in_offset = 0, out_offset = 0, total = 0;
+    while (in_index < remote_count && out_index < local_count && total < kMaxTransfer) {
+        const auto& in = remote[in_index];
+        const auto& out = local[out_index];
+        if (in_offset == in.iov_len) { ++in_index; in_offset = 0; continue; }
+        if (out_offset == out.iov_len) { ++out_index; out_offset = 0; continue; }
+        const auto source = reinterpret_cast<uintptr_t>(in.iov_base);
+        const auto destination = reinterpret_cast<uintptr_t>(out.iov_base);
+        const auto length = (std::min)({in.iov_len - in_offset, out.iov_len - out_offset, kMaxTransfer - total});
+        if (!source || !destination || in_offset > UINTPTR_MAX - source ||
+            out_offset > UINTPTR_MAX - destination)
+            return total ? static_cast<int64_t>(total) : fail(14);
+        SIZE_T copied = 0;
+        const auto ok = ReadProcessMemory(GetCurrentProcess(),
+            reinterpret_cast<const void*>(source + in_offset),
+            reinterpret_cast<void*>(destination + out_offset), length, &copied);
+        total += copied;
+        if (!ok || copied != length) return total ? static_cast<int64_t>(total) : fail(14);
+        in_offset += copied;
+        out_offset += copied;
+    }
+    return static_cast<int64_t>(total);
 }
 
 int64_t preadv64(int fd, const iovec* buffers, int count, int64_t offset) {

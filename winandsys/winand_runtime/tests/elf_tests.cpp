@@ -5,6 +5,7 @@
 #include "libdl/dlfcn.h"
 #include "libc/android/dlext.h"
 #include "libc/link.h"
+#include "libc/tls.h"
 #include "libc/sys/ucontext.h"
 
 #include <Windows.h>
@@ -57,6 +58,20 @@ static void check_program_header_iteration(const winand::PackageFile& dependency
     // Assert
     if (loaded != 23 || unloaded != 0)
         throw std::runtime_error("Guest dl_iterate_phdr did not expose mapped unwind metadata");
+}
+
+static void check_deferred_initializers(const winand::PackageFile& dependency) {
+    // Arrange
+    winand::elf::Image image(dependency.bytes(), {}, {}, {}, {},
+                            winand::elf::Image::Initialization::deferred);
+    const auto* value = static_cast<const int*>(image.FindSymbol("fixture_dependency_value"));
+    if (!value || *value != 0) throw std::runtime_error("Deferred image initialized before publication");
+
+    // Act
+    image.Initialize();
+
+    // Assert
+    if (*value != 19) throw std::runtime_error("Deferred ELF constructor did not execute");
 }
 
 static void check_android_dlopen_ext() {
@@ -269,8 +284,58 @@ static void check_missing_import_audit(const winand::PackageFile& file) {
         throw std::runtime_error("ELF import audit did not report all missing strong symbols");
 }
 
+static void check_guest_cpp_unwind(const wchar_t* fixture_path, const wchar_t* libcxx_path,
+                                   const wchar_t* unwind_path) {
+    // Arrange
+    const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
+    const auto resolve_bionic = [bionic](std::string_view name) -> void* {
+        return reinterpret_cast<void*>(GetProcAddress(bionic, std::string(name).c_str()));
+    };
+    const winand::PackageFile unwind_file(unwind_path);
+    const winand::elf::Image unwind(unwind_file.bytes(), resolve_bionic);
+    const winand::PackageFile libcxx_file(libcxx_path);
+    const winand::elf::Image libcxx(libcxx_file.bytes(), [&](std::string_view name) -> void* {
+        if (auto* symbol = unwind.FindSymbol(name)) return symbol;
+        return resolve_bionic(name);
+    }, [](std::string_view name) {
+        if (name != "libc.so" && name != "libm.so" && name != "libdl.so")
+            throw std::runtime_error("Unexpected libc++ dependency");
+    });
+    const winand::PackageFile fixture_file(fixture_path);
+    const winand::elf::Image fixture(fixture_file.bytes(), [&](std::string_view name) -> void* {
+        if (auto* symbol = libcxx.FindSymbol(name)) return symbol;
+        return unwind.FindSymbol(name);
+    }, [](std::string_view name) {
+        if (name != "libc++.so") throw std::runtime_error("Unexpected unwind fixture dependency");
+    });
+
+    // Act
+    using Catch = int (BIONIC_CALL *)();
+    const auto run = reinterpret_cast<Catch>(fixture.FindFunction("fixture_catch_exception"));
+    const winand::GuestFsScope tls;
+    if (!tls.active()) throw std::runtime_error("Unable to install the guest FS base");
+    const int result = run ? run() : -1;
+
+    // Assert
+    if (result != 42) throw std::runtime_error("Guest C++ exception did not unwind its cleanup frame");
+}
+
+static void BIONIC_CALL cross_windows_kernel() { Sleep(1); }
+
+static void check_stack_guard_after_kernel_transition(const winand::elf::Image& module) {
+    // Arrange
+    using Probe = int (BIONIC_CALL *)(void (BIONIC_CALL *)());
+    const auto probe = reinterpret_cast<Probe>(module.FindFunction("fixture_stack_guard"));
+    const winand::GuestFsScope tls;
+    if (!tls.active()) return;
+
+    // Act and assert
+    if (!probe || probe(cross_windows_kernel) != 1)
+        throw std::runtime_error("Guest stack guard changed across a Windows kernel transition");
+}
+
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 3)
+    if (argc != 3 && argc != 6)
         return 1;
     try {
         // Arrange
@@ -282,6 +347,7 @@ int wmain(int argc, wchar_t** argv) {
         check_dynamic_linker(dependency_file);
         check_android_dlopen_ext();
         check_program_header_iteration(dependency_file);
+        check_deferred_initializers(dependency_file);
         std::unique_ptr<winand::elf::Image> dependency;
         const winand::elf::Image module(file.bytes(),
             [&](std::string_view name) { return dependency->FindSymbol(name); },
@@ -308,6 +374,8 @@ int wmain(int argc, wchar_t** argv) {
         check_dynamic_tls(module);
         check_guest_exception_bridge(module);
         check_initializers(module);
+        check_stack_guard_after_kernel_transition(module);
+        if (argc == 6) check_guest_cpp_unwind(argv[3], argv[4], argv[5]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

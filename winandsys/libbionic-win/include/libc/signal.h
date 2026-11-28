@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stddef.h>
 #include "export.h"
 
 typedef uint64_t bionic_sigset_t;
@@ -11,6 +12,7 @@ typedef bionic_sigset_t bionic_sigset64_t;
 #define BIONIC_SIG_UNBLOCK 1
 #define BIONIC_SIG_SETMASK 2
 #define BIONIC_SA_SIGINFO 4
+#define BIONIC_SA_ONSTACK 0x08000000
 #define BIONIC_SA_NODEFER 0x40000000
 #define BIONIC_SA_RESETHAND 0x80000000u
 
@@ -22,6 +24,16 @@ typedef struct {
     void* si_addr;
     uint64_t reserved[13];
 } bionic_siginfo_t;
+
+typedef struct bionic_stack {
+    void* ss_sp;
+    int ss_flags;
+    size_t ss_size;
+} bionic_stack_t;
+
+#define BIONIC_SS_ONSTACK 1
+#define BIONIC_SS_DISABLE 2
+#define BIONIC_MINSIGSTKSZ 2048
 
 struct bionic_sigaction {
     int sa_flags;
@@ -58,9 +70,11 @@ BIONIC_API int pthread_sigmask64(int how, const bionic_sigset64_t* mask, bionic_
 BIONIC_API int sigprocmask(int how, const bionic_sigset_t* mask, bionic_sigset_t* old);
 BIONIC_API int sigprocmask64(int how, const bionic_sigset64_t* mask, bionic_sigset64_t* old);
 BIONIC_API int bionic_raise(int signal);
+BIONIC_API int sigaltstack(const bionic_stack_t* stack, bionic_stack_t* previous);
 BIONIC_API int sigwaitinfo(const bionic_sigset_t* mask, bionic_siginfo_t* info);
 BIONIC_API int sigwaitinfo64(const bionic_sigset64_t* mask, bionic_siginfo_t* info);
 BIONIC_API int tgkill(int process, int tid, int signal);
+BIONIC_API int kill(int process, int signal);
 
 #ifdef __cplusplus
 }

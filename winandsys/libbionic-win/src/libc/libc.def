@@ -1,4 +1,20 @@
 EXPORTS
+    modf=bionic_modf PRIVATE
+    modff=bionic_modff PRIVATE
+    dprintf=bionic_dprintf PRIVATE
+    vdprintf=bionic_vdprintf PRIVATE
+    in6addr_any=bionic_in6addr_any DATA PRIVATE
+    select=bionic_select PRIVATE
+    strcpy=bionic_strcpy PRIVATE
+    strcat=bionic_strcat PRIVATE
+    asprintf=bionic_asprintf PRIVATE
+    strtoimax=bionic_strtoll PRIVATE
+    strtoumax=bionic_strtoull PRIVATE
+    ptrace=bionic_ptrace_unsupported
+    swprintf=bionic_swprintf PRIVATE
+    vswprintf=bionic_vswprintf PRIVATE
+    setbuf=bionic_setbuf PRIVATE
+    prctl=bionic_prctl
     wcsnlen=bionic_wcsnlen PRIVATE
     wcscmp=bionic_wcscmp PRIVATE
     wcsncmp=bionic_wcsncmp PRIVATE
@@ -53,6 +69,9 @@ EXPORTS
     vprintf=bionic_vprintf PRIVATE
     tmpfile=bionic_tmpfile PRIVATE
     tmpfile64=bionic_tmpfile64 PRIVATE
+    bionic_fscanf
+    fscanf=bionic_fscanf PRIVATE
+    vfscanf=bionic_vfscanf PRIVATE
     sscanf=bionic_sscanf PRIVATE
     vsscanf=bionic_vsscanf PRIVATE
     fprintf=bionic_fprintf PRIVATE

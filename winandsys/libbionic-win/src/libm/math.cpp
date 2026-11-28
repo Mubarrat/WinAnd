@@ -2,6 +2,14 @@
 
 #include <cmath>
 
+extern "C" BIONIC_CALL double bionic_modf(double value, double* integral) {
+    return std::modf(value, integral);
+}
+
+extern "C" BIONIC_CALL float bionic_modff(float value, float* integral) {
+    return std::modf(value, integral);
+}
+
 // The guest calls with the x86-64 SysV ABI. The UCRT calls use the host ABI.
 #define MATH_UNARY(name) \
     extern "C" BIONIC_CALL double bionic_##name(double value) { return std::name(value); } \

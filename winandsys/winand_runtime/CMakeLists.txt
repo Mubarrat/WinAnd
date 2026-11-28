@@ -33,6 +33,21 @@ winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win)
 add_dependencies(winand_runtime winand_art_bridge)
 
+set(WINAND_ANDROID_UNWIND_ARCHIVE "" CACHE FILEPATH "Android x86-64 libunwind-exported.a")
+if(WINAND_ANDROID_UNWIND_ARCHIVE)
+    find_program(WINAND_UNWIND_LLD NAMES ld.lld REQUIRED)
+    set(guest_unwinder "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/android/libwinand-unwind.so")
+    add_custom_command(OUTPUT "${guest_unwinder}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/android"
+        COMMAND "${WINAND_UNWIND_LLD}" -shared --hash-style=both --eh-frame-hdr -z separate-code
+            -soname libwinand-unwind.so
+            -o "${guest_unwinder}" --whole-archive "${WINAND_ANDROID_UNWIND_ARCHIVE}" --no-whole-archive
+        DEPENDS "${WINAND_ANDROID_UNWIND_ARCHIVE}"
+        VERBATIM)
+    add_custom_target(winand_guest_unwinder DEPENDS "${guest_unwinder}")
+    add_dependencies(winand_art_bridge winand_guest_unwinder)
+endif()
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
    CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
     get_filename_component(compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -60,6 +75,22 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
         target_link_libraries(winand_elf_tests PRIVATE winand_elf winand_common libbionic-win)
         add_dependencies(winand_elf_tests winand_elf_fixture)
         add_test(NAME winand_runtime.elf_execution COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}")
+        set(WINAND_TEST_ANDROID_LIBCXX "" CACHE FILEPATH "Staged Android libc++.so for guest C++ unwind tests")
+        if(WINAND_ANDROID_UNWIND_ARCHIVE AND WINAND_TEST_ANDROID_LIBCXX)
+            set(unwind_fixture "${CMAKE_CURRENT_BINARY_DIR}/elf_unwind_fixture.so")
+            add_custom_command(OUTPUT "${unwind_fixture}"
+                COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-android
+                    "--ld-path=${WINAND_ELF_TEST_LLD}" -fPIC -fexceptions -fno-stack-protector
+                    -nostdlib -shared "-Wl,--hash-style=both,--eh-frame-hdr,-z,separate-code"
+                    -o "${unwind_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/elf_unwind_fixture.cpp"
+                    "${WINAND_TEST_ANDROID_LIBCXX}"
+                DEPENDS tests/elf_unwind_fixture.cpp "${WINAND_TEST_ANDROID_LIBCXX}" VERBATIM)
+            add_custom_target(winand_elf_unwind_fixture DEPENDS "${unwind_fixture}")
+            add_dependencies(winand_elf_tests winand_elf_unwind_fixture winand_guest_unwinder)
+            add_test(NAME winand_runtime.elf_cpp_unwind COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}"
+                "${unwind_fixture}" "${WINAND_TEST_ANDROID_LIBCXX}" "${guest_unwinder}")
+            set_tests_properties(winand_runtime.elf_cpp_unwind PROPERTIES TIMEOUT 30)
+        endif()
         set(bionic_fixture "${CMAKE_CURRENT_BINARY_DIR}/bionic_fixture.so")
         add_custom_command(OUTPUT "${bionic_fixture}"
             COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu

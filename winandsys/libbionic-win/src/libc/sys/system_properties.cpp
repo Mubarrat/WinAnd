@@ -11,6 +11,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct prop_info {
     std::string name;
@@ -77,6 +78,20 @@ int copy_value(const prop_info* property, char* output) {
 
 int winand_property_seed(const char* name, const char* value) {
     return set_property(name, value, true);
+}
+
+int __system_property_foreach(bionic_property_visitor callback, void* cookie) {
+    if (!callback) return -1;
+    std::vector<const prop_info*> snapshot;
+    try {
+        std::lock_guard lock(mutex);
+        snapshot.reserve(properties.size());
+        for (const auto& entry : properties) snapshot.push_back(&entry.second);
+    } catch (const std::bad_alloc&) {
+        return -1;
+    }
+    for (const auto* property : snapshot) callback(property, cookie);
+    return 0;
 }
 
 int __system_property_set(const char* name, const char* value) {

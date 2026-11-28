@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -16,6 +17,32 @@ namespace winand::elf {
 namespace {
 
 using Bytes = std::span<const char>;
+using Init = void (BIONIC_CALL *)();
+
+struct InitializerFault {
+    DWORD code;
+    uintptr_t instruction;
+    uintptr_t accessed;
+};
+
+int capture_initializer_fault(InitializerFault* fault, const EXCEPTION_RECORD* record) {
+    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION &&
+        record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    fault->code = record->ExceptionCode;
+    fault->instruction = reinterpret_cast<uintptr_t>(record->ExceptionAddress);
+    if (record->NumberParameters >= 2) fault->accessed = record->ExceptionInformation[1];
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+bool run_initializer(Init initializer, InitializerFault* fault) {
+    __try {
+        initializer();
+        return true;
+    } __except(capture_initializer_fault(fault, GetExceptionInformation()->ExceptionRecord)) {
+        return false;
+    }
+}
 
 Bytes Slice(Bytes bytes, std::uint64_t start, std::uint64_t size) {
     if (start > bytes.size() || size > bytes.size() - start)
@@ -247,7 +274,8 @@ std::vector<std::string> Image::NeededLibraries(Bytes bytes) {
 }
 
 Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependency,
-             std::string_view guest_path, ReportMissingImport report_missing) : path_(guest_path) {
+             std::string_view guest_path, ReportMissingImport report_missing,
+             Initialization initialization) : path_(guest_path) {
     File file(bytes);
     const auto strings = file.At(file.Tag(5), file.Tag(10));
     for (const auto& dependency : ReadNeededLibraries(file)) {
@@ -279,7 +307,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
         const auto segment_at = [&](std::uint64_t address, std::uint64_t size, unsigned flags) {
             return std::ranges::any_of(file.segments, [&](const Segment& segment) {
                 return (segment.flags & flags) == flags && address >= segment.address &&
-                    address - segment.address < segment.memory_size &&
+                    address - segment.address <= segment.memory_size &&
                     size <= segment.memory_size - (address - segment.address);
             });
         };
@@ -337,7 +365,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             if (!segment_at(address, 8, 2))
                 throw std::runtime_error("ELF relocation target is not writable");
             std::uintptr_t relocated;
-            if (info == 8 && segment_at(addend, 1, 0)) {
+            if (info == 8 && segment_at(addend, 0, 0)) {
                 relocated = reinterpret_cast<std::uintptr_t>(base + addend);
             } else if (kind == 1 || (kind == 6 && !addend)) {
                 relocated = symbol_address(info >> 32) + addend;
@@ -361,7 +389,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     throw std::runtime_error("Invalid ELF RELR target");
                 std::uint64_t addend;
                 std::memcpy(&addend, base + address, sizeof(addend));
-                if (!segment_at(addend, 1, 0))
+                if (!segment_at(addend, 0, 0))
                     throw std::runtime_error("Invalid ELF RELR addend");
                 const auto value = reinterpret_cast<std::uintptr_t>(base + addend);
                 std::memcpy(base + address, &value, sizeof(value));
@@ -511,11 +539,30 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 static_cast<uint16_t>(file.headers.size() / 56), tls_module_) != 0)
             throw std::runtime_error("Cannot register ELF program headers");
         phdrs_registered_ = true;
-        using Init = void (__attribute__((sysv_abi)) *)();
-        for (const auto entry : initializers) reinterpret_cast<Init>(entry)();
+        initializers_ = std::move(initializers);
+        if (initialization == Initialization::immediate) Initialize();
     } catch (...) {
         Release();
         throw;
+    }
+}
+
+void Image::Initialize() {
+    if (initializers_.empty()) return;
+    std::vector<std::uintptr_t> entries;
+    entries.swap(initializers_);
+    const winand::GuestFsScope tls;
+    const auto base = reinterpret_cast<uintptr_t>(memory_);
+    for (const auto entry : entries) {
+        InitializerFault fault{};
+        if (run_initializer(reinterpret_cast<Init>(entry), &fault)) continue;
+        AddressInfo location{};
+        const auto pc = DescribeAddress(reinterpret_cast<void*>(fault.instruction), location)
+            ? std::format("image+{:#x}", fault.instruction - base)
+            : std::format("{:#x}", fault.instruction);
+        throw std::runtime_error(std::format(
+            "ELF initializer in {} at image+{:#x} faulted ({:#010x}, PC {}, accessed {:#x})",
+            path_, entry - base, fault.code, pc, fault.accessed));
     }
 }
 

@@ -8,11 +8,31 @@
 #include "libc/errno.h"
 
 bool winand_is_guest_code(uintptr_t pc) noexcept;
+using StackCallback = void (BIONIC_CALL *)(void*);
+extern "C" BIONIC_CALL void winand_signal_on_stack(void* top, StackCallback callback, void* data);
+
+__asm__(R"(
+    .att_syntax
+    .text
+    .globl winand_signal_on_stack
+winand_signal_on_stack:
+    pushq %r12
+    movq %rsp, %r12
+    movq %rdi, %rsp
+    andq $-16, %rsp
+    movq %rdx, %rdi
+    callq *%rsi
+    movq %r12, %rsp
+    popq %r12
+    retq
+    .intel_syntax noprefix
+)");
 
 namespace {
 
 static_assert(sizeof(bionic_sigaction) == 32);
 static_assert(sizeof(bionic_siginfo_t) == 128 && offsetof(bionic_siginfo_t, si_addr) == 16);
+static_assert(sizeof(bionic_stack_t) == 24 && offsetof(bionic_stack_t, ss_size) == 16);
 static_assert(sizeof(bionic_ucontext_t) == 816 && offsetof(bionic_ucontext_t, uc_mcontext) == 40);
 
 std::mutex action_mutex;
@@ -25,6 +45,8 @@ struct VehRegistration {
 } registration;
 thread_local bool handling;
 thread_local bionic_sigset_t blocked;
+thread_local bionic_stack_t alternate{nullptr, BIONIC_SS_DISABLE, 0};
+thread_local bool on_alternate;
 thread_local bionic::ThreadSignals local_signals;
 thread_local bionic::ThreadSignals* attached_signals;
 
@@ -35,14 +57,42 @@ bionic::ThreadSignals& thread_signals() {
 constexpr bionic_sigset_t bit(int signal) { return uint64_t{1} << (signal - 1); }
 constexpr auto unblockable = bit(9) | bit(19);
 
+bionic_stack_t current_alt_stack() {
+    auto stack = alternate;
+    if (on_alternate) stack.ss_flags = BIONIC_SS_ONSTACK;
+    return stack;
+}
+
+struct SignalCall {
+    int signal;
+    const bionic_sigaction& action;
+    bionic_siginfo_t& info;
+    bionic_ucontext_t* context;
+};
+
+void BIONIC_CALL invoke_signal(void* argument) {
+    const auto& call = *static_cast<SignalCall*>(argument);
+    if (call.action.sa_flags & BIONIC_SA_SIGINFO)
+        call.action.sa_sigaction(call.signal, &call.info, call.context);
+    else
+        call.action.sa_handler(call.signal);
+}
+
 void call_action(int signal, const bionic_sigaction& action, bionic_siginfo_t& info,
                  bionic_ucontext_t* context) {
     const auto before = blocked;
     blocked |= action.sa_mask;
     if (!(action.sa_flags & BIONIC_SA_NODEFER)) blocked |= bit(signal);
     blocked &= ~unblockable;
-    if (action.sa_flags & BIONIC_SA_SIGINFO) action.sa_sigaction(signal, &info, context);
-    else action.sa_handler(signal);
+    SignalCall call{signal, action, info, context};
+    if ((action.sa_flags & BIONIC_SA_ONSTACK) && !alternate.ss_flags && !on_alternate) {
+        on_alternate = true;
+        const auto top = reinterpret_cast<uintptr_t>(alternate.ss_sp) + alternate.ss_size;
+        winand_signal_on_stack(reinterpret_cast<void*>(top), invoke_signal, &call);
+        on_alternate = false;
+    } else {
+        invoke_signal(&call);
+    }
     blocked = (context ? context->uc_sigmask : before) & ~unblockable;
 }
 
@@ -97,6 +147,7 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     bionic_siginfo_t info{BIONIC_SIGSEGV, 0, mapped ? 2 : 1, 0,
         reinterpret_cast<void*>(address), {}};
     bionic_ucontext_t guest{};
+    guest.uc_stack = current_alt_stack();
     guest.uc_sigmask = blocked;
     auto& registers = guest.uc_mcontext.gregs;
     DWORD64* native[] = {
@@ -153,6 +204,33 @@ int sigaction(int signal, const bionic_sigaction* action, bionic_sigaction* old_
 
 int sigaction64(int signal, const bionic_sigaction* action, bionic_sigaction* old_action) {
     return sigaction(signal, action, old_action);
+}
+
+int sigaltstack(const bionic_stack_t* stack, bionic_stack_t* previous) {
+    const auto before = current_alt_stack();
+    if (stack) {
+        const auto next = *stack;
+        if (on_alternate) {
+            errno = 1;
+            return -1;
+        }
+        if (next.ss_flags == BIONIC_SS_DISABLE) {
+            alternate = {nullptr, BIONIC_SS_DISABLE, 0};
+        } else {
+            if (next.ss_flags || !next.ss_sp ||
+                next.ss_size > UINTPTR_MAX - reinterpret_cast<uintptr_t>(next.ss_sp)) {
+                errno = 22;
+                return -1;
+            }
+            if (next.ss_size < BIONIC_MINSIGSTKSZ) {
+                errno = 12;
+                return -1;
+            }
+            alternate = next;
+        }
+    }
+    if (previous) *previous = before;
+    return 0;
 }
 
 namespace bionic {

@@ -23,5 +23,6 @@ struct MappingRegion {
 };
 
 std::vector<MappingRegion> mapping_regions();
+int name_anonymous_mapping(uintptr_t start, size_t length, const char* name);
 
 } // namespace bionic::vfs

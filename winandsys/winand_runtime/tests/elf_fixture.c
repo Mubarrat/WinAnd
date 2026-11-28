@@ -6,6 +6,14 @@ __attribute__((visibility("default"), naked)) int fixture_fault(const void* addr
     __asm__("movl (%rdi), %eax\n\tretq");
 }
 
+__attribute__((visibility("default"))) int fixture_stack_guard(void (*transition)(void)) {
+    __UINTPTR_TYPE__ before, after;
+    __asm__ volatile("movq %%fs:0x28, %0" : "=r"(before));
+    transition();
+    __asm__ volatile("movq %%fs:0x28, %0" : "=r"(after));
+    return before != 0 && before == after;
+}
+
 extern int fixture_dependency_value;
 extern int fixture_dependency_read(void);
 extern int fixture_optional(void) __attribute__((weak));
@@ -53,6 +61,12 @@ extern int sscanf(const char*, const char*, ...);
 extern int vsscanf(const char*, const char*, __builtin_va_list);
 extern int fprintf(struct guest_stream*, const char*, ...);
 extern int printf(const char*, ...);
+extern int asprintf(char**, const char*, ...);
+extern long strtoimax(const char*, char**, int);
+extern char* strcpy(char*, const char*);
+extern char* strcat(char*, const char*);
+extern void free(void*);
+extern int swprintf(__WCHAR_TYPE__*, __SIZE_TYPE__, const __WCHAR_TYPE__*, ...);
 extern int rand_r(unsigned*);
 extern struct guest_stream* fopen(const char*, const char*);
 extern int fclose(struct guest_stream*);
@@ -130,6 +144,41 @@ static int check_guest_rand_r(void) {
     /* Assert */
     return first == 1103527590 && second == 377401575 && seed == 2524885223u;
 }
+
+static int check_guest_allocating_format(void) {
+    /* Arrange */
+    char input[16];
+    char* output = 0;
+    char* end = 0;
+    strcpy(input, "429496");
+    strcat(input, "7297!");
+
+    /* Act */
+    const long value = strtoimax(input, &end, 10);
+    const int count = asprintf(&output, "%ld%c", value, *end);
+
+    /* Assert */
+    int same = count == 11 && output != 0;
+    for (int i = 0; same && i <= count; ++i) same = input[i] == output[i];
+    free(output);
+    return same;
+}
+
+static int check_guest_wide_format(void) {
+    /* Arrange */
+    __WCHAR_TYPE__ result[16];
+    __WCHAR_TYPE__ truncated[2];
+
+    /* Act */
+    const int count = swprintf(result, 16, L"%3.1ls/%ld/%lc", L"\U0001f600x", 42L, 0x03a9);
+    const int overflow = swprintf(truncated, 2, L"abc");
+
+    /* Assert */
+    return count == 8 && result[0] == ' ' && result[1] == ' ' &&
+        result[2] == 0x1f600 && result[3] == '/' && result[4] == '4' &&
+        result[5] == '2' && result[6] == '/' && result[7] == 0x03a9 &&
+        result[8] == 0 && overflow == -1;
+}
 struct AStatsEvent;
 extern struct AStatsEvent* AStatsEvent_obtain(void);
 extern void AStatsEvent_writeInt64(struct AStatsEvent*, long long);
@@ -164,6 +213,8 @@ __attribute__((visibility("default"))) int fixture_answer(int tens, int ones) {
     if (!check_direct_format()) return 103;
     if (!check_guest_scan()) return 109;
     if (!check_guest_rand_r()) return 110;
+    if (!check_guest_allocating_format()) return 113;
+    if (!check_guest_wide_format()) return 112;
     if (printf("%.*s", 0, "unused") != 0) return 111;
 #endif
     return tens * 10 + ones + *value;

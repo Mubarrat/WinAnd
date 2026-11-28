@@ -603,6 +603,19 @@ void guest_thread_attributes_report_windows_stack_and_identity() {
     require(tid > 0 && tid == state.tid && joined == 0 && pthread_gettid_np(thread) == -1);
 }
 
+void unavailable_linux_process_operations_report_enosys() {
+    // Arrange
+    char path[] = "/system/bin/app_process64";
+    char* args[] = {path, nullptr};
+
+    // Act and assert
+    require(fork() == -1 && errno == 38);
+    require(execv(path, args) == -1 && errno == 38);
+    require(execve(path, args, nullptr) == -1 && errno == 38);
+    require(unshare(0x00020000) == -1 && errno == 38);
+    require(unshare(0) == 0);
+}
+
 void guest_cpu_clocks_report_live_thread_and_process_time() {
     // Arrange
     ThreadInspection state;
@@ -668,6 +681,49 @@ void directed_signals_wake_a_guest_thread_waiting_with_sigwaitinfo() {
     require(probe == 0 && joined == 0);
     require(wait.signal == signal && wait.info.si_signo == signal && wait.info.si_code == -6);
     require(pthread_kill(thread, 0) == 3);
+}
+
+struct AlternateSignalObservation {
+    uintptr_t local_address;
+    int flags;
+    int disable_error;
+};
+
+AlternateSignalObservation alternate_signal{};
+
+void BIONIC_CALL inspect_alternate_signal_stack(int) {
+    char local = 0;
+    bionic_stack_t stack{};
+    alternate_signal.local_address = reinterpret_cast<uintptr_t>(&local);
+    if (sigaltstack(nullptr, &stack) == 0) alternate_signal.flags = stack.ss_flags;
+    const bionic_stack_t disabled{nullptr, BIONIC_SS_DISABLE, 0};
+    if (sigaltstack(&disabled, nullptr) == -1) alternate_signal.disable_error = errno;
+}
+
+void guest_signal_handler_runs_on_its_registered_alternate_stack() {
+    // Arrange
+    constexpr int signal = 10;
+    auto memory = std::make_unique<char[]>(65536);
+    const bionic_stack_t stack{memory.get(), 0, 65536};
+    bionic_stack_t original{};
+    bionic_sigaction action{}, saved{};
+    action.sa_handler = inspect_alternate_signal_stack;
+    action.sa_flags = BIONIC_SA_ONSTACK;
+    require(sigaltstack(&stack, &original) == 0);
+    require(sigaction(signal, &action, &saved) == 0);
+
+    // Act
+    const int raised = bionic_raise(signal);
+    bionic_stack_t afterward{};
+    const int queried = sigaltstack(nullptr, &afterward);
+    require(sigaction(signal, &saved, nullptr) == 0);
+    require(sigaltstack(&original, nullptr) == 0);
+
+    // Assert
+    const auto start = reinterpret_cast<uintptr_t>(memory.get());
+    require(raised == 0 && queried == 0 && afterward.ss_sp == memory.get() && afterward.ss_flags == 0);
+    require(alternate_signal.local_address >= start && alternate_signal.local_address - start < stack.ss_size);
+    require(alternate_signal.flags == BIONIC_SS_ONSTACK && alternate_signal.disable_error == 1);
 }
 
 int raised_signal = 0;
@@ -752,8 +808,9 @@ void guest_resource_queries_report_windows_cpu_time_and_identity() {
     require(process_status == 0 && thread_status == 0 && process.ru_maxrss > 0);
     require(thread.ru_utime.tv_usec >= 0 && thread.ru_utime.tv_usec < 1000000);
     require(thread.ru_stime.tv_usec >= 0 && thread.ru_stime.tv_usec < 1000000);
-    require(identity_status == 0 && std::string_view(host.sysname) == "Windows");
-    require(std::string_view(host.machine) == "x86_64" && host.release[0]);
+    require(identity_status == 0 && std::string_view(host.sysname) == "Linux");
+    require(std::string_view(host.machine) == "x86_64" && std::string_view(host.release) == "4.13.0-winand");
+    require(std::string_view(host.version).starts_with("WinAnd on Windows build "));
     require(scheduler == 0 && scheduler_status == 0 && policy.sched_priority == 0);
     require(bad_scheduler == -1 && scheduler_error == 22);
 }
@@ -811,11 +868,13 @@ void run_vfs_io_tests();
 int main() {
     guest_signal_mask_defers_software_delivery_until_unblocked();
     directed_signals_wake_a_guest_thread_waiting_with_sigwaitinfo();
+    guest_signal_handler_runs_on_its_registered_alternate_stack();
     guest_syscall_dispatch_wakes_futex_waiters_and_reports_errors();
     guest_resource_queries_report_windows_cpu_time_and_identity();
     guest_calendar_formats_time_zone_from_android_tm();
     guest_thread_attributes_report_windows_stack_and_identity();
     guest_cpu_clocks_report_live_thread_and_process_time();
+    unavailable_linux_process_operations_report_enosys();
     guest_signal_sets_cover_the_android_signal_number_range();
     guest_gettimeofday_reports_unix_seconds_and_microseconds();
     guest_system_queries_report_host_page_and_thread_identity();

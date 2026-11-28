@@ -1,13 +1,36 @@
 #include "libc/tls.h"
+#include "libc/sys/random.h"
+#include "libdl/image_lifetime.h"
+
+#include <Windows.h>
 
 #include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <vector>
+
+extern "C" uintptr_t winand_read_fs();
+extern "C" void winand_write_fs(uintptr_t);
+bool winand_is_guest_code(uintptr_t pc) noexcept;
+
+__asm__(R"(
+    .att_syntax
+    .text
+    .globl winand_read_fs
+winand_read_fs:
+    rdfsbase %rax
+    retq
+    .globl winand_write_fs
+winand_write_fs:
+    wrfsbase %rcx
+    retq
+    .intel_syntax noprefix
+)");
 
 namespace {
 
@@ -36,9 +59,108 @@ struct Block {
 std::mutex modules_mutex;
 std::map<uint64_t, Module> modules;
 uint64_t next_module = 1;
-thread_local std::map<uint64_t, Block> thread_blocks;
+using Destructor = void (BIONIC_CALL *)(void*);
+struct Registration {
+    Destructor callback;
+    void* argument;
+    std::shared_ptr<const void> image;
+};
+
+struct ThreadState;
+thread_local ThreadState* live_thread_state;
+
+struct ThreadState {
+    std::map<uint64_t, Block> blocks;
+    std::vector<Registration> pending;
+
+    ThreadState() { live_thread_state = this; }
+    ~ThreadState() {
+        drain();
+        live_thread_state = nullptr;
+    }
+
+    void drain() {
+        if (pending.empty()) return;
+        const winand::GuestFsScope fs;
+        while (!pending.empty()) {
+            auto next = std::move(pending.back());
+            pending.pop_back();
+            next.callback(next.argument);
+        }
+    }
+};
+
+ThreadState& thread_state() {
+    thread_local ThreadState state;
+    return state;
+}
+alignas(16) thread_local uintptr_t guest_slots[11]{};
+thread_local unsigned guest_fs_depth;
+
+LONG CALLBACK recover_guest_stack_guard(EXCEPTION_POINTERS* pointers) {
+    const auto& fault = *pointers->ExceptionRecord;
+    auto& cpu = *pointers->ContextRecord;
+    if (!guest_fs_depth || fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        fault.NumberParameters < 2 || fault.ExceptionInformation[0] != 0 ||
+        fault.ExceptionInformation[1] != 0x28 || (cpu.Rip & 4095) > 4096 - 9 ||
+        !winand_is_guest_code(cpu.Rip) || !winand_is_guest_code(cpu.Rip + 8))
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    // Windows can reset FS on a kernel transition. Recover the canonical
+    // Android x86-64 stack guard load without changing the Windows TEB in GS.
+    const auto* instruction = reinterpret_cast<const unsigned char*>(cpu.Rip);
+    if (instruction[0] != 0x64 || (instruction[1] & 0xfb) != 0x48 ||
+        instruction[2] != 0x8b || (instruction[3] & 0xc7) != 4 ||
+        instruction[4] != 0x25 || instruction[5] != 0x28 ||
+        instruction[6] || instruction[7] || instruction[8])
+        return EXCEPTION_CONTINUE_SEARCH;
+    DWORD64* registers[] = {&cpu.Rax, &cpu.Rcx, &cpu.Rdx, &cpu.Rbx, &cpu.Rsp, &cpu.Rbp,
+                            &cpu.Rsi, &cpu.Rdi, &cpu.R8, &cpu.R9, &cpu.R10, &cpu.R11,
+                            &cpu.R12, &cpu.R13, &cpu.R14, &cpu.R15};
+    const unsigned destination = ((instruction[3] >> 3) & 7) | ((instruction[1] & 4) << 1);
+    if (destination == 4) return EXCEPTION_CONTINUE_SEARCH;
+    *registers[destination] = guest_slots[5];
+    cpu.Rip += 9;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+struct StackGuardRecovery {
+    void* handler = AddVectoredExceptionHandler(1, recover_guest_stack_guard);
+    ~StackGuardRecovery() { if (handler) RemoveVectoredExceptionHandler(handler); }
+};
+
+bool set_guest_fs(uintptr_t address, uintptr_t* previous) {
+    __try {
+        const auto saved = winand_read_fs();
+        winand_write_fs(address);
+        *previous = saved;
+        return true;
+    } __except(GetExceptionCode() == EXCEPTION_ILLEGAL_INSTRUCTION ?
+               EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
 
 } // namespace
+
+int winand_enter_guest_fs(uintptr_t* previous) {
+    if (!previous) return -1;
+    if (!guest_slots[0]) {
+        uintptr_t guard = 0;
+        if (getrandom(&guard, sizeof(guard), 0) != sizeof(guard)) return -1;
+        guest_slots[5] = guard & ~uintptr_t{0xff};
+        guest_slots[0] = reinterpret_cast<uintptr_t>(guest_slots);
+    }
+    static const StackGuardRecovery recovery;
+    if (!recovery.handler || !set_guest_fs(guest_slots[0], previous)) return -1;
+    ++guest_fs_depth;
+    return 0;
+}
+
+void winand_leave_guest_fs(uintptr_t previous) {
+    --guest_fs_depth;
+    winand_write_fs(previous);
+}
 
 uint64_t winand_tls_register(const void* initialization, size_t initialized_size, size_t size,
                             size_t alignment) {
@@ -63,7 +185,7 @@ uint64_t winand_tls_register(const void* initialization, size_t initialized_size
 void winand_tls_unregister(uint64_t module) {
     std::lock_guard lock(modules_mutex);
     modules.erase(module);
-    thread_blocks.erase(module);
+    if (live_thread_state) live_thread_state->blocks.erase(module);
 }
 
 void* __tls_get_addr(const bionic_tls_index* index) {
@@ -72,7 +194,7 @@ void* __tls_get_addr(const bionic_tls_index* index) {
         std::lock_guard lock(modules_mutex);
         const auto module = modules.find(index->module);
         if (module == modules.end() || index->offset >= module->second.size) return nullptr;
-        auto block = thread_blocks.try_emplace(index->module, module->second).first;
+        auto block = thread_state().blocks.try_emplace(index->module, module->second).first;
         return static_cast<unsigned char*>(block->second.data) + index->offset;
     } catch (const std::bad_alloc&) {
         return nullptr;
@@ -80,6 +202,26 @@ void* __tls_get_addr(const bionic_tls_index* index) {
 }
 
 void* winand_tls_peek(uint64_t module) {
-    const auto entry = thread_blocks.find(module);
-    return entry == thread_blocks.end() ? nullptr : entry->second.data;
+    if (!live_thread_state) return nullptr;
+    const auto& blocks = live_thread_state->blocks;
+    const auto entry = blocks.find(module);
+    return entry == blocks.end() ? nullptr : entry->second.data;
+}
+
+namespace bionic {
+void finalize_thread_destructors() {
+    if (live_thread_state) live_thread_state->drain();
+}
+}
+
+extern "C" BIONIC_API int __cxa_thread_atexit_impl(Destructor callback, void* argument, void* dso) {
+    if (!callback) return -1;
+    try {
+        auto image = bionic::pin_elf_image(reinterpret_cast<uintptr_t>(dso));
+        if (!image) image = bionic::pin_elf_image(reinterpret_cast<uintptr_t>(callback));
+        thread_state().pending.push_back({callback, argument, std::move(image)});
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return -1;
+    }
 }

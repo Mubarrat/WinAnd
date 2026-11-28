@@ -1,4 +1,6 @@
 #include <Windows.h>
+#include <winioctl.h>
+#include <winternl.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -16,6 +18,7 @@
 #include <vector>
 
 #include "libc/fcntl.h"
+#include "libc/android/fdsan.h"
 #include "libc/dirent.h"
 #include "libc/linux/ashmem.h"
 #include "libc/malloc.h"
@@ -26,6 +29,8 @@
 #include "libc/sys/epoll.h"
 #include "libc/sys/file.h"
 #include "libc/sys/mman.h"
+#include "libc/sys/pidfd.h"
+#include "libc/sys/wait.h"
 #include "libc/sys/random.h"
 #include "libc/sys/sendfile.h"
 #include "libc/sys/socket.h"
@@ -93,7 +98,7 @@ int windows_error(DWORD error) {
 }
 
 enum class NodeKind {
-    handle, null_device, random, snapshot, virtual_directory, ashmem, pipe, event, socket, epoll
+    handle, null_device, random, snapshot, virtual_directory, ashmem, pipe, event, socket, epoll, process
 };
 
 uint32_t poll_revision = 0;
@@ -202,9 +207,25 @@ class Descriptors {
     struct Entry {
         std::shared_ptr<FileDescription> file;
         int flags = 0;
+        uint64_t owner_tag = 0;
     };
 
 public:
+    uint64_t owner_tag(int fd) {
+        std::lock_guard lock(mutex_);
+        const auto entry = files_.find(fd);
+        return entry != files_.end() && entry->second.file ? entry->second.owner_tag : 0;
+    }
+
+    bool exchange_owner_tag(int fd, uint64_t expected, uint64_t replacement) {
+        std::lock_guard lock(mutex_);
+        const auto entry = files_.find(fd);
+        if (entry == files_.end() || !entry->second.file) return true;
+        if (entry->second.owner_tag != expected) return false;
+        entry->second.owner_tag = replacement;
+        return true;
+    }
+
     Descriptors() {
         const DWORD standard[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
         for (int fd = 0; fd < 3; ++fd) {
@@ -285,12 +306,16 @@ public:
         return 0;
     }
 
-    int remove(int fd) {
+    int remove(int fd, std::optional<uint64_t> tag = {}) {
         std::map<int, Entry>::node_type removed;
         {
             std::lock_guard lock(mutex_);
             const auto entry = files_.find(fd);
             if (entry == files_.end() || !entry->second.file) return fail(9);
+            if (tag && *tag != entry->second.owner_tag) {
+                std::fputs("fdsan: closing a guest descriptor with the wrong owner tag\n", stderr);
+                std::abort();
+            }
             removed = files_.extract(entry);
         }
         return 0;
@@ -573,6 +598,13 @@ short poll_events(const FileDescription& file, short requested, bool& native_wai
         native_wait = true;
         return bionic::vfs::socket_poll(*file.socket, requested);
     }
+    if (file.kind == NodeKind::process) {
+        switch (WaitForSingleObject(file.handle, 0)) {
+        case WAIT_OBJECT_0: return requested & readable;
+        case WAIT_TIMEOUT: native_wait = true; return 0;
+        default: return POLLERR;
+        }
+    }
     if (file.pipe) {
         std::lock_guard lock(file.pipe->mutex);
         if ((file.flags & O_ACCMODE) == O_RDONLY) {
@@ -757,6 +789,8 @@ int stat_handle(HANDLE handle, struct stat& result) {
         return fail(windows_error(GetLastError()));
     }
     result.st_dev = identity.dwVolumeSerialNumber;
+    result.st_uid = getuid();
+    result.st_gid = getgid();
     result.st_ino = (uint64_t{identity.nFileIndexHigh} << 32) | identity.nFileIndexLow;
     result.st_nlink = standard.NumberOfLinks;
     result.st_mode = standard.Directory ? S_IFDIR | 0555 : S_IFREG | 0444;
@@ -782,7 +816,7 @@ int stat_virtual(std::string_view path, NodeKind kind, struct stat& result) {
     result.st_blksize = 4096;
     if (kind == NodeKind::socket) {
         result.st_mode = S_IFSOCK | 0777;
-    } else if (kind == NodeKind::event || kind == NodeKind::epoll) {
+    } else if (kind == NodeKind::event || kind == NodeKind::epoll || kind == NodeKind::process) {
         result.st_mode = 0600;
     } else if (kind == NodeKind::pipe) {
         result.st_mode = S_IFIFO | 0600;
@@ -1447,6 +1481,27 @@ int fchmod(int fd, uint32_t mode) {
     return set_disk_write_mode(attributes.handle, mode);
 }
 
+static int check_ownership(const struct stat& info, uint32_t user, uint32_t group) {
+    if ((user != UINT32_MAX && user != info.st_uid) ||
+        (group != UINT32_MAX && group != info.st_gid)) return fail(1);
+    return 0;
+}
+
+int fchown(int fd, uint32_t user, uint32_t group) {
+    struct stat info{};
+    return fstat(fd, &info) == 0 ? check_ownership(info, user, group) : -1;
+}
+
+int chown(const char* path, uint32_t user, uint32_t group) {
+    struct stat info{};
+    return stat(path, &info) == 0 ? check_ownership(info, user, group) : -1;
+}
+
+int lchown(const char* path, uint32_t user, uint32_t group) {
+    struct stat info{};
+    return lstat(path, &info) == 0 ? check_ownership(info, user, group) : -1;
+}
+
 int fchmodat(int dirfd, const char* path, uint32_t mode, int flags) {
     if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return fail(22);
     if (!path) return fail(14);
@@ -1602,6 +1657,47 @@ int linkat(int source_fd, const char* source, int destination_fd,
 
 int link(const char* source, const char* destination) {
     return linkat(AT_FDCWD, source, AT_FDCWD, destination, 0);
+}
+
+int symlinkat(const char* target, int dirfd, const char* path) {
+    if (!target) return fail(14);
+    if (!*target) return fail(2);
+    try {
+        const auto destination = resolve_disk_mutation(dirfd, path);
+        if (!destination) return -1;
+        if (std::string_view(path).ends_with('/')) return fail(2);
+        const std::string_view name(target);
+        std::wstring host_target;
+        std::wstring probe_path;
+        if (name.starts_with('/')) {
+            const auto routed = resolve_disk_mutation(AT_FDCWD, target);
+            if (!routed) return -1;
+            probe_path = host_target = routed->host;
+        } else {
+            if (name.size() > INT_MAX || name.find_first_of("\\:") != name.npos) return fail(22);
+            const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, target, -1, nullptr, 0);
+            if (!size) return fail(84);
+            host_target.resize(size);
+            if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, target, -1, host_target.data(), size))
+                return fail(84);
+            host_target.pop_back();
+            std::ranges::replace(host_target, L'/', L'\\');
+            probe_path = destination->host.substr(0, destination->host.find_last_of(L'\\') + 1) + host_target;
+        }
+        const DWORD attributes = GetFileAttributesW(probe_path.c_str());
+        DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+        if (name.ends_with('/') || (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)))
+            flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+        if (CreateSymbolicLinkW(destination->host.c_str(), host_target.c_str(), flags)) return 0;
+        const DWORD error = GetLastError();
+        return fail(error == ERROR_PRIVILEGE_NOT_HELD ? 1 : windows_error(error));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int symlink(const char* target, const char* path) {
+    return symlinkat(target, AT_FDCWD, path);
 }
 
 int flock(int fd, int operation) {
@@ -1961,6 +2057,29 @@ int poll(struct pollfd* fds, nfds_t count, int timeout) {
     }
 }
 
+uint64_t android_fdsan_get_owner_tag(int fd) {
+    return descriptors().owner_tag(fd);
+}
+
+uint64_t android_fdsan_create_owner_tag(int type, uint64_t value) {
+    if (!value) return 0;
+    if (type < 0 || type > 255) std::abort();
+    return (static_cast<uint64_t>(type) << 56) | (value & UINT64_C(0x00ffffffffffffff));
+}
+
+int android_fdsan_close_with_tag(int fd, uint64_t tag) {
+    const int result = descriptors().remove(fd, tag);
+    if (result == 0) notify_poll();
+    return result;
+}
+
+void android_fdsan_exchange_owner_tag(int fd, uint64_t expected, uint64_t replacement) {
+    if (!descriptors().exchange_owner_tag(fd, expected, replacement)) {
+        std::fputs("fdsan: guest descriptor ownership mismatch\n", stderr);
+        std::abort();
+    }
+}
+
 int close(int fd) {
     try {
         return descriptors().remove(fd);
@@ -2074,13 +2193,96 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
     }
 }
 
+int pidfd_open(int pid, unsigned flags) {
+    if (pid <= 0 || flags & ~PIDFD_NONBLOCK) return fail(22);
+    try {
+        auto file = std::make_shared<FileDescription>();
+        file->handle = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+        if (file->handle == INVALID_HANDLE_VALUE || !file->handle) {
+            const auto error = GetLastError();
+            file->handle = INVALID_HANDLE_VALUE;
+            return fail(error == ERROR_INVALID_PARAMETER ? 3 : windows_error(error));
+        }
+        file->kind = NodeKind::process;
+        file->flags = O_RDONLY | O_CLOEXEC | (flags & PIDFD_NONBLOCK);
+        return descriptors().insert(std::move(file));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int waitid(int type, unsigned id, bionic_siginfo_t* info, int options) {
+    constexpr int supported = WEXITED | WNOHANG | WNOWAIT;
+    if ((options & ~supported) || !(options & WEXITED)) return fail(22);
+    if (!info) return fail(14);
+    if (type != P_PID && type != P_PIDFD) return fail(22);
+    if (type == P_PID && !id) return fail(22);
+    try {
+        std::shared_ptr<FileDescription> descriptor;
+        FileDescription opened;
+        HANDLE process;
+        if (type == P_PIDFD) {
+            descriptor = descriptors().get(static_cast<int>(id));
+            if (!descriptor || descriptor->kind != NodeKind::process) return fail(9);
+            process = descriptor->handle;
+        } else {
+            process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+            if (!process) return fail(10);
+            opened.handle = process;
+        }
+
+        PROCESS_BASIC_INFORMATION basic{};
+        if (NtQueryInformationProcess(process, ProcessBasicInformation, &basic, sizeof(basic), nullptr) < 0 ||
+            reinterpret_cast<uintptr_t>(basic.Reserved3) != GetCurrentProcessId()) return fail(10);
+        const auto pid = static_cast<uint32_t>(basic.UniqueProcessId);
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return fail(10);
+        const auto generation = (uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime;
+        static std::mutex reap_mutex;
+        static std::map<uint32_t, uint64_t> reaped;
+        const auto already_reaped = [&] {
+            const auto entry = reaped.find(pid);
+            return entry != reaped.end() && entry->second == generation;
+        };
+        {
+            std::lock_guard lock(reap_mutex);
+            if (already_reaped()) return fail(10);
+        }
+        const bool nonblocking = (options & WNOHANG) ||
+            (descriptor && (descriptor->flags & O_NONBLOCK));
+        const auto result = WaitForSingleObject(process, nonblocking ? 0 : INFINITE);
+        if (result == WAIT_TIMEOUT) {
+            if (!(options & WNOHANG)) return fail(11);
+            *info = {};
+            return 0;
+        }
+        DWORD status = 0;
+        if (result != WAIT_OBJECT_0 || !GetExitCodeProcess(process, &status)) return fail(10);
+        {
+            std::lock_guard lock(reap_mutex);
+            if (already_reaped()) return fail(10);
+            if (!(options & WNOWAIT)) reaped.insert_or_assign(pid, generation);
+        }
+        *info = {};
+        info->si_signo = 17; // SIGCHLD
+        info->si_code = 1;   // CLD_EXITED
+        // The SIGCHLD variant starts at offset 16 with pid, uid, and status.
+        const uint32_t details[] = {pid, getuid(), status & 0xff};
+        std::memcpy(reinterpret_cast<char*>(info) + offsetof(bionic_siginfo_t, si_addr),
+                    details, sizeof(details));
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
 int64_t read(int fd, void* buffer, size_t size) {
     try {
         auto file = descriptors().get(fd);
         if (!file || (file->flags & O_ACCMODE) == O_WRONLY) return fail(9);
         if (file->kind == NodeKind::ashmem) return fail(22);
         if (file->directory) return fail(21);
-        if (file->epoll) return fail(22);
+        if (file->epoll || file->kind == NodeKind::process) return fail(22);
         if (file->socket) return bionic::vfs::socket_receive(*file->socket, buffer, size, 0);
         if (file->event) {
             if (size < sizeof(eventfd_t)) return fail(22);
@@ -2370,7 +2572,8 @@ int64_t lseek(int fd, int64_t offset, int whence) {
     try {
         auto file = descriptors().get(fd);
         if (!file) return fail(9);
-        if (file->kind == NodeKind::ashmem || file->pipe || file->socket) return fail(29);
+        if (file->kind == NodeKind::ashmem || file->kind == NodeKind::process || file->pipe || file->socket)
+            return fail(29);
         if (whence < FILE_BEGIN || whence > FILE_END) return fail(22);
         if (file->kind == NodeKind::snapshot) {
             std::lock_guard lock(file->io);
@@ -2401,6 +2604,64 @@ int64_t lseek64(int fd, int64_t offset, int whence) {
     return lseek(fd, offset, whence);
 }
 
+static std::optional<std::string> disk_link_target(const std::wstring& path) {
+    FileDescription file;
+    file.handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file.handle == INVALID_HANDLE_VALUE) {
+        fail(windows_error(GetLastError()));
+        return std::nullopt;
+    }
+    struct LinkData {
+        DWORD tag;
+        WORD size, reserved, substitute_offset, substitute_length, print_offset, print_length;
+        DWORD flags;
+        wchar_t paths[(MAXIMUM_REPARSE_DATA_BUFFER_SIZE - 20) / sizeof(wchar_t)];
+    } link{};
+    static_assert(offsetof(LinkData, paths) == 20);
+    DWORD received = 0;
+    if (!DeviceIoControl(file.handle, FSCTL_GET_REPARSE_POINT, nullptr, 0, &link,
+                         sizeof(link), &received, nullptr)) {
+        const DWORD error = GetLastError();
+        fail(error == ERROR_NOT_A_REPARSE_POINT ? 22 : windows_error(error));
+        return std::nullopt;
+    }
+    const auto offset = link.print_length ? link.print_offset : link.substitute_offset;
+    const auto length = link.print_length ? link.print_length : link.substitute_length;
+    if (link.tag != IO_REPARSE_TAG_SYMLINK || received < 20 ||
+        offset % 2 || length % 2 || offset + length > received - 20) {
+        fail(22);
+        return std::nullopt;
+    }
+    std::wstring_view target(link.paths + offset / 2, length / 2);
+    std::string prefix;
+    if (!(link.flags & 1)) {
+        if (target.starts_with(LR"(\\?\)") || target.starts_with(LR"(\??\)")) target.remove_prefix(4);
+        if (target.size() < 3 || target[1] != L':' || target[2] != L'\\') {
+            fail(95);
+            return std::nullopt;
+        }
+        prefix = "/mnt/" + std::string(1, static_cast<char>(target.front()));
+        target.remove_prefix(2);
+    }
+    const int count = static_cast<int>(target.size());
+    const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, target.data(), count,
+                                          nullptr, 0, nullptr, nullptr);
+    if (!bytes) {
+        fail(84);
+        return std::nullopt;
+    }
+    std::string result(bytes, '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, target.data(), count,
+                             result.data(), bytes, nullptr, nullptr)) {
+        fail(84);
+        return std::nullopt;
+    }
+    std::ranges::replace(result, '\\', '/');
+    return prefix + result;
+}
+
 int64_t readlinkat(int dirfd, const char* path, char* buffer, size_t size) {
     if (!path || !buffer) return fail(14);
     if (size == 0) return fail(22);
@@ -2408,9 +2669,16 @@ int64_t readlinkat(int dirfd, const char* path, char* buffer, size_t size) {
         if (*path == '\0') return fail(2);
         const auto routed = resolve_path(dirfd, path);
         if (!routed) return -1;
-        if (routed->kind != bionic::vfs::PathKind::proc) return fail(2);
-        const auto target = bionic::vfs::proc_executable(routed->guest);
-        if (!target) return fail(2);
+        std::optional<std::string> target;
+        if (routed->kind == bionic::vfs::PathKind::disk) {
+            target = disk_link_target(routed->host);
+            if (!target) return -1;
+        } else if (routed->kind == bionic::vfs::PathKind::proc) {
+            target = bionic::vfs::proc_executable(routed->guest);
+            if (!target) return fail(2);
+        } else {
+            return fail(22);
+        }
         if (std::string_view(path).ends_with('/')) return fail(20);
         const auto length = (std::min)(size, target->size());
         std::memcpy(buffer, target->data(), length);

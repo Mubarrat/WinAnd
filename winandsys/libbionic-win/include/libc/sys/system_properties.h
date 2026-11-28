@@ -15,6 +15,8 @@ extern "C" {
 #endif
 
 typedef void (BIONIC_CALL *winand_property_callback)(void*, const char*, const char*, uint32_t);
+typedef void (BIONIC_CALL *bionic_property_visitor)(const prop_info*, void*);
+BIONIC_API int __system_property_foreach(bionic_property_visitor callback, void* cookie);
 
 BIONIC_API int __system_property_set(const char* name, const char* value);
 BIONIC_API const prop_info* __system_property_find(const char* name);

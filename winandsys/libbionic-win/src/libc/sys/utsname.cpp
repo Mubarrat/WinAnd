@@ -13,11 +13,12 @@ int uname(utsname* info) {
     OSVERSIONINFOW version{};
     version.dwOSVersionInfoSize = sizeof(version);
     if (!query || query(&version) < 0) { errno = 5; return -1; }
-    std::snprintf(info->sysname, SYS_NMLN, "Windows");
+    // Guest feature gates use Linux release numbers. Keep the baseline below
+    // ART's membarrier and newer mmap paths until those behaviors are available.
+    std::snprintf(info->sysname, SYS_NMLN, "Linux");
     std::snprintf(info->machine, SYS_NMLN, "x86_64");
-    std::snprintf(info->release, SYS_NMLN, "%lu.%lu.%lu",
-        version.dwMajorVersion, version.dwMinorVersion, version.dwBuildNumber);
-    std::snprintf(info->version, SYS_NMLN, "Windows build %lu", version.dwBuildNumber);
+    std::snprintf(info->release, SYS_NMLN, "4.13.0-winand");
+    std::snprintf(info->version, SYS_NMLN, "WinAnd on Windows build %lu", version.dwBuildNumber);
     DWORD size = SYS_NMLN;
     GetComputerNameExA(ComputerNameDnsHostname, info->nodename, &size);
     size = SYS_NMLN;

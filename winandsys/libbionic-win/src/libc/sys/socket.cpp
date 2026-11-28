@@ -12,6 +12,9 @@
 #include "libc/vfs/socket.h"
 #include "libc/errno.h"
 
+extern "C" const IN6_ADDR bionic_in6addr_any{};
+static_assert(sizeof(bionic_in6addr_any) == 16);
+
 namespace {
 
 using bionic::vfs::Socket;

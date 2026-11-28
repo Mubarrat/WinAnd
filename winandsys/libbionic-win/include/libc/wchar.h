@@ -48,6 +48,8 @@ BIONIC_API size_t bionic_wcsxfrm_l(bionic_wchar_t* out, const bionic_wchar_t* in
 BIONIC_API bionic_wchar_t* bionic_wmemchr(const bionic_wchar_t* data, bionic_wchar_t value, size_t count);
 BIONIC_API int bionic_wmemcmp(const bionic_wchar_t* left, const bionic_wchar_t* right, size_t count);
 BIONIC_API double bionic_wcstod(const bionic_wchar_t* text, bionic_wchar_t** end);
+BIONIC_API int bionic_vswprintf(bionic_wchar_t* out, size_t size, const bionic_wchar_t* text,
+                               const void* args);
 #if defined(_WIN32)
 BIONIC_API bionic_long_double bionic_wcstold(const bionic_wchar_t* text, bionic_wchar_t** end);
 #endif

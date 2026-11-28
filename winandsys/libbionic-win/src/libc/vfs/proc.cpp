@@ -88,7 +88,7 @@ std::string memory_maps() {
             const auto device = tracked ? region->device : 0;
             const auto major = ((device >> 8) & 0xfff) | ((device >> 32) & ~uint64_t{0xfff});
             const auto minor = (device & 0xff) | ((device >> 12) & ~uint64_t{0xff});
-            const auto offset = tracked && !region->path.empty() ?
+            const auto offset = tracked && !region->path.empty() && !region->path.starts_with("[anon:") ?
                                 region->offset + cursor - region->start : 0;
             char line[192];
             const int length = std::snprintf(line, sizeof(line),

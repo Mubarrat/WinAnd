@@ -6,6 +6,7 @@
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
+#include "libc/sys/select.h"
 #include "libc/unistd.h"
 
 namespace {
@@ -30,6 +31,18 @@ void check_open_flags(int flags) {
 } // namespace
 
 extern "C" {
+
+BIONIC_API int __FD_ISSET_chk(int fd, const bionic_fd_set* set, size_t capacity) {
+    if (fd < 0 || fd >= 1024 || !set || capacity < sizeof(*set))
+        fail("FORTIFY: invalid FD_ISSET descriptor or set\n");
+    return (set->bits[fd / 64] & (uint64_t{1} << (fd % 64))) != 0;
+}
+
+BIONIC_API void __FD_SET_chk(int fd, bionic_fd_set* set, size_t capacity) {
+    if (fd < 0 || fd >= 1024 || !set || capacity < sizeof(*set))
+        fail("FORTIFY: invalid FD_SET descriptor or set\n");
+    set->bits[fd / 64] |= uint64_t{1} << (fd % 64);
+}
 
 [[noreturn]] BIONIC_API void __assert(const char* file, int line, const char* expression) {
     std::fprintf(stderr, "%s:%d: assertion failed: %s\n", file, line, expression);

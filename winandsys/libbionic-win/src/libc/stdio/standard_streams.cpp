@@ -27,6 +27,9 @@ struct bionic_stream {
     std::atomic<bool> eof{false};
     unsigned char pushback[4]{};
     size_t pushed = 0;
+    char* buffer = nullptr;
+    size_t buffered = 0;
+    bionic_stream* next_buffered = nullptr;
     std::mutex io;
 
     bionic_stream(int descriptor, int mode, bool dynamic = false)
@@ -37,6 +40,37 @@ namespace {
 bionic_stream input(0, O_RDONLY);
 bionic_stream output(1, O_WRONLY);
 bionic_stream errors(2, O_WRONLY);
+std::mutex buffered_mutex;
+bionic_stream* buffered_streams = nullptr;
+constexpr size_t guest_bufsiz = 1024;
+
+// Called with the stream lock held.
+int flush_output(bionic_stream& stream) {
+    size_t written = 0;
+    while (written < stream.buffered) {
+        const auto amount = write(stream.fd, stream.buffer + written, stream.buffered - written);
+        if (amount <= 0) {
+            if (amount == 0) errno = 5;
+            stream.buffered -= written;
+            if (written) std::memmove(stream.buffer, stream.buffer + written, stream.buffered);
+            stream.failed.store(true, std::memory_order_relaxed);
+            return EOF;
+        }
+        written += static_cast<size_t>(amount);
+    }
+    stream.buffered = 0;
+    return 0;
+}
+
+// Called with the registry lock held.
+void remove_buffered(bionic_stream* stream) {
+    for (auto** entry = &buffered_streams; *entry; entry = &(*entry)->next_buffered) {
+        if (*entry != stream) continue;
+        *entry = stream->next_buffered;
+        stream->next_buffered = nullptr;
+        break;
+    }
+}
 
 int open_flags(const char* mode) {
     if (!mode) return -1;
@@ -61,6 +95,7 @@ int open_flags(const char* mode) {
 
 // The caller holds the stream lock and supplies a nonempty output buffer.
 int64_t read_stream(bionic_stream& stream, char* buffer, size_t size) {
+    if (flush_output(stream) != 0) return -1;
     if (stream.access == O_WRONLY) {
         errno = 9;
         stream.failed.store(true, std::memory_order_relaxed);
@@ -130,8 +165,21 @@ bionic_stream* bionic_fdopen(int fd, const char* mode) {
 }
 
 int bionic_fclose(bionic_stream* stream) {
+    int flush;
+    {
+        std::lock_guard registry(buffered_mutex);
+        std::lock_guard lock(stream->io);
+        flush = flush_output(*stream);
+        remove_buffered(stream);
+        stream->buffer = nullptr;
+    }
+    const int saved = errno;
     const int result = close(stream->fd);
     if (stream->owned) delete stream;
+    if (flush != 0) {
+        errno = saved;
+        return EOF;
+    }
     return result;
 }
 
@@ -355,6 +403,7 @@ int64_t getline(char** line, size_t* capacity, bionic_stream* stream) {
 
 int bionic_fseek(bionic_stream* stream, int64_t offset, int origin) {
     std::lock_guard lock(stream->io);
+    if (flush_output(*stream) != 0) return -1;
     if (origin == SEEK_CUR && stream->pushed) {
         const auto position = lseek(stream->fd, 0, SEEK_CUR);
         if (position < 0) return -1;
@@ -376,6 +425,13 @@ int bionic_fseek(bionic_stream* stream, int64_t offset, int origin) {
 int64_t bionic_ftell(bionic_stream* stream) {
     std::lock_guard lock(stream->io);
     const auto position = lseek(stream->fd, 0, SEEK_CUR);
+    if (position >= 0 && stream->buffered) {
+        if (position > INT64_MAX - static_cast<int64_t>(stream->buffered)) {
+            errno = 75;
+            return -1;
+        }
+        return position + static_cast<int64_t>(stream->buffered);
+    }
     return position > 0 ? (std::max)(int64_t{0}, position - static_cast<int64_t>(stream->pushed))
                         : position;
 }
@@ -384,9 +440,30 @@ int bionic_ferror(bionic_stream* stream) {
     return stream->failed.load(std::memory_order_relaxed);
 }
 
-int bionic_fflush(bionic_stream*) {
-    // Guest streams send output directly to their descriptors.
-    return 0;
+int bionic_fflush(bionic_stream* stream) {
+    if (stream) {
+        std::lock_guard lock(stream->io);
+        return flush_output(*stream);
+    }
+    std::lock_guard registry(buffered_mutex);
+    int result = 0;
+    for (auto* entry = buffered_streams; entry; entry = entry->next_buffered) {
+        std::lock_guard lock(entry->io);
+        if (flush_output(*entry) != 0) result = EOF;
+    }
+    return result;
+}
+
+void bionic_setbuf(bionic_stream* stream, char* buffer) {
+    std::lock_guard registry(buffered_mutex);
+    std::lock_guard lock(stream->io);
+    if (flush_output(*stream) != 0) return;
+    remove_buffered(stream);
+    stream->buffer = buffer;
+    if (buffer) {
+        stream->next_buffered = buffered_streams;
+        buffered_streams = stream;
+    }
 }
 
 size_t bionic_fwrite(const void* data, size_t size, size_t count, bionic_stream* stream) {
@@ -406,6 +483,14 @@ size_t bionic_fwrite(const void* data, size_t size, size_t count, bionic_stream*
     }
     size_t written = 0;
     while (written < total) {
+        if (stream->buffer) {
+            if (stream->buffered == guest_bufsiz && flush_output(*stream) != 0) break;
+            const size_t chunk = (std::min)(total - written, guest_bufsiz - stream->buffered);
+            std::memcpy(stream->buffer + stream->buffered, bytes + written, chunk);
+            stream->buffered += chunk;
+            written += chunk;
+            continue;
+        }
         const auto result = write(stream->fd, bytes + written, total - written);
         if (result <= 0) {
             if (result == 0) errno = 5;

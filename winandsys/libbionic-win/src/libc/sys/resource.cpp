@@ -106,3 +106,26 @@ int sched_getparam(int thread, sched_param* param) {
     param->sched_priority = 0;
     return 0;
 }
+
+int sched_get_priority_min(int policy) {
+    switch (policy) {
+    case 1: case 2: return 1; // FIFO, RR
+    case 0: case 3: case 5: case 6: return 0; // OTHER, BATCH, IDLE, DEADLINE
+    default: return fail(22);
+    }
+}
+
+int sched_get_priority_max(int policy) {
+    const int minimum = sched_get_priority_min(policy);
+    return minimum == 1 ? 99 : minimum;
+}
+
+int sched_setscheduler(int thread, int policy, const sched_param* param) {
+    if (!param || thread < 0) return fail(22);
+    const int minimum = sched_get_priority_min(policy);
+    if (minimum < 0) return -1;
+    if (param->sched_priority < minimum || param->sched_priority > sched_get_priority_max(policy))
+        return fail(22);
+    if (sched_getscheduler(thread) < 0) return -1;
+    return policy == 0 ? 0 : fail(95);
+}

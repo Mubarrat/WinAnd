@@ -10,12 +10,6 @@ enum {
     REG_RIP, REG_EFL, REG_CSGSFS, REG_ERR, REG_TRAPNO, REG_OLDMASK, REG_CR2, NGREG
 };
 
-struct bionic_stack {
-    void* ss_sp;
-    int ss_flags;
-    size_t ss_size;
-};
-
 struct bionic_mcontext {
     int64_t gregs[NGREG];
     void* fpregs;

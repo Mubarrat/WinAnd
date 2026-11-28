@@ -15,6 +15,9 @@ extern "C" {
 
 BIONIC_API int64_t readv(int fd, const struct iovec* buffers, int count);
 BIONIC_API int64_t writev(int fd, const struct iovec* buffers, int count);
+BIONIC_API int64_t process_vm_readv(int pid, const struct iovec* local, unsigned long long local_count,
+                                   const struct iovec* remote, unsigned long long remote_count,
+                                   unsigned long long flags);
 BIONIC_API int64_t preadv(int fd, const struct iovec* buffers, int count, int64_t offset);
 BIONIC_API int64_t pwritev(int fd, const struct iovec* buffers, int count, int64_t offset);
 BIONIC_API int64_t preadv64(int fd, const struct iovec* buffers, int count, int64_t offset);

@@ -16,15 +16,18 @@ public:
     using ResolveFunction = std::function<void*(std::string_view)>;
     using LoadDependency = std::function<void(std::string_view)>;
     using ReportMissingImport = std::function<void(std::string_view)>;
+    enum class Initialization { immediate, deferred };
     static std::vector<std::string> NeededLibraries(std::span<const char> bytes);
     explicit Image(std::span<const char> file, ResolveFunction resolve = {},
                    LoadDependency load_dependency = {}, std::string_view guest_path = {},
-                   ReportMissingImport report_missing = {});
+                   ReportMissingImport report_missing = {},
+                   Initialization initialization = Initialization::immediate);
     ~Image();
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;
 
     void* FindFunction(std::string_view name) const;
+    void Initialize();
     void* FindSymbol(std::string_view name) const;
     struct AddressInfo {
         const char* path;
@@ -49,6 +52,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> load_ranges_;
     std::vector<Symbol> functions_;
     std::vector<Symbol> objects_;
+    std::vector<std::uintptr_t> initializers_;
 };
 
 } // namespace winand::elf

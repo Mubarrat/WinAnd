@@ -4,6 +4,16 @@
 
 extern "C" {
 
+BIONIC_API char* bionic_strcpy(char* destination, const char* source) {
+    memcpy(destination, source, strlen(source) + 1);
+    return destination;
+}
+
+BIONIC_API char* bionic_strcat(char* destination, const char* source) {
+    bionic_strcpy(destination + strlen(destination), source);
+    return destination;
+}
+
 BIONIC_API void* bionic_memset(void* destination, int value, size_t size) {
     return memset(destination, value, size);
 }

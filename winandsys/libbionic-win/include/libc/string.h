@@ -8,6 +8,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+BIONIC_API char* bionic_strcpy(char* destination, const char* source);
+BIONIC_API char* bionic_strcat(char* destination, const char* source);
 
 BIONIC_API void* memmem(const void* haystack, size_t haystack_size,
                        const void* needle, size_t needle_size);

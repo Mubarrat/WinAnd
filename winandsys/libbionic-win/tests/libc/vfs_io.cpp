@@ -16,6 +16,16 @@
 #include "libc/sys/statfs.h"
 #include "libc/sys/statvfs.h"
 #include "libc/sys/mman.h"
+#include "libc/sys/prctl.h"
+#include "libc/sys/pidfd.h"
+#include "libc/sys/wait.h"
+#include "libc/sys/select.h"
+#include "libc/android/fdsan.h"
+#include "libc/fnmatch.h"
+#include "libc/mntent.h"
+#include "libc/ftw.h"
+#include "libc/pwd.h"
+#include "libc/signal.h"
 #include "libc/sys/socket.h"
 #include "libc/unistd.h"
 
@@ -1548,9 +1558,294 @@ void temporary_stream_supports_readback_and_closes_its_descriptor() {
     require(closed == 0 && read(fd, buffer, sizeof(buffer)) == -1 && errno == 9);
 }
 
+void process_memory_read_gathers_vectors_and_stops_at_invalid_memory() {
+    // Arrange
+    char source[] = "abcde";
+    char first[2]{};
+    char second[4]{};
+    const iovec local[] = {{first, sizeof(first)}, {second, sizeof(second)}};
+    const iovec remote[] = {{source, 3}, {source + 3, 2}, {nullptr, 1}};
+
+    // Act
+    const auto copied = process_vm_readv(getpid(), local, 2, remote, 3, 0);
+    const auto invalid = process_vm_readv(getpid(), local, 2, remote + 2, 1, 0);
+    const int error = errno;
+
+    // Assert
+    require(copied == 5 && std::string_view(first, 2) == "ab");
+    require(std::string_view(second, 3) == "cde" && second[3] == 0);
+    require(invalid == -1 && error == 14);
+}
+
+void guest_symlink_reports_its_relative_target_and_follows_it() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto target = directory + "/target";
+    const auto path = directory + "/alias";
+    const int dir = open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+    require(dir >= 3);
+    const int fd = open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    require(fd >= 3 && write(fd, "a", 1) == 1 && close(fd) == 0);
+    char name[8] = ".......";
+
+    // Act
+    const auto regular = readlink(target.c_str(), name, sizeof(name));
+    const int regular_error = errno;
+    const int created = symlinkat("target", dir, "alias");
+    const int creation_error = errno;
+
+    // Assert
+    require(regular == -1 && regular_error == 22);
+    if (created == 0) {
+        struct stat metadata{};
+        require(lstat(path.c_str(), &metadata) == 0 && S_ISLNK(metadata.st_mode));
+        require(readlinkat(dir, "alias", name, sizeof(name)) == 6);
+        require(std::string_view(name, 7) == "target.");
+        const int followed = open(path.c_str(), O_RDONLY);
+        char value{};
+        require(followed >= 3 && read(followed, &value, 1) == 1 && value == 'a');
+        require(close(followed) == 0 && unlink(path.c_str()) == 0);
+    } else {
+        require(creation_error == 1);
+    }
+    require(close(dir) == 0 && unlink(target.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+void prctl_names_guest_anonymous_mappings_in_proc_maps() {
+    // Arrange
+    const size_t length = getpagesize();
+    void* const memory = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(memory != MAP_FAILED);
+    char thread_name[16]{};
+
+    // Act
+    const int named = prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, memory, length, "fixture-vma");
+    const int queried = prctl(PR_GET_NAME, thread_name);
+    const int fd = open("/proc/self/maps", O_RDONLY);
+    require(fd >= 0);
+    std::string maps;
+    char bytes[4096];
+    int64_t read_count;
+    while ((read_count = read(fd, bytes, sizeof(bytes))) > 0) maps.append(bytes, read_count);
+
+    // Assert
+    require(named == 0 && queried == 0 && thread_name[0] != '\0');
+    require(read_count == 0 && maps.find("[anon:fixture-vma]") != std::string::npos);
+    require(close(fd) == 0 && munmap(memory, length) == 0);
+}
+
+int BIONIC_CALL verify_depth_first_walk(const char* path, const struct stat*, int type, FTW* position) {
+    const std::string_view name(path + position->base);
+    if (type == FTW_F && position->level == 1 && name == "child") return 73;
+    return 74;
+}
+
+void nftw_visits_children_before_directories_and_propagates_stop() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto child = directory + "/child";
+    const int fd = open(child.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    require(fd >= 3 && close(fd) == 0);
+
+    // Act
+    const int walked = nftw(directory.c_str(), verify_depth_first_walk, 1, FTW_PHYS | FTW_DEPTH);
+
+    // Assert
+    require(walked == 73);
+    require(unlink(child.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+void guest_credentials_match_file_ownership_and_local_process_group() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto child = directory + "/child";
+    const int fd = open(child.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    require(fd >= 3);
+    struct stat info{};
+
+    // Act
+    const auto* account = getpwnam("u0_a0");
+    const int queried = fstat(fd, &info);
+    const int unchanged = fchown(fd, getuid(), getgid());
+    const int forbidden = fchown(fd, 0, UINT32_MAX);
+    const int error = errno;
+
+    // Assert
+    require(account && account->pw_uid == getuid() && account->pw_gid == getgid());
+    require(getuid() == geteuid() && getgid() == getegid() && getgroups(0, nullptr) == 0);
+    require(queried == 0 && info.st_uid == getuid() && info.st_gid == getgid());
+    require(unchanged == 0 && forbidden == -1 && error == 1);
+    require(getpgid(0) == getpid() && setpgid(0, 0) == 0 && kill(getpid(), 0) == 0);
+    require(close(fd) == 0 && unlink(child.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+void guest_setbuf_delays_output_until_flush_and_close() {
+    // Arrange
+    auto* stream = bionic_tmpfile();
+    require(stream);
+    const int original = bionic_fileno(stream);
+    const int retained = dup(original);
+    require(retained >= 3);
+    char storage[1024]{};
+    bionic_setbuf(stream, storage);
+    char result[4]{};
+
+    // Act
+    const auto first = bionic_fwrite("ab", 1, 2, stream);
+    const auto logical = bionic_ftell(stream);
+    const auto before_flush = pread(retained, result, 2, 0);
+    const int flushed = bionic_fflush(nullptr);
+    const auto second = bionic_fwrite("cd", 1, 2, stream);
+    const int closed = bionic_fclose(stream);
+    const auto after_close = pread(retained, result, 4, 0);
+
+    // Assert
+    require(first == 2 && logical == 2 && before_flush == 0 && flushed == 0);
+    require(second == 2 && closed == 0 && after_close == 4);
+    require(std::string_view(result, sizeof(result)) == "abcd");
+    require(close(retained) == 0);
+}
+
+void guest_pidfd_becomes_readable_when_its_process_exits() {
+    // Arrange
+    wchar_t directory[MAX_PATH]{};
+    const auto length = GetSystemDirectoryW(directory, MAX_PATH);
+    require(length && length < MAX_PATH);
+    const auto executable = std::wstring(directory, length) + L"\\cmd.exe";
+    wchar_t command[] = L"cmd.exe /d /c exit 7";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    require(CreateProcessW(executable.c_str(), command, nullptr, nullptr, FALSE,
+        CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child));
+    const int fd = pidfd_open(static_cast<int>(child.dwProcessId), PIDFD_NONBLOCK);
+    require(fd >= 3);
+    pollfd status{fd, POLLIN, 0};
+
+    // Act
+    const int before = poll(&status, 1, 0);
+    bionic_siginfo_t info{};
+    const int pending = waitid(P_PIDFD, fd, &info, WEXITED | WNOHANG);
+    const int pending_signal = info.si_signo;
+    const auto resumed = ResumeThread(child.hThread);
+    const int after = poll(&status, 1, 5000);
+    const int flags = fcntl(fd, F_GETFD);
+    const int peeked = waitid(P_PIDFD, fd, &info, WEXITED | WNOWAIT);
+    uint32_t details[3]{};
+    std::memcpy(details, reinterpret_cast<const char*>(&info) + offsetof(bionic_siginfo_t, si_addr),
+                sizeof(details));
+    const int reaped = waitid(P_PID, child.dwProcessId, &info, WEXITED);
+    const int repeated = waitid(P_PIDFD, fd, &info, WEXITED);
+    const int repeat_error = errno;
+
+    // Assert
+    require(before == 0 && resumed != DWORD(-1));
+    require(after == 1 && (status.revents & POLLIN) && (flags & FD_CLOEXEC));
+    require(pending == 0 && pending_signal == 0 && peeked == 0 && reaped == 0);
+    require(info.si_signo == 17 && info.si_code == 1 && details[0] == child.dwProcessId && details[2] == 7);
+    require(repeated == -1 && repeat_error == 10);
+    require(close(fd) == 0);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+}
+
+void guest_select_reports_pipe_readiness() {
+    // Arrange
+    int ends[2]{};
+    require(pipe(ends) == 0);
+    require(write(ends[1], "x", 1) == 1);
+    bionic_fd_set reads{};
+    __FD_SET_chk(ends[0], &reads, sizeof(reads));
+    __FD_SET_chk(ends[1], &reads, sizeof(reads));
+    bionic_timeval timeout{};
+
+    // Act
+    const int selected = bionic_select(ends[1] + 1, &reads, nullptr, nullptr, &timeout);
+
+    // Assert
+    require(selected == 1 && __FD_ISSET_chk(ends[0], &reads, sizeof(reads)));
+    require(!__FD_ISSET_chk(ends[1], &reads, sizeof(reads)));
+    require(close(ends[0]) == 0 && close(ends[1]) == 0);
+}
+
 } // namespace
 
+static void guest_fd_tag_belongs_to_the_descriptor() {
+    // Arrange
+    int ends[2]{};
+    require(pipe(ends) == 0);
+    const auto tag = android_fdsan_create_owner_tag(16, 0x123);
+
+    // Act
+    android_fdsan_exchange_owner_tag(ends[0], 0, tag);
+    const int copy = dup(ends[0]);
+
+    // Assert
+    require(copy >= 0 && android_fdsan_get_owner_tag(copy) == 0);
+    require(android_fdsan_get_owner_tag(ends[0]) == tag);
+    require(tag == 0x1000000000000123);
+    require(android_fdsan_close_with_tag(ends[0], tag) == 0);
+    require(close(copy) == 0 && close(ends[1]) == 0);
+}
+
+static void guest_fnmatch_applies_character_classes_and_path_rules() {
+    // Arrange
+    constexpr int flags = FNM_PATHNAME | FNM_PERIOD;
+
+    // Act and assert
+    require(fnmatch("log/[[:digit:]]*.txt", "log/3today.txt", flags) == 0);
+    require(fnmatch("log/*", "log/.secret", flags) == FNM_NOMATCH);
+    require(fnmatch("log/*", "log/dir/file", flags) == FNM_NOMATCH);
+    require(fnmatch("*.TXT", "record.txt", FNM_CASEFOLD) == 0);
+}
+
+static void guest_fscanf_preserves_the_first_unmatched_character() {
+    auto* stream = bionic_tmpfile();
+    require(stream != nullptr);
+    require(bionic_fputs(" -42 123X", stream) >= 0);
+    require(bionic_fseek(stream, 0, SEEK_SET) == 0);
+
+    int number = 0;
+    unsigned part = 0;
+    const int count = bionic_fscanf(stream, "%d %2u", &number, &part);
+
+    require(count == 2 && number == -42 && part == 12);
+    require(bionic_fgetc(stream) == '3');
+    require(bionic_fscanf(stream, "%d", &number) == 0);
+    require(bionic_fgetc(stream) == 'X');
+    require(bionic_fscanf(stream, "%d", &number) == -1);
+    require(bionic_fclose(stream) == 0);
+}
+
+static void guest_mount_table_decodes_escaped_fields() {
+    // Arrange
+    auto* stream = bionic_tmpfile();
+    require(stream);
+    require(bionic_fputs("# ignored\n/dev/example /dir\\040name ext4 rw 1 2\n", stream) == 0);
+    require(bionic_fseek(stream, 0, SEEK_SET) == 0);
+
+    // Act
+    const auto* entry = getmntent(stream);
+
+    // Assert
+    require(entry && std::string_view(entry->mnt_dir) == "/dir name");
+    require(std::string_view(entry->mnt_type) == "ext4" && entry->mnt_freq == 1 && entry->mnt_passno == 2);
+    require(getmntent(stream) == nullptr && endmntent(stream) == 1);
+}
+
 void run_vfs_io_tests() {
+    guest_fscanf_preserves_the_first_unmatched_character();
+    guest_mount_table_decodes_escaped_fields();
+    guest_fd_tag_belongs_to_the_descriptor();
+    guest_fnmatch_applies_character_classes_and_path_rules();
+    guest_select_reports_pipe_readiness();
+    guest_pidfd_becomes_readable_when_its_process_exits();
+    guest_setbuf_delays_output_until_flush_and_close();
+    nftw_visits_children_before_directories_and_propagates_stop();
+    guest_credentials_match_file_ownership_and_local_process_group();
+    prctl_names_guest_anonymous_mappings_in_proc_maps();
+    guest_symlink_reports_its_relative_target_and_follows_it();
+    process_memory_read_gathers_vectors_and_stops_at_invalid_memory();
     temporary_stream_supports_readback_and_closes_its_descriptor();
     sendfile_preserves_explicit_offset_and_reports_partial_pipe_writes();
     file_mode_updates_are_visible_by_path_and_descriptor();

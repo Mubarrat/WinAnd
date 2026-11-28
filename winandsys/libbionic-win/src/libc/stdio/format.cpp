@@ -3,6 +3,8 @@
 #include "libc/string.h"
 #include "libc/stdlib.h"
 #include "libc/syslog.h"
+#include "libc/wchar.h"
+#include "libc/unistd.h"
 
 #include <Windows.h>
 #include <algorithm>
@@ -99,13 +101,78 @@ struct Spec {
 
 bool is_digit(char ch) { return ch >= '0' && ch <= '9'; }
 
+int decimal_field(const char* cursor) {
+    int value = 0;
+    while (is_digit(*cursor)) {
+        const int digit = *cursor++ - '0';
+        if (value > (INT_MAX - digit) / 10) return INT_MAX;
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
 enum class Length { none, narrow, wide, extended };
 
-bool conversion(Output& output, const char*& cursor, GuestArguments& args, int saved_errno) {
+bool wide_text(Output& output, GuestArguments& args, char type, bool wide_argument,
+               int width, int precision, bool left) {
+    std::string bytes;
+    size_t characters = 0;
+    bionic_mbstate_t state{};
+    const auto append = [&](bionic_wchar_t character) {
+        char encoded[4];
+        const auto length = bionic_wcrtomb(encoded, character, &state);
+        if (length == static_cast<size_t>(-1)) return false;
+        bytes.append(encoded, length);
+        ++characters;
+        return true;
+    };
+    if (type == 'c') {
+        const auto value = args.next<int>();
+        if (!append(wide_argument ? value : static_cast<unsigned char>(value))) return false;
+    } else if (wide_argument) {
+        static constexpr bionic_wchar_t null_text[]{'(', 'n', 'u', 'l', 'l', ')', 0};
+        const auto* source = args.next<const bionic_wchar_t*>();
+        if (!source) source = null_text;
+        while (*source && (precision < 0 || characters < static_cast<size_t>(precision)))
+            if (!append(*source++)) return false;
+    } else {
+        const auto* source = args.next<const char*>();
+        if (!source) source = "(null)";
+        size_t available = std::strlen(source);
+        while (available && (precision < 0 || characters < static_cast<size_t>(precision))) {
+            const auto length = bionic_mbrtowc(nullptr, source, available, &state);
+            if (length > available) { errno = 84; return false; }
+            bytes.append(source, length);
+            source += length;
+            available -= length;
+            ++characters;
+        }
+    }
+    const auto padding = width > 0 && static_cast<size_t>(width) > characters ?
+        static_cast<size_t>(width) - characters : 0;
+    if (bytes.size() > INT_MAX - output.length || padding > INT_MAX - output.length - bytes.size())
+        return false;
+    const auto spaces = [&] {
+        const auto available = output.remaining();
+        if (available > 1)
+            std::memset(output.data + output.length, ' ', (std::min)(padding, available - 1));
+        output.length += padding;
+    };
+    if (!left) spaces();
+    for (const char byte : bytes) output.literal(byte);
+    if (left) spaces();
+    return true;
+}
+
+bool conversion(Output& output, const char*& cursor, GuestArguments& args, int saved_errno, bool wide) {
     Spec spec;
     spec.add('%');
-    while (*cursor && std::strchr("-+ #0", *cursor))
+    bool left = false;
+    while (*cursor && std::strchr("-+ #0", *cursor)) {
+        left |= *cursor == '-';
         if (!spec.add(*cursor++)) return false;
+    }
+    const char* width_text = cursor;
     if (*cursor == '*') {
         spec.width_arg = true;
         spec.width = args.next<int>();
@@ -113,7 +180,9 @@ bool conversion(Output& output, const char*& cursor, GuestArguments& args, int s
     } else {
         while (is_digit(*cursor)) if (!spec.add(*cursor++)) return false;
     }
-    if (*cursor == '.') {
+    const bool has_precision = *cursor == '.';
+    const char* precision_text = has_precision ? cursor + 1 : "";
+    if (has_precision) {
         if (!spec.add(*cursor++)) return false;
         if (*cursor == '*') {
             spec.precision_arg = true;
@@ -124,17 +193,26 @@ bool conversion(Output& output, const char*& cursor, GuestArguments& args, int s
         }
     }
     Length length = Length::none;
+    char modifier = '\0';
     if (*cursor == 'h') {
         length = Length::narrow;
         if (!spec.add(*cursor++)) return false;
         if (*cursor == 'h' && !spec.add(*cursor++)) return false;
     } else if (*cursor && std::strchr("ljztL", *cursor)) {
-        const char modifier = *cursor++;
+        modifier = *cursor++;
         length = modifier == 'L' ? Length::extended : Length::wide;
         if (modifier == 'l' && *cursor == 'l') ++cursor;
     }
     if (!*cursor) return false;
     const char type = *cursor++;
+    if (wide && (type == 's' || type == 'c') && (length == Length::none || modifier == 'l')) {
+        const int width = spec.width_arg ? spec.width : decimal_field(width_text);
+        if (width == INT_MIN) return false;
+        const int precision = !has_precision ? -1 : spec.precision_arg ?
+            spec.precision : decimal_field(precision_text);
+        return wide_text(output, args, type, modifier == 'l', width < 0 ? -width : width,
+                         precision, left || width < 0);
+    }
     if (std::strchr("diouxX", type)) {
         if (length == Length::extended) return false;
         const bool signed_value = type == 'd' || type == 'i';
@@ -159,7 +237,7 @@ bool conversion(Output& output, const char*& cursor, GuestArguments& args, int s
     return false;
 }
 
-int format(char* data, size_t capacity, const char* text, GuestArguments args) {
+int format(char* data, size_t capacity, const char* text, GuestArguments args, bool wide = false) {
     Output output{data, capacity};
     const int saved_errno = errno;
     bool valid = true;
@@ -170,7 +248,7 @@ int format(char* data, size_t capacity, const char* text, GuestArguments args) {
             ++text;
             valid = output.literal('%');
         } else {
-            valid = conversion(output, text, args, saved_errno);
+            valid = conversion(output, text, args, saved_errno, wide);
         }
     }
     if (capacity) data[(std::min)(output.length, capacity - 1)] = '\0';
@@ -308,6 +386,104 @@ extern "C" {
 
 extern bionic_stream* bionic_stdout;
 
+int bionic_vswprintf(bionic_wchar_t* out, size_t size, const bionic_wchar_t* text, const void* args) {
+    if (!size) return -1;
+    try {
+        bionic_mbstate_t state{};
+        const auto* source = text;
+        const auto format_size = bionic_wcsrtombs(nullptr, &source, 0, &state);
+        if (format_size == static_cast<size_t>(-1)) return -1;
+        std::string pattern(format_size + 1, '\0');
+        if (bionic_wcsrtombs(pattern.data(), &source, pattern.size(), &state) != format_size) return -1;
+        const auto& arguments = *static_cast<const GuestArguments*>(args);
+        const int length = format(nullptr, 0, pattern.c_str(), arguments, true);
+        if (length < 0) return -1;
+        std::string formatted(static_cast<size_t>(length) + 1, '\0');
+        if (format(formatted.data(), formatted.size(), pattern.c_str(), arguments, true) != length) return -1;
+        size_t written = 0;
+        size_t offset = 0;
+        while (offset < static_cast<size_t>(length) && written < size - 1) {
+            const auto remaining = static_cast<size_t>(length) - offset;
+            const auto consumed = bionic_mbrtowc(out + written, formatted.data() + offset, remaining, &state);
+            if (consumed > remaining) { out[written] = '\0'; errno = 84; return -1; }
+            ++written;
+            offset += consumed ? consumed : 1;
+        }
+        out[written] = '\0';
+        return offset == static_cast<size_t>(length) ? static_cast<int>(written) : -1;
+    } catch (const std::bad_alloc&) {
+        errno = 12;
+        return -1;
+    }
+}
+
+int bionic_vfscanf(bionic_stream* stream, const char* pattern, const void* list) {
+    auto args = *static_cast<const GuestArguments*>(list);
+    int assigned = 0;
+    int input = bionic_fgetc(stream);
+    const auto advance = [&] { input = bionic_fgetc(stream); };
+    const auto finish = [&](int result) {
+        if (input != EOF) bionic_ungetc(input, stream);
+        return result;
+    };
+    while (*pattern) {
+        if (scan_space(*pattern)) {
+            while (scan_space(*pattern)) ++pattern;
+            while (input != EOF && scan_space(static_cast<char>(input))) advance();
+            continue;
+        }
+        if (input == EOF) return assigned ? assigned : EOF;
+        if (*pattern != '%' || pattern[1] == '%') {
+            if (*pattern != input) return finish(assigned);
+            pattern += *pattern == '%' ? 2 : 1;
+            advance();
+            continue;
+        }
+        ++pattern;
+        const bool suppress = *pattern == '*';
+        if (suppress) ++pattern;
+        unsigned width = 0;
+        while (is_digit(*pattern)) {
+            if (width > (UINT_MAX - 9) / 10) { errno = 22; return finish(assigned); }
+            width = width * 10 + (*pattern++ - '0');
+        }
+        ScanLength length = ScanLength::standard;
+        if (*pattern == 'h') {
+            length = *++pattern == 'h' ? ScanLength::byte : ScanLength::short_word;
+            if (length == ScanLength::byte) ++pattern;
+        } else if (*pattern && std::strchr("ljzt", *pattern)) {
+            length = ScanLength::extended;
+            if (*pattern++ == 'l' && *pattern == 'l') ++pattern;
+        }
+        const char type = *pattern;
+        if (type != 'd' && type != 'u') { errno = 95; return finish(assigned); }
+        ++pattern;
+        if (!width) width = UINT_MAX;
+        while (input != EOF && scan_space(static_cast<char>(input))) advance();
+        if (input == EOF) return assigned ? assigned : EOF;
+        const bool negative = input == '-';
+        if (input == '-' || input == '+') { --width; advance(); }
+        if (!width || input < '0' || input > '9') return finish(assigned);
+        uint64_t value = 0;
+        do {
+            value = value * 10 + (input - '0');
+            advance();
+        } while (--width && input >= '0' && input <= '9');
+        if (suppress) continue;
+        if (negative) value = 0 - value;
+        // The two signedness variants share the same object representation.
+        void* destination = args.next<void*>();
+        switch (length) {
+            case ScanLength::byte: { const auto n = static_cast<uint8_t>(value); std::memcpy(destination, &n, sizeof(n)); break; }
+            case ScanLength::short_word: { const auto n = static_cast<uint16_t>(value); std::memcpy(destination, &n, sizeof(n)); break; }
+            case ScanLength::standard: { const auto n = static_cast<uint32_t>(value); std::memcpy(destination, &n, sizeof(n)); break; }
+            default: std::memcpy(destination, &value, sizeof(value)); break;
+        }
+        ++assigned;
+    }
+    return finish(assigned);
+}
+
 int bionic_vsscanf(const char* input, const char* pattern, const void* args) {
     try {
         return scan(input, pattern, *static_cast<const GuestArguments*>(args));
@@ -332,6 +508,25 @@ BIONIC_API int __vsnprintf_chk(char* out, size_t size, int, size_t capacity,
 
 BIONIC_API int bionic_vasprintf(char** out, const char* text, const GuestArguments* args) {
     return allocate_format(out, text, *args);
+}
+
+BIONIC_API int bionic_vdprintf(int fd, const char* text, const GuestArguments* args) {
+    char* bytes;
+    const int length = allocate_format(&bytes, text, *args);
+    if (length < 0) return -1;
+    int offset = 0;
+    while (offset < length) {
+        const auto written = write(fd, bytes + offset, length - offset);
+        if (written <= 0) {
+            const int error = written == 0 ? 5 : errno;
+            bionic_free(bytes);
+            errno = error;
+            return -1;
+        }
+        offset += static_cast<int>(written);
+    }
+    bionic_free(bytes);
+    return length;
 }
 
 BIONIC_API int bionic_vfprintf(bionic_stream* stream, const char* text, const GuestArguments* args) {

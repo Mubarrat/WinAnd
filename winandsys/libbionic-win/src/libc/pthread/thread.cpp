@@ -15,6 +15,7 @@
 #include "libc/pthread.h"
 #include "libc/sched.h"
 #include "libc/stdlib.h"
+#include "libc/tls.h"
 #include "libc/unistd.h"
 #include "libc/errno.h"
 #include "libc/signal/thread_mask.h"
@@ -117,6 +118,7 @@ unsigned __stdcall start_thread(void* context) {
         thread->stack_ready = true;
     }
     thread_started.notify_all();
+    const winand::GuestFsScope tls;
     void* result = thread->start(thread->argument);
     finish_thread(result);
     return 0;

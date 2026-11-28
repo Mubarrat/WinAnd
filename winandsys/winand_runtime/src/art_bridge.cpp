@@ -5,6 +5,7 @@
 #include "package_file.h"
 #include "libdl/dlfcn.h"
 #include "libc/sys/system_properties.h"
+#include "libc/tls.h"
 #include "winand/dl_backend.h"
 
 #include <algorithm>
@@ -20,6 +21,51 @@
 namespace {
 
 const wchar_t bridge_module_anchor = L'\0';
+
+struct JavaVmOption {
+    char* option;
+    void* extra;
+};
+
+struct JavaVmArguments {
+    int version;
+    int count;
+    JavaVmOption* options;
+    unsigned char ignore_unrecognized;
+};
+
+static_assert(sizeof(JavaVmOption) == 16 && sizeof(JavaVmArguments) == 24);
+
+std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry) {
+    std::string boot = "-Xbootclasspath:";
+    for (const wchar_t* jar : {L"core-oj.jar", L"core-libart.jar", L"okhttp.jar",
+                               L"bouncycastle.jar", L"apache-xml.jar"}) {
+        const auto relative = std::filesystem::path(L"apex/com.android.art/javalib") / jar;
+        if (!std::filesystem::is_regular_file(system / relative))
+            return L"ART VM probe is missing " + relative.wstring();
+        if (!boot.ends_with(':')) boot += ':';
+        boot += "/" + winand::encode_text(relative.generic_wstring(), winand::Encoding::Utf8);
+    }
+    char interpreted[] = "-Xint";
+    char no_image_compilation[] = "-Xnoimage-dex2oat";
+    JavaVmOption options[] = {{boot.data(), nullptr}, {interpreted, nullptr},
+                              {no_image_compilation, nullptr}};
+    JavaVmArguments args{0x00010006, static_cast<int>(std::size(options)), options, 0};
+    using Create = int (BIONIC_CALL *)(void**, void**, JavaVmArguments*);
+    const winand::GuestFsScope tls;
+    if (!tls.active()) return L"ART VM probe could not install guest FS TLS.";
+    void* vm = nullptr;
+    void* env = nullptr;
+    const int result = reinterpret_cast<Create>(entry)(&vm, &env, &args);
+    if (result != 0 || !vm || !env)
+        return L"ART JNI_CreateJavaVM returned " + std::to_wstring(result) + L".";
+    // The first three invocation slots are reserved by JNI.
+    using Destroy = int (BIONIC_CALL *)(void*);
+    const auto* functions = *static_cast<void***>(vm);
+    const int destroyed = reinterpret_cast<Destroy>(functions[3])(vm);
+    return L"ART JNI_CreateJavaVM succeeded. DestroyJavaVM returned " +
+        std::to_wstring(destroyed) + L". Android Activity startup is unavailable.";
+}
 
 std::filesystem::path BridgeDirectory() {
     HMODULE module = nullptr;
@@ -68,6 +114,11 @@ public:
 
     ~ArtLibraries() { winand_set_dl_backend(previous_backend_); }
 
+    void LoadGuestUnwinder() {
+        const auto path = Find("libwinand-unwind.so");
+        if (!path.empty()) unwinder_ = &Load(path, true);
+    }
+
     std::filesystem::path Find(std::string_view name) const {
         const auto filename = std::filesystem::path(winand::decode_text(name));
         if (filename != filename.filename() || filename.empty() ||
@@ -80,7 +131,7 @@ public:
         return {};
     }
 
-    const winand::elf::Image& Load(const std::filesystem::path& path) {
+    const winand::elf::Image& Load(const std::filesystem::path& path, bool uses_bionic = false) {
         const auto [entry, inserted] = images_.try_emplace(path);
         if (!inserted) {
             if (!entry->second)
@@ -101,7 +152,6 @@ public:
                         std::string(host.begin() + 2, host.end());
             }
             std::vector<const winand::elf::Image*> dependencies;
-            bool uses_bionic = false;
             winand::elf::Image::ReportMissingImport report;
             if (missing_) {
                 report = [&](std::string_view symbol) {
@@ -111,6 +161,9 @@ public:
             }
             entry->second = std::make_unique<winand::elf::Image>(file.bytes(),
                 [&](std::string_view symbol) -> void* {
+                    if (unwinder_ && symbol.starts_with("_Unwind_")) {
+                        if (auto* address = unwinder_->FindSymbol(symbol)) return address;
+                    }
                     for (const auto* dependency : dependencies) {
                         if (auto* address = dependency->FindSymbol(symbol))
                             return address;
@@ -131,15 +184,18 @@ public:
                     if (dependency.empty())
                         throw std::runtime_error("Missing ELF dependency: " + std::string(name));
                     dependencies.push_back(&Load(dependency));
-                }, guest_path, std::move(report));
+                }, guest_path, std::move(report), winand::elf::Image::Initialization::deferred);
+            entry->second->Initialize();
             return *entry->second;
         } catch (...) {
+            if (entry->second) handles_.erase(entry->second.get());
             images_.erase(entry);
             throw;
         }
     }
 
 private:
+    const winand::elf::Image* unwinder_ = nullptr;
     static void* OpenLibrary(void* context, const char* name, int flags) noexcept {
         auto& libraries = *static_cast<ArtLibraries*>(context);
         try {
@@ -155,6 +211,9 @@ private:
             }
             ++libraries.handles_[handle];
             return handle;
+        } catch (const std::exception& failure) {
+            std::fprintf(stderr, "ART dlopen(%s): %s\n", name ? name : "(null)", failure.what());
+            return nullptr;
         } catch (...) {
             return nullptr;
         }
@@ -258,6 +317,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             ArtLibraries::MissingImports imports;
             {
                 ArtLibraries audit(system, library_dirs, &imports);
+                audit.LoadGuestUnwinder();
                 std::wstring missing;
                 for (const auto& name : winand::elf::Image::NeededLibraries(library.bytes())) {
                     if (!ProvidedByBionic(name) && audit.Find(name).empty())
@@ -289,12 +349,17 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 return Fail(error, capacity, dialog, ERROR_PROC_NOT_FOUND);
             }
             ArtLibraries libraries(system, library_dirs);
+            libraries.LoadGuestUnwinder();
             SeedBuildProperties(system);
 
             const auto& image = libraries.Load(art);
-            if (!image.FindFunction("JNI_CreateJavaVM"))
+            auto* create = image.FindFunction("JNI_CreateJavaVM");
+            if (!create)
                 return Fail(error, capacity, L"The staged ART library has no JNI_CreateJavaVM export.",
                             ERROR_PROC_NOT_FOUND);
+            wchar_t probe[2]{};
+            if (GetEnvironmentVariableW(L"WINAND_ART_VM_PROBE", probe, 2) == 1 && probe[0] == L'1')
+                return Fail(error, capacity, ProbeJavaVm(system, create), ERROR_NOT_SUPPORTED);
         } catch (const std::exception& failure) {
             return Fail(error, capacity, L"ART could not be loaded:\n" + art.wstring() + L"\n" +
                 winand::decode_text(failure.what()), ERROR_NOT_SUPPORTED);

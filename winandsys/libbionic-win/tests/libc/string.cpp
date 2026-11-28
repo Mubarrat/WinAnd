@@ -1,3 +1,4 @@
+#include "libc/unwind/exception.h"
 #include "libc/string.h"
 #include "libc/strings.h"
 #include "libc/locale.h"
@@ -659,9 +660,53 @@ void heap_statistics_track_live_bytes_across_resize_and_free() {
     require(released.usmblks >= resized.uordblks);
 }
 
+int unwind_cleanup_reason;
+bionic::unwind::Exception* cleaned_exception;
+
+void BIONIC_CALL record_unwind_cleanup(bionic::unwind::Reason reason,
+                                      bionic::unwind::Exception* exception) {
+    unwind_cleanup_reason = static_cast<int>(reason);
+    cleaned_exception = exception;
+}
+
+void deleting_guest_exception_invokes_its_itanium_cleanup_callback() {
+    // Arrange
+    bionic::unwind::Exception raised{0, record_unwind_cleanup, 0, 0};
+    bionic::unwind::Exception empty{};
+
+    // Act
+    _Unwind_DeleteException(&empty);
+    _Unwind_DeleteException(&raised);
+
+    // Assert
+    require(cleaned_exception == &raised && unwind_cleanup_reason == 1);
+}
+
+void BIONIC_CALL inspect_property_visit(const prop_info* item, void* state) {
+    if (item != __system_property_find("debug.winand.foreach")) return;
+    auto& seen = *static_cast<bool*>(state);
+    seen = __system_property_set("debug.winand.foreach", "updated") == 0;
+}
+
+void property_enumeration_allows_reentrant_updates() {
+    // Arrange
+    require(__system_property_set("debug.winand.foreach", "initial") == 0);
+    bool seen = false;
+    char value[PROP_VALUE_MAX]{};
+
+    // Act
+    const int status = __system_property_foreach(inspect_property_visit, &seen);
+    const int length = __system_property_get("debug.winand.foreach", value);
+
+    // Assert
+    require(status == 0 && seen && length == 7 && std::string_view(value) == "updated");
+}
+
 } // namespace
 
 void run_string_tests() {
+    property_enumeration_allows_reentrant_updates();
+    deleting_guest_exception_invokes_its_itanium_cleanup_callback();
     long_double_conversion_preserves_binary128_precision();
     heap_statistics_track_live_bytes_across_resize_and_free();
     guest_log_mask_reports_previous_state();

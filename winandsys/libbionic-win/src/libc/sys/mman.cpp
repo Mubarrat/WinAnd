@@ -107,6 +107,31 @@ std::vector<bionic::vfs::MappingRegion> bionic::vfs::mapping_regions() {
     return regions;
 }
 
+int bionic::vfs::name_anonymous_mapping(uintptr_t start, size_t length, const char* name) {
+    size_t rounded;
+    if (start % system_info().dwPageSize || !round_length(length, rounded))
+        return fail(22);
+    try {
+        std::string label;
+        if (name) {
+            for (size_t index = 0; name[index]; ++index) {
+                if (index >= 79 || name[index] < ' ' || name[index] > '~' ||
+                    std::strchr("\\`$[]", name[index])) return fail(22);
+            }
+            label = std::string("[anon:") + name + "]";
+        }
+        std::lock_guard lock(mapping_mutex);
+        const auto entry = mappings.find(start);
+        if (entry == mappings.end() || entry->second.length != rounded)
+            return fail(containing(start, rounded) ? 95 : 12);
+        if (entry->second.section) return fail(9);
+        entry->second.region.path = std::move(label);
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
 int winand_register_image(const void* base, const char* path,
                           const winand_image_segment* segments, size_t count) {
     try {
