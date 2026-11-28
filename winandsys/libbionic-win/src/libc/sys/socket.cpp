@@ -7,6 +7,8 @@
 #include <vector>
 
 #include "libc/sys/socket.h"
+#include "libc/netdb.h"
+#include "libc/malloc.h"
 #include "libc/vfs/socket.h"
 #include "libc/errno.h"
 
@@ -71,6 +73,31 @@ int translate_domain(int domain) {
     if (domain == BIONIC_AF_INET) return AF_INET;
     if (domain == BIONIC_AF_INET6) return AF_INET6;
     return AF_UNSPEC;
+}
+
+int winsock_startup() {
+    static const int status = [] {
+        WSADATA data;
+        return WSAStartup(MAKEWORD(2, 2), &data);
+    }();
+    return status;
+}
+
+int address_error(int status) {
+    switch (status) {
+    case WSAHOST_NOT_FOUND: return 8;
+    case WSATRY_AGAIN: return 2;
+    case WSANO_RECOVERY: return 4;
+    case WSANO_DATA: return 7;
+    case WSAEINVAL: return 3;
+    case WSAEAFNOSUPPORT: return 5;
+    case WSA_NOT_ENOUGH_MEMORY: return 6;
+    case WSATYPE_NOT_FOUND: return 9;
+    case WSAESOCKTNOSUPPORT: return 10;
+    default:
+        errno = socket_error(status);
+        return 11;
+    }
 }
 
 bool input_address(const bionic_sockaddr* address, bionic_socklen_t length,
@@ -254,10 +281,7 @@ short socket_poll(const Socket& socket, short requested) {
 } // namespace bionic::vfs
 
 int bionic_socket(int domain, int type, int protocol) {
-    static const int startup = [] {
-        WSADATA data;
-        return WSAStartup(MAKEWORD(2, 2), &data);
-    }();
+    const int startup = winsock_startup();
     if (startup != 0) return fail(socket_error(startup));
     const int native_domain = translate_domain(domain);
     if (native_domain == AF_UNSPEC) return fail(97);
@@ -268,6 +292,92 @@ int bionic_socket(int domain, int type, int protocol) {
                                     WSA_FLAG_NO_HANDLE_INHERIT);
     if (native == INVALID_SOCKET) return fail(socket_error(WSAGetLastError()));
     return adopt_socket(native, flags);
+}
+
+void bionic_freeaddrinfo(bionic_addrinfo* entry) {
+    while (entry) {
+        auto* next = entry->ai_next;
+        bionic_free(entry);
+        entry = next;
+    }
+}
+
+int bionic_getaddrinfo(const char* node, const char* service,
+                       const bionic_addrinfo* hints, bionic_addrinfo** output) {
+    static_assert(sizeof(bionic_addrinfo) == 48 && offsetof(bionic_addrinfo, ai_addr) == 32);
+    *output = nullptr;
+    if (!node && !service) return 8;
+    const auto startup = winsock_startup();
+    if (startup) return address_error(startup);
+    addrinfo native{};
+    if (hints) {
+        struct Flag { int guest; int host; };
+        constexpr Flag flags[] = {{BIONIC_AI_PASSIVE, AI_PASSIVE}, {BIONIC_AI_CANONNAME, AI_CANONNAME},
+            {BIONIC_AI_NUMERICHOST, AI_NUMERICHOST}, {BIONIC_AI_NUMERICSERV, AI_NUMERICSERV},
+            {BIONIC_AI_ALL, AI_ALL}, {BIONIC_AI_ADDRCONFIG, AI_ADDRCONFIG},
+            {BIONIC_AI_V4MAPPED, AI_V4MAPPED}};
+        int accepted = 0;
+        for (const auto& flag : flags) {
+            accepted |= flag.guest;
+            if (hints->ai_flags & flag.guest) native.ai_flags |= flag.host;
+        }
+        if (hints->ai_flags & ~accepted) return 3;
+        if (hints->ai_addrlen || hints->ai_addr || hints->ai_canonname || hints->ai_next) return 12;
+        native.ai_family = translate_domain(hints->ai_family);
+        if (hints->ai_family && native.ai_family == AF_UNSPEC) return 5;
+        if (hints->ai_socktype && hints->ai_socktype != SOCK_STREAM &&
+            hints->ai_socktype != SOCK_DGRAM && hints->ai_socktype != SOCK_RAW) return 10;
+        native.ai_socktype = hints->ai_socktype;
+        native.ai_protocol = hints->ai_protocol;
+    }
+    addrinfo* addresses = nullptr;
+    const int status = getaddrinfo(node, service, &native, &addresses);
+    if (status) return address_error(status);
+
+    auto** tail = output;
+    for (const auto* item = addresses; item; item = item->ai_next) {
+        if (!item->ai_addr || item->ai_addrlen > sizeof(sockaddr_storage) ||
+            (item->ai_family != AF_INET && item->ai_family != AF_INET6)) continue;
+        const size_t name_size = item->ai_canonname ? std::strlen(item->ai_canonname) + 1 : 0;
+        auto* entry = static_cast<bionic_addrinfo*>(
+            bionic_malloc(sizeof(bionic_addrinfo) + item->ai_addrlen + name_size));
+        if (!entry) {
+            freeaddrinfo(addresses);
+            bionic_freeaddrinfo(*output);
+            *output = nullptr;
+            return 6;
+        }
+        auto* address = reinterpret_cast<bionic_sockaddr*>(entry + 1);
+        const int family = item->ai_family == AF_INET6 ? BIONIC_AF_INET6 : BIONIC_AF_INET;
+        const auto length = static_cast<bionic_socklen_t>(item->ai_addrlen);
+        std::memcpy(address, item->ai_addr, length);
+        address->sa_family = static_cast<uint16_t>(family);
+        char* canonical = name_size ? reinterpret_cast<char*>(address) + length : nullptr;
+        if (canonical) std::memcpy(canonical, item->ai_canonname, name_size);
+        *entry = {hints ? hints->ai_flags : 0, family, item->ai_socktype, item->ai_protocol,
+                  length, canonical, address, nullptr};
+        *tail = entry;
+        tail = &entry->ai_next;
+    }
+    freeaddrinfo(addresses);
+    return *output ? 0 : 7;
+}
+
+bionic_cmsghdr* __cmsg_nxthdr(bionic_msghdr* message, bionic_cmsghdr* current) {
+    if (!message || !message->msg_control || !current) return nullptr;
+    constexpr size_t header = sizeof(bionic_cmsghdr);
+    constexpr size_t mask = alignof(bionic_cmsghdr) - 1;
+    const auto start = reinterpret_cast<uintptr_t>(message->msg_control);
+    const auto address = reinterpret_cast<uintptr_t>(current);
+    const auto total = message->msg_controllen;
+    if (address < start || address % alignof(bionic_cmsghdr) || total < header) return nullptr;
+    const auto offset = address - start;
+    if (offset > total - header) return nullptr;
+    const auto length = current->cmsg_len;
+    if (length < header || length > SIZE_MAX - mask) return nullptr;
+    const auto aligned = (length + mask) & ~mask;
+    if (aligned > total - offset - header || aligned > UINTPTR_MAX - address) return nullptr;
+    return reinterpret_cast<bionic_cmsghdr*>(address + aligned);
 }
 
 int bionic_bind(int fd, const bionic_sockaddr* address, bionic_socklen_t length) {

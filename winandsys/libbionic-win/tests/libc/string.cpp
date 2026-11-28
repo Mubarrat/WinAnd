@@ -3,6 +3,7 @@
 #include "libc/locale.h"
 #include "libc/libgen.h"
 #include "libc/sched.h"
+#include "libc/syslog.h"
 #include "libc/wchar.h"
 #include "libc/wctype.h"
 #include "libc/sys/system_properties.h"
@@ -344,6 +345,63 @@ void copy_functions_return_guest_buffer_positions() {
     require(terminator == text + 3 && std::string_view(text) == "abc");
 }
 
+void guest_log_mask_reports_previous_state() {
+    // Arrange
+    const int original = setlogmask(0);
+    openlog("winand-test", LOG_PID, LOG_USER);
+
+    // Act
+    const int before = setlogmask(LOG_MASK(3));
+    const int current = setlogmask(0);
+    const int restored = setlogmask(original);
+    closelog();
+
+    // Assert
+    require(before == original && current == LOG_MASK(3) && restored == current);
+    require(std::string_view(strsignal(11)) == "Segmentation fault");
+    require(std::string_view(strsignal(42)) == "Real-time signal 0");
+}
+
+void guest_environment_exports_a_terminated_entry_list() {
+    // Arrange
+    const auto module = GetModuleHandleW(L"libbionic-win.dll");
+    const auto* variable = reinterpret_cast<char***>(GetProcAddress(module, "environ"));
+    const auto* expected = secure_getenv("SystemRoot");
+
+    // Act
+    bool found = false;
+    if (variable && *variable && expected) {
+        for (const char* const* entry = *variable; *entry; ++entry) {
+            const std::string_view text(*entry);
+            if (text.starts_with("SystemRoot=") && text.substr(11) == expected) found = true;
+        }
+    }
+
+    // Assert
+    require(found);
+}
+
+void guest_wide_numbers_preserve_lp64_ranges_and_input_positions() {
+    // Arrange
+    const bionic_wchar_t integer[]{'4', '2', '9', '4', '9', '6', '7', '2', '9', '7', 0x20ac, 0};
+    const bionic_wchar_t decimal[]{'1', '.', '2', '5', '!', 0};
+    bionic_wchar_t* stop = nullptr;
+
+    // Act
+    const auto number = bionic_wcstol(integer, &stop, 10);
+    const bool ended_at_unicode = stop == integer + 10;
+    const auto fraction = bionic_wcstod(decimal, &stop);
+    bionic_srand(19);
+    const int random = bionic_rand();
+    bionic_srand(19);
+    const int repeated = bionic_rand();
+
+    // Assert
+    require(number == 4294967297LL && ended_at_unicode);
+    require(fraction == 1.25 && stop == decimal + 4);
+    require(random >= 0 && repeated == random);
+}
+
 void guest_wide_classification_uses_unicode_scalar_values() {
     // Arrange
     constexpr uint32_t deseret_capital = 0x10400;
@@ -529,6 +587,9 @@ void guest_locale_overrides_are_thread_local() {
 } // namespace
 
 void run_string_tests() {
+    guest_log_mask_reports_previous_state();
+    guest_environment_exports_a_terminated_entry_list();
+    guest_wide_numbers_preserve_lp64_ranges_and_input_positions();
     guest_wide_classification_uses_unicode_scalar_values();
     guest_wide_string_operations_use_four_byte_elements();
     guest_multibyte_conversion_resumes_utf8_and_rejects_surrogates();

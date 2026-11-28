@@ -39,6 +39,12 @@ struct bionic_msghdr {
     int msg_flags;
 };
 
+struct bionic_cmsghdr {
+    size_t cmsg_len;
+    int cmsg_level;
+    int cmsg_type;
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -46,6 +52,8 @@ extern "C" {
 /* Windows source spellings avoid collision with the WinSock declarations.
  * The DLL also exports these functions under the Android names. */
 BIONIC_API int bionic_socket(int domain, int type, int protocol);
+BIONIC_API struct bionic_cmsghdr* __cmsg_nxthdr(struct bionic_msghdr* message,
+    struct bionic_cmsghdr* current);
 BIONIC_API int bionic_bind(int fd, const struct bionic_sockaddr* address, bionic_socklen_t length);
 BIONIC_API int bionic_connect(int fd, const struct bionic_sockaddr* address, bionic_socklen_t length);
 BIONIC_API int bionic_listen(int fd, int backlog);

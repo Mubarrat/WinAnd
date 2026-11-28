@@ -1,7 +1,15 @@
 #pragma once
 
 #include <stdint.h>
+#include <stddef.h>
 #include "export.h"
+#include "libc/locale.h"
+
+struct bionic_tm {
+    int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst;
+    int64_t tm_gmtoff;
+    const char* tm_zone;
+};
 
 /* Windows' CRT timespec has a narrower tv_nsec field. */
 struct bionic_timespec {
@@ -22,6 +30,14 @@ BIONIC_API int clock_getres(int clock, struct bionic_timespec* resolution);
 BIONIC_API int clock_nanosleep(int clock, int flags, const struct bionic_timespec* duration,
                                struct bionic_timespec* remainder);
 BIONIC_API int nanosleep(const struct bionic_timespec* duration, struct bionic_timespec* remainder);
+BIONIC_API struct bionic_tm* bionic_localtime_r(const int64_t* seconds, struct bionic_tm* out);
+BIONIC_API struct bionic_tm* bionic_gmtime_r(const int64_t* seconds, struct bionic_tm* out);
+BIONIC_API struct bionic_tm* bionic_localtime(const int64_t* seconds);
+BIONIC_API struct bionic_tm* bionic_gmtime(const int64_t* seconds);
+BIONIC_API size_t bionic_strftime(char* output, size_t size, const char* format,
+                                 const struct bionic_tm* calendar);
+BIONIC_API size_t bionic_strftime_l(char* output, size_t size, const char* format,
+                                   const struct bionic_tm* calendar, bionic_locale_t locale);
 
 #ifdef __cplusplus
 }

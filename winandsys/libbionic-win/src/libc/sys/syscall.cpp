@@ -1,0 +1,44 @@
+#include "futex.h"
+
+#include "libc/fcntl.h"
+#include "libc/sched.h"
+#include "libc/sys/mman.h"
+#include "libc/sys/random.h"
+#include "libc/sys/stat.h"
+#include "libc/time.h"
+#include "libc/unistd.h"
+#include "libc/errno.h"
+
+// x86-64 Linux syscall numbers with the guest SysV C calling convention.
+// The register and stack arguments have the same locations as integer varargs.
+extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t a,
+    uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t f) {
+    const auto fd = static_cast<int>(a);
+    switch (number) {
+    case 0: return read(fd, reinterpret_cast<void*>(b), c);
+    case 1: return write(fd, reinterpret_cast<const void*>(b), c);
+    case 3: return close(fd);
+    case 5: return fstat(fd, reinterpret_cast<struct stat*>(b));
+    case 8: return lseek64(fd, static_cast<int64_t>(b), static_cast<int>(c));
+    case 9: return reinterpret_cast<int64_t>(mmap64(reinterpret_cast<void*>(a), b,
+        static_cast<int>(c), static_cast<int>(d), static_cast<int>(e), static_cast<int64_t>(f)));
+    case 10: return mprotect(reinterpret_cast<void*>(a), b, static_cast<int>(c));
+    case 11: return munmap(reinterpret_cast<void*>(a), b);
+    case 17: return pread64(fd, reinterpret_cast<void*>(b), c, static_cast<int64_t>(d));
+    case 18: return pwrite64(fd, reinterpret_cast<const void*>(b), c, static_cast<int64_t>(d));
+    case 24: return sched_yield();
+    case 28: return madvise(reinterpret_cast<void*>(a), b, static_cast<int>(c));
+    case 39: return getpid();
+    case 186: return gettid();
+    case 202: return guest_futex(reinterpret_cast<uint32_t*>(a), static_cast<int>(b),
+        static_cast<uint32_t>(c), reinterpret_cast<const bionic_timespec*>(d),
+        static_cast<uint32_t>(f));
+    case 228: return clock_gettime(static_cast<int>(a), reinterpret_cast<bionic_timespec*>(b));
+    case 257: return openat(fd, reinterpret_cast<const char*>(b), static_cast<int>(c),
+                            static_cast<unsigned>(d));
+    case 318: return getrandom(reinterpret_cast<void*>(a), b, static_cast<unsigned>(c));
+    default:
+        errno = 38;
+        return -1;
+    }
+}

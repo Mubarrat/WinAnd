@@ -1,6 +1,9 @@
 #include <Windows.h>
 
 #include "libc/sys/ucontext.h"
+#include "thread_mask.h"
+#include <bit>
+#include <cstring>
 #include <mutex>
 #include "libc/errno.h"
 
@@ -13,7 +16,7 @@ static_assert(sizeof(bionic_siginfo_t) == 128 && offsetof(bionic_siginfo_t, si_a
 static_assert(sizeof(bionic_ucontext_t) == 816 && offsetof(bionic_ucontext_t, uc_mcontext) == 40);
 
 std::mutex action_mutex;
-bionic_sigaction segv_action{};
+bionic_sigaction actions[65]{};
 struct VehRegistration {
     void* handle = nullptr;
     ~VehRegistration() {
@@ -21,11 +24,50 @@ struct VehRegistration {
     }
 } registration;
 thread_local bool handling;
+thread_local bionic_sigset_t blocked;
+thread_local bionic_sigset_t pending;
+
+constexpr bionic_sigset_t bit(int signal) { return uint64_t{1} << (signal - 1); }
+constexpr auto unblockable = bit(9) | bit(19);
+
+void call_action(int signal, const bionic_sigaction& action, bionic_siginfo_t& info,
+                 bionic_ucontext_t* context) {
+    const auto before = blocked;
+    blocked |= action.sa_mask;
+    if (!(action.sa_flags & BIONIC_SA_NODEFER)) blocked |= bit(signal);
+    blocked &= ~unblockable;
+    if (action.sa_flags & BIONIC_SA_SIGINFO) action.sa_sigaction(signal, &info, context);
+    else action.sa_handler(signal);
+    blocked = (context ? context->uc_sigmask : before) & ~unblockable;
+}
+
+int deliver_software_signal(int signal) {
+    bionic_sigaction action{};
+    {
+        std::lock_guard lock(action_mutex);
+        action = actions[signal];
+        const auto handler = reinterpret_cast<uintptr_t>(action.sa_handler);
+        if (handler == 1) return 0;
+        if (!handler) {
+            if (signal == 17 || signal == 23 || signal == 28) return 0;
+            errno = 95;
+            return -1;
+        }
+        if (static_cast<unsigned>(action.sa_flags) & BIONIC_SA_RESETHAND) actions[signal] = {};
+    }
+    bionic_siginfo_t info{};
+    info.si_signo = signal;
+    info.si_code = -6; // SI_TKILL
+    const auto pid = GetCurrentProcessId();
+    std::memcpy(&info.si_addr, &pid, sizeof(pid));
+    call_action(signal, action, info, nullptr);
+    return 0;
+}
 
 LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     const auto& record = *exception->ExceptionRecord;
     auto& context = *exception->ContextRecord;
-    if (handling || record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+    if (handling || (blocked & bit(BIONIC_SIGSEGV)) || record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
         record.NumberParameters < 2 || (record.ExceptionFlags & EXCEPTION_NONCONTINUABLE) ||
         !winand_is_guest_code(context.Rip)) return EXCEPTION_CONTINUE_SEARCH;
 
@@ -33,9 +75,9 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     {
         std::unique_lock lock(action_mutex, std::try_to_lock);
         if (!lock) return EXCEPTION_CONTINUE_SEARCH;
-        action = segv_action;
+        action = actions[BIONIC_SIGSEGV];
         if (reinterpret_cast<uintptr_t>(action.sa_handler) <= 1) return EXCEPTION_CONTINUE_SEARCH;
-        if (static_cast<unsigned>(action.sa_flags) & BIONIC_SA_RESETHAND) segv_action = {};
+        if (static_cast<unsigned>(action.sa_flags) & BIONIC_SA_RESETHAND) actions[BIONIC_SIGSEGV] = {};
     }
 
     const auto address = record.ExceptionInformation[1];
@@ -45,6 +87,7 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     bionic_siginfo_t info{BIONIC_SIGSEGV, 0, mapped ? 2 : 1, 0,
         reinterpret_cast<void*>(address), {}};
     bionic_ucontext_t guest{};
+    guest.uc_sigmask = blocked;
     auto& registers = guest.uc_mcontext.gregs;
     DWORD64* native[] = {
         &context.R8, &context.R9, &context.R10, &context.R11, &context.R12, &context.R13,
@@ -63,8 +106,7 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     registers[REG_CR2] = static_cast<int64_t>(address);
 
     handling = true;
-    if (action.sa_flags & BIONIC_SA_SIGINFO) action.sa_sigaction(BIONIC_SIGSEGV, &info, &guest);
-    else action.sa_handler(BIONIC_SIGSEGV);
+    call_action(BIONIC_SIGSEGV, action, info, &guest);
     handling = false;
 
     for (size_t index = 0; index <= REG_RIP; ++index)
@@ -76,16 +118,13 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
 } // namespace
 
 int sigaction(int signal, const bionic_sigaction* action, bionic_sigaction* old_action) {
-    if (signal < 1 || signal > 64) {
+    if (signal < 1 || signal > 64 || (action && (signal == 9 || signal == 19))) {
         errno = 22;
         return -1;
     }
-    if (signal != BIONIC_SIGSEGV) {
-        errno = 95;
-        return -1;
-    }
     std::lock_guard lock(action_mutex);
-    if (action && reinterpret_cast<uintptr_t>(action->sa_handler) > 1 && !registration.handle) {
+    if (signal == BIONIC_SIGSEGV && action &&
+        reinterpret_cast<uintptr_t>(action->sa_handler) > 1 && !registration.handle) {
         registration.handle = AddVectoredExceptionHandler(1, dispatch_fault);
         if (!registration.handle) {
             errno = 12;
@@ -94,14 +133,70 @@ int sigaction(int signal, const bionic_sigaction* action, bionic_sigaction* old_
     }
     if (action) {
         const auto next = *action;
-        if (old_action) *old_action = segv_action;
-        segv_action = next;
+        if (old_action) *old_action = actions[signal];
+        actions[signal] = next;
     } else if (old_action) {
-        *old_action = segv_action;
+        *old_action = actions[signal];
     }
     return 0;
 }
 
 int sigaction64(int signal, const bionic_sigaction* action, bionic_sigaction* old_action) {
     return sigaction(signal, action, old_action);
+}
+
+namespace bionic {
+bionic_sigset_t thread_signal_mask() noexcept { return blocked; }
+void inherit_signal_mask(bionic_sigset_t mask) noexcept { blocked = mask; }
+}
+
+int pthread_sigmask64(int how, const bionic_sigset64_t* mask, bionic_sigset64_t* old) {
+    if (!mask) {
+        if (old) *old = blocked;
+        return 0;
+    }
+    const auto previous = blocked;
+    switch (how) {
+    case BIONIC_SIG_BLOCK: blocked |= *mask; break;
+    case BIONIC_SIG_UNBLOCK: blocked &= ~*mask; break;
+    case BIONIC_SIG_SETMASK: blocked = *mask; break;
+    default: return 22;
+    }
+    blocked &= ~unblockable;
+    if (old) *old = previous;
+    const int saved = errno;
+    while (const auto ready = pending & ~blocked) {
+        const int signal = std::countr_zero(ready) + 1;
+        pending &= ~bit(signal);
+        deliver_software_signal(signal);
+    }
+    errno = saved;
+    return 0;
+}
+
+int pthread_sigmask(int how, const bionic_sigset_t* mask, bionic_sigset_t* old) {
+    return pthread_sigmask64(how, mask, old);
+}
+
+int sigprocmask64(int how, const bionic_sigset64_t* mask, bionic_sigset64_t* old) {
+    const int result = pthread_sigmask64(how, mask, old);
+    if (!result) return 0;
+    errno = result;
+    return -1;
+}
+
+int sigprocmask(int how, const bionic_sigset_t* mask, bionic_sigset_t* old) {
+    return sigprocmask64(how, mask, old);
+}
+
+int bionic_raise(int signal) {
+    if (signal < 1 || signal > 64) {
+        errno = 22;
+        return -1;
+    }
+    if (blocked & bit(signal)) {
+        pending |= bit(signal);
+        return 0;
+    }
+    return deliver_software_signal(signal);
 }

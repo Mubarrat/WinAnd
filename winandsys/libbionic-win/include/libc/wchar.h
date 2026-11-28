@@ -33,6 +33,12 @@ BIONIC_API size_t bionic_wcsxfrm(bionic_wchar_t* out, const bionic_wchar_t* inpu
 BIONIC_API size_t bionic_wcsxfrm_l(bionic_wchar_t* out, const bionic_wchar_t* input, size_t count, bionic_locale_t locale);
 BIONIC_API bionic_wchar_t* bionic_wmemchr(const bionic_wchar_t* data, bionic_wchar_t value, size_t count);
 BIONIC_API int bionic_wmemcmp(const bionic_wchar_t* left, const bionic_wchar_t* right, size_t count);
+BIONIC_API double bionic_wcstod(const bionic_wchar_t* text, bionic_wchar_t** end);
+BIONIC_API float bionic_wcstof(const bionic_wchar_t* text, bionic_wchar_t** end);
+BIONIC_API int64_t bionic_wcstol(const bionic_wchar_t* text, bionic_wchar_t** end, int base);
+BIONIC_API int64_t bionic_wcstoll(const bionic_wchar_t* text, bionic_wchar_t** end, int base);
+BIONIC_API uint64_t bionic_wcstoul(const bionic_wchar_t* text, bionic_wchar_t** end, int base);
+BIONIC_API uint64_t bionic_wcstoull(const bionic_wchar_t* text, bionic_wchar_t** end, int base);
 
 #ifdef __cplusplus
 }

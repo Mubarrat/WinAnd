@@ -2,13 +2,16 @@
 #include "libc/fcntl.h"
 #include "libc/malloc.h"
 #include "libc/unistd.h"
+#include "libc/wchar.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <string>
 
 #include "libc/errno.h"
 
@@ -20,7 +23,8 @@ struct bionic_stream {
     bool owned;
     std::atomic<bool> failed{false};
     std::atomic<bool> eof{false};
-    int pushed = EOF;
+    unsigned char pushback[4]{};
+    size_t pushed = 0;
     std::mutex io;
 
     bionic_stream(int descriptor, int mode, bool dynamic = false)
@@ -60,9 +64,8 @@ int64_t read_stream(bionic_stream& stream, char* buffer, size_t size) {
         stream.failed.store(true, std::memory_order_relaxed);
         return -1;
     }
-    if (stream.pushed != EOF) {
-        *buffer = static_cast<char>(stream.pushed);
-        stream.pushed = EOF;
+    if (stream.pushed) {
+        *buffer = static_cast<char>(stream.pushback[--stream.pushed]);
         return 1;
     }
     if (stream.eof.load(std::memory_order_relaxed)) return 0;
@@ -180,11 +183,105 @@ char* bionic_fgets(char* buffer, int size, bionic_stream* stream) {
 int bionic_ungetc(int ch, bionic_stream* stream) {
     if (ch == EOF || stream->access == O_WRONLY) return EOF;
     std::lock_guard lock(stream->io);
-    if (stream->pushed != EOF) return EOF;
-    stream->pushed = static_cast<unsigned char>(ch);
+    if (stream->pushed) return EOF;
+    stream->pushback[stream->pushed++] = static_cast<unsigned char>(ch);
     stream->eof.store(false, std::memory_order_relaxed);
-    return stream->pushed;
+    return stream->pushback[0];
 }
+
+static uint32_t read_wide(bionic_stream* stream) {
+    bionic_mbstate_t state{};
+    bionic_wchar_t value;
+    for (;;) {
+        char byte;
+        const auto count = read_stream(*stream, &byte, 1);
+        if (count <= 0) {
+            if (count == 0 && !bionic_mbsinit(&state)) {
+                errno = 84;
+                stream->failed.store(true, std::memory_order_relaxed);
+            }
+            return UINT32_MAX;
+        }
+        const auto result = bionic_mbrtowc(&value, &byte, 1, &state);
+        if (result == static_cast<size_t>(-2)) continue;
+        if (result == static_cast<size_t>(-1)) {
+            stream->failed.store(true, std::memory_order_relaxed);
+            return UINT32_MAX;
+        }
+        return static_cast<uint32_t>(value);
+    }
+}
+
+uint32_t bionic_fgetwc(bionic_stream* stream) {
+    std::lock_guard lock(stream->io);
+    return read_wide(stream);
+}
+
+int32_t* bionic_fgetws(int32_t* output, int size, bionic_stream* stream) {
+    if (size <= 0) return nullptr;
+    std::lock_guard lock(stream->io);
+    int used = 0;
+    while (used < size - 1) {
+        const auto ch = read_wide(stream);
+        if (ch == UINT32_MAX) {
+            if (!used || bionic_ferror(stream)) return nullptr;
+            break;
+        }
+        output[used++] = static_cast<int32_t>(ch);
+        if (ch == '\n') break;
+    }
+    output[used] = 0;
+    return output;
+}
+
+uint32_t bionic_fputwc(int32_t ch, bionic_stream* stream) {
+    bionic_mbstate_t state{};
+    char bytes[4];
+    const auto size = bionic_wcrtomb(bytes, ch, &state);
+    if (size == static_cast<size_t>(-1)) {
+        stream->failed.store(true, std::memory_order_relaxed);
+        return UINT32_MAX;
+    }
+    return bionic_fwrite(bytes, 1, size, stream) == size ? static_cast<uint32_t>(ch) : UINT32_MAX;
+}
+
+int bionic_fputws(const int32_t* text, bionic_stream* stream) {
+    try {
+        std::string bytes;
+        bionic_mbstate_t state{};
+        while (*text) {
+            char encoded[4];
+            const auto size = bionic_wcrtomb(encoded, *text++, &state);
+            if (size == static_cast<size_t>(-1)) {
+                stream->failed.store(true, std::memory_order_relaxed);
+                return EOF;
+            }
+            bytes.append(encoded, size);
+        }
+        return bionic_fwrite(bytes.data(), 1, bytes.size(), stream) == bytes.size() ? 0 : EOF;
+    } catch (const std::bad_alloc&) {
+        errno = 12;
+        stream->failed.store(true, std::memory_order_relaxed);
+        return EOF;
+    }
+}
+
+uint32_t bionic_ungetwc(uint32_t ch, bionic_stream* stream) {
+    if (ch == UINT32_MAX || stream->access == O_WRONLY) return UINT32_MAX;
+    std::lock_guard lock(stream->io);
+    if (stream->pushed) return UINT32_MAX;
+    bionic_mbstate_t state{};
+    char bytes[4];
+    const auto size = bionic_wcrtomb(bytes, static_cast<int32_t>(ch), &state);
+    if (size == static_cast<size_t>(-1)) return UINT32_MAX;
+    for (size_t index = size; index > 0; --index)
+        stream->pushback[stream->pushed++] = static_cast<unsigned char>(bytes[index - 1]);
+    stream->eof.store(false, std::memory_order_relaxed);
+    return ch;
+}
+
+uint32_t bionic_getwchar() { return bionic_fgetwc(bionic_stdin); }
+uint32_t bionic_putwchar(int32_t ch) { return bionic_fputwc(ch, bionic_stdout); }
 
 int64_t getdelim(char** line, size_t* capacity, int delimiter, bionic_stream* stream) {
     if (!line || !capacity) {
@@ -227,19 +324,20 @@ int64_t getline(char** line, size_t* capacity, bionic_stream* stream) {
 
 int bionic_fseek(bionic_stream* stream, int64_t offset, int origin) {
     std::lock_guard lock(stream->io);
-    if (origin == SEEK_CUR && stream->pushed != EOF) {
+    if (origin == SEEK_CUR && stream->pushed) {
         const auto position = lseek(stream->fd, 0, SEEK_CUR);
         if (position < 0) return -1;
         if (position > 0) {
-            if (offset == INT64_MIN) {
+            const auto rewind = (std::min)(position, static_cast<int64_t>(stream->pushed));
+            if (offset < INT64_MIN + rewind) {
                 errno = 22;
                 return -1;
             }
-            --offset;
+            offset -= rewind;
         }
     }
     if (lseek(stream->fd, offset, origin) < 0) return -1;
-    stream->pushed = EOF;
+    stream->pushed = 0;
     stream->eof.store(false, std::memory_order_relaxed);
     return 0;
 }
@@ -247,7 +345,8 @@ int bionic_fseek(bionic_stream* stream, int64_t offset, int origin) {
 int64_t bionic_ftell(bionic_stream* stream) {
     std::lock_guard lock(stream->io);
     const auto position = lseek(stream->fd, 0, SEEK_CUR);
-    return position > 0 && stream->pushed != EOF ? position - 1 : position;
+    return position > 0 ? (std::max)(int64_t{0}, position - static_cast<int64_t>(stream->pushed))
+                        : position;
 }
 
 int bionic_ferror(bionic_stream* stream) {
@@ -295,4 +394,15 @@ int bionic_fputs(const char* text, bionic_stream* stream) {
 int bionic_fputc(int ch, bionic_stream* stream) {
     const auto byte = static_cast<unsigned char>(ch);
     return bionic_fwrite(&byte, 1, 1, stream) == 1 ? byte : EOF;
+}
+
+int bionic_puts(const char* text) {
+    try {
+        std::string line(text);
+        line.push_back('\n');
+        return bionic_fwrite(line.data(), 1, line.size(), bionic_stdout) == line.size() ? 0 : EOF;
+    } catch (const std::bad_alloc&) {
+        errno = 12;
+        return EOF;
+    }
 }

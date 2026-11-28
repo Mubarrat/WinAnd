@@ -1,6 +1,7 @@
 #include <Windows.h>
 #include <Psapi.h>
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -259,6 +260,67 @@ void* mmap(void* address, size_t length, int protection, int flags, int fd, int6
     return mmap64(address, length, protection, flags, fd, offset);
 }
 
+void* mremap(void* address, size_t old_size, size_t new_size, int flags, ...) {
+    const auto start = reinterpret_cast<uintptr_t>(address);
+    size_t old_length, new_length;
+    if (start % system_info().dwPageSize || !round_length(old_size, old_length) ||
+        !round_length(new_size, new_length) || (flags & ~MREMAP_MAYMOVE)) return map_failure(22);
+
+    std::lock_guard lock(mapping_mutex);
+    const auto entry = mappings.find(start);
+    if (entry == mappings.end() || entry->second.length != old_length) return map_failure(14);
+    auto& mapping = entry->second;
+    if (old_length == new_length) return address;
+    if (mapping.section) return map_failure(95);
+    auto* bytes = static_cast<unsigned char*>(address);
+    if (new_length < old_length) {
+        if (!VirtualFree(bytes + new_length, old_length - new_length, MEM_DECOMMIT))
+            return map_failure(memory_error(GetLastError()));
+        mapping.length = new_length;
+        mapping.region.end = start + new_length;
+        return address;
+    }
+
+    MEMORY_BASIC_INFORMATION original{};
+    if (!VirtualQuery(address, &original, sizeof(original)) || original.RegionSize < old_length ||
+        original.State != MEM_COMMIT) return map_failure(95);
+    const auto protection = original.Protect;
+    if (protection != PAGE_READWRITE && protection != PAGE_EXECUTE_READWRITE &&
+        protection != PAGE_READONLY && protection != PAGE_EXECUTE_READ)
+        return map_failure(95);
+    MEMORY_BASIC_INFORMATION tail{};
+    if (VirtualQuery(bytes + old_length, &tail, sizeof(tail)) &&
+        tail.AllocationBase == address && tail.State == MEM_RESERVE &&
+        tail.RegionSize >= new_length - old_length &&
+        VirtualAlloc(bytes + old_length, new_length - old_length, MEM_COMMIT, protection)) {
+        mapping.length = new_length;
+        mapping.region.end = start + new_length;
+        return address;
+    }
+    if (!(flags & MREMAP_MAYMOVE)) return map_failure(12);
+
+    void* replacement = VirtualAlloc(nullptr, new_length, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!replacement) return map_failure(memory_error(GetLastError()));
+    std::memcpy(replacement, address, old_length);
+    DWORD previous;
+    if (!VirtualProtect(replacement, new_length, protection, &previous) ||
+        ((protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE) &&
+         !FlushInstructionCache(GetCurrentProcess(), replacement, new_length)) ||
+        !release(mapping)) {
+        const auto error = GetLastError();
+        VirtualFree(replacement, 0, MEM_RELEASE);
+        return map_failure(memory_error(error));
+    }
+    auto node = mappings.extract(entry);
+    node.key() = reinterpret_cast<uintptr_t>(replacement);
+    node.mapped().base = replacement;
+    node.mapped().length = new_length;
+    node.mapped().region.start = node.key();
+    node.mapped().region.end = node.key() + new_length;
+    mappings.insert(std::move(node));
+    return replacement;
+}
+
 int munmap(void* address, size_t length) {
     size_t rounded;
     const auto start = reinterpret_cast<uintptr_t>(address);
@@ -306,6 +368,49 @@ int msync(void* address, size_t length, int flags) {
         return fail(memory_error(GetLastError()));
     }
     return 0;
+}
+
+int madvise(void* address, size_t length, int advice) {
+    const auto start = reinterpret_cast<uintptr_t>(address);
+    if (start % system_info().dwPageSize || advice < MADV_NORMAL || advice > MADV_DONTNEED)
+        return fail(22);
+    if (!length) return 0;
+    size_t rounded;
+    if (!round_length(length, rounded) ||
+        rounded > (std::numeric_limits<uintptr_t>::max)() - start) return fail(12);
+
+    std::lock_guard lock(mapping_mutex);
+    const auto* mapping = containing(start, rounded);
+    if (!mapping) return fail(12);
+    if (advice == MADV_WILLNEED) {
+        WIN32_MEMORY_RANGE_ENTRY range{address, rounded};
+        return PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0)
+            ? 0 : fail(memory_error(GetLastError()));
+    }
+    if (advice != MADV_DONTNEED) return 0;
+    if (mapping->section) return fail(95);
+
+    // Eagerly restore zero-fill while preserving the guest mapping and protections.
+    const auto end = start + rounded;
+    for (auto cursor = start; cursor < end;) {
+        MEMORY_BASIC_INFORMATION region{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &region, sizeof(region)) ||
+            region.State != MEM_COMMIT) return fail(12);
+        if (region.Protect != PAGE_READWRITE && region.Protect != PAGE_EXECUTE_READWRITE)
+            return fail(95);
+        cursor = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
+    }
+    std::memset(address, 0, rounded);
+    if (mapping->executable) FlushInstructionCache(GetCurrentProcess(), address, rounded);
+    return 0;
+}
+
+int posix_madvise(void* address, size_t length, int advice) {
+    if (advice == POSIX_MADV_DONTNEED) return 0;
+    const int saved = errno;
+    const int error = madvise(address, length, advice) == 0 ? 0 : errno;
+    errno = saved;
+    return error;
 }
 
 namespace {

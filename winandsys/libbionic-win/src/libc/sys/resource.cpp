@@ -1,0 +1,108 @@
+#include <Windows.h>
+#include <Psapi.h>
+#include <algorithm>
+
+#include "libc/sched.h"
+#include "libc/sys/resource.h"
+#include "libc/vfs/mapping.h"
+#include "libc/errno.h"
+
+namespace {
+
+int fail(int error) {
+    errno = error;
+    return -1;
+}
+
+struct ThreadHandle {
+    HANDLE owned = nullptr;
+    HANDLE value;
+
+    ThreadHandle(uint32_t id, DWORD access) {
+        if (!id || id == GetCurrentThreadId() || id == GetCurrentProcessId()) {
+            value = GetCurrentThread();
+        } else {
+            owned = OpenThread(access | THREAD_QUERY_LIMITED_INFORMATION, FALSE, id);
+            value = owned;
+            if (value && GetProcessIdOfThread(value) != GetCurrentProcessId()) value = nullptr;
+        }
+    }
+    ~ThreadHandle() { if (owned) CloseHandle(owned); }
+};
+
+struct Priority {
+    int guest;
+    int native;
+};
+
+constexpr Priority priorities[] = {
+    {-20, THREAD_PRIORITY_TIME_CRITICAL}, {-10, THREAD_PRIORITY_HIGHEST},
+    {-5, THREAD_PRIORITY_ABOVE_NORMAL}, {0, THREAD_PRIORITY_NORMAL},
+    {5, THREAD_PRIORITY_BELOW_NORMAL}, {10, THREAD_PRIORITY_LOWEST}, {19, THREAD_PRIORITY_IDLE}
+};
+
+bionic_timeval cpu_time(const FILETIME& value) {
+    const auto micros = ((uint64_t{value.dwHighDateTime} << 32) | value.dwLowDateTime) / 10;
+    return {static_cast<int64_t>(micros / 1000000), static_cast<int64_t>(micros % 1000000)};
+}
+
+} // namespace
+
+int getrusage(int who, bionic_rusage* usage) {
+    static_assert(sizeof(bionic_rusage) == 144 && offsetof(bionic_rusage, ru_maxrss) == 32);
+    if (!usage) return fail(14);
+    if (who != RUSAGE_SELF && who != RUSAGE_THREAD)
+        return fail(who == RUSAGE_CHILDREN ? 95 : 22);
+    FILETIME created, exited, kernel, user;
+    const bool thread = who == RUSAGE_THREAD;
+    const auto ok = thread ? GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)
+        : GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+    if (!ok) return fail(bionic::vfs::errno_from_windows(GetLastError()));
+    bionic_rusage result{};
+    result.ru_utime = cpu_time(user);
+    result.ru_stime = cpu_time(kernel);
+    PROCESS_MEMORY_COUNTERS memory{};
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)))
+        result.ru_maxrss = static_cast<int64_t>(memory.PeakWorkingSetSize / 1024);
+    *usage = result;
+    return 0;
+}
+
+int getpriority(int which, uint32_t who) {
+    if (which != PRIO_PROCESS) return fail(which == 1 || which == 2 ? 95 : 22);
+    const ThreadHandle thread(who, 0);
+    if (!thread.value) return fail(3);
+    const auto priority = GetThreadPriority(thread.value);
+    if (priority == THREAD_PRIORITY_ERROR_RETURN)
+        return fail(bionic::vfs::errno_from_windows(GetLastError()));
+    for (const auto& level : priorities)
+        if (priority == level.native) return level.guest;
+    return fail(95);
+}
+
+int setpriority(int which, uint32_t who, int priority) {
+    if (which != PRIO_PROCESS) return fail(which == 1 || which == 2 ? 95 : 22);
+    const ThreadHandle thread(who, THREAD_SET_INFORMATION);
+    if (!thread.value) return fail(3);
+    const int desired = std::clamp(priority, -20, 19);
+    const auto& best = *std::ranges::min_element(priorities, {}, [desired](const Priority& item) {
+        const int delta = desired - item.guest;
+        return delta < 0 ? -delta : delta;
+    });
+    return SetThreadPriority(thread.value, best.native) ? 0
+        : fail(bionic::vfs::errno_from_windows(GetLastError()));
+}
+
+int sched_getscheduler(int thread) {
+    if (thread < 0) return fail(22);
+    const ThreadHandle target(static_cast<uint32_t>(thread), 0);
+    if (!target.value) return fail(3);
+    return 0; // SCHED_OTHER is the guest policy for ordinary WinAnd threads.
+}
+
+int sched_getparam(int thread, sched_param* param) {
+    if (!param) return fail(22);
+    if (sched_getscheduler(thread) < 0) return -1;
+    param->sched_priority = 0;
+    return 0;
+}

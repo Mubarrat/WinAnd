@@ -22,7 +22,20 @@ BIONIC_API float bionic_strtof(const char* text, char** end);
 BIONIC_API double bionic_strtod_l(const char* text, char** end, bionic_locale_t locale);
 BIONIC_API float bionic_strtof_l(const char* text, char** end, bionic_locale_t locale);
 BIONIC_API char* bionic_getenv(const char* name);
+BIONIC_API char* secure_getenv(const char* name);
 BIONIC_API const char* getprogname(void);
+BIONIC_API int bionic_rand(void);
+BIONIC_API void bionic_srand(unsigned seed);
+BIONIC_API char* mkdtemp(char* pattern);
+BIONIC_API char* realpath(const char* path, char* resolved);
+BIONIC_API int mkstemp(char* pattern);
+BIONIC_API int mkstemp64(char* pattern);
+BIONIC_API int mkostemp(char* pattern, int flags);
+BIONIC_API int mkostemp64(char* pattern, int flags);
+BIONIC_API int mkstemps(char* pattern, int suffix_length);
+BIONIC_API int mkstemps64(char* pattern, int suffix_length);
+BIONIC_API int mkostemps(char* pattern, int suffix_length, int flags);
+BIONIC_API int mkostemps64(char* pattern, int suffix_length, int flags);
 
 #ifdef __cplusplus
 }

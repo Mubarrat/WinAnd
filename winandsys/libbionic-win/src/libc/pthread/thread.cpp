@@ -17,6 +17,7 @@
 #include "libc/stdlib.h"
 #include "libc/unistd.h"
 #include "libc/errno.h"
+#include "libc/signal/thread_mask.h"
 
 namespace bionic {
 void cleanup_pthread_keys();
@@ -43,6 +44,7 @@ struct Thread {
     bool joining = false;
     bool finished = false;
     bool stack_ready = false;
+    bionic_sigset_t signal_mask = 0;
     pthread_attr_t stack{};
 
     ~Thread() {
@@ -104,6 +106,7 @@ unsigned __stdcall start_thread(void* context) {
     auto* thread = static_cast<Thread*>(context);
     current_thread = thread;
     current_id = thread->id;
+    bionic::inherit_signal_mask(thread->signal_mask);
     const auto stack = current_stack();
     {
         std::lock_guard lock(threads_mutex);
@@ -181,6 +184,7 @@ int pthread_create(pthread_t* output, const pthread_attr_t* attr,
         thread->start = start;
         thread->argument = argument;
         thread->detached = attr && (attr->flags & kDetached);
+        thread->signal_mask = bionic::thread_signal_mask();
         std::lock_guard lock(threads_mutex);
         threads.emplace(thread->id, thread);
         const auto handle = _beginthreadex(nullptr, static_cast<unsigned>(stack), start_thread,

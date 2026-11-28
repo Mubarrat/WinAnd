@@ -10,6 +10,7 @@ extern "C" {
 
 /* Win32 callers use this spelling to avoid the UCRT's rename import. */
 BIONIC_API int bionic_rename(const char* old_path, const char* new_path);
+BIONIC_API int bionic_remove(const char* path);
 BIONIC_API int renameat(int old_dirfd, const char* old_path, int new_dirfd, const char* new_path);
 #define RENAME_NOREPLACE (1U << 0)
 #define RENAME_EXCHANGE (1U << 1)
@@ -36,6 +37,14 @@ BIONIC_API int bionic_fflush(bionic_stream* stream);
 BIONIC_API size_t bionic_fwrite(const void* data, size_t size, size_t count, bionic_stream* stream);
 BIONIC_API int bionic_fputs(const char* text, bionic_stream* stream);
 BIONIC_API int bionic_fputc(int ch, bionic_stream* stream);
+BIONIC_API int bionic_puts(const char* text);
+BIONIC_API uint32_t bionic_fgetwc(bionic_stream* stream);
+BIONIC_API uint32_t bionic_fputwc(int32_t ch, bionic_stream* stream);
+BIONIC_API uint32_t bionic_ungetwc(uint32_t ch, bionic_stream* stream);
+BIONIC_API uint32_t bionic_getwchar(void);
+BIONIC_API uint32_t bionic_putwchar(int32_t ch);
+BIONIC_API int32_t* bionic_fgetws(int32_t* output, int size, bionic_stream* stream);
+BIONIC_API int bionic_fputws(const int32_t* text, bionic_stream* stream);
 
 #ifdef __cplusplus
 }

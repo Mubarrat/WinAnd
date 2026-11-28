@@ -18,6 +18,8 @@
 #include "libc/fcntl.h"
 #include "libc/dirent.h"
 #include "libc/linux/ashmem.h"
+#include "libc/malloc.h"
+#include "libc/stdlib.h"
 #include "libc/poll.h"
 #include "libc/stdio.h"
 #include "libc/sys/eventfd.h"
@@ -1505,6 +1507,78 @@ int unlinkat(int dirfd, const char* path, int flags) {
 
 int unlink(const char* path) {
     return unlinkat(AT_FDCWD, path, 0);
+}
+
+int bionic_remove(const char* path) {
+    const int result = unlink(path);
+    return result < 0 && guest_errno == 21 ? rmdir(path) : result;
+}
+
+char* realpath(const char* path, char* resolved) {
+    try {
+        struct stat metadata{};
+        if (stat_path(AT_FDCWD, path, metadata, 0) != 0) return nullptr;
+        auto routed = resolve_path(AT_FDCWD, path);
+        if (!routed) return nullptr;
+        auto result = routed->guest;
+        if (auto executable = bionic::vfs::proc_executable(result)) {
+            result = std::move(*executable);
+        } else if (routed->kind == bionic::vfs::PathKind::disk) {
+            FileDescription file;
+            file.handle = CreateFileW(routed->host.c_str(), FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS, nullptr);
+            if (file.handle == INVALID_HANDLE_VALUE) {
+                fail(windows_error(GetLastError()));
+                return nullptr;
+            }
+            const DWORD required = GetFinalPathNameByHandleW(file.handle, nullptr, 0, 0);
+            if (!required) {
+                fail(windows_error(GetLastError()));
+                return nullptr;
+            }
+            std::wstring final_path(required, L'\0');
+            const DWORD length = GetFinalPathNameByHandleW(file.handle, final_path.data(), required, 0);
+            if (!length || length >= required) {
+                fail(length >= required ? 36 : windows_error(GetLastError()));
+                return nullptr;
+            }
+            final_path.resize(length);
+            if (CompareStringOrdinal(final_path.c_str(), -1, routed->host.c_str(), -1, TRUE) != CSTR_EQUAL) {
+                if (!final_path.starts_with(LR"(\\?\)") || final_path.size() < 7 ||
+                    final_path[5] != L':' || final_path[6] != L'\\') {
+                    fail(95);
+                    return nullptr;
+                }
+                const auto* tail = final_path.c_str() + 6;
+                const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, tail, -1,
+                    nullptr, 0, nullptr, nullptr);
+                if (!size) {
+                    fail(84);
+                    return nullptr;
+                }
+                std::string guest_tail(size, '\0');
+                if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, tail, -1,
+                        guest_tail.data(), size, nullptr, nullptr)) {
+                    fail(84);
+                    return nullptr;
+                }
+                guest_tail.pop_back();
+                std::ranges::replace(guest_tail, '\\', '/');
+                result = "/mnt/" + std::string(1, static_cast<char>(final_path[4])) + guest_tail;
+            }
+        }
+        if (result.size() >= 4096) {
+            fail(36);
+            return nullptr;
+        }
+        if (!resolved) resolved = static_cast<char*>(bionic_malloc(result.size() + 1));
+        if (resolved) std::memcpy(resolved, result.c_str(), result.size() + 1);
+        return resolved;
+    } catch (const std::bad_alloc&) {
+        fail(12);
+        return nullptr;
+    }
 }
 
 int rmdir(const char* path) {

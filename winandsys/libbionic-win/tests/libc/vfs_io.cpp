@@ -2,6 +2,7 @@
 #include "libc/dirent.h"
 #include "libc/linux/ashmem.h"
 #include "libc/malloc.h"
+#include "libc/netdb.h"
 #include "libc/poll.h"
 #include "libc/sys/eventfd.h"
 #include "libc/sys/epoll.h"
@@ -268,6 +269,66 @@ void vfs_mutations_preserve_open_file_after_unlink() {
     require(rmdir(directory_path.c_str()) == 0);
 }
 
+void temporary_vfs_entries_preserve_suffix_and_are_canonicalized() {
+    // Arrange
+    const auto root = create_test_directory();
+    auto directory = root + "/tmp-XXXXXX";
+    require(mkdtemp(directory.data()) == directory.data());
+    auto file = directory + "/./entry-XXXXXX.log";
+    auto invalid = directory + "/bad-XXXXX.log";
+
+    // Act
+    const int fd = mkostemps(file.data(), 4, O_CLOEXEC);
+    require(fd >= 3);
+    const int fd_flags = fcntl(fd, F_GETFD);
+    const int rejected = mkostemps(invalid.data(), 4, 0);
+    const int error = errno;
+    char* canonical = realpath(file.c_str(), nullptr);
+
+    // Assert
+    require(fd_flags == FD_CLOEXEC && rejected == -1 && error == 22);
+    require(file.ends_with(".log") && file.find("XXXXXX") == file.npos);
+    require(canonical && std::string_view(canonical).starts_with(directory + "/entry-"));
+    bionic_free(canonical);
+    require(close(fd) == 0 && bionic_remove(file.c_str()) == 0);
+    require(bionic_remove(directory.c_str()) == 0 && bionic_remove(root.c_str()) == 0);
+}
+
+void numeric_address_lookup_uses_android_ipv6_layout() {
+    // Arrange
+    bionic_addrinfo hints{};
+    hints.ai_family = BIONIC_AF_INET6;
+    hints.ai_socktype = BIONIC_SOCK_STREAM;
+    hints.ai_flags = BIONIC_AI_NUMERICHOST;
+    bionic_addrinfo* addresses = nullptr;
+
+    // Act
+    const int status = bionic_getaddrinfo("::1", "443", &hints, &addresses);
+
+    // Assert
+    require(status == 0 && addresses && addresses->ai_family == BIONIC_AF_INET6);
+    require(addresses->ai_addr && addresses->ai_addr->sa_family == BIONIC_AF_INET6);
+    require(addresses->ai_addrlen == 28 && addresses->ai_socktype == BIONIC_SOCK_STREAM);
+    bionic_freeaddrinfo(addresses);
+}
+
+void ancillary_headers_reject_truncated_and_overflowing_lengths() {
+    // Arrange
+    bionic_cmsghdr headers[2]{{sizeof(bionic_cmsghdr), 1, 1}, {sizeof(bionic_cmsghdr), 1, 2}};
+    bionic_msghdr message{};
+    message.msg_control = headers;
+    message.msg_controllen = sizeof(headers);
+
+    // Act
+    const auto* next = __cmsg_nxthdr(&message, headers);
+    const auto* end = __cmsg_nxthdr(&message, headers + 1);
+    headers[0].cmsg_len = SIZE_MAX;
+    const auto* overflow = __cmsg_nxthdr(&message, headers);
+
+    // Assert
+    require(next == headers + 1 && !end && !overflow);
+}
+
 void terminal_query_distinguishes_virtual_devices_from_invalid_fds() {
     // Arrange
     const int fd = open("/dev/null", O_RDONLY);
@@ -342,6 +403,38 @@ void dynamic_line_reads_preserve_binary_data_and_grow() {
     bionic_free(line);
     require(bionic_fclose(stream) == 0);
     require(unlink(filename.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+void guest_wide_streams_round_trip_supplementary_characters() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto path = directory + "/wide";
+    auto* stream = bionic_fopen(path.c_str(), "w+");
+    require(stream != nullptr);
+    constexpr uint32_t face = 0x1f600;
+
+    // Act
+    const auto output = bionic_fputwc(face, stream);
+    const auto encoded_size = bionic_ftell(stream);
+    require(bionic_fseek(stream, 0, SEEK_SET) == 0);
+    const auto input = bionic_fgetwc(stream);
+    const auto pushed = bionic_ungetwc(face, stream);
+    const auto position = bionic_ftell(stream);
+    const auto reread = bionic_fgetwc(stream);
+    const bool reached_end = bionic_fgetwc(stream) == UINT32_MAX && bionic_feof(stream);
+    require(bionic_fseek(stream, 0, SEEK_CUR) == 0);
+    const int32_t suffix[] = {'x', '\n', 0};
+    const int appended = bionic_fputws(suffix, stream);
+    require(bionic_fseek(stream, 4, SEEK_SET) == 0);
+    int32_t line[3]{};
+    const auto* read_line = bionic_fgetws(line, 3, stream);
+
+    // Assert
+    require(output == face && input == face && pushed == face && reread == face);
+    require(encoded_size == 4 && position == 0 && reached_end);
+    require(appended == 0 && read_line == line && line[0] == 'x' && line[1] == '\n' && !line[2]);
+    require(bionic_fclose(stream) == 0);
+    require(unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
 }
 
 void guest_stream_line_reads_and_pushback_share_position() {
@@ -614,6 +707,54 @@ void disk_directory_lists_executable_with_file_identity() {
     // Assert
     require(found && end_error == 0);
     require(closedir(directory) == 0);
+}
+
+void remapping_preserves_contents_and_supports_shrink_then_regrow() {
+    // Arrange
+    const auto page = static_cast<size_t>(getpagesize());
+    auto* view = static_cast<unsigned char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(view != MAP_FAILED);
+    view[page - 1] = 79;
+
+    // Act
+    const auto refused = mremap(view, page, page * 2, 0);
+    const bool preserved = view[page - 1] == 79;
+    auto* grown = static_cast<unsigned char*>(mremap(view, page, page * 2, MREMAP_MAYMOVE));
+    require(grown != MAP_FAILED);
+    const bool moved_data = grown[page - 1] == 79 && grown[page] == 0;
+    grown[page] = 12;
+    const auto shrunk = mremap(grown, page * 2, page, 0);
+    const auto regrown = mremap(grown, page, page * 2, 0);
+
+    // Assert
+    require(refused == MAP_FAILED && preserved && moved_data);
+    require(shrunk == grown && regrown == grown && grown[page] == 0);
+    require(munmap(grown, page * 2) == 0);
+}
+
+void memory_advice_zeroes_only_the_selected_anonymous_pages() {
+    // Arrange
+    const auto page = static_cast<size_t>(getpagesize());
+    auto* view = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(view != MAP_FAILED);
+    view[0] = 11;
+    view[page] = 22;
+    view[page * 2 - 1] = 33;
+
+    // Act
+    const int hint = posix_madvise(view, page, POSIX_MADV_DONTNEED);
+    const bool retained = view[0] == 11;
+    const int reset = madvise(view + page, 1, MADV_DONTNEED);
+    const int alignment = madvise(view + 1, page, MADV_NORMAL);
+    const int alignment_error = errno;
+    const bool zeroed = view[0] == 11 && view[page] == 0 && view[page * 2 - 1] == 0;
+    const int unmapped = munmap(view, page * 2);
+
+    // Assert
+    require(hint == 0 && retained && reset == 0 && zeroed);
+    require(alignment == -1 && alignment_error == 22 && unmapped == 0);
 }
 
 void mapping_residency_reports_locked_pages() {
@@ -1273,9 +1414,13 @@ void run_vfs_io_tests() {
     guest_stream_reads_partial_items_and_seek_clears_eof();
     fortified_io_uses_guest_streams_and_positioned_io();
     guest_stream_line_reads_and_pushback_share_position();
+    guest_wide_streams_round_trip_supplementary_characters();
     dynamic_line_reads_preserve_binary_data_and_grow();
     fdopen_preserves_offset_and_applies_append_to_duplicates();
     terminal_query_distinguishes_virtual_devices_from_invalid_fds();
+    numeric_address_lookup_uses_android_ipv6_layout();
+    ancillary_headers_reject_truncated_and_overflowing_lengths();
+    temporary_vfs_entries_preserve_suffix_and_are_canonicalized();
     positioned_io_and_truncation_preserve_shared_offset();
     access_checks_virtual_file_permissions();
     faccessat_resolves_relative_disk_files();
@@ -1283,6 +1428,8 @@ void run_vfs_io_tests() {
     disk_directory_lists_executable_with_file_identity();
     anonymous_mapping_tracks_guest_page_protections();
     mapping_residency_reports_locked_pages();
+    memory_advice_zeroes_only_the_selected_anonymous_pages();
+    remapping_preserves_contents_and_supports_shrink_then_regrow();
     private_file_mapping_survives_close_and_preserves_file_contents();
     ashmem_views_share_pages_after_descriptors_close();
     ashmem_protection_mask_limits_new_views();

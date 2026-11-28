@@ -1,0 +1,102 @@
+#include "libc/time.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <locale.h>
+#include <new>
+#include <string>
+
+#include "libc/errno.h"
+
+namespace {
+
+static_assert(sizeof(bionic_tm) == 56 && offsetof(bionic_tm, tm_gmtoff) == 40);
+thread_local bionic_tm calendar;
+thread_local char zone_name[128];
+
+void ignore_invalid_format(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {}
+
+void copy_calendar(bionic_tm& out, const std::tm& tm, int64_t offset, const char* zone) {
+    out = {tm.tm_sec, tm.tm_min, tm.tm_hour, tm.tm_mday, tm.tm_mon, tm.tm_year,
+           tm.tm_wday, tm.tm_yday, tm.tm_isdst, offset, zone};
+}
+
+} // namespace
+
+bionic_tm* bionic_gmtime_r(const int64_t* seconds, bionic_tm* out) {
+    std::tm value{};
+    if (_gmtime64_s(&value, seconds)) {
+        errno = 75;
+        return nullptr;
+    }
+    copy_calendar(*out, value, 0, "UTC");
+    return out;
+}
+
+bionic_tm* bionic_localtime_r(const int64_t* seconds, bionic_tm* out) {
+    std::tm value{};
+    if (_localtime64_s(&value, seconds)) {
+        errno = 75;
+        return nullptr;
+    }
+    long timezone = 0;
+    long daylight_bias = 0;
+    _get_timezone(&timezone);
+    if (value.tm_isdst > 0) _get_dstbias(&daylight_bias);
+    size_t required;
+    if (_get_tzname(&required, zone_name, sizeof(zone_name), value.tm_isdst > 0 ? 1 : 0))
+        zone_name[0] = '\0';
+    copy_calendar(*out, value, -static_cast<int64_t>(timezone) - daylight_bias, zone_name);
+    return out;
+}
+
+bionic_tm* bionic_gmtime(const int64_t* seconds) { return bionic_gmtime_r(seconds, &calendar); }
+bionic_tm* bionic_localtime(const int64_t* seconds) { return bionic_localtime_r(seconds, &calendar); }
+
+size_t bionic_strftime(char* output, size_t size, const char* format, const bionic_tm* tm) {
+    try {
+        std::string host_format;
+        for (const char* cursor = format; *cursor; ++cursor) {
+            if (*cursor != '%' || !cursor[1]) {
+                host_format.push_back(*cursor);
+                continue;
+            }
+            const char conversion = *++cursor;
+            if (conversion == 'z') {
+                const auto offset = tm->tm_gmtoff;
+                const uint64_t magnitude = offset < 0 ? uint64_t{0} - offset : offset;
+                char field[32];
+                std::snprintf(field, sizeof(field), "%c%02llu%02llu",
+                    offset < 0 ? '-' : '+', static_cast<unsigned long long>(magnitude / 3600),
+                    static_cast<unsigned long long>(magnitude / 60 % 60));
+                host_format += field;
+            } else if (conversion == 'Z') {
+                for (const char* zone = tm->tm_zone; zone && *zone; ++zone) {
+                    if (*zone == '%') host_format.push_back('%');
+                    host_format.push_back(*zone);
+                }
+            } else {
+                host_format.push_back('%');
+                host_format.push_back(conversion);
+            }
+        }
+        const std::tm value{tm->tm_sec, tm->tm_min, tm->tm_hour, tm->tm_mday,
+            tm->tm_mon, tm->tm_year, tm->tm_wday, tm->tm_yday, tm->tm_isdst};
+        const auto locale = _create_locale(LC_TIME, "C");
+        if (!locale) { errno = 12; return 0; }
+        const auto previous = _set_thread_local_invalid_parameter_handler(ignore_invalid_format);
+        const auto written = _strftime_l(output, size, host_format.c_str(), &value, locale);
+        _set_thread_local_invalid_parameter_handler(previous);
+        _free_locale(locale);
+        return written;
+    } catch (const std::bad_alloc&) {
+        errno = 12;
+        return 0;
+    }
+}
+
+size_t bionic_strftime_l(char* output, size_t size, const char* format, const bionic_tm* tm,
+                         bionic_locale_t) {
+    return bionic_strftime(output, size, format, tm);
+}

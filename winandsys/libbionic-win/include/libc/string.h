@@ -27,6 +27,7 @@ BIONIC_API char* strchrnul(const char* text, int value);
 BIONIC_API char* bionic_strerror(int error_number);
 BIONIC_API int strerror_r(int error_number, char* buffer, size_t capacity);
 BIONIC_API const char* strerrorname_np(int error_number);
+BIONIC_API char* strsignal(int signal);
 BIONIC_API int bionic_strcoll(const char* left, const char* right);
 BIONIC_API int bionic_strcoll_l(const char* left, const char* right, bionic_locale_t locale);
 BIONIC_API size_t bionic_strxfrm(char* destination, const char* source, size_t capacity);

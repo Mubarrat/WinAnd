@@ -1,5 +1,9 @@
 #include "libc/pthread.h"
 #include "libc/signal.h"
+#include "libc/sched.h"
+#include "libc/sys/resource.h"
+#include "libc/sys/utsname.h"
+#include "libc/linux/futex.h"
 
 #include <Windows.h>
 #include <array>
@@ -599,6 +603,113 @@ void guest_thread_attributes_report_windows_stack_and_identity() {
     require(tid > 0 && tid == state.tid && joined == 0 && pthread_gettid_np(thread) == -1);
 }
 
+int raised_signal = 0;
+bionic_sigset_t handler_mask = 0;
+
+void BIONIC_CALL record_software_signal(int signal) {
+    raised_signal = signal;
+    pthread_sigmask64(BIONIC_SIG_SETMASK, nullptr, &handler_mask);
+}
+
+void guest_signal_mask_defers_software_delivery_until_unblocked() {
+    // Arrange
+    constexpr int user_signal = 10;
+    bionic_sigaction action{}, previous_action{};
+    action.sa_handler = record_software_signal;
+    require(sigaddset(&action.sa_mask, 12) == 0);
+    require(sigaction(user_signal, &action, &previous_action) == 0);
+    bionic_sigset64_t mask = 0, previous_mask = 0;
+    require(sigaddset64(&mask, user_signal) == 0);
+
+    // Act
+    const int block = pthread_sigmask64(BIONIC_SIG_BLOCK, &mask, &previous_mask);
+    const int sent = bionic_raise(user_signal);
+    const bool deferred = raised_signal == 0;
+    const int unblock = sigprocmask64(BIONIC_SIG_UNBLOCK, &mask, nullptr);
+    require(pthread_sigmask64(BIONIC_SIG_SETMASK, &previous_mask, nullptr) == 0);
+    require(sigaction(user_signal, &previous_action, nullptr) == 0);
+
+    // Assert
+    require(block == 0 && sent == 0 && deferred && unblock == 0);
+    require(raised_signal == user_signal && sigismember(&handler_mask, user_signal) == 1);
+    require(sigismember(&handler_mask, 12) == 1);
+}
+
+void guest_syscall_dispatch_wakes_futex_waiters_and_reports_errors() {
+    // Arrange
+    const auto module = GetModuleHandleW(L"libbionic-win.dll");
+    using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
+    const auto call = reinterpret_cast<Syscall>(GetProcAddress(module, "syscall"));
+    require(call != nullptr);
+    alignas(4) uint32_t word = 0;
+    const bionic_timespec timeout{2, 0};
+    int64_t waited = -2;
+
+    // Act
+    const auto mismatch = call(202, &word, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 1, &timeout);
+    const int mismatch_error = errno;
+    std::thread worker([&] {
+        waited = call(202, &word, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, &timeout);
+    });
+    int64_t woken = 0;
+    for (unsigned attempt = 0; attempt < 1000 && !woken; ++attempt) {
+        woken = call(202, &word, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1);
+        if (!woken) Sleep(1);
+    }
+    worker.join();
+    const auto empty = call(202, &word, FUTEX_WAKE, 1);
+    const auto unknown = call(0x7fffffff);
+    const int unknown_error = errno;
+
+    // Assert
+    require(mismatch == -1 && mismatch_error == 11 && woken == 1 && waited == 0 && empty == 0);
+    require(unknown == -1 && unknown_error == 38 && call(186) == gettid());
+}
+
+void guest_resource_queries_report_windows_cpu_time_and_identity() {
+    // Arrange
+    bionic_rusage process{}, thread{};
+    utsname host{};
+    sched_param policy{};
+
+    // Act
+    const int process_status = getrusage(RUSAGE_SELF, &process);
+    const int thread_status = getrusage(RUSAGE_THREAD, &thread);
+    const int identity_status = uname(&host);
+    const int scheduler = sched_getscheduler(gettid());
+    const int scheduler_status = sched_getparam(0, &policy);
+    const int bad_scheduler = sched_getscheduler(-1);
+    const int scheduler_error = errno;
+
+    // Assert
+    require(process_status == 0 && thread_status == 0 && process.ru_maxrss > 0);
+    require(thread.ru_utime.tv_usec >= 0 && thread.ru_utime.tv_usec < 1000000);
+    require(thread.ru_stime.tv_usec >= 0 && thread.ru_stime.tv_usec < 1000000);
+    require(identity_status == 0 && std::string_view(host.sysname) == "Windows");
+    require(std::string_view(host.machine) == "x86_64" && host.release[0]);
+    require(scheduler == 0 && scheduler_status == 0 && policy.sched_priority == 0);
+    require(bad_scheduler == -1 && scheduler_error == 22);
+}
+
+void guest_calendar_formats_time_zone_from_android_tm() {
+    // Arrange
+    const int64_t seconds = 0;
+    bionic_tm calendar{};
+    require(bionic_gmtime_r(&seconds, &calendar) == &calendar);
+    calendar.tm_gmtoff = -19800;
+    calendar.tm_zone = "Test";
+    char text[64]{};
+
+    // Act
+    const auto size = bionic_strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S %z %Z", &calendar);
+    const auto* local = bionic_localtime(&seconds);
+
+    // Assert
+    constexpr std::string_view expected = "1970-01-01 00:00:00 -0530 Test";
+    require(size == expected.size() && std::string_view(text) == expected);
+    require(local && local->tm_zone);
+}
+
 void guest_signal_sets_cover_the_android_signal_number_range() {
     // Arrange
     bionic_sigset64_t mask = UINT64_MAX;
@@ -631,6 +742,10 @@ void run_vfs_path_tests();
 void run_vfs_io_tests();
 
 int main() {
+    guest_signal_mask_defers_software_delivery_until_unblocked();
+    guest_syscall_dispatch_wakes_futex_waiters_and_reports_errors();
+    guest_resource_queries_report_windows_cpu_time_and_identity();
+    guest_calendar_formats_time_zone_from_android_tm();
     guest_thread_attributes_report_windows_stack_and_identity();
     guest_signal_sets_cover_the_android_signal_number_range();
     guest_gettimeofday_reports_unix_seconds_and_microseconds();

@@ -47,6 +47,46 @@ struct guest_stream;
 extern struct guest_stream *stdin, *stdout, *stderr;
 extern int fileno(struct guest_stream*);
 extern int fflush(struct guest_stream*);
+extern int vsnprintf(char*, __SIZE_TYPE__, const char*, __builtin_va_list);
+extern int snprintf(char*, __SIZE_TYPE__, const char*, ...);
+extern int fprintf(struct guest_stream*, const char*, ...);
+extern struct guest_stream* fopen(const char*, const char*);
+extern int fclose(struct guest_stream*);
+
+static int format_guest(char* out, __SIZE_TYPE__ size, const char* text, ...) {
+    __builtin_va_list args;
+    __builtin_va_start(args, text);
+    const int result = vsnprintf(out, size, text, args);
+    __builtin_va_end(args);
+    return result;
+}
+
+static int check_guest_format(void) {
+    char output[32];
+    const char expected[] = "4294967297/2/3/4/    1.25/ok";
+    const int written = format_guest(output, sizeof(output), "%ld/%d/%d/%d/%*.*f/%s",
+                                     4294967297L, 2, 3, 4, 8, 2, 1.25, "ok");
+    if (written != sizeof(expected) - 1) return 0;
+    for (__SIZE_TYPE__ i = 0; i < sizeof(expected); ++i)
+        if (output[i] != expected[i]) return 0;
+    char truncated[4];
+    return format_guest(truncated, sizeof(truncated), "%s", "hello") == 5 &&
+        truncated[0] == 'h' && truncated[1] == 'e' && truncated[2] == 'l' && truncated[3] == 0;
+}
+
+static int check_direct_format(void) {
+    char output[32];
+    const char expected[] = "1/2/3/4/1.25/end";
+    const int written = snprintf(output, sizeof(output), "%d/%d/%d/%d/%.2f/%s",
+                                 1, 2, 3, 4, 1.25, "end");
+    if (written != sizeof(expected) - 1) return 0;
+    for (__SIZE_TYPE__ i = 0; i < sizeof(expected); ++i)
+        if (output[i] != expected[i]) return 0;
+    struct guest_stream* sink = fopen("/dev/null", "w");
+    if (!sink) return 0;
+    const int printed = fprintf(sink, "%s/%d/%.1f", "ok", 42, 1.5);
+    return fclose(sink) == 0 && printed == 9;
+}
 struct AStatsEvent;
 extern struct AStatsEvent* AStatsEvent_obtain(void);
 extern void AStatsEvent_writeInt64(struct AStatsEvent*, long long);
@@ -77,6 +117,8 @@ __attribute__((visibility("default"))) int fixture_answer(int tens, int ones) {
     if (!stdin || !stdout || !stderr || fileno(stdin) != 0 || fileno(stdout) != 1 ||
         fileno(stderr) != 2 || fflush(stderr) != 0)
         return 101;
+    if (!check_guest_format()) return 102;
+    if (!check_direct_format()) return 103;
 #endif
     return tens * 10 + ones + *value;
 }

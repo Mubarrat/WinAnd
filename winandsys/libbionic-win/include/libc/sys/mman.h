@@ -15,9 +15,22 @@
 #define MAP_ANON MAP_ANONYMOUS
 #define MAP_FIXED_NOREPLACE 0x100000
 #define MAP_FAILED ((void*)-1)
+#define MREMAP_MAYMOVE 1
+#define MREMAP_FIXED 2
+#define MREMAP_DONTUNMAP 4
 #define MS_ASYNC 1
 #define MS_INVALIDATE 2
 #define MS_SYNC 4
+#define MADV_NORMAL 0
+#define MADV_RANDOM 1
+#define MADV_SEQUENTIAL 2
+#define MADV_WILLNEED 3
+#define MADV_DONTNEED 4
+#define POSIX_MADV_NORMAL MADV_NORMAL
+#define POSIX_MADV_RANDOM MADV_RANDOM
+#define POSIX_MADV_SEQUENTIAL MADV_SEQUENTIAL
+#define POSIX_MADV_WILLNEED MADV_WILLNEED
+#define POSIX_MADV_DONTNEED MADV_DONTNEED
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,11 +39,14 @@ extern "C" {
 BIONIC_API void* mmap(void* address, size_t length, int protection, int flags, int fd, int64_t offset);
 BIONIC_API void* mmap64(void* address, size_t length, int protection, int flags, int fd, int64_t offset);
 BIONIC_API int munmap(void* address, size_t length);
+BIONIC_API void* mremap(void* address, size_t old_size, size_t new_size, int flags, ...);
 BIONIC_API int mprotect(void* address, size_t length, int protection);
 BIONIC_API int msync(void* address, size_t length, int flags);
 BIONIC_API int mlock(const void* address, size_t length);
 BIONIC_API int munlock(const void* address, size_t length);
 BIONIC_API int mincore(void* address, size_t length, unsigned char* residency);
+BIONIC_API int madvise(void* address, size_t length, int advice);
+BIONIC_API int posix_madvise(void* address, size_t length, int advice);
 
 #ifdef __cplusplus
 }
