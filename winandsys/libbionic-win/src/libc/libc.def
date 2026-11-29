@@ -210,6 +210,7 @@ EXPORTS
     fseeko64=bionic_fseek PRIVATE
     ftello=bionic_ftell PRIVATE
     ftello64=bionic_ftell PRIVATE
+    __sF=bionic_sF DATA PRIVATE
     stdin=bionic_stdin DATA PRIVATE
     stdout=bionic_stdout DATA PRIVATE
     stderr=bionic_stderr DATA PRIVATE

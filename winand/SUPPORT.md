@@ -173,14 +173,23 @@ of the dialog. The complete report is also written to stderr and Windows
 debug output. An import listed with multiple libraries needs to be available
 to each of those callers.
 
-To audit one staged library before running its constructors, set
-`WINAND_ANDROID_SO_AUDIT` to its filename in the launch environment.
-For AOSP CI build 16968706, the `libart.so` and `libsqlite.so` import
-audits pass. The current audit reports 3 unresolved imports for
-`libandroidfw.so`, 2 for `libopenjdk.so`, and 5 for `libhwui.so`.
-Timezone exports use the Windows CRT timezone rules. The staging script
-extracts the Android ICU APEX alongside ART so the loader can find its
-native libraries.
+### Staged library import audit
+
+Set `WINAND_ANDROID_SO_AUDIT` to a staged library's filename before launching
+WinAnd to audit that library before running its constructors. These results
+are for AOSP CI build 16968706 (Android 17, x86-64).
+
+| Library | Unresolved imports |
+| --- | --- |
+| `libart.so` and `libsqlite.so` | None |
+| `libandroidfw.so` and `libhwui.so` | `execvp`, `mount`, `umount2` |
+| `libopenjdk.so` | `execvp`, `vfork` |
+
+The staging script extracts the Android ICU APEX alongside ART so the loader
+can find its native libraries. An import audit verifies ELF symbol resolution.
+VM startup and Activity launch require separate verification.
+
+### Runtime regression tests
 
 Run the focused suite from a configured x64 clang-cl build directory.
 
@@ -204,6 +213,8 @@ blocked signals directed to a guest thread waiting in `sigwaitinfo64`.
 Asynchronous delivery to an unblocked remote thread remains unsupported.
 The ELF fixtures verify SysV variadic scanning and discovery of mapped
 `PT_GNU_EH_FRAME` metadata through `dl_iterate_phdr`.
+
+### ART VM startup probe
 
 With the guest unwinder configured, the main build resolves the initial ART
 import graph and runs its ELF constructors. Set `WINAND_ART_VM_PROBE=1` in

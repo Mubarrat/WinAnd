@@ -18,7 +18,7 @@ BIONIC_API int winand_register_image(const void* base, const char* path,
     const struct winand_image_segment* segments, size_t count);
 BIONIC_API void winand_unregister_image(const void* base);
 BIONIC_API int winand_register_phdrs(const void* base, const char* path, const void* headers,
-    uint16_t count, uint64_t tls_module);
+    uint16_t count, uint64_t tls_module, void* cfi_check);
 BIONIC_API void winand_unregister_phdrs(const void* base);
 
 #ifdef __cplusplus

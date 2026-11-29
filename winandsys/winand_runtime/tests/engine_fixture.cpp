@@ -14,13 +14,13 @@ void* ResolveBionic(std::string_view name) {
         name != "AStatsEvent_obtain" && name != "AStatsEvent_writeInt64" &&
         name != "AStatsEvent_write" && name != "AStatsEvent_release" &&
         name != "isalpha" && name != "tolower_l" && name != "_ctype_" &&
-        name != "stdin" && name != "stdout" && name != "stderr" &&
+        name != "stdin" && name != "stdout" && name != "stderr" && name != "__sF" &&
         name != "fileno" && name != "fflush" && name != "vsnprintf" &&
         name != "snprintf" && name != "fprintf" && name != "fopen" && name != "fclose" &&
         name != "sscanf" && name != "vsscanf" && name != "memset" &&
         name != "printf" && name != "rand_r" && name != "swprintf" && name != "asprintf" &&
         name != "strtoimax" && name != "strcpy" && name != "strcat" && name != "free" &&
-        name != "setjmp" && name != "longjmp")
+        name != "setjmp" && name != "longjmp" && name != "__cfi_slowpath")
         return nullptr;
     // BIONIC_API exports this function with the guest System V convention.
     const auto bionic = GetModuleHandleW(L"libbionic-win.dll");

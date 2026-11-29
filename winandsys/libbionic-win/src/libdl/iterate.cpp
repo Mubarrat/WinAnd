@@ -1,5 +1,6 @@
 #include "libc/link.h"
 #include "libc/tls.h"
+#include "libc/stdlib.h"
 #include "winand/mapped_image.h"
 #include "image_lifetime.h"
 
@@ -19,6 +20,7 @@ struct Image {
     std::string path;
     std::vector<Elf64_Phdr> headers;
     uint64_t tls_module;
+    void* cfi_check;
     bool owns_mapping = false;
 
     ~Image() {
@@ -66,10 +68,10 @@ bool winand_is_guest_code(uintptr_t pc) noexcept {
 }
 
 int winand_register_phdrs(const void* base, const char* path, const void* headers,
-                          uint16_t count, uint64_t tls_module) {
+                          uint16_t count, uint64_t tls_module, void* cfi_check) {
     try {
         auto image = std::make_shared<Image>(reinterpret_cast<uintptr_t>(base), std::string(path),
-            std::vector<Elf64_Phdr>(count), tls_module);
+            std::vector<Elf64_Phdr>(count), tls_module, cfi_check);
         std::memcpy(image->headers.data(), headers, count * sizeof(Elf64_Phdr));
         std::lock_guard lock(images_mutex);
         images.push_back(image);
@@ -79,6 +81,32 @@ int winand_register_phdrs(const void* base, const char* path, const void* header
     } catch (const std::bad_alloc&) {
         return -1;
     }
+}
+
+extern "C" BIONIC_API void __cfi_slowpath_diag(uint64_t type, void* target, void* diagnostic) {
+    std::shared_ptr<const Image> owner;
+    const auto address = reinterpret_cast<uintptr_t>(target);
+    {
+        std::lock_guard lock(images_mutex);
+        for (const auto& image : images) {
+            if (address < image->base) continue;
+            const auto offset = address - image->base;
+            for (const auto& header : image->headers) {
+                if (header.p_type != 1 || !(header.p_flags & 1) || offset < header.p_vaddr ||
+                    offset - header.p_vaddr >= header.p_memsz) continue;
+                owner = image;
+                break;
+            }
+            if (owner) break;
+        }
+    }
+    if (!owner || !owner->cfi_check) bionic_abort();
+    using Check = void (BIONIC_CALL *)(uint64_t, void*, void*);
+    reinterpret_cast<Check>(owner->cfi_check)(type, target, diagnostic);
+}
+
+extern "C" BIONIC_API void __cfi_slowpath(uint64_t type, void* target) {
+    __cfi_slowpath_diag(type, target, nullptr);
 }
 
 void winand_unregister_phdrs(const void* base) {

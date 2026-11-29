@@ -4,11 +4,51 @@ WinAnd is an independent Android application packager and an in-development nati
 
 ## Project status
 
-The package builder, launcher, and native Windows host build on x64 Windows. Tests execute x86-64 ELF fixtures through the native host. The main build loads `libart.so` from AOSP CI build 16968706 (Android 17, x86-64) with the Android guest unwinder. The opt-in VM startup probe loads `libartpalette-system.so` and passes the observed x86-64 TLS loads and stack-guard setup. The current probe stalls during x86-64 ART thread setup, which expects a Linux guest GS base. Starting the ART VM and launching a real Android Activity remain open. See the [support matrix](winand/SUPPORT.md#support-matrix) for current verification.
+**Packaging and the native Windows host are working. Running a real Android Activity remains a milestone.** All eight configured CTest suites passed in `build/winand`, including the x86-64 ELF and native guest window fixtures.
 
-On AOSP CI build 16968706, the `libart.so` and `libsqlite.so` import audits pass. The `libandroidfw.so`, `libopenjdk.so`, and `libhwui.so` audits report 3, 2, and 5 unresolved imports respectively. All eight CTest suites passed in `build/winand`.
+The main build loads and initializes `libart.so` from AOSP CI build 16968706 (Android 17, x86-64) with the guest unwinder. The opt-in VM probe passes the observed TLS and stack-guard setup, then stalls in ART's x86-64 thread setup, which expects a Linux guest `%gs` base.
 
-If startup reports unresolved ELF symbols, open the **Full report** path near the top of the dialog. It contains the complete list and the libraries that import each symbol. See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics).
+| Staged library | ELF import audit |
+| --- | --- |
+| `libart.so` and `libsqlite.so` | Passed |
+| `libandroidfw.so` and `libhwui.so` | 3 unresolved each |
+| `libopenjdk.so` | 2 unresolved |
+
+If a launch reports unresolved symbols, open **Full report** in the dialog for the complete list and each importing library. See the [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics).
+
+## Build and test on Windows
+
+Open an x64 Visual Studio developer prompt with the Windows SDK, clang-cl, Ninja, and CMake 3.24 or newer available.
+
+```powershell
+cmake --preset ninja-clang-cl-debug
+cmake --build --preset build-ninja-clang-debug
+ctest --test-dir build/winand --output-on-failure
+```
+
+The presets share `build/winand`. Reconfigure when switching presets. See the [support and release checks](winand/SUPPORT.md) for AOSP image staging, runtime diagnostics, and verification in a clean Windows VM.
+
+## Using the CLI
+
+Run these examples with the built `winand.exe` on your PATH.
+
+```powershell
+winand app inspect example.apk
+winand app build example.apk --out-dir .
+winand app build base.apk --package split_config.x86_64.apk --out-dir .
+winand app install example.apk
+winand app list
+winand runtime list --json
+winand doctor --json
+```
+
+- **Build** embeds the input package bytes in an executable based on `winand_stub.exe`. Windows metadata and the icon are derived from the package when the relevant resources are available.
+- **Install** builds an executable and registers it with Windows. Installation is per-user by default. Use an elevated prompt and `--system` for a system-wide installation.
+- **Run** launches a package directly through WinAndSys. Use `--runtime <name>` or `--winandsys <directory>` to select the runtime explicitly. Arguments after the first literal `--` are forwarded to the app.
+- **Runtime default** selects a preferred WinAndSys folder. Use `winand runtime default --clear` to clear the selection while keeping registered folders.
+- **Inspect** reads package or executable metadata. Use `--json` for structured output from the CLI.
+
+Guest code uses the Windows permissions of the launching process. Use external isolation if you need a separate trust boundary. See the [security policy](SECURITY.md) for the security model and reporting instructions.
 
 ## Packaging and portability
 
@@ -42,42 +82,6 @@ The project uses C++20 alongside C and x64-specific code, with CMake, Ninja, and
 ## Project scope
 
 WinAnd packages existing Android binaries for local Windows use. Android packages keep their compiled code and remain in Android formats inside the EXE. The project does not transpile Android source into a Windows app or produce a replacement artifact for Google Play. The runtime design implements the Android APIs apps need on Windows, with phone hardware stacks and a full Android system environment outside its scope. Google Play Store, Google Mobile Services, and microG compatibility are unverified.
-
-Use `winand runtime default --clear` to clear the preferred runtime while
-keeping registered folders.
-
-## Build and test on Windows
-
-Open an x64 Visual Studio developer prompt with the Windows SDK, clang-cl, Ninja, and CMake 3.24 or newer available.
-
-```powershell
-cmake --preset ninja-clang-cl-debug
-cmake --build --preset build-ninja-clang-debug
-ctest --test-dir build/winand --output-on-failure
-```
-
-The presets share `build/winand`. Reconfigure when switching presets. See the [support and release checks](winand/SUPPORT.md) for AOSP image staging, runtime diagnostics, and verification in a clean Windows VM.
-
-## Using the CLI
-
-Run these examples with the built `winand.exe` on your PATH.
-
-```powershell
-winand app inspect example.apk
-winand app build example.apk --out-dir .
-winand app build base.apk --package split_config.x86_64.apk --out-dir .
-winand app install example.apk
-winand app list
-winand runtime list --json
-winand doctor --json
-```
-
-- **Build** embeds the input package bytes in an executable based on `winand_stub.exe`. Windows metadata and the icon are derived from the package when the relevant resources are available.
-- **Install** builds an executable and registers it with Windows. Installation is per-user by default. Use an elevated prompt and `--system` for a system-wide installation.
-- **Run** launches a package directly through WinAndSys. Use `--runtime <name>` or `--winandsys <directory>` to select the runtime explicitly. Arguments after the first literal `--` are forwarded to the app.
-- **Inspect** reads package or executable metadata. Use `--json` for structured output from the CLI.
-
-Guest code uses the Windows permissions of the launching process. Use external isolation if you need a separate trust boundary. See the [security policy](SECURITY.md) for the security model and reporting instructions.
 
 ## Repository layout
 

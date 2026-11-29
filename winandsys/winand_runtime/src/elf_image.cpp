@@ -555,7 +555,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             registered_ = true;
         }
         if (winand_register_phdrs(memory_, path_.c_str(), file.headers.data(),
-                static_cast<uint16_t>(file.headers.size() / 56), tls_module_) != 0)
+                static_cast<uint16_t>(file.headers.size() / 56), tls_module_, FindFunction("__cfi_check")) != 0)
             throw std::runtime_error("Cannot register ELF program headers");
         phdrs_registered_ = true;
         initializers_ = std::move(initializers);
