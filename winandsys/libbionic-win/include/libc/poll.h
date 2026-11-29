@@ -1,6 +1,8 @@
 #pragma once
 
 #include "export.h"
+#include "libc/signal.h"
+#include "libc/time.h"
 
 #define POLLIN 0x001
 #define POLLPRI 0x002
@@ -26,6 +28,8 @@ extern "C" {
 #endif
 
 BIONIC_API int poll(struct pollfd* fds, nfds_t count, int timeout);
+BIONIC_API int ppoll(struct pollfd* fds, nfds_t count, const struct bionic_timespec* timeout,
+                     const bionic_sigset_t* mask);
 
 #ifdef __cplusplus
 }

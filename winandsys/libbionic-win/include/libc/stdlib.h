@@ -23,6 +23,8 @@ BIONIC_API float bionic_strtof(const char* text, char** end);
 BIONIC_API double bionic_strtod_l(const char* text, char** end, bionic_locale_t locale);
 #if defined(_WIN32)
 typedef unsigned char bionic_long_double __attribute__((vector_size(16)));
+BIONIC_API bionic_long_double bionic_frexpl(bionic_long_double value, int* exponent);
+BIONIC_API bionic_long_double bionic_ldexpl(bionic_long_double value, int power);
 BIONIC_API bionic_long_double bionic_strtold(const char* text, char** end);
 BIONIC_API bionic_long_double bionic_strtold_l(const char* text, char** end, bionic_locale_t locale);
 #endif

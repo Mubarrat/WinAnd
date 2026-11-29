@@ -6,6 +6,7 @@
 #include "libc/sys/pidfd.h"
 #include "libc/sys/random.h"
 #include "libc/sys/stat.h"
+#include "libc/sys/sysinfo.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
 #include "libc/errno.h"
@@ -36,6 +37,7 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
     case 57: return fork();
     case 59: return execve(reinterpret_cast<const char*>(a), reinterpret_cast<char* const*>(b),
                            reinterpret_cast<char* const*>(c));
+    case 99: return sysinfo(reinterpret_cast<struct sysinfo*>(a));
     case 157: return bionic_prctl(static_cast<int>(a), b, c, d, e);
     case 158: return winand_guest_arch_prctl(static_cast<int>(a), b);
     case 186: return gettid();
@@ -46,6 +48,9 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
     case 257: return openat(fd, reinterpret_cast<const char*>(b), static_cast<int>(c),
                             static_cast<unsigned>(d));
     case 272: return unshare(static_cast<int>(a));
+    case 319: return memfd_create(reinterpret_cast<const char*>(a), static_cast<unsigned>(b));
+    case 332: return statx(fd, reinterpret_cast<const char*>(b), static_cast<int>(c),
+                           static_cast<unsigned>(d), reinterpret_cast<struct statx*>(e));
     case 318: return getrandom(reinterpret_cast<void*>(a), b, static_cast<unsigned>(c));
     case 434: return pidfd_open(static_cast<int>(a), static_cast<unsigned>(b));
     default:

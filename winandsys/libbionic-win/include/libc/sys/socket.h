@@ -6,6 +6,7 @@
 #include "libc/sys/uio.h"
 
 #define BIONIC_AF_INET 2
+#define BIONIC_AF_UNIX 1
 #define BIONIC_AF_INET6 10
 #define BIONIC_SOCK_STREAM 1
 #define BIONIC_SOCK_DGRAM 2
@@ -52,6 +53,7 @@ extern "C" {
 /* Windows source spellings avoid collision with the WinSock declarations.
  * The DLL also exports these functions under the Android names. */
 BIONIC_API int bionic_socket(int domain, int type, int protocol);
+BIONIC_API int bionic_socketpair(int domain, int type, int protocol, int fds[2]);
 BIONIC_API struct bionic_cmsghdr* __cmsg_nxthdr(struct bionic_msghdr* message,
     struct bionic_cmsghdr* current);
 BIONIC_API int bionic_bind(int fd, const struct bionic_sockaddr* address, bionic_socklen_t length);

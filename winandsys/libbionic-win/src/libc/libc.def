@@ -42,6 +42,7 @@ EXPORTS
     getwchar=bionic_getwchar PRIVATE
     putwchar=bionic_putwchar PRIVATE
     getaddrinfo=bionic_getaddrinfo PRIVATE
+    socketpair=bionic_socketpair PRIVATE
     gethostname=bionic_gethostname PRIVATE
     gai_strerror=bionic_gai_strerror PRIVATE
     inet_aton=bionic_inet_aton PRIVATE
@@ -190,6 +191,8 @@ EXPORTS
     lroundf=bionic_lroundf PRIVATE
     frexp=bionic_frexp PRIVATE
     frexpf=bionic_frexpf PRIVATE
+    frexpl=bionic_frexpl PRIVATE
+    ldexpl=bionic_ldexpl PRIVATE
     sincos=bionic_sincos PRIVATE
     sincosf=bionic_sincosf PRIVATE
     putchar=bionic_putchar PRIVATE

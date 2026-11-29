@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "export.h"
+#include "libc/linux/memfd.h"
 
 #define PROT_NONE 0
 #define PROT_READ 1
@@ -35,6 +36,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+BIONIC_API int memfd_create(const char* name, unsigned flags);
 
 BIONIC_API void* mmap(void* address, size_t length, int protection, int flags, int fd, int64_t offset);
 BIONIC_API void* mmap64(void* address, size_t length, int protection, int flags, int fd, int64_t offset);

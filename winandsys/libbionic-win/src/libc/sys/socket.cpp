@@ -1,7 +1,9 @@
 #include <WinSock2.h>
 #include <WS2tcpip.h>
+#include <afunix.h>
 #include <algorithm>
 #include <climits>
+#include <cstdio>
 #include <cstring>
 #include <new>
 #include <vector>
@@ -9,6 +11,8 @@
 
 #include "libc/sys/socket.h"
 #include "libc/netdb.h"
+#include "libc/sys/random.h"
+#include "libc/unistd.h"
 #include "libc/malloc.h"
 #include "libc/vfs/socket.h"
 #include "libc/errno.h"
@@ -129,7 +133,13 @@ bool input_address(const bionic_sockaddr* address, bionic_socklen_t length,
 
 void output_address(sockaddr_storage& native, int native_length, bionic_sockaddr* address,
                     bionic_socklen_t* length) {
-    native.ss_family = native.ss_family == AF_INET6 ? BIONIC_AF_INET6 : BIONIC_AF_INET;
+    if (native.ss_family == AF_UNIX) {
+        // Socket-pair endpoints are unnamed in the guest namespace.
+        native.ss_family = BIONIC_AF_UNIX;
+        native_length = sizeof(uint16_t);
+    } else {
+        native.ss_family = native.ss_family == AF_INET6 ? BIONIC_AF_INET6 : BIONIC_AF_INET;
+    }
     const auto actual = static_cast<bionic_socklen_t>(native_length);
     std::memcpy(address, &native, (std::min)(actual, *length));
     *length = actual;
@@ -296,6 +306,67 @@ int bionic_socket(int domain, int type, int protocol) {
                                     WSA_FLAG_NO_HANDLE_INHERIT);
     if (native == INVALID_SOCKET) return fail(socket_error(WSAGetLastError()));
     return adopt_socket(native, flags);
+}
+
+int bionic_socketpair(int domain, int type, int protocol, int fds[2]) {
+    if (!fds) return fail(14);
+    if (domain != BIONIC_AF_UNIX) return fail(97);
+    if (protocol != 0) return fail(93);
+    const int flags = type & (BIONIC_SOCK_CLOEXEC | BIONIC_SOCK_NONBLOCK);
+    if ((type & ~flags) != BIONIC_SOCK_STREAM) return fail(94);
+    const int startup = winsock_startup();
+    if (startup) return fail(socket_error(startup));
+
+    struct NativeSocket {
+        SOCKET value = INVALID_SOCKET;
+        ~NativeSocket() { if (value != INVALID_SOCKET) closesocket(value); }
+        SOCKET release() { const auto saved = value; value = INVALID_SOCKET; return saved; }
+    };
+    struct Endpoint {
+        wchar_t path[MAX_PATH]{};
+        bool bound = false;
+        ~Endpoint() { if (bound) DeleteFileW(path); }
+    } endpoint;
+    const DWORD directory = GetTempPathW(ARRAYSIZE(endpoint.path), endpoint.path);
+    if (!directory) return fail(5);
+    if (directory >= ARRAYSIZE(endpoint.path) - 29) return fail(36);
+    uint64_t token{};
+    if (getrandom(&token, sizeof(token), 0) != sizeof(token)) return -1;
+    swprintf_s(endpoint.path + directory, ARRAYSIZE(endpoint.path) - directory,
+               L"wan-%016llx.sock", static_cast<unsigned long long>(token));
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, endpoint.path, -1,
+        address.sun_path, sizeof(address.sun_path), nullptr, nullptr);
+    if (!length) return fail(36);
+    const auto* native_address = reinterpret_cast<const sockaddr*>(&address);
+    const int address_size = static_cast<int>(offsetof(sockaddr_un, sun_path)) + length;
+    const auto open_stream = [] {
+        return WSASocketW(AF_UNIX, SOCK_STREAM, 0, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+    };
+    NativeSocket listener{open_stream()};
+    if (listener.value == INVALID_SOCKET || bind(listener.value, native_address, address_size) == SOCKET_ERROR)
+        return fail(socket_error(WSAGetLastError()));
+    endpoint.bound = true;
+    if (listen(listener.value, 1) == SOCKET_ERROR) return fail(socket_error(WSAGetLastError()));
+    NativeSocket client{open_stream()};
+    if (client.value == INVALID_SOCKET || connect(client.value, native_address, address_size) == SOCKET_ERROR)
+        return fail(socket_error(WSAGetLastError()));
+    NativeSocket server{accept(listener.value, nullptr, nullptr)};
+    if (server.value == INVALID_SOCKET) return fail(socket_error(WSAGetLastError()));
+    if (!SetHandleInformation(reinterpret_cast<HANDLE>(server.value), HANDLE_FLAG_INHERIT, 0))
+        return fail(5);
+    const int first = adopt_socket(client.release(), flags);
+    if (first < 0) return -1;
+    const int second = adopt_socket(server.release(), flags);
+    if (second < 0) {
+        const int error = errno;
+        close(first);
+        return fail(error);
+    }
+    fds[0] = first;
+    fds[1] = second;
+    return 0;
 }
 
 void bionic_freeaddrinfo(bionic_addrinfo* entry) {

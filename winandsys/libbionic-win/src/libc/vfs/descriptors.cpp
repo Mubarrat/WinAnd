@@ -1376,6 +1376,46 @@ int fstatat(int dirfd, const char* path, struct stat* result, int flags) {
     }
 }
 
+int statx(int dirfd, const char* path, int flags, unsigned mask, struct statx* result) {
+    static_assert(sizeof(struct statx) == 256 && offsetof(struct statx, stx_atime) == 64);
+    constexpr int no_automount = 0x800, force_sync = 0x2000, dont_sync = 0x4000;
+    constexpr int lookup_flags = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
+    constexpr int sync_flags = force_sync | dont_sync;
+    if (!result) return fail(14);
+    if ((flags & ~(lookup_flags | no_automount | sync_flags)) ||
+        (flags & sync_flags) == sync_flags || (mask & STATX__RESERVED)) return fail(22);
+    struct stat source{};
+    if (fstatat(dirfd, path, &source, flags & lookup_flags) < 0) return -1;
+    const auto timestamp = [](const bionic_timespec& time) {
+        return statx_timestamp{time.tv_sec, static_cast<uint32_t>(time.tv_nsec), 0};
+    };
+    const auto major = [](uint64_t device) {
+        return static_cast<uint32_t>(((device >> 8) & 0xfff) | ((device >> 32) & 0xfffff000));
+    };
+    const auto minor = [](uint64_t device) {
+        return static_cast<uint32_t>((device & 0xff) | ((device >> 12) & 0xffffff00));
+    };
+    struct statx converted{};
+    converted.stx_mask = STATX_BASIC_STATS;
+    converted.stx_blksize = static_cast<uint32_t>(source.st_blksize);
+    converted.stx_nlink = static_cast<uint32_t>(source.st_nlink);
+    converted.stx_uid = source.st_uid;
+    converted.stx_gid = source.st_gid;
+    converted.stx_mode = static_cast<uint16_t>(source.st_mode);
+    converted.stx_ino = source.st_ino;
+    converted.stx_size = static_cast<uint64_t>(source.st_size);
+    converted.stx_blocks = static_cast<uint64_t>(source.st_blocks);
+    converted.stx_atime = timestamp(source.st_atim);
+    converted.stx_ctime = timestamp(source.st_ctim);
+    converted.stx_mtime = timestamp(source.st_mtim);
+    converted.stx_rdev_major = major(source.st_rdev);
+    converted.stx_rdev_minor = minor(source.st_rdev);
+    converted.stx_dev_major = major(source.st_dev);
+    converted.stx_dev_minor = minor(source.st_dev);
+    *result = converted;
+    return 0;
+}
+
 int stat(const char* path, struct stat* result) {
     return fstatat(AT_FDCWD, path, result, 0);
 }
@@ -2093,6 +2133,26 @@ int epoll_wait(int epoll_fd, epoll_event* events, int count, int timeout) {
     }
 }
 
+int ppoll(struct pollfd* fds, nfds_t count, const bionic_timespec* timeout,
+          const bionic_sigset_t* mask) {
+    if (timeout && (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000))
+        return fail(22);
+    if (mask) {
+        bionic_sigset_t current{};
+        if (sigprocmask(BIONIC_SIG_SETMASK, nullptr, &current) < 0) return -1;
+        if (current != *mask) return fail(95);
+    }
+    if (!timeout) return poll(fds, count, -1);
+    int64_t seconds = timeout->tv_sec;
+    while (seconds > INT_MAX / 1000 - 1) {
+        constexpr int chunk = INT_MAX / 1000 - 1;
+        const int ready = poll(fds, count, chunk * 1000);
+        if (ready != 0) return ready;
+        seconds -= chunk;
+    }
+    return poll(fds, count, static_cast<int>(seconds * 1000 + (timeout->tv_nsec + 999999) / 1000000));
+}
+
 int poll(struct pollfd* fds, nfds_t count, int timeout) {
     if (count > INT_MAX) return fail(22);
     if (count && !fds) return fail(14);
@@ -2333,6 +2393,38 @@ int waitid(int type, unsigned id, bionic_siginfo_t* info, int options) {
         std::memcpy(reinterpret_cast<char*>(info) + offsetof(bionic_siginfo_t, si_addr),
                     details, sizeof(details));
         return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int memfd_create(const char* name, unsigned flags) {
+    if (!name) return fail(14);
+    const size_t length = strnlen(name, 250);
+    if (length > 249 || (flags & ~(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_HUGETLB))) return fail(22);
+    if (flags & (MFD_ALLOW_SEALING | MFD_HUGETLB)) return fail(95);
+    try {
+        auto file = std::make_shared<FileDescription>();
+        file->flags = O_RDWR | ((flags & MFD_CLOEXEC) ? O_CLOEXEC : 0);
+        file->guest_path = "/memfd:" + std::string(name, length) + " (deleted)";
+        wchar_t directory[MAX_PATH + 1]{};
+        const DWORD directory_length = GetTempPathW(ARRAYSIZE(directory), directory);
+        if (!directory_length || directory_length >= ARRAYSIZE(directory)) return fail(5);
+        uint64_t token[2]{};
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            if (getrandom(token, sizeof(token), 0) != sizeof(token)) return -1;
+            wchar_t filename[64]{};
+            swprintf_s(filename, L"winand-memfd-%016llx%016llx.tmp",
+                       static_cast<unsigned long long>(token[0]), static_cast<unsigned long long>(token[1]));
+            const auto path = std::wstring(directory, directory_length) + filename;
+            file->handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
+                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            if (file->handle != INVALID_HANDLE_VALUE) return descriptors().insert(std::move(file));
+            const auto error = GetLastError();
+            if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) return fail(windows_error(error));
+        }
+        return fail(17);
     } catch (const std::bad_alloc&) {
         return fail(12);
     }

@@ -1,3 +1,4 @@
+#include <array>
 #include "libc/unwind/exception.h"
 #include "libc/string.h"
 #include "libc/strings.h"
@@ -620,6 +621,20 @@ void guest_locale_overrides_are_thread_local() {
     require(std::string_view(conventions->decimal_point) == "." && !unsupported && error == 2);
 }
 
+void binary128_scaling_handles_subnormals_without_losing_precision() {
+    using Words = std::array<uint64_t, 2>;
+    const auto smallest = std::bit_cast<bionic_long_double>(Words{1, 0});
+    const auto one = std::bit_cast<bionic_long_double>(Words{0, 0x3fff000000000000});
+    int exponent = 0;
+
+    const auto fraction = std::bit_cast<Words>(bionic_frexpl(smallest, &exponent));
+    const auto scaled = std::bit_cast<Words>(bionic_ldexpl(one, -16494));
+    const auto restored = std::bit_cast<Words>(bionic_ldexpl(smallest, 16494));
+
+    require(exponent == -16493 && fraction == Words{0, 0x3ffe000000000000});
+    require(scaled == Words{1, 0} && restored == Words{0, 0x3fff000000000000});
+}
+
 void long_double_conversion_preserves_binary128_precision() {
     // Arrange
     const char input[] = "0x1.0000000000000000000000000001p0!";
@@ -708,6 +723,7 @@ void run_string_tests() {
     property_enumeration_allows_reentrant_updates();
     deleting_guest_exception_invokes_its_itanium_cleanup_callback();
     long_double_conversion_preserves_binary128_precision();
+    binary128_scaling_handles_subnormals_without_losing_precision();
     heap_statistics_track_live_bytes_across_resize_and_free();
     guest_log_mask_reports_previous_state();
     guest_environment_exports_a_terminated_entry_list();

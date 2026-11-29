@@ -885,6 +885,20 @@ void guest_pthread_reports_and_validates_scheduling_policy() {
     require(set_normal == 0 && set_invalid == 22 && sched_getcpu() >= 0);
 }
 
+void guest_affinity_round_trips_on_single_group_hosts() {
+    if (GetActiveProcessorGroupCount() != 1) return;
+    uint64_t mask[2]{0, UINT64_MAX};
+    const uint64_t empty = 0;
+
+    const int queried = sched_getaffinity(0, sizeof(mask), &mask);
+    const int invalid = sched_setaffinity(0, sizeof(empty), &empty);
+    const int invalid_error = errno;
+
+    require(queried == 0 && mask[0] != 0 && mask[1] == 0);
+    require(invalid == -1 && invalid_error == 22);
+    require(sched_setaffinity(0, sizeof(mask), &mask) == 0);
+}
+
 void guest_calendar_round_trips_and_keeps_precise_differences() {
     const int64_t seconds = 1700000000;
     bionic_tm local{};
@@ -994,6 +1008,7 @@ int main(int argc, char** argv) {
     guest_gettimeofday_reports_unix_seconds_and_microseconds();
     guest_system_queries_report_host_page_and_thread_identity();
     guest_pthread_reports_and_validates_scheduling_policy();
+    guest_affinity_round_trips_on_single_group_hosts();
     guest_calendar_round_trips_and_keeps_precise_differences();
     guest_signal_preserves_previous_disposition();
     guest_arch_prctl_reports_managed_fs_and_rejects_windows_gs();

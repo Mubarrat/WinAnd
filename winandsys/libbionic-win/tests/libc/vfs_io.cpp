@@ -19,6 +19,7 @@
 #include "libc/sys/prctl.h"
 #include "libc/sys/pidfd.h"
 #include "libc/sys/wait.h"
+#include "libc/sys/sysinfo.h"
 #include "libc/sys/select.h"
 #include "libc/android/fdsan.h"
 #include "libc/fnmatch.h"
@@ -1810,6 +1811,80 @@ static void guest_fnmatch_applies_character_classes_and_path_rules() {
     require(fnmatch("*.TXT", "record.txt", FNM_CASEFOLD) == 0);
 }
 
+static void guest_socketpair_moves_data_both_directions() {
+    int fds[2]{-1, -1};
+    require(bionic_socketpair(BIONIC_AF_UNIX,
+        BIONIC_SOCK_STREAM | BIONIC_SOCK_CLOEXEC | BIONIC_SOCK_NONBLOCK, 0, fds) == 0);
+    char first{}, second{};
+
+    const auto sent_first = write(fds[0], "A", 1);
+    const auto sent_second = write(fds[1], "B", 1);
+    const auto read_first = read(fds[0], &first, 1);
+    const auto read_second = read(fds[1], &second, 1);
+
+    require(sent_first == 1 && sent_second == 1 && read_first == 1 && read_second == 1);
+    require(first == 'B' && second == 'A');
+    require((fcntl(fds[0], F_GETFD) & FD_CLOEXEC) && (fcntl(fds[1], F_GETFL) & O_NONBLOCK));
+    require(close(fds[0]) == 0 && close(fds[1]) == 0);
+}
+
+static void guest_ppoll_checks_ready_descriptors_and_invalid_timeouts() {
+    int ends[2]{};
+    require(pipe(ends) == 0 && write(ends[1], "x", 1) == 1);
+    pollfd item{ends[0], POLLIN, 0};
+    const bionic_timespec timeout{0, 0};
+    const bionic_timespec invalid{0, 1000000000};
+
+    const int ready = ppoll(&item, 1, &timeout, nullptr);
+    const int rejected = ppoll(&item, 1, &invalid, nullptr);
+    const int error = errno;
+
+    require(ready == 1 && (item.revents & POLLIN) && rejected == -1 && error == 22);
+    require(close(ends[0]) == 0 && close(ends[1]) == 0);
+}
+
+static void guest_statx_returns_basic_descriptor_metadata() {
+    const int fd = memfd_create("statx", 0);
+    require(fd >= 3 && ftruncate(fd, 17) == 0);
+    struct statx entry{};
+    struct stat baseline{};
+    require(fstat(fd, &baseline) == 0);
+
+    const int result = statx(fd, "", AT_EMPTY_PATH, STATX_SIZE | STATX_BTIME, &entry);
+
+    require(result == 0 && entry.stx_mask == STATX_BASIC_STATS && entry.stx_size == 17);
+    require(entry.stx_ino == baseline.st_ino && entry.stx_mode == baseline.st_mode);
+    require(statx(fd, "", AT_EMPTY_PATH, STATX__RESERVED, &entry) == -1 && errno == 22);
+    require(close(fd) == 0);
+}
+
+static void guest_sysinfo_reports_windows_uptime_and_memory() {
+    struct sysinfo info{};
+    const auto before = GetTickCount64() / 1000;
+
+    const int result = sysinfo(&info);
+
+    require(result == 0 && info.totalram >= info.freeram && info.totalram > 0);
+    require(info.uptime >= static_cast<int64_t>(before) && info.mem_unit == 1 && info.procs > 0);
+}
+
+static void guest_memfd_shares_bytes_between_descriptor_and_mapping() {
+    constexpr size_t page = 4096;
+    const int fd = memfd_create("fixture", MFD_CLOEXEC);
+    require(fd >= 3);
+    require(ftruncate(fd, page) == 0);
+    auto* memory = static_cast<char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    require(memory != MAP_FAILED);
+
+    const auto written = pwrite(fd, "A", 1, 0);
+    const auto byte = memory[0];
+    const int flags = fcntl(fd, F_GETFD);
+    const int closed = close(fd);
+
+    require(written == 1 && byte == 'A' && (flags & FD_CLOEXEC));
+    require(closed == 0 && memory[0] == 'A' && munmap(memory, page) == 0);
+}
+
 static void guest_munmap_trims_anonymous_mapping_tail() {
     constexpr size_t page = 4096;
     auto* memory = static_cast<char*>(mmap(nullptr, page * 3, PROT_READ | PROT_WRITE,
@@ -2077,6 +2152,11 @@ static void guest_mount_table_decodes_escaped_fields() {
 }
 
 void run_vfs_io_tests() {
+    guest_statx_returns_basic_descriptor_metadata();
+    guest_ppoll_checks_ready_descriptors_and_invalid_timeouts();
+    guest_socketpair_moves_data_both_directions();
+    guest_sysinfo_reports_windows_uptime_and_memory();
+    guest_memfd_shares_bytes_between_descriptor_and_mapping();
     guest_munmap_trims_anonymous_mapping_tail();
     guest_fts_reports_sorted_children_and_skips_subtrees();
     guest_numeric_exports_use_android_lp64();

@@ -1,6 +1,7 @@
 #include <Windows.h>
 #include <Psapi.h>
 #include <algorithm>
+#include <cstring>
 
 #include "libc/sched.h"
 #include "libc/sys/resource.h"
@@ -90,6 +91,38 @@ int setpriority(int which, uint32_t who, int priority) {
         return delta < 0 ? -delta : delta;
     });
     return SetThreadPriority(thread.value, best.native) ? 0
+        : fail(bionic::vfs::errno_from_windows(GetLastError()));
+}
+
+int sched_getaffinity(int thread, size_t size, void* mask) {
+    if (!mask) return fail(14);
+    if (thread < 0 || size < sizeof(KAFFINITY) || size % sizeof(KAFFINITY)) return fail(22);
+    if (GetActiveProcessorGroupCount() != 1) return fail(95);
+    const ThreadHandle target(static_cast<uint32_t>(thread), THREAD_QUERY_INFORMATION);
+    if (!target.value) return fail(3);
+    GROUP_AFFINITY affinity{};
+    if (!GetThreadGroupAffinity(target.value, &affinity))
+        return fail(bionic::vfs::errno_from_windows(GetLastError()));
+    std::memset(mask, 0, size);
+    std::memcpy(mask, &affinity.Mask, sizeof(affinity.Mask));
+    return 0;
+}
+
+int sched_setaffinity(int thread, size_t size, const void* mask) {
+    if (!mask) return fail(14);
+    if (thread < 0 || size < sizeof(KAFFINITY) || size % sizeof(KAFFINITY)) return fail(22);
+    if (GetActiveProcessorGroupCount() != 1) return fail(95);
+    const ThreadHandle target(static_cast<uint32_t>(thread), THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION);
+    if (!target.value) return fail(3);
+    GROUP_AFFINITY affinity{};
+    std::memcpy(&affinity.Mask, mask, sizeof(affinity.Mask));
+    DWORD_PTR allowed = 0, system = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system))
+        return fail(bionic::vfs::errno_from_windows(GetLastError()));
+    affinity.Mask &= allowed;
+    if (!affinity.Mask) return fail(22);
+    GROUP_AFFINITY previous{};
+    return SetThreadGroupAffinity(target.value, &affinity, &previous) ? 0
         : fail(bionic::vfs::errno_from_windows(GetLastError()));
 }
 
