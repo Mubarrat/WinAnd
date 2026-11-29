@@ -7,6 +7,11 @@
 typedef uint64_t bionic_sigset_t;
 typedef bionic_sigset_t bionic_sigset64_t;
 
+union bionic_sigval {
+    int sival_int;
+    void* sival_ptr;
+};
+
 #define BIONIC_SIGSEGV 11
 #define BIONIC_SIG_BLOCK 0
 #define BIONIC_SIG_UNBLOCK 1
@@ -71,6 +76,7 @@ BIONIC_API int pthread_sigmask64(int how, const bionic_sigset64_t* mask, bionic_
 BIONIC_API int sigprocmask(int how, const bionic_sigset_t* mask, bionic_sigset_t* old);
 BIONIC_API int sigprocmask64(int how, const bionic_sigset64_t* mask, bionic_sigset64_t* old);
 BIONIC_API int bionic_raise(int signal);
+BIONIC_API int sigqueue(int process, int signal, union bionic_sigval value);
 typedef void (BIONIC_CALL *bionic_signal_handler)(int);
 BIONIC_API bionic_signal_handler bionic_signal(int signal, bionic_signal_handler handler);
 BIONIC_API int sigaltstack(const bionic_stack_t* stack, bionic_stack_t* previous);

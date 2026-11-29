@@ -81,6 +81,7 @@ The following table identifies known bundled third-party material. Individual fi
 | Imported `memmem` implementation | MIT | [memmem.c](winandsys/libbionic-win/src/libc/string/memmem.c) |
 | AOSP OpenBSD-derived ``fts`` | BSD-3-Clause | [fts.c](winandsys/libbionic-win/src/libc/dirent/fts.c) · [fts.h](winandsys/libbionic-win/include/libc/fts.h) |
 | AOSP OpenBSD-derived `fnmatch` | BSD-3-Clause and ISC, with public-domain character classes | [fnmatch.c](winandsys/libbionic-win/src/libc/string/fnmatch.c) · [charclass.h](winandsys/libbionic-win/src/libc/string/charclass.h) |
+| AOSP NetBSD-derived strptime | BSD-2-Clause | [strptime.c](winandsys/libbionic-win/src/libc/time/strptime.c) |
 | AOSP Bionic's OpenBSD-derived `gdtoa` conversion sources | Lucent Technologies permission notices | [gdtoa directory](winandsys/libbionic-win/src/libc/stdlib/gdtoa) |
 | Android NaN constants | Apache-2.0 | [gd_qnan.h](winandsys/libbionic-win/src/libc/stdlib/gdtoa/gd_qnan.h) |
 
@@ -599,5 +600,39 @@ END OF TERMS AND CONDITIONS
  * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
  * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
  * SUCH DAMAGE.
+ */
+~~~
+
+### NetBSD-derived strptime
+
+~~~text
+/*	$OpenBSD: strptime.c,v 1.33 2025/08/26 22:30:42 millert Exp $ */
+/*	$NetBSD: strptime.c,v 1.12 1998/01/20 21:39:40 mycroft Exp $	*/
+/*-
+ * Copyright (c) 1997, 1998, 2005, 2008 The NetBSD Foundation, Inc.
+ * All rights reserved.
+ *
+ * This code was contributed to The NetBSD Foundation by Klaus Klein.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE NETBSD FOUNDATION, INC. AND CONTRIBUTORS
+ * ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+ * TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION OR CONTRIBUTORS
+ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
  */
 ~~~

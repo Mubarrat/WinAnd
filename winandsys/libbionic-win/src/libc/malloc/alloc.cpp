@@ -1,4 +1,4 @@
-#include "libc/malloc.h"
+#include "libc/bionic/malloc.h"
 
 #include <malloc.h>
 #include <atomic>
@@ -61,6 +61,38 @@ void* allocate_aligned(size_t alignment, size_t size) {
 }
 
 } // namespace
+
+int mallopt(int option, int) {
+    switch (option) {
+    case M_PURGE:
+    case M_PURGE_ALL:
+    case M_PURGE_FAST: {
+        const int saved = *_errno();
+        const int status = _heapmin();
+        *_errno() = saved;
+        if (status == 0) return 1;
+        errno = 5;
+        return 0;
+    }
+    default:
+        errno = 95;
+        return 0;
+    }
+}
+
+bool android_mallopt(int opcode, void* argument, size_t size) {
+    if (opcode != M_GET_PROCESS_PROFILEABLE && opcode != M_MEMTAG_STACK_IS_ON) {
+        errno = 95;
+        return false;
+    }
+    if (!argument || size != sizeof(bool)) {
+        errno = 22;
+        return false;
+    }
+    // The x86-64 guest has neither an Android profiling backend nor tagged stacks.
+    *static_cast<bool*>(argument) = false;
+    return true;
+}
 
 void* bionic_malloc(size_t size) {
     if (size > maximum) return allocation(nullptr);

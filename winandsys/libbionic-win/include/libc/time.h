@@ -39,6 +39,7 @@ BIONIC_API void bionic_tzset(void);
 BIONIC_API int64_t bionic_mktime(struct bionic_tm* tm);
 BIONIC_API double bionic_difftime(int64_t end, int64_t begin);
 BIONIC_API struct bionic_tm* bionic_gmtime(const int64_t* seconds);
+BIONIC_API char* bionic_strptime(const char* input, const char* pattern, struct bionic_tm* time);
 BIONIC_API size_t bionic_strftime(char* output, size_t size, const char* format,
                                  const struct bionic_tm* calendar);
 BIONIC_API size_t bionic_strftime_l(char* output, size_t size, const char* format,

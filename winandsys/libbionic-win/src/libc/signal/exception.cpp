@@ -3,8 +3,11 @@
 #include "libc/sys/ucontext.h"
 #include "thread_mask.h"
 #include <bit>
+#include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <new>
+#include "libc/unistd.h"
 #include "libc/errno.h"
 
 LONG winand_recover_guest_tls_load(EXCEPTION_POINTERS* pointers);
@@ -102,10 +105,34 @@ void fill_software_info(int signal, bionic_siginfo_t& info) {
     info.si_signo = signal;
     info.si_code = -6; // SI_TKILL
     const auto pid = GetCurrentProcessId();
-    std::memcpy(&info.si_addr, &pid, sizeof(pid));
+    const uint32_t identity[]{pid, getuid()};
+    std::memcpy(&info.si_addr, identity, sizeof(identity));
 }
 
-int deliver_software_signal(int signal) {
+// Callers hold the pending-state lock.
+int enqueue(bionic::ThreadSignals& state, const bionic_siginfo_t& info) {
+    const int signal = info.si_signo;
+    if (signal < 32 && (state.pending & bit(signal))) return 0;
+    try {
+        state.queued.push_back(info);
+    } catch (const std::bad_alloc&) {
+        return 11;
+    }
+    state.pending |= bit(signal);
+    return 0;
+}
+
+bionic_siginfo_t dequeue(bionic::ThreadSignals& state, int signal) {
+    const auto matches = [signal](const bionic_siginfo_t& entry) { return entry.si_signo == signal; };
+    const auto first = std::find_if(state.queued.begin(), state.queued.end(), matches);
+    const auto result = *first;
+    const auto next = state.queued.erase(first);
+    if (std::none_of(next, state.queued.end(), matches)) state.pending &= ~bit(signal);
+    return result;
+}
+
+int deliver_software_signal(bionic_siginfo_t info) {
+    const int signal = info.si_signo;
     bionic_sigaction action{};
     {
         std::lock_guard lock(action_mutex);
@@ -119,9 +146,20 @@ int deliver_software_signal(int signal) {
         }
         if (static_cast<unsigned>(action.sa_flags) & BIONIC_SA_RESETHAND) actions[signal] = {};
     }
-    bionic_siginfo_t info{};
-    fill_software_info(signal, info);
     call_action(signal, action, info, nullptr);
+    return 0;
+}
+
+int raise_software_signal(const bionic_siginfo_t& info) {
+    if (!(blocked & bit(info.si_signo))) return deliver_software_signal(info);
+    auto& state = thread_signals();
+    int error;
+    {
+        std::lock_guard lock(state.mutex);
+        error = enqueue(state, info);
+    }
+    if (error) { errno = error; return -1; }
+    state.changed.notify_one();
     return 0;
 }
 
@@ -260,7 +298,10 @@ int queue_thread_signal(ThreadSignals& state, int signal) {
     {
         std::lock_guard lock(state.mutex);
         if (!(state.blocked & bit(signal))) return 95;
-        state.pending |= bit(signal);
+        bionic_siginfo_t info{};
+        fill_software_info(signal, info);
+        const int result = enqueue(state, info);
+        if (result) return result;
     }
     state.changed.notify_one();
     return 0;
@@ -288,15 +329,14 @@ int pthread_sigmask64(int how, const bionic_sigset64_t* mask, bionic_sigset64_t*
         state.blocked = blocked;
     }
     for (;;) {
-        int signal;
+        bionic_siginfo_t info{};
         {
             std::lock_guard lock(state.mutex);
             const auto ready = state.pending & ~blocked;
             if (!ready) break;
-            signal = std::countr_zero(ready) + 1;
-            state.pending &= ~bit(signal);
+            info = dequeue(state, std::countr_zero(ready) + 1);
         }
-        deliver_software_signal(signal);
+        deliver_software_signal(info);
     }
     errno = saved;
     return 0;
@@ -322,13 +362,21 @@ int bionic_raise(int signal) {
         errno = 22;
         return -1;
     }
-    if (blocked & bit(signal)) {
-        auto& state = thread_signals();
-        std::lock_guard lock(state.mutex);
-        state.pending |= bit(signal);
-        return 0;
-    }
-    return deliver_software_signal(signal);
+    bionic_siginfo_t info{};
+    fill_software_info(signal, info);
+    return raise_software_signal(info);
+}
+
+int sigqueue(int process, int signal, bionic_sigval value) {
+    static_assert(offsetof(bionic_siginfo_t, reserved) == 24 && sizeof(value) == 8);
+    if (signal < 0 || signal > 64 || process <= 0) { errno = 22; return -1; }
+    if (process != getpid()) { errno = 3; return -1; }
+    if (!signal) return 0;
+    bionic_siginfo_t info{};
+    fill_software_info(signal, info);
+    info.si_code = -1; // SI_QUEUE
+    std::memcpy(&info.reserved[0], &value, sizeof(value));
+    return raise_software_signal(info);
 }
 
 int sigwaitinfo64(const bionic_sigset64_t* mask, bionic_siginfo_t* info) {
@@ -341,8 +389,8 @@ int sigwaitinfo64(const bionic_sigset64_t* mask, bionic_siginfo_t* info) {
     std::unique_lock lock(state.mutex);
     state.changed.wait(lock, [&] { return (state.pending & wanted) != 0; });
     const int signal = std::countr_zero(state.pending & wanted) + 1;
-    state.pending &= ~bit(signal);
-    if (info) fill_software_info(signal, *info);
+    const auto queued = dequeue(state, signal);
+    if (info) *info = queued;
     return signal;
 }
 

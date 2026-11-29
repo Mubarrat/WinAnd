@@ -1,4 +1,5 @@
 #include <array>
+#include "libc/bionic/malloc.h"
 #include "libc/unwind/exception.h"
 #include "libc/string.h"
 #include "libc/strings.h"
@@ -621,6 +622,21 @@ void guest_locale_overrides_are_thread_local() {
     require(std::string_view(conventions->decimal_point) == "." && !unsupported && error == 2);
 }
 
+void guest_allocator_options_query_capabilities_and_purge() {
+    auto* memory = static_cast<unsigned char*>(bionic_malloc(64));
+    require(memory != nullptr);
+    memory[0] = 0x42;
+    bool tagged = true;
+
+    const bool queried = android_mallopt(M_MEMTAG_STACK_IS_ON, &tagged, sizeof(tagged));
+    const int purged = mallopt(M_PURGE, 0);
+
+    require(queried && !tagged && purged == 1 && memory[0] == 0x42);
+    require(!android_mallopt(M_GET_PROCESS_PROFILEABLE, &tagged, 0) && errno == 22);
+    require(mallopt(0, 0) == 0 && errno == 95);
+    bionic_free(memory);
+}
+
 void binary128_scaling_handles_subnormals_without_losing_precision() {
     using Words = std::array<uint64_t, 2>;
     const auto smallest = std::bit_cast<bionic_long_double>(Words{1, 0});
@@ -724,6 +740,7 @@ void run_string_tests() {
     deleting_guest_exception_invokes_its_itanium_cleanup_callback();
     long_double_conversion_preserves_binary128_precision();
     binary128_scaling_handles_subnormals_without_losing_precision();
+    guest_allocator_options_query_capabilities_and_purge();
     heap_statistics_track_live_bytes_across_resize_and_free();
     guest_log_mask_reports_previous_state();
     guest_environment_exports_a_terminated_entry_list();

@@ -3,12 +3,17 @@
 #include <stddef.h>
 #include "export.h"
 
+#define M_PURGE (-101)
+#define M_PURGE_ALL (-104)
+#define M_PURGE_FAST (-105)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* Host callers use the prefixed forms to avoid replacing UCRT imports. */
 BIONIC_API void* bionic_malloc(size_t size);
+BIONIC_API int mallopt(int option, int value);
 BIONIC_API void* bionic_calloc(size_t count, size_t size);
 BIONIC_API void* bionic_realloc(void* pointer, size_t size);
 BIONIC_API void bionic_free(void* pointer);

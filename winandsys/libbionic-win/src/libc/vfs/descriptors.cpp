@@ -26,6 +26,10 @@
 #include "libc/poll.h"
 #include "libc/stdio.h"
 #include "libc/sys/eventfd.h"
+#include "libc/sys/timerfd.h"
+#include "libc/sys/inotify.h"
+#include <chrono>
+#include <deque>
 #include "libc/sys/epoll.h"
 #include "libc/sys/file.h"
 #include "libc/sys/mman.h"
@@ -37,6 +41,7 @@
 #include "libc/sys/stat.h"
 #include "libc/sys/time.h"
 #include "libc/unistd.h"
+#include "libc/termios.h"
 #include "libc/vfs/path.h"
 #include "libc/vfs/mapping.h"
 #include "libc/vfs/proc.h"
@@ -99,7 +104,8 @@ int windows_error(DWORD error) {
 }
 
 enum class NodeKind {
-    handle, null_device, random, snapshot, virtual_directory, ashmem, pipe, event, socket, epoll, process
+    handle, null_device, random, snapshot, virtual_directory, ashmem, pipe, event, timer,
+    inotify, socket, epoll, process
 };
 
 uint32_t poll_revision = 0;
@@ -158,6 +164,56 @@ struct EventCounter {
     bool semaphore = false;
 };
 
+struct Timer {
+    std::mutex mutex;
+    std::condition_variable changed;
+    int clock = CLOCK_MONOTONIC;
+    int deadline_clock = CLOCK_MONOTONIC;
+    int64_t deadline = 0;
+    int64_t interval = 0;
+};
+
+struct DirectoryWatch {
+    HANDLE directory = INVALID_HANDLE_VALUE;
+    OVERLAPPED io{};
+    alignas(DWORD) std::array<unsigned char, 16384> buffer{};
+    std::wstring path;
+    uint32_t mask = 0, rename_cookie = 0;
+    bool pending = false;
+
+    ~DirectoryWatch() {
+        if (pending) {
+            CancelIoEx(directory, &io);
+            DWORD ignored;
+            GetOverlappedResult(directory, &io, &ignored, TRUE);
+        }
+        if (directory != INVALID_HANDLE_VALUE) CloseHandle(directory);
+        if (io.hEvent) CloseHandle(io.hEvent);
+    }
+
+    bool start() {
+        const HANDLE event = io.hEvent;
+        io = {};
+        io.hEvent = event;
+        ResetEvent(event);
+        pending = ReadDirectoryChangesW(directory, buffer.data(), static_cast<DWORD>(buffer.size()),
+            FALSE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES |
+                FILE_NOTIFY_CHANGE_SECURITY | FILE_NOTIFY_CHANGE_SIZE,
+            nullptr, &io, nullptr) != FALSE;
+        return pending;
+    }
+};
+
+struct Inotify {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::map<int, std::unique_ptr<DirectoryWatch>> watches;
+    std::deque<std::vector<char>> events;
+    uint32_t next_cookie = 0;
+    int next_watch = 1;
+};
+
 struct FileDescription;
 
 struct EpollRegistration {
@@ -187,6 +243,8 @@ struct FileDescription {
     std::unique_ptr<Ashmem> ashmem;
     std::shared_ptr<Pipe> pipe;
     std::unique_ptr<EventCounter> event;
+    std::unique_ptr<Timer> timer;
+    std::unique_ptr<Inotify> inotify;
     std::shared_ptr<bionic::vfs::Socket> socket;
     std::unique_ptr<Epoll> epoll;
 
@@ -387,7 +445,14 @@ std::optional<bionic::vfs::RoutedPath> resolve_disk_mutation(int dirfd, const ch
     return routed;
 }
 
-int open_path(int dirfd, const char* path, int flags) {
+std::atomic<uint32_t> creation_mask{0022};
+
+DWORD creation_attributes(uint32_t mode) {
+    return (mode & ~creation_mask.load(std::memory_order_relaxed) & 0222)
+        ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
+}
+
+int open_path(int dirfd, const char* path, int flags, uint32_t mode) {
     if (!path) return fail(14);
     if (*path == '\0') return fail(2);
     constexpr int supported = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND |
@@ -430,7 +495,7 @@ int open_path(int dirfd, const char* path, int flags) {
             if (no_follow) return fail(40);
             if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC)) return fail(26);
             if (!target->starts_with("/mnt/")) return fail(2);
-            return open_path(AT_FDCWD, target->c_str(), flags & ~O_CREAT);
+            return open_path(AT_FDCWD, target->c_str(), flags & ~O_CREAT, 0);
         }
         auto snapshot = bionic::vfs::proc_snapshot(file->guest_path);
         if (!snapshot) return fail(2);
@@ -452,13 +517,15 @@ int open_path(int dirfd, const char* path, int flags) {
     if (exclusive_create) {
         disposition = CREATE_NEW;
     } else if (flags & O_CREAT) {
-        disposition = (flags & O_TRUNC) && !defer_truncate ? CREATE_ALWAYS : OPEN_ALWAYS;
+        disposition = OPEN_ALWAYS;
     } else if ((flags & O_TRUNC) && !defer_truncate) {
         disposition = TRUNCATE_EXISTING;
     }
     DWORD attributes = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS;
+    if (flags & O_CREAT) attributes |= creation_attributes(mode);
     if (no_follow) attributes |= FILE_FLAG_OPEN_REPARSE_POINT;
-    if (defer_truncate) desired |= GENERIC_WRITE;
+    const bool truncate_after_open = defer_truncate || ((flags & O_CREAT) && !exclusive_create && (flags & O_TRUNC));
+    if (truncate_after_open) desired |= GENERIC_WRITE;
     file->handle = CreateFileW(routed->host.c_str(), desired,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                disposition, attributes, nullptr);
@@ -475,7 +542,7 @@ int open_path(int dirfd, const char* path, int flags) {
     file->directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if (directory_required && !file->directory) return fail(20);
     if (file->directory && access_mode != O_RDONLY) return fail(21);
-    if (defer_truncate) {
+    if (truncate_after_open) {
         if (file->directory) return fail(21);
         FILE_END_OF_FILE_INFO end{};
         if (!SetFileInformationByHandle(file->handle, FileEndOfFileInfo, &end, sizeof(end)))
@@ -583,6 +650,158 @@ uint32_t registration_events(const EpollRegistration& registration, bool& native
                                              native_wait));
 }
 
+constexpr int64_t nanos_per_second = 1000000000;
+
+bool timer_nanoseconds(const bionic_timespec& time, int64_t& result) {
+    if (time.tv_sec < 0 || time.tv_nsec < 0 || time.tv_nsec >= nanos_per_second ||
+        time.tv_sec > (INT64_MAX - time.tv_nsec) / nanos_per_second) return false;
+    result = time.tv_sec * nanos_per_second + time.tv_nsec;
+    return true;
+}
+
+int64_t timer_now(int clock) {
+    bionic_timespec value{};
+    int64_t result;
+    return clock_gettime(clock, &value) == 0 && timer_nanoseconds(value, result) ? result : -1;
+}
+
+bionic_itimerspec timer_snapshot(const Timer& timer, int64_t now) {
+    const auto split = [](int64_t nanos) {
+        return bionic_timespec{nanos / nanos_per_second, nanos % nanos_per_second};
+    };
+    int64_t left = 0;
+    if (timer.deadline > now) left = timer.deadline - now;
+    else if (timer.deadline && timer.interval)
+        left = timer.interval - (now - timer.deadline) % timer.interval;
+    return {split(timer.interval), split(left)};
+}
+
+int64_t read_timer(FileDescription& file, void* buffer, size_t size) {
+    if (size < sizeof(uint64_t)) return fail(22);
+    if (!buffer) return fail(14);
+    auto& timer = *file.timer;
+    std::unique_lock lock(timer.mutex);
+    for (;;) {
+        const int64_t now = timer_now(timer.deadline_clock);
+        if (now < 0) return fail(75);
+        if (timer.deadline && now >= timer.deadline) {
+            uint64_t count = 1;
+            if (timer.interval) {
+                const auto elapsed = now - timer.deadline;
+                count += static_cast<uint64_t>(elapsed / timer.interval);
+                const auto remaining = timer.interval - elapsed % timer.interval;
+                timer.deadline = remaining <= INT64_MAX - now ? now + remaining : 0;
+            } else {
+                timer.deadline = 0;
+            }
+            std::memcpy(buffer, &count, sizeof(count));
+            return sizeof(count);
+        }
+        if (file.flags & O_NONBLOCK) return fail(11);
+        if (!timer.deadline) timer.changed.wait(lock);
+        else timer.changed.wait_for(lock, std::chrono::nanoseconds(
+            (std::min)(timer.deadline - now, nanos_per_second)));
+    }
+}
+
+void enqueue_watch_event(Inotify& state, int wd, uint32_t mask, uint32_t cookie,
+                         const wchar_t* name = nullptr, int length = 0) {
+    constexpr size_t queue_limit = 4096;
+    if (state.events.size() >= queue_limit) {
+        if (state.events.size() == queue_limit) {
+            const inotify_event overflow{-1, IN_Q_OVERFLOW, 0, 0};
+            std::vector<char> record(sizeof(overflow));
+            std::memcpy(record.data(), &overflow, sizeof(overflow));
+            state.events.push_back(std::move(record));
+        }
+        return;
+    }
+    int bytes = 0;
+    if (length) {
+        bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, length, nullptr, 0, nullptr, nullptr);
+        if (!bytes) return;
+    }
+    const auto padded = bytes ? (static_cast<uint32_t>(bytes) + 4) & ~3u : 0;
+    const inotify_event header{wd, mask, cookie, padded};
+    std::vector<char> record(sizeof(header) + padded, '\0');
+    std::memcpy(record.data(), &header, sizeof(header));
+    if (bytes) WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, length,
+        record.data() + sizeof(header), bytes, nullptr, nullptr);
+    state.events.push_back(std::move(record));
+}
+
+void collect_watch_events(Inotify& state) {
+    for (auto it = state.watches.begin(); it != state.watches.end();) {
+        const auto wd = it->first;
+        auto& watch = *it->second;
+        if (WaitForSingleObject(watch.io.hEvent, 0) != WAIT_OBJECT_0) { ++it; continue; }
+        DWORD bytes = 0;
+        const bool completed = GetOverlappedResult(watch.directory, &watch.io, &bytes, FALSE) != FALSE;
+        if (!completed && GetLastError() == ERROR_IO_INCOMPLETE) { ++it; continue; }
+        watch.pending = false;
+        if (!completed) {
+            enqueue_watch_event(state, wd, IN_IGNORED, 0);
+            it = state.watches.erase(it);
+            continue;
+        }
+        if (!bytes) enqueue_watch_event(state, -1, IN_Q_OVERFLOW, 0);
+        for (size_t position = 0; position + offsetof(FILE_NOTIFY_INFORMATION, FileName) <= bytes;) {
+            const auto* event = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(watch.buffer.data() + position);
+            if (event->FileNameLength % sizeof(wchar_t) ||
+                event->FileNameLength > bytes - position - offsetof(FILE_NOTIFY_INFORMATION, FileName)) break;
+            uint32_t mask = 0, cookie = 0;
+            switch (event->Action) {
+            case FILE_ACTION_ADDED: mask = IN_CREATE; break;
+            case FILE_ACTION_REMOVED: mask = IN_DELETE; break;
+            case FILE_ACTION_MODIFIED: mask = IN_MODIFY | IN_ATTRIB; break;
+            case FILE_ACTION_RENAMED_OLD_NAME:
+                mask = IN_MOVED_FROM;
+                if (!++state.next_cookie) ++state.next_cookie;
+                cookie = watch.rename_cookie = state.next_cookie;
+                break;
+            case FILE_ACTION_RENAMED_NEW_NAME:
+                mask = IN_MOVED_TO;
+                cookie = watch.rename_cookie;
+                watch.rename_cookie = 0;
+                break;
+            }
+            if (mask & watch.mask) enqueue_watch_event(state, wd, mask & watch.mask, cookie,
+                event->FileName, static_cast<int>(event->FileNameLength / sizeof(wchar_t)));
+            if (!event->NextEntryOffset || event->NextEntryOffset % alignof(DWORD) ||
+                event->NextEntryOffset > bytes - position) break;
+            position += event->NextEntryOffset;
+        }
+        if (!watch.start()) {
+            enqueue_watch_event(state, wd, IN_IGNORED, 0);
+            it = state.watches.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+int64_t read_inotify(FileDescription& file, void* buffer, size_t size) {
+    if (size < sizeof(inotify_event)) return fail(22);
+    if (!buffer) return fail(14);
+    auto& state = *file.inotify;
+    std::unique_lock lock(state.mutex);
+    while (state.events.empty()) {
+        collect_watch_events(state);
+        if (!state.events.empty()) break;
+        if (file.flags & O_NONBLOCK) return fail(11);
+        if (state.watches.empty()) state.changed.wait(lock);
+        else state.changed.wait_for(lock, std::chrono::milliseconds(25));
+    }
+    size_t copied = 0;
+    while (!state.events.empty() && state.events.front().size() <= size - copied) {
+        const auto& event = state.events.front();
+        std::memcpy(static_cast<char*>(buffer) + copied, event.data(), event.size());
+        copied += event.size();
+        state.events.pop_front();
+    }
+    return copied ? static_cast<int64_t>(copied) : fail(22);
+}
+
 short poll_events(const FileDescription& file, short requested, bool& native_wait) {
     constexpr short readable = POLLIN | POLLRDNORM;
     constexpr short writable = POLLOUT | POLLWRNORM;
@@ -606,7 +825,18 @@ short poll_events(const FileDescription& file, short requested, bool& native_wai
         default: return POLLERR;
         }
     }
-    if (file.pipe) {
+    if (file.inotify) {
+        std::lock_guard lock(file.inotify->mutex);
+        collect_watch_events(*file.inotify);
+        if (!file.inotify->events.empty()) events |= readable;
+        else if (!file.inotify->watches.empty()) native_wait = true;
+    } else if (file.timer) {
+        std::lock_guard lock(file.timer->mutex);
+        if (file.timer->deadline) {
+            if (timer_now(file.timer->deadline_clock) >= file.timer->deadline) events |= readable;
+            else native_wait = true;
+        }
+    } else if (file.pipe) {
         std::lock_guard lock(file.pipe->mutex);
         if ((file.flags & O_ACCMODE) == O_RDONLY) {
             if (file.pipe->size) events |= readable;
@@ -817,7 +1047,8 @@ int stat_virtual(std::string_view path, NodeKind kind, struct stat& result) {
     result.st_blksize = 4096;
     if (kind == NodeKind::socket) {
         result.st_mode = S_IFSOCK | 0777;
-    } else if (kind == NodeKind::event || kind == NodeKind::epoll || kind == NodeKind::process) {
+    } else if (kind == NodeKind::event || kind == NodeKind::timer || kind == NodeKind::inotify ||
+               kind == NodeKind::epoll || kind == NodeKind::process) {
         result.st_mode = 0600;
     } else if (kind == NodeKind::pipe) {
         result.st_mode = S_IFIFO | 0600;
@@ -1117,6 +1348,10 @@ extern "C" BIONIC_API int* __errno(void) {
 }
 
 namespace bionic::vfs {
+
+uint64_t descriptor_limit() {
+    return static_cast<uint64_t>((std::numeric_limits<int>::max)()) + 1;
+}
 
 int install_socket(std::shared_ptr<Socket> socket, int flags) {
     try {
@@ -1561,6 +1796,34 @@ static int set_disk_write_mode(HANDLE handle, uint32_t mode) {
     return fail(windows_error(GetLastError()));
 }
 
+uint32_t umask(uint32_t mode) {
+    return creation_mask.exchange(mode & 0777, std::memory_order_relaxed);
+}
+
+int mknodat(int dirfd, const char* path, uint32_t mode, uint64_t) {
+    if (!path) return fail(14);
+    const auto type = mode & S_IFMT;
+    if (type != 0 && type != S_IFREG) return fail(95);
+    try {
+        const auto routed = resolve_disk_mutation(dirfd, path);
+        if (!routed) return -1;
+        if (std::string_view(path).ends_with('/')) return fail(2);
+        FileDescription file;
+        const DWORD attributes = creation_attributes(mode);
+        file.handle = CreateFileW(routed->host.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
+            attributes | FILE_FLAG_POSIX_SEMANTICS, nullptr);
+        if (file.handle == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int mknod(const char* path, uint32_t mode, uint64_t device) {
+    return mknodat(AT_FDCWD, path, mode, device);
+}
+
 int fchmod(int fd, uint32_t mode) {
     const auto file = descriptors().get(fd);
     if (!file) return fail(9);
@@ -1961,18 +2224,6 @@ int bionic_rename(const char* old_path, const char* new_path) {
     return renameat(AT_FDCWD, old_path, AT_FDCWD, new_path);
 }
 
-int open(const char* path, int flags, ...) {
-    return openat(AT_FDCWD, path, flags, 0);
-}
-
-int open64(const char* path, int flags, ...) {
-    return openat(AT_FDCWD, path, flags, 0);
-}
-
-int openat64(int dirfd, const char* path, int flags, ...) {
-    return openat(dirfd, path, flags, 0);
-}
-
 int creat(const char* path, uint32_t mode) {
     return open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
 }
@@ -1981,13 +2232,31 @@ int creat64(const char* path, uint32_t mode) {
     return creat(path, mode);
 }
 
-int openat(int dirfd, const char* path, int flags, ...) {
+extern "C" BIONIC_CALL int bionic_openat_impl(int dirfd, const char* path, int flags, uint32_t mode) {
     try {
-        return open_path(dirfd, path, flags);
+        return open_path(dirfd, path, flags, mode);
     } catch (const std::bad_alloc&) {
         return fail(12);
     }
 }
+
+static_assert(AT_FDCWD == -100);
+// The optional SysV mode argument arrives in a general-purpose register.
+__asm__(R"(
+    .att_syntax
+    .text
+    .globl open, open64, openat, openat64
+open:
+open64:
+    movl %edx, %ecx
+    movl %esi, %edx
+    movq %rdi, %rsi
+    movl $-100, %edi
+openat:
+openat64:
+    jmp bionic_openat_impl
+    .intel_syntax noprefix
+)");
 
 int pipe2(int fds[2], int flags) {
     if (!fds) return fail(14);
@@ -2009,6 +2278,147 @@ int pipe2(int fds[2], int flags) {
 
 int pipe(int fds[2]) {
     return pipe2(fds, 0);
+}
+
+int inotify_init1(int flags) {
+    if (flags & ~(IN_NONBLOCK | IN_CLOEXEC)) return fail(22);
+    try {
+        auto file = std::make_shared<FileDescription>();
+        file->kind = NodeKind::inotify;
+        file->flags = O_RDONLY | flags;
+        file->inotify = std::make_unique<Inotify>();
+        return descriptors().insert(std::move(file));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int inotify_init() { return inotify_init1(0); }
+
+int inotify_add_watch(int fd, const char* path, uint32_t mask) {
+    constexpr uint32_t supported = IN_CREATE | IN_DELETE | IN_MODIFY | IN_ATTRIB |
+                                   IN_MOVED_FROM | IN_MOVED_TO;
+    constexpr uint32_t options = IN_ONLYDIR | IN_DONT_FOLLOW | IN_MASK_ADD | IN_MASK_CREATE;
+    if (!path) return fail(14);
+    if (!(mask & supported) || (mask & ~(supported | options)) ||
+        ((mask & IN_MASK_ADD) && (mask & IN_MASK_CREATE))) return fail(22);
+    try {
+        const auto file = descriptors().get(fd);
+        if (!file || !file->inotify) return fail(file ? 22 : 9);
+        const auto target = resolve_path(AT_FDCWD, path);
+        if (!target) return -1;
+        if (target->kind != bionic::vfs::PathKind::disk) return fail(95);
+        auto& state = *file->inotify;
+        std::lock_guard lock(state.mutex);
+        collect_watch_events(state);
+        for (const auto& [wd, existing] : state.watches) {
+            if (existing->path != target->host) continue;
+            if (mask & IN_MASK_CREATE) return fail(17);
+            existing->mask = (mask & supported) | (mask & IN_MASK_ADD ? existing->mask : 0);
+            return wd;
+        }
+        auto watch = std::make_unique<DirectoryWatch>();
+        constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        const DWORD attributes = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED |
+            ((mask & IN_DONT_FOLLOW) ? FILE_FLAG_OPEN_REPARSE_POINT : 0);
+        watch->directory = CreateFileW(target->host.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                       share, nullptr, OPEN_EXISTING, attributes, nullptr);
+        if (watch->directory == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
+        FILE_ATTRIBUTE_TAG_INFO info{};
+        if (!GetFileInformationByHandleEx(watch->directory, FileAttributeTagInfo, &info, sizeof(info)))
+            return fail(windows_error(GetLastError()));
+        if (!(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return fail(mask & IN_ONLYDIR ? 20 : 95);
+        if ((mask & IN_DONT_FOLLOW) && info.ReparseTag) return fail(95);
+        watch->io.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!watch->io.hEvent) return fail(windows_error(GetLastError()));
+        watch->path = target->host;
+        watch->mask = mask & supported;
+        if (!watch->start()) return fail(windows_error(GetLastError()));
+        if (state.next_watch == INT_MAX) return fail(28);
+        const int wd = state.next_watch++;
+        state.watches.emplace(wd, std::move(watch));
+        state.changed.notify_all();
+        notify_poll();
+        return wd;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int inotify_rm_watch(int fd, int wd) {
+    const auto file = descriptors().get(fd);
+    if (!file || !file->inotify) return fail(file ? 22 : 9);
+    auto& state = *file->inotify;
+    try {
+        std::lock_guard lock(state.mutex);
+        collect_watch_events(state);
+        const auto watch = state.watches.find(wd);
+        if (watch == state.watches.end()) return fail(22);
+        enqueue_watch_event(state, wd, IN_IGNORED, 0);
+        state.watches.erase(watch);
+        state.changed.notify_all();
+        notify_poll();
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int timerfd_create(int clock, int flags) {
+    if ((clock != CLOCK_MONOTONIC && clock != CLOCK_REALTIME) ||
+        (flags & ~(TFD_NONBLOCK | TFD_CLOEXEC))) return fail(22);
+    try {
+        auto file = std::make_shared<FileDescription>();
+        file->kind = NodeKind::timer;
+        file->flags = O_RDONLY | flags;
+        file->timer = std::make_unique<Timer>();
+        file->timer->clock = clock;
+        return descriptors().insert(std::move(file));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int timerfd_settime(int fd, int flags, const bionic_itimerspec* value, bionic_itimerspec* previous) {
+    if (flags & ~(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET)) return fail(22);
+    if (flags & TFD_TIMER_CANCEL_ON_SET) return fail(95);
+    if (!value) return fail(14);
+    int64_t interval, deadline;
+    if (!timer_nanoseconds(value->it_interval, interval) ||
+        !timer_nanoseconds(value->it_value, deadline)) return fail(22);
+    const auto file = descriptors().get(fd);
+    if (!file || !file->timer) return fail(file ? 22 : 9);
+    auto& timer = *file->timer;
+    {
+        std::lock_guard lock(timer.mutex);
+        const int clock = flags & TFD_TIMER_ABSTIME ? timer.clock : CLOCK_MONOTONIC;
+        const auto now = timer_now(clock);
+        const auto old_now = timer_now(timer.deadline_clock);
+        if (now < 0 || old_now < 0) return fail(75);
+        if (deadline && !(flags & TFD_TIMER_ABSTIME)) {
+            if (deadline > INT64_MAX - now) return fail(75);
+            deadline += now;
+        }
+        if (previous) *previous = timer_snapshot(timer, old_now);
+        timer.deadline_clock = clock;
+        timer.deadline = deadline;
+        timer.interval = interval;
+    }
+    timer.changed.notify_all();
+    notify_poll();
+    return 0;
+}
+
+int timerfd_gettime(int fd, bionic_itimerspec* value) {
+    if (!value) return fail(14);
+    const auto file = descriptors().get(fd);
+    if (!file || !file->timer) return fail(file ? 22 : 9);
+    const auto& timer = *file->timer;
+    std::lock_guard lock(file->timer->mutex);
+    const auto now = timer_now(timer.deadline_clock);
+    if (now < 0) return fail(75);
+    *value = timer_snapshot(timer, now);
+    return 0;
 }
 
 int eventfd(unsigned int initial_value, int flags) {
@@ -2452,6 +2862,8 @@ int64_t read(int fd, void* buffer, size_t size) {
         if (file->directory) return fail(21);
         if (file->epoll || file->kind == NodeKind::process) return fail(22);
         if (file->socket) return bionic::vfs::socket_receive(*file->socket, buffer, size, 0);
+        if (file->timer) return read_timer(*file, buffer, size);
+        if (file->inotify) return read_inotify(*file, buffer, size);
         if (file->event) {
             if (size < sizeof(eventfd_t)) return fail(22);
             return buffer ? read_event(*file, buffer, size) : fail(14);
@@ -2715,6 +3127,75 @@ int fsync(int fd) {
     }
 }
 
+namespace {
+
+bool console_mode(const FileDescription& file, DWORD& mode) {
+    return file.kind == NodeKind::handle && GetConsoleMode(file.handle, &mode);
+}
+
+struct termios describe_terminal(DWORD mode, bool input) {
+    struct termios value{};
+    value.c_cflag = B38400 | CS8 | CREAD | CLOCAL;
+    if (input) {
+        if (mode & ENABLE_PROCESSED_INPUT) value.c_lflag |= ISIG;
+        if (mode & ENABLE_LINE_INPUT) value.c_lflag |= ICANON;
+        if (mode & ENABLE_ECHO_INPUT) value.c_lflag |= ECHO;
+        value.c_cc[VINTR] = 3;
+        value.c_cc[VERASE] = 8;
+        value.c_cc[VEOF] = 26;
+        value.c_cc[VMIN] = 1;
+    } else if (mode & ENABLE_PROCESSED_OUTPUT) {
+        value.c_oflag = OPOST;
+    }
+    return value;
+}
+
+} // namespace
+
+int tcgetattr(int fd, struct termios* attributes) {
+    static_assert(sizeof(struct termios) == 36 && offsetof(struct termios, c_cc) == 17);
+    if (!attributes) return fail(14);
+    const auto file = descriptors().get(fd);
+    if (!file) return fail(9);
+    DWORD mode, count;
+    if (!console_mode(*file, mode)) return fail(25);
+    *attributes = describe_terminal(mode, GetNumberOfConsoleInputEvents(file->handle, &count) != FALSE);
+    return 0;
+}
+
+int tcsetattr(int fd, int action, const struct termios* attributes) {
+    if (!attributes) return fail(14);
+    if (action != TCSANOW && action != TCSADRAIN && action != TCSAFLUSH) return fail(22);
+    const auto file = descriptors().get(fd);
+    if (!file) return fail(9);
+    std::lock_guard lock(file->io);
+    DWORD mode, count;
+    if (!console_mode(*file, mode)) return fail(25);
+    const bool input = GetNumberOfConsoleInputEvents(file->handle, &count) != FALSE;
+    const auto original = describe_terminal(mode, input);
+    const auto local_changes = input ? ISIG | ICANON | ECHO : 0;
+    const auto output_changes = input ? 0 : OPOST;
+    if (attributes->c_iflag != original.c_iflag || attributes->c_cflag != original.c_cflag ||
+        attributes->c_line != original.c_line ||
+        ((attributes->c_lflag ^ original.c_lflag) & ~local_changes) ||
+        ((attributes->c_oflag ^ original.c_oflag) & ~output_changes) ||
+        std::memcmp(attributes->c_cc, original.c_cc, NCCS) != 0) return fail(95);
+    if (input) {
+        if ((attributes->c_lflag & ECHO) && !(attributes->c_lflag & ICANON)) return fail(95);
+        mode &= ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+        if (attributes->c_lflag & ISIG) mode |= ENABLE_PROCESSED_INPUT;
+        if (attributes->c_lflag & ICANON) mode |= ENABLE_LINE_INPUT;
+        if (attributes->c_lflag & ECHO) mode |= ENABLE_ECHO_INPUT;
+    } else {
+        mode &= ~ENABLE_PROCESSED_OUTPUT;
+        if (attributes->c_oflag & OPOST) mode |= ENABLE_PROCESSED_OUTPUT;
+    }
+    if (!SetConsoleMode(file->handle, mode)) return fail(windows_error(GetLastError()));
+    if (input && action == TCSAFLUSH && !FlushConsoleInputBuffer(file->handle))
+        return fail(windows_error(GetLastError()));
+    return 0;
+}
+
 int isatty(int fd) {
     try {
         const auto file = descriptors().get(fd);
@@ -2723,7 +3204,7 @@ int isatty(int fd) {
             return 0;
         }
         DWORD mode;
-        if (file->kind == NodeKind::handle && GetConsoleMode(file->handle, &mode)) return 1;
+        if (console_mode(*file, mode)) return 1;
         fail(25);
         return 0;
     } catch (const std::bad_alloc&) {

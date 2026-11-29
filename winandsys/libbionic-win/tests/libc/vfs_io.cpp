@@ -20,6 +20,9 @@
 #include "libc/sys/pidfd.h"
 #include "libc/sys/wait.h"
 #include "libc/sys/sysinfo.h"
+#include "libc/sys/timerfd.h"
+#include "libc/sys/inotify.h"
+#include "libc/termios.h"
 #include "libc/sys/select.h"
 #include "libc/android/fdsan.h"
 #include "libc/fnmatch.h"
@@ -1811,6 +1814,69 @@ static void guest_fnmatch_applies_character_classes_and_path_rules() {
     require(fnmatch("*.TXT", "record.txt", FNM_CASEFOLD) == 0);
 }
 
+static void guest_terminal_attributes_distinguish_pipes_and_consoles() {
+    struct termios attributes{};
+    int fds[2]{};
+    require(pipe(fds) == 0);
+
+    const int queried = tcgetattr(fds[0], &attributes);
+    const int query_error = errno;
+    const int configured = tcsetattr(fds[0], TCSANOW, &attributes);
+    const int configuration_error = errno;
+
+    require(queried == -1 && query_error == 25 && configured == -1 && configuration_error == 25);
+    require(tcsetattr(fds[0], -1, &attributes) == -1 && errno == 22);
+    require(close(fds[0]) == 0 && close(fds[1]) == 0);
+    if (isatty(0)) {
+        require(tcgetattr(0, &attributes) == 0);
+        require(tcsetattr(0, TCSANOW, &attributes) == 0);
+    }
+}
+
+static void guest_inotify_reports_directory_events_and_removal() {
+    const auto directory = create_test_directory();
+    const auto path = directory + "/watched";
+    const int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(fd >= 3);
+    const int wd = inotify_add_watch(fd, directory.c_str(), IN_CREATE | IN_ONLYDIR);
+    require(wd > 0 && inotify_add_watch(fd, directory.c_str(), IN_CREATE) == wd);
+    alignas(inotify_event) char bytes[256]{};
+    require(read(fd, bytes, sizeof(bytes)) == -1 && errno == 11);
+    const int created = open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    require(created >= 0 && close(created) == 0);
+    pollfd item{fd, POLLIN, 0};
+
+    const int ready = poll(&item, 1, 2000);
+    const auto received = read(fd, bytes, sizeof(bytes));
+
+    const auto* event = reinterpret_cast<const inotify_event*>(bytes);
+    require(ready == 1 && received >= static_cast<int64_t>(sizeof(*event) + 8));
+    require(event->wd == wd && event->mask == IN_CREATE && std::string_view(event->name) == "watched");
+    require(inotify_rm_watch(fd, wd) == 0 && read(fd, bytes, sizeof(bytes)) == sizeof(*event));
+    require(event->wd == wd && event->mask == IN_IGNORED && event->len == 0);
+    require(close(fd) == 0 && bionic_remove(path.c_str()) == 0 && bionic_remove(directory.c_str()) == 0);
+}
+
+static void guest_timerfd_reports_expiration_and_rearms() {
+    const int fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    require(fd >= 3);
+    uint64_t count = 0;
+    require(read(fd, &count, sizeof(count)) == -1 && errno == 11);
+    const bionic_itimerspec timer{{0, 0}, {0, 1000000}};
+    bionic_itimerspec previous{};
+    pollfd item{fd, POLLIN, 0};
+
+    const int armed = timerfd_settime(fd, 0, &timer, &previous);
+    const int ready = poll(&item, 1, 1000);
+    const auto received = read(fd, &count, sizeof(count));
+
+    require(armed == 0 && previous.it_value.tv_nsec == 0);
+    require(ready == 1 && (item.revents & POLLIN) && received == sizeof(count) && count == 1);
+    require(timerfd_gettime(fd, &previous) == 0 && previous.it_value.tv_sec == 0 && previous.it_value.tv_nsec == 0);
+    require(read(fd, &count, sizeof(count)) == -1 && errno == 11);
+    require(close(fd) == 0);
+}
+
 static void guest_socketpair_moves_data_both_directions() {
     int fds[2]{-1, -1};
     require(bionic_socketpair(BIONIC_AF_UNIX,
@@ -1841,6 +1907,47 @@ static void guest_ppoll_checks_ready_descriptors_and_invalid_timeouts() {
 
     require(ready == 1 && (item.revents & POLLIN) && rejected == -1 && error == 22);
     require(close(ends[0]) == 0 && close(ends[1]) == 0);
+}
+
+static void guest_umask_applies_to_new_files_only() {
+    const auto root = create_test_directory();
+    const auto masked = root + "/masked";
+    const auto existing = root + "/existing";
+    const int initial = open(existing.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0666);
+    require(initial >= 0 && close(initial) == 0);
+    const auto dll = GetModuleHandleW(L"libbionic-win.dll");
+    const auto checked = reinterpret_cast<decltype(&umask)>(GetProcAddress(dll, "__umask_chk"));
+    require(checked != nullptr);
+    struct stat first{}, second{};
+
+    const auto previous = checked(0222);
+    const int created = open64(masked.c_str(), O_CREAT | O_EXCL | O_RDONLY, 0666);
+    const int reopened = openat64(AT_FDCWD, existing.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0444);
+    const auto used = umask(previous);
+
+    require(used == 0222 && created >= 0 && reopened >= 0);
+    require(fstat(created, &first) == 0 && !(first.st_mode & 0222));
+    require(fstat(reopened, &second) == 0 && (second.st_mode & 0222));
+    require(close(created) == 0 && close(reopened) == 0);
+    require(bionic_remove(masked.c_str()) == 0 && bionic_remove(existing.c_str()) == 0);
+    require(bionic_remove(root.c_str()) == 0);
+}
+
+static void guest_mknod_creates_regular_files_exclusively() {
+    const auto root = create_test_directory();
+    const auto file = root + "/node";
+    const auto fifo = root + "/fifo";
+    struct stat info{};
+
+    const int created = mknod(file.c_str(), S_IFREG | 0444, 0);
+    const int metadata = stat(file.c_str(), &info);
+    const int duplicate = mknod(file.c_str(), 0666, 0);
+    const int duplicate_error = errno;
+
+    require(created == 0 && metadata == 0 && S_ISREG(info.st_mode) && !(info.st_mode & 0222));
+    require(info.st_size == 0 && duplicate == -1 && duplicate_error == 17);
+    require(mknod(fifo.c_str(), S_IFIFO | 0600, 0) == -1 && errno == 95);
+    require(bionic_remove(file.c_str()) == 0 && bionic_remove(root.c_str()) == 0);
 }
 
 static void guest_statx_returns_basic_descriptor_metadata() {
@@ -2153,8 +2260,13 @@ static void guest_mount_table_decodes_escaped_fields() {
 
 void run_vfs_io_tests() {
     guest_statx_returns_basic_descriptor_metadata();
+    guest_mknod_creates_regular_files_exclusively();
+    guest_umask_applies_to_new_files_only();
     guest_ppoll_checks_ready_descriptors_and_invalid_timeouts();
     guest_socketpair_moves_data_both_directions();
+    guest_timerfd_reports_expiration_and_rearms();
+    guest_inotify_reports_directory_events_and_removal();
+    guest_terminal_attributes_distinguish_pipes_and_consoles();
     guest_sysinfo_reports_windows_uptime_and_memory();
     guest_memfd_shares_bytes_between_descriptor_and_mapping();
     guest_munmap_trims_anonymous_mapping_tail();

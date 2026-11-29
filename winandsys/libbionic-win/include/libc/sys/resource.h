@@ -6,6 +6,12 @@
 #define RUSAGE_CHILDREN (-1)
 #define RUSAGE_THREAD 1
 #define PRIO_PROCESS 0
+#define RLIMIT_STACK 3
+#define RLIMIT_NOFILE 7
+#define RLIM_INFINITY UINT64_MAX
+
+struct rlimit { uint64_t rlim_cur, rlim_max; };
+struct rlimit64 { uint64_t rlim_cur, rlim_max; };
 
 struct bionic_rusage {
     struct bionic_timeval ru_utime, ru_stime;
@@ -18,6 +24,8 @@ extern "C" {
 #endif
 
 BIONIC_API int getrusage(int who, struct bionic_rusage* usage);
+BIONIC_API int getrlimit(int resource, struct rlimit* limit);
+BIONIC_API int getrlimit64(int resource, struct rlimit64* limit);
 BIONIC_API int getpriority(int which, uint32_t who);
 BIONIC_API int setpriority(int which, uint32_t who, int priority);
 

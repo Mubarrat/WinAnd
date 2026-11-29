@@ -49,6 +49,36 @@ bionic_timeval cpu_time(const FILETIME& value) {
 
 } // namespace
 
+int getrlimit(int resource, struct rlimit* limit) {
+    if (!limit) return fail(14);
+    uint64_t ceiling;
+    switch (resource) {
+    case RLIMIT_NOFILE:
+        ceiling = bionic::vfs::descriptor_limit();
+        break;
+    case RLIMIT_STACK: {
+        const auto* image = reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr));
+        if (!image) return fail(5);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+        const auto* pe = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
+        ceiling = pe->OptionalHeader.SizeOfStackReserve;
+        break;
+    }
+    default:
+        return fail(resource >= 0 && resource < 16 ? 95 : 22);
+    }
+    *limit = {ceiling, ceiling};
+    return 0;
+}
+
+int getrlimit64(int resource, struct rlimit64* limit) {
+    if (!limit) return fail(14);
+    struct rlimit value{};
+    const int result = getrlimit(resource, &value);
+    if (result == 0) *limit = {value.rlim_cur, value.rlim_max};
+    return result;
+}
+
 int getrusage(int who, bionic_rusage* usage) {
     static_assert(sizeof(bionic_rusage) == 144 && offsetof(bionic_rusage, ru_maxrss) == 32);
     if (!usage) return fail(14);

@@ -885,6 +885,19 @@ void guest_pthread_reports_and_validates_scheduling_policy() {
     require(set_normal == 0 && set_invalid == 22 && sched_getcpu() >= 0);
 }
 
+void guest_resource_limits_report_descriptor_and_stack_bounds() {
+    struct rlimit descriptors{};
+    struct rlimit64 stack{};
+
+    const int fd_status = getrlimit(RLIMIT_NOFILE, &descriptors);
+    const int stack_status = getrlimit64(RLIMIT_STACK, &stack);
+
+    require(fd_status == 0 && descriptors.rlim_cur == uint64_t{INT32_MAX} + 1);
+    require(descriptors.rlim_max == descriptors.rlim_cur);
+    require(stack_status == 0 && stack.rlim_cur >= PTHREAD_STACK_MIN && stack.rlim_max == stack.rlim_cur);
+    require(getrlimit(-1, &descriptors) == -1 && errno == 22);
+}
+
 void guest_affinity_round_trips_on_single_group_hosts() {
     if (GetActiveProcessorGroupCount() != 1) return;
     uint64_t mask[2]{0, UINT64_MAX};
@@ -899,6 +912,19 @@ void guest_affinity_round_trips_on_single_group_hosts() {
     require(sched_setaffinity(0, sizeof(mask), &mask) == 0);
 }
 
+void guest_strptime_parses_calendar_and_numeric_zone() {
+    bionic_tm value{};
+    const char input[] = "2024-02-29 23:05:03 +0530 suffix";
+
+    const char* remainder = bionic_strptime(input, "%F %T %z", &value);
+
+    require(remainder && std::string_view(remainder) == " suffix");
+    require(value.tm_year == 124 && value.tm_mon == 1 && value.tm_mday == 29);
+    require(value.tm_hour == 23 && value.tm_min == 5 && value.tm_sec == 3);
+    require(value.tm_wday == 4 && value.tm_yday == 59 && value.tm_gmtoff == 19800);
+    require(bionic_strptime("13", "%m", &value) == nullptr);
+}
+
 void guest_calendar_round_trips_and_keeps_precise_differences() {
     const int64_t seconds = 1700000000;
     bionic_tm local{};
@@ -909,6 +935,27 @@ void guest_calendar_round_trips_and_keeps_precise_differences() {
 
     require(round_trip == seconds && elapsed == 1.0);
     require(bionic_difftime(INT64_MIN, INT64_MIN + 1) == -1.0);
+}
+
+void guest_sigqueue_preserves_realtime_payload_order() {
+    const int signal = __libc_current_sigrtmin();
+    bionic_sigset64_t mask = 0, previous = 0;
+    require(sigaddset64(&mask, signal) == 0);
+    require(pthread_sigmask64(BIONIC_SIG_BLOCK, &mask, &previous) == 0);
+    bionic_sigval sent{};
+    sent.sival_int = 41;
+    require(sigqueue(getpid(), signal, sent) == 0);
+    sent.sival_int = 42;
+    require(sigqueue(getpid(), signal, sent) == 0);
+    bionic_siginfo_t first{}, second{};
+
+    const int first_signal = sigwaitinfo64(&mask, &first);
+    const int second_signal = sigwaitinfo64(&mask, &second);
+    require(pthread_sigmask64(BIONIC_SIG_SETMASK, &previous, nullptr) == 0);
+
+    require(first_signal == signal && second_signal == signal);
+    require(first.si_code == -1 && second.si_code == -1);
+    require(first.reserved[0] == 41 && second.reserved[0] == 42);
 }
 
 void guest_signal_preserves_previous_disposition() {
@@ -1009,8 +1056,11 @@ int main(int argc, char** argv) {
     guest_system_queries_report_host_page_and_thread_identity();
     guest_pthread_reports_and_validates_scheduling_policy();
     guest_affinity_round_trips_on_single_group_hosts();
+    guest_resource_limits_report_descriptor_and_stack_bounds();
     guest_calendar_round_trips_and_keeps_precise_differences();
+    guest_strptime_parses_calendar_and_numeric_zone();
     guest_signal_preserves_previous_disposition();
+    guest_sigqueue_preserves_realtime_payload_order();
     guest_arch_prctl_reports_managed_fs_and_rejects_windows_gs();
     guest_mprotect_can_install_a_guard_below_the_windows_stack_guard();
     guest_assert_exits_without_a_dialog();

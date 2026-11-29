@@ -42,6 +42,10 @@ EXPORTS
     getwchar=bionic_getwchar PRIVATE
     putwchar=bionic_putwchar PRIVATE
     getaddrinfo=bionic_getaddrinfo PRIVATE
+    open
+    open64
+    openat
+    openat64
     socketpair=bionic_socketpair PRIVATE
     gethostname=bionic_gethostname PRIVATE
     gai_strerror=bionic_gai_strerror PRIVATE
@@ -57,6 +61,7 @@ EXPORTS
     localtime_r=bionic_localtime_r PRIVATE
     gmtime_r=bionic_gmtime_r PRIVATE
     localtime=bionic_localtime PRIVATE
+    strptime=bionic_strptime PRIVATE
     tzset=bionic_tzset PRIVATE
     mktime=bionic_mktime PRIVATE
     difftime=bionic_difftime PRIVATE

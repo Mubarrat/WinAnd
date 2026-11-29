@@ -8,6 +8,7 @@
 #include "libc/stdio.h"
 #include "libc/string.h"
 #include "libc/sys/select.h"
+#include "libc/sys/stat.h"
 #include "libc/unistd.h"
 
 namespace {
@@ -32,6 +33,11 @@ void check_open_flags(int flags) {
 } // namespace
 
 extern "C" {
+
+BIONIC_API uint32_t __umask_chk(uint32_t mask) {
+    if (mask & ~0777u) fail("FORTIFY: umask called with invalid mask\n");
+    return umask(mask);
+}
 
 BIONIC_API int __FD_ISSET_chk(int fd, const bionic_fd_set* set, size_t capacity) {
     if (fd < 0 || fd >= 1024 || !set || capacity < sizeof(*set))

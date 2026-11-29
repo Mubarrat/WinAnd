@@ -7,6 +7,8 @@
 
 namespace bionic::vfs {
 
+uint64_t descriptor_limit();
+
 // A nonzero section_size identifies an ashmem section rather than a disk file.
 HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size, int& section_protection,
                                uint64_t offset, uint64_t length, int protection, std::string& path);

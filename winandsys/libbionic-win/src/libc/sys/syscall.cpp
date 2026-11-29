@@ -5,8 +5,11 @@
 #include "libc/sys/mman.h"
 #include "libc/sys/pidfd.h"
 #include "libc/sys/random.h"
+#include "libc/sys/resource.h"
 #include "libc/sys/stat.h"
 #include "libc/sys/sysinfo.h"
+#include "libc/sys/timerfd.h"
+#include "libc/sys/inotify.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
 #include "libc/errno.h"
@@ -37,7 +40,10 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
     case 57: return fork();
     case 59: return execve(reinterpret_cast<const char*>(a), reinterpret_cast<char* const*>(b),
                            reinterpret_cast<char* const*>(c));
+    case 95: return umask(static_cast<uint32_t>(a));
+    case 97: return getrlimit(fd, reinterpret_cast<struct rlimit*>(b));
     case 99: return sysinfo(reinterpret_cast<struct sysinfo*>(a));
+    case 133: return mknod(reinterpret_cast<const char*>(a), static_cast<uint32_t>(b), c);
     case 157: return bionic_prctl(static_cast<int>(a), b, c, d, e);
     case 158: return winand_guest_arch_prctl(static_cast<int>(a), b);
     case 186: return gettid();
@@ -45,9 +51,18 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
         static_cast<uint32_t>(c), reinterpret_cast<const bionic_timespec*>(d),
         static_cast<uint32_t>(f));
     case 228: return clock_gettime(static_cast<int>(a), reinterpret_cast<bionic_timespec*>(b));
+    case 253: return inotify_init();
+    case 254: return inotify_add_watch(fd, reinterpret_cast<const char*>(b), static_cast<uint32_t>(c));
+    case 255: return inotify_rm_watch(fd, static_cast<int>(b));
     case 257: return openat(fd, reinterpret_cast<const char*>(b), static_cast<int>(c),
                             static_cast<unsigned>(d));
+    case 259: return mknodat(fd, reinterpret_cast<const char*>(b), static_cast<uint32_t>(c), d);
     case 272: return unshare(static_cast<int>(a));
+    case 283: return timerfd_create(fd, static_cast<int>(b));
+    case 286: return timerfd_settime(fd, static_cast<int>(b),
+        reinterpret_cast<const bionic_itimerspec*>(c), reinterpret_cast<bionic_itimerspec*>(d));
+    case 287: return timerfd_gettime(fd, reinterpret_cast<bionic_itimerspec*>(b));
+    case 294: return inotify_init1(fd);
     case 319: return memfd_create(reinterpret_cast<const char*>(a), static_cast<unsigned>(b));
     case 332: return statx(fd, reinterpret_cast<const char*>(b), static_cast<int>(c),
                            static_cast<unsigned>(d), reinterpret_cast<struct statx*>(e));

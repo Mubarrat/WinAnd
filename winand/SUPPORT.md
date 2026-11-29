@@ -176,8 +176,8 @@ to each of those callers.
 To audit one staged library before running its constructors, set
 `WINAND_ANDROID_SO_AUDIT` to its filename in the launch environment.
 For AOSP CI build 16968706, the `libart.so` and `libsqlite.so` import
-audits pass. The current audit reports 5 unresolved imports for
-`libandroidfw.so`, 10 for `libopenjdk.so`, and 14 for `libhwui.so`.
+audits pass. The current audit reports 3 unresolved imports for
+`libandroidfw.so`, 2 for `libopenjdk.so`, and 5 for `libhwui.so`.
 Timezone exports use the Windows CRT timezone rules. The staging script
 extracts the Android ICU APEX alongside ART so the loader can find its
 native libraries.
@@ -197,7 +197,9 @@ for libc, framework handoff, ELF execution, and a native guest window.
 The libc tests cover file allocation and transfer, allocator statistics,
 binary128 conversion and scaling, thread CPU time, reentrant user and group lookups,
 caller-owned mount records from `getmntent_r`, and hostname lookup. The
-account lookups use WinAnd's guest account table. The signal tests exercise
+inotify tests cover directory events and watch removal. The implementation
+currently supports Windows-backed directories and a subset of Linux event
+masks. The account lookups use WinAnd's guest account table. The signal tests exercise
 blocked signals directed to a guest thread waiting in `sigwaitinfo64`.
 Asynchronous delivery to an unblocked remote thread remains unsupported.
 The ELF fixtures verify SysV variadic scanning and discovery of mapped
