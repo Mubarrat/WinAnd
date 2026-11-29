@@ -1,6 +1,7 @@
 #include "export.h"
 
 #include <cmath>
+#include <cstdint>
 
 extern "C" BIONIC_CALL double bionic_frexp(double value, int* exponent) {
     return std::frexp(value, exponent);
@@ -91,7 +92,18 @@ extern "C" BIONIC_CALL void bionic_sincosf(float x, float* sinp, float* cosp) {
 }
 
 #define MATH_LONG_UNARY(name) \
-    extern "C" BIONIC_CALL long bionic_##name(double x) { return static_cast<long>(std::name(x)); } \
-    extern "C" BIONIC_CALL long bionic_##name##f(float x) { return static_cast<long>(std::name(x)); }
+    extern "C" BIONIC_CALL int64_t bionic_##name(double x) { return static_cast<int64_t>(std::l##name(x)); } \
+    extern "C" BIONIC_CALL int64_t bionic_##name##f(float x) { return static_cast<int64_t>(std::l##name(x)); }
 MATH_LONG_UNARY(lround)
 MATH_LONG_UNARY(lrint)
+
+// Android x86-64 uses 64-bit long and long long.
+extern "C" BIONIC_CALL int64_t bionic_llround(double x) { return std::llround(x); }
+extern "C" BIONIC_CALL int64_t bionic_llroundf(float x) { return std::llround(x); }
+extern "C" BIONIC_CALL int bionic_ilogbf(float x) { return std::ilogb(x); }
+extern "C" BIONIC_CALL int bionic_isnanf(float x) { return std::isnan(x); }
+extern "C" BIONIC_CALL double bionic_ldexp(double x, int n) { return std::ldexp(x, n); }
+extern "C" BIONIC_CALL float bionic_ldexpf(float x, int n) { return std::ldexp(x, n); }
+extern "C" BIONIC_CALL float bionic_scalbnf(float x, int n) { return std::scalbn(x, n); }
+extern "C" BIONIC_CALL double bionic_nan(const char* tag) { return std::nan(tag); }
+extern "C" BIONIC_CALL float bionic_nanf(const char* tag) { return std::nanf(tag); }

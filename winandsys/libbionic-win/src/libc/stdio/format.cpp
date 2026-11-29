@@ -510,6 +510,17 @@ BIONIC_API int bionic_vasprintf(char** out, const char* text, const GuestArgumen
     return allocate_format(out, text, *args);
 }
 
+BIONIC_API int __vsprintf_chk(char* out, int, size_t capacity, const char* text,
+                              const GuestArguments* args) {
+    const int required = format(nullptr, 0, text, *args);
+    if (required < 0) return required;
+    if (static_cast<size_t>(required) >= capacity) {
+        std::fputs("FORTIFY: vsprintf destination overflow\n", stderr);
+        bionic_abort();
+    }
+    return format(out, capacity, text, *args);
+}
+
 BIONIC_API int bionic_vdprintf(int fd, const char* text, const GuestArguments* args) {
     char* bytes;
     const int length = allocate_format(&bytes, text, *args);

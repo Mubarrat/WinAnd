@@ -23,3 +23,12 @@ int rand_r(unsigned* seed) {
     *seed = *seed * 1103515245u + 12345u;
     return static_cast<int>(*seed & 0x7fffffffu);
 }
+
+extern "C" BIONIC_CALL int64_t nrand48(unsigned short seed[3]) {
+    uint64_t value = uint64_t{seed[0]} | (uint64_t{seed[1]} << 16) | (uint64_t{seed[2]} << 32);
+    value = (value * 0x5deece66dULL + 11) & 0xffffffffffffULL;
+    seed[0] = static_cast<unsigned short>(value);
+    seed[1] = static_cast<unsigned short>(value >> 16);
+    seed[2] = static_cast<unsigned short>(value >> 32);
+    return static_cast<int64_t>(value >> 17);
+}

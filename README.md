@@ -6,7 +6,7 @@ WinAnd is an independent Android application packager and an in-development nati
 
 The package builder, launcher, and native Windows host build on x64 Windows. Tests execute x86-64 ELF fixtures through the native host. The main build loads `libart.so` from AOSP CI build 16968706 (Android 17, x86-64) with the Android guest unwinder. The opt-in VM startup probe loads `libartpalette-system.so` and passes the observed x86-64 TLS loads and stack-guard setup. The current probe stalls during x86-64 ART thread setup, which expects a Linux guest GS base. Starting the ART VM and launching a real Android Activity remain open. See the [support matrix](winand/SUPPORT.md#support-matrix) for current verification.
 
-On AOSP CI build 16968706, the `libart.so` and `libsqlite.so` import audits pass. The `libandroidfw.so`, `libopenjdk.so`, and `libhwui.so` audits report 13, 12, and 47 unresolved imports respectively. All eight CTest suites passed in `build/winand`.
+On AOSP CI build 16968706, the `libart.so` and `libsqlite.so` import audits pass. The `libandroidfw.so`, `libopenjdk.so`, and `libhwui.so` audits report 7, 11, and 23 unresolved imports respectively. All eight CTest suites passed in `build/winand`.
 
 If startup reports unresolved ELF symbols, open the **Full report** path near the top of the dialog. It contains the complete list and the libraries that import each symbol. See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics).
 

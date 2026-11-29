@@ -83,6 +83,8 @@ uint32_t getuid() { return guest_app_id; }
 uint32_t geteuid() { return getuid(); }
 uint32_t getgid() { return guest_app_id; }
 uint32_t getegid() { return getgid(); }
+int setuid(uint32_t uid) { return uid == getuid() ? 0 : fail(1); }
+int setgid(uint32_t gid) { return gid == getgid() ? 0 : fail(1); }
 
 int getgroups(int count, uint32_t*) {
     return count < 0 ? fail(22) : 0;

@@ -2338,6 +2338,20 @@ int waitid(int type, unsigned id, bionic_siginfo_t* info, int options) {
     }
 }
 
+int waitpid(int pid, int* status, int options) {
+    if (options & ~(WNOHANG | WSTOPPED | WCONTINUED)) return fail(22);
+    if (pid <= 0) return fail(95);
+    bionic_siginfo_t info{};
+    if (waitid(P_PID, static_cast<unsigned>(pid), &info, WEXITED | (options & WNOHANG)) < 0)
+        return -1;
+    if (!info.si_signo) return 0;
+    uint32_t details[3]{};
+    std::memcpy(details, reinterpret_cast<const char*>(&info) + offsetof(bionic_siginfo_t, si_addr),
+                sizeof(details));
+    if (status) *status = static_cast<int>((details[2] & 0xff) << 8);
+    return static_cast<int>(details[0]);
+}
+
 int64_t read(int fd, void* buffer, size_t size) {
     try {
         auto file = descriptors().get(fd);

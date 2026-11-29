@@ -57,6 +57,19 @@ EXPORTS
     gmtime_r=bionic_gmtime_r PRIVATE
     localtime=bionic_localtime PRIVATE
     tzset=bionic_tzset PRIVATE
+    mktime=bionic_mktime PRIVATE
+    difftime=bionic_difftime PRIVATE
+    signal=bionic_signal PRIVATE
+    bionic_setjmp
+    bionic__setjmp
+    bionic_sigsetjmp
+    bionic_longjmp
+    setjmp=bionic_setjmp PRIVATE
+    _setjmp=bionic__setjmp PRIVATE
+    sigsetjmp=bionic_sigsetjmp PRIVATE
+    longjmp=bionic_longjmp PRIVATE
+    _longjmp=bionic_longjmp PRIVATE
+    siglongjmp=bionic_longjmp PRIVATE
     timezone=bionic_timezone DATA PRIVATE
     daylight=bionic_daylight DATA PRIVATE
     tzname=bionic_tzname DATA PRIVATE
@@ -165,6 +178,16 @@ EXPORTS
     atof=bionic_atof PRIVATE
     atol=bionic_atol PRIVATE
     div=bionic_div PRIVATE
+    llround=bionic_llround PRIVATE
+    llroundf=bionic_llroundf PRIVATE
+    ilogbf=bionic_ilogbf PRIVATE
+    isnanf=bionic_isnanf PRIVATE
+    ldexp=bionic_ldexp PRIVATE
+    ldexpf=bionic_ldexpf PRIVATE
+    scalbnf=bionic_scalbnf PRIVATE
+    nan=bionic_nan PRIVATE
+    nanf=bionic_nanf PRIVATE
+    lroundf=bionic_lroundf PRIVATE
     frexp=bionic_frexp PRIVATE
     frexpf=bionic_frexpf PRIVATE
     sincos=bionic_sincos PRIVATE

@@ -91,6 +91,15 @@ extern int swprintf(__WCHAR_TYPE__*, __SIZE_TYPE__, const __WCHAR_TYPE__*, ...);
 extern int rand_r(unsigned*);
 extern struct guest_stream* fopen(const char*, const char*);
 extern int fclose(struct guest_stream*);
+extern __attribute__((returns_twice)) int setjmp(long*);
+extern __attribute__((noreturn)) void longjmp(long*, int);
+
+static int check_guest_nonlocal_jump(void) {
+    long saved[11];
+    const int result = setjmp(saved);
+    if (!result) longjmp(saved, 0);
+    return result == 1;
+}
 
 static int format_guest(char* out, __SIZE_TYPE__ size, const char* text, ...) {
     __builtin_va_list args;
@@ -231,6 +240,7 @@ __attribute__((visibility("default"))) int fixture_answer(int tens, int ones) {
         fileno(stderr) != 2 || fflush(stderr) != 0)
         return 101;
     if (!check_guest_format()) return 102;
+    if (!check_guest_nonlocal_jump()) return 114;
     if (!check_direct_format()) return 103;
     if (!check_guest_scan()) return 109;
     if (!check_guest_rand_r()) return 110;

@@ -1733,6 +1733,9 @@ void guest_pidfd_becomes_readable_when_its_process_exits() {
     bionic_siginfo_t info{};
     const int pending = waitid(P_PIDFD, fd, &info, WEXITED | WNOHANG);
     const int pending_signal = info.si_signo;
+    int exit_status = -1;
+    const int child_pending = waitpid(static_cast<int>(child.dwProcessId), &exit_status, WNOHANG);
+    const int pending_status = exit_status;
     const auto resumed = ResumeThread(child.hThread);
     const int after = poll(&status, 1, 5000);
     const int flags = fcntl(fd, F_GETFD);
@@ -1740,14 +1743,16 @@ void guest_pidfd_becomes_readable_when_its_process_exits() {
     uint32_t details[3]{};
     std::memcpy(details, reinterpret_cast<const char*>(&info) + offsetof(bionic_siginfo_t, si_addr),
                 sizeof(details));
-    const int reaped = waitid(P_PID, child.dwProcessId, &info, WEXITED);
+    const int reaped = waitpid(static_cast<int>(child.dwProcessId), &exit_status, 0);
     const int repeated = waitid(P_PIDFD, fd, &info, WEXITED);
     const int repeat_error = errno;
 
     // Assert
     require(before == 0 && resumed != DWORD(-1));
     require(after == 1 && (status.revents & POLLIN) && (flags & FD_CLOEXEC));
-    require(pending == 0 && pending_signal == 0 && peeked == 0 && reaped == 0);
+    require(pending == 0 && pending_signal == 0 && peeked == 0);
+    require(child_pending == 0 && pending_status == -1);
+    require(reaped == static_cast<int>(child.dwProcessId) && exit_status == (7 << 8));
     require(info.si_signo == 17 && info.si_code == 1 && details[0] == child.dwProcessId && details[2] == 7);
     require(repeated == -1 && repeat_error == 10);
     require(close(fd) == 0);
@@ -1857,6 +1862,24 @@ static void guest_fts_reports_sorted_children_and_skips_subtrees() {
     require(bionic_remove(directory.c_str()) == 0 && bionic_remove(root.c_str()) == 0);
 }
 
+
+static void guest_numeric_exports_use_android_lp64() {
+    const auto dll = GetModuleHandleW(L"libbionic-win.dll");
+    require(dll != nullptr);
+    using Round = int64_t (BIONIC_CALL *)(float);
+    using Scale = double (BIONIC_CALL *)(double, int);
+    const auto round = reinterpret_cast<Round>(GetProcAddress(dll, "lroundf"));
+    const auto scale = reinterpret_cast<Scale>(GetProcAddress(dll, "ldexp"));
+    require(round != nullptr && scale != nullptr);
+    unsigned short state[3]{};
+
+    const auto first = nrand48(state);
+    const auto second = nrand48(state);
+
+    require(first == 0 && second == 2116118);
+    require(round(4294967296.0f) == INT64_C(4294967296));
+    require(scale(1.5, 3) == 12.0);
+}
 
 static void guest_inet_converts_legacy_ipv4_and_strict_ipv6() {
     bionic_in_addr ipv4{};
@@ -2056,6 +2079,7 @@ static void guest_mount_table_decodes_escaped_fields() {
 void run_vfs_io_tests() {
     guest_munmap_trims_anonymous_mapping_tail();
     guest_fts_reports_sorted_children_and_skips_subtrees();
+    guest_numeric_exports_use_android_lp64();
     guest_inet_converts_legacy_ipv4_and_strict_ipv6();
     guest_utimes_sets_microsecond_timestamps();
     guest_xattrs_persist_and_preserve_case();

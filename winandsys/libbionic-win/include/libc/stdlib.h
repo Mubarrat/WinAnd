@@ -33,6 +33,7 @@ BIONIC_API const char* getprogname(void);
 typedef int (BIONIC_CALL *bionic_compare_fn)(const void*, const void*);
 BIONIC_API void bionic_qsort(void* base, size_t count, size_t size, bionic_compare_fn compare);
 BIONIC_API int bionic_rand(void);
+BIONIC_API int64_t nrand48(unsigned short seed[3]);
 BIONIC_API int rand_r(unsigned* seed);
 BIONIC_API void bionic_srand(unsigned seed);
 BIONIC_API char* mkdtemp(char* pattern);

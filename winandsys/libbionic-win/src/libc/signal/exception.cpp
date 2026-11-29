@@ -182,6 +182,16 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
 
 } // namespace
 
+bionic_signal_handler bionic_signal(int signal, bionic_signal_handler handler) {
+    const auto error = reinterpret_cast<bionic_signal_handler>(~uintptr_t{0});
+    if (handler == error) { errno = 22; return error; }
+    bionic_sigaction action{};
+    action.sa_flags = BIONIC_SA_RESTART;
+    action.sa_handler = handler;
+    bionic_sigaction previous{};
+    return sigaction(signal, &action, &previous) == 0 ? previous.sa_handler : error;
+}
+
 int sigaction(int signal, const bionic_sigaction* action, bionic_sigaction* old_action) {
     if (signal < 1 || signal > 64 || (action && (signal == 9 || signal == 19))) {
         errno = 22;

@@ -176,7 +176,7 @@ to each of those callers.
 To audit one staged library before running its constructors, set
 `WINAND_ANDROID_SO_AUDIT` to its filename in the launch environment.
 For AOSP CI build 16968706, the `libart.so` and `libsqlite.so` import
-audits pass. The current audit reports 13 unresolved imports for
+audits pass. The current audit reports 7 unresolved imports for
 `libandroidfw.so`, 12 for `libopenjdk.so`, and 47 for `libhwui.so`.
 Timezone exports use the Windows CRT timezone rules. The staging script
 extracts the Android ICU APEX alongside ART so the loader can find its

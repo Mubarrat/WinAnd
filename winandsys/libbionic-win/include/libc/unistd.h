@@ -44,6 +44,8 @@ BIONIC_API int execve(const char* path, char* const argv[], char* const envp[]);
 BIONIC_API uint32_t getuid(void);
 BIONIC_API uint32_t geteuid(void);
 BIONIC_API uint32_t getgid(void);
+BIONIC_API int setuid(uint32_t uid);
+BIONIC_API int setgid(uint32_t gid);
 BIONIC_API uint32_t getegid(void);
 BIONIC_API int getgroups(int count, uint32_t* groups);
 BIONIC_API int fchown(int fd, uint32_t user, uint32_t group);

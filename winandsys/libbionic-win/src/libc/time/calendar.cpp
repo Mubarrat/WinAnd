@@ -84,6 +84,19 @@ bionic_tm* bionic_localtime_r(const int64_t* seconds, bionic_tm* out) {
 bionic_tm* bionic_gmtime(const int64_t* seconds) { return bionic_gmtime_r(seconds, &calendar); }
 bionic_tm* bionic_localtime(const int64_t* seconds) { return bionic_localtime_r(seconds, &calendar); }
 
+int64_t bionic_mktime(bionic_tm* tm) {
+    std::tm value{tm->tm_sec, tm->tm_min, tm->tm_hour, tm->tm_mday, tm->tm_mon,
+                  tm->tm_year, tm->tm_wday, tm->tm_yday, tm->tm_isdst};
+    const int64_t seconds = _mktime64(&value);
+    if (seconds == -1) { errno = 75; return -1; }
+    return bionic_localtime_r(&seconds, tm) ? seconds : -1;
+}
+
+double bionic_difftime(int64_t end, int64_t begin) {
+    if (end >= begin) return static_cast<double>(static_cast<uint64_t>(end) - static_cast<uint64_t>(begin));
+    return -static_cast<double>(static_cast<uint64_t>(begin) - static_cast<uint64_t>(end));
+}
+
 size_t bionic_strftime(char* output, size_t size, const char* format, const bionic_tm* tm) {
     try {
         std::string host_format;

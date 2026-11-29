@@ -241,6 +241,32 @@ int pthread_gettid_np(pthread_t id) {
     return -1;
 }
 
+extern "C" BIONIC_API int pthread_getschedparam(pthread_t id, int* policy, sched_param* param) {
+    if (!policy || !param) return kInvalid;
+    const auto tid = pthread_gettid_np(id);
+    if (tid < 0) return errno;
+    const int current = sched_getscheduler(tid);
+    if (current < 0 || sched_getparam(tid, param) < 0) return errno;
+    *policy = current;
+    return 0;
+}
+
+extern "C" BIONIC_API int pthread_setschedparam(pthread_t id, int policy, const sched_param* param) {
+    if (!param) return kInvalid;
+    const auto tid = pthread_gettid_np(id);
+    if (tid < 0) return errno;
+    return sched_setscheduler(tid, policy, param) < 0 ? errno : 0;
+}
+
+extern "C" BIONIC_API int pthread_setschedprio(pthread_t id, int priority) {
+    int policy;
+    sched_param param{};
+    const int result = pthread_getschedparam(id, &policy, &param);
+    if (result) return result;
+    param.sched_priority = priority;
+    return pthread_setschedparam(id, policy, &param);
+}
+
 int pthread_getcpuclockid(pthread_t id, int* clock) {
     if (!clock) return kInvalid;
     const int saved = errno;

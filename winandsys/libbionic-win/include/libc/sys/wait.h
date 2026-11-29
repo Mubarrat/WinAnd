@@ -16,6 +16,7 @@
 extern "C" {
 #endif
 BIONIC_API int waitid(int type, unsigned id, bionic_siginfo_t* info, int options);
+BIONIC_API int waitpid(int pid, int* status, int options);
 #ifdef __cplusplus
 }
 #endif

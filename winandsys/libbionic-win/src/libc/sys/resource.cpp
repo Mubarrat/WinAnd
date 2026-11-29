@@ -93,6 +93,15 @@ int setpriority(int which, uint32_t who, int priority) {
         : fail(bionic::vfs::errno_from_windows(GetLastError()));
 }
 
+int sched_getcpu() {
+    PROCESSOR_NUMBER processor{};
+    GetCurrentProcessorNumberEx(&processor);
+    int index = processor.Number;
+    for (WORD group = 0; group < processor.Group; ++group)
+        index += static_cast<int>(GetMaximumProcessorCount(group));
+    return index;
+}
+
 int sched_getscheduler(int thread) {
     if (thread < 0) return fail(22);
     const ThreadHandle target(static_cast<uint32_t>(thread), 0);

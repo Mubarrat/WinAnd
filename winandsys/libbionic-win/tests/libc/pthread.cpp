@@ -872,6 +872,43 @@ void run_string_tests();
 void run_vfs_path_tests();
 void run_vfs_io_tests();
 
+void guest_pthread_reports_and_validates_scheduling_policy() {
+    const auto thread = pthread_self();
+    int policy = -1;
+    sched_param param{};
+
+    const int status = pthread_getschedparam(thread, &policy, &param);
+    const int set_normal = pthread_setschedparam(thread, policy, &param);
+    const int set_invalid = pthread_setschedprio(thread, 1);
+
+    require(status == 0 && policy == 0 && param.sched_priority == 0);
+    require(set_normal == 0 && set_invalid == 22 && sched_getcpu() >= 0);
+}
+
+void guest_calendar_round_trips_and_keeps_precise_differences() {
+    const int64_t seconds = 1700000000;
+    bionic_tm local{};
+    require(bionic_localtime_r(&seconds, &local) == &local);
+
+    const auto round_trip = bionic_mktime(&local);
+    const double elapsed = bionic_difftime(INT64_MAX, INT64_MAX - 1);
+
+    require(round_trip == seconds && elapsed == 1.0);
+    require(bionic_difftime(INT64_MIN, INT64_MIN + 1) == -1.0);
+}
+
+void guest_signal_preserves_previous_disposition() {
+    constexpr int signal = 10;
+    const auto ignore = reinterpret_cast<bionic_signal_handler>(uintptr_t{1});
+    const auto error = reinterpret_cast<bionic_signal_handler>(~uintptr_t{0});
+
+    const auto previous = bionic_signal(signal, ignore);
+    const int raised = bionic_raise(signal);
+    const auto restored = bionic_signal(signal, previous);
+
+    require(previous != error && raised == 0 && restored == ignore);
+}
+
 void guest_arch_prctl_reports_managed_fs_and_rejects_windows_gs() {
     const auto library = GetModuleHandleW(L"libbionic-win.dll");
     require(library != nullptr);
@@ -956,6 +993,9 @@ int main(int argc, char** argv) {
     guest_signal_sets_cover_the_android_signal_number_range();
     guest_gettimeofday_reports_unix_seconds_and_microseconds();
     guest_system_queries_report_host_page_and_thread_identity();
+    guest_pthread_reports_and_validates_scheduling_policy();
+    guest_calendar_round_trips_and_keeps_precise_differences();
+    guest_signal_preserves_previous_disposition();
     guest_arch_prctl_reports_managed_fs_and_rejects_windows_gs();
     guest_mprotect_can_install_a_guard_below_the_windows_stack_guard();
     guest_assert_exits_without_a_dialog();

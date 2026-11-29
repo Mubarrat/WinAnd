@@ -13,6 +13,7 @@ typedef bionic_sigset_t bionic_sigset64_t;
 #define BIONIC_SIG_SETMASK 2
 #define BIONIC_SA_SIGINFO 4
 #define BIONIC_SA_ONSTACK 0x08000000
+#define BIONIC_SA_RESTART 0x10000000
 #define BIONIC_SA_NODEFER 0x40000000
 #define BIONIC_SA_RESETHAND 0x80000000u
 
@@ -70,6 +71,8 @@ BIONIC_API int pthread_sigmask64(int how, const bionic_sigset64_t* mask, bionic_
 BIONIC_API int sigprocmask(int how, const bionic_sigset_t* mask, bionic_sigset_t* old);
 BIONIC_API int sigprocmask64(int how, const bionic_sigset64_t* mask, bionic_sigset64_t* old);
 BIONIC_API int bionic_raise(int signal);
+typedef void (BIONIC_CALL *bionic_signal_handler)(int);
+BIONIC_API bionic_signal_handler bionic_signal(int signal, bionic_signal_handler handler);
 BIONIC_API int sigaltstack(const bionic_stack_t* stack, bionic_stack_t* previous);
 BIONIC_API int sigwaitinfo(const bionic_sigset_t* mask, bionic_siginfo_t* info);
 BIONIC_API int sigwaitinfo64(const bionic_sigset64_t* mask, bionic_siginfo_t* info);
