@@ -1,6 +1,5 @@
 #include "libc/sched.h"
 #include "libc/unistd.h"
-#include "libc/sys/mount.h"
 #include "libc/stdlib.h"
 
 #include <new>
@@ -55,14 +54,6 @@ int execvp(const char* file, char* const argv[]) {
         errno = 12;
         return -1;
     }
-}
-
-int mount(const char*, const char*, const char*, uint64_t, const void*) {
-    return unsupported();
-}
-
-int umount2(const char*, int) {
-    return unsupported();
 }
 
 int unshare(int flags) {

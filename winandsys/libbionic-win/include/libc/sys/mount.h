@@ -3,6 +3,9 @@
 #include <stdint.h>
 #include "export.h"
 
+#define MS_BIND 4096U
+#define MNT_DETACH 2
+
 #ifdef __cplusplus
 extern "C" {
 #endif

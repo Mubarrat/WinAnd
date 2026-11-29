@@ -24,6 +24,9 @@ extern "C" {
 
 BIONIC_API int bionic_getaddrinfo(const char* node, const char* service,
     const struct bionic_addrinfo* hints, struct bionic_addrinfo** result);
+BIONIC_API int android_getaddrinfofornet(const char* node, const char* service,
+    const struct bionic_addrinfo* hints, unsigned netid, unsigned mark,
+    struct bionic_addrinfo** result);
 BIONIC_API void bionic_freeaddrinfo(struct bionic_addrinfo* result);
 BIONIC_API const char* bionic_gai_strerror(int error);
 

@@ -531,6 +531,19 @@ void guest_path_and_process_names_match_their_sources() {
     require(program && std::string_view(program) == "libbionic-win_tests.exe" && yielded == 0);
 }
 
+void guest_program_name_uses_final_path_component() {
+    const auto* original = getprogname();
+    static const char path[] = "/system/bin/app_process64";
+
+    setprogname(path);
+    const auto* name = getprogname();
+    setprogname(original);
+
+    require(name == path + sizeof("/system/bin/") - 1);
+    require(std::string_view(name) == "app_process64");
+    require(getprogname() == original);
+}
+
 void system_property_updates_preserve_handles_and_wake_waiters() {
     // Arrange
     const char name[] = "debug.winand.test.property";
@@ -751,6 +764,7 @@ void run_string_tests() {
     guest_multibyte_conversion_resumes_utf8_and_rejects_surrogates();
     guest_wide_string_conversion_preserves_cursor_at_capacity();
     guest_path_and_process_names_match_their_sources();
+    guest_program_name_uses_final_path_component();
     system_property_updates_preserve_handles_and_wake_waiters();
     system_property_seed_sets_guest_api_level();
     guest_locale_conversions_use_android_numeric_and_byte_order();

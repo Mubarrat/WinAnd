@@ -29,6 +29,7 @@ target_link_libraries(libbionic-win PRIVATE
     winand_common
     ntdll
     ws2_32
+    iphlpapi
     synchronization
     shell32
     bcrypt

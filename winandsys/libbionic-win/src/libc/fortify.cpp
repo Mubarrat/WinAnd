@@ -7,7 +7,9 @@
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
+#include "libc/poll.h"
 #include "libc/sys/select.h"
+#include "libc/sys/socket.h"
 #include "libc/sys/stat.h"
 #include "libc/unistd.h"
 
@@ -33,6 +35,17 @@ void check_open_flags(int flags) {
 } // namespace
 
 extern "C" {
+
+BIONIC_API int __poll_chk(pollfd* fds, nfds_t count, int timeout, size_t capacity) {
+    check_size(count, capacity / sizeof(pollfd), "FORTIFY: poll descriptor array too small\n");
+    return poll(fds, count, timeout);
+}
+
+BIONIC_API int64_t __sendto_chk(int fd, const void* buffer, size_t size, size_t capacity,
+                               int flags, const struct bionic_sockaddr* address, bionic_socklen_t length) {
+    check_size(size, capacity, "FORTIFY: sendto buffer too small\n");
+    return bionic_sendto(fd, buffer, size, flags, address, length);
+}
 
 BIONIC_API uint32_t __umask_chk(uint32_t mask) {
     if (mask & ~0777u) fail("FORTIFY: umask called with invalid mask\n");

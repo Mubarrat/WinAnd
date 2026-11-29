@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <atomic>
 #include <climits>
+#include <cstring>
 
 namespace {
 
@@ -12,6 +13,7 @@ thread_local const WinAndDlBackend* backend;
 thread_local char error_buffer[512];
 thread_local bool error_pending;
 std::atomic<int> target_sdk{INT_MAX};
+constexpr int supported_open_flags = RTLD_LAZY | RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL | RTLD_NODELETE;
 
 void set_error(const char* operation, const char* detail) {
     std::snprintf(error_buffer, sizeof(error_buffer), "%s: %s", operation, detail);
@@ -27,8 +29,7 @@ const WinAndDlBackend* winand_set_dl_backend(const WinAndDlBackend* next) {
 }
 
 void* dlopen(const char* filename, int flags) {
-    constexpr int supported = RTLD_LAZY | RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL | RTLD_NODELETE;
-    if (flags & ~supported) {
+    if (flags & ~supported_open_flags) {
         set_error("dlopen failed", "invalid flags");
         return nullptr;
     }
@@ -73,6 +74,17 @@ void* android_dlopen_ext(const char* filename, int flags, const android_dlextinf
         set_error("android_dlopen_ext failed", "invalid extension flags");
         return nullptr;
     }
+    if (info && info->flags == ANDROID_DLEXT_USE_NAMESPACE) {
+        if (!backend || !backend->open_system || !info->library_namespace ||
+            info->library_namespace != reinterpret_cast<const android_namespace_t*>(backend) ||
+            !filename || (flags & ~supported_open_flags)) {
+            set_error("android_dlopen_ext failed", "invalid system namespace request");
+            return nullptr;
+        }
+        auto* handle = backend->open_system(backend->context, filename, flags);
+        if (!handle) set_error("android_dlopen_ext failed", filename);
+        return handle;
+    }
     if (info && info->flags) {
         set_error("android_dlopen_ext failed", "extension flags are unsupported");
         return nullptr;
@@ -93,8 +105,10 @@ int android_get_application_target_sdk_version() {
     return target_sdk.load(std::memory_order_relaxed);
 }
 
-android_namespace_t* android_get_exported_namespace(const char*) {
-    return nullptr;
+android_namespace_t* android_get_exported_namespace(const char* name) {
+    if (!backend || !backend->open_system || !name || std::strcmp(name, "system") != 0)
+        return nullptr;
+    return reinterpret_cast<android_namespace_t*>(const_cast<WinAndDlBackend*>(backend));
 }
 
 android_namespace_t* android_create_namespace(const char*, const char*, const char*,

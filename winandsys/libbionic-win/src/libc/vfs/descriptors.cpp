@@ -28,6 +28,7 @@
 #include "libc/sys/eventfd.h"
 #include "libc/sys/timerfd.h"
 #include "libc/sys/inotify.h"
+#include "libc/sys/mount.h"
 #include <chrono>
 #include <deque>
 #include "libc/sys/epoll.h"
@@ -408,6 +409,8 @@ const bionic::vfs::Mounts& mounts() {
 
 std::mutex cwd_mutex;
 std::string guest_cwd = "/";
+std::mutex bind_mount_mutex;
+std::map<std::string, std::wstring, std::less<>> bind_mounts;
 
 std::optional<bionic::vfs::RoutedPath> resolve_path(int dirfd, const char* path) {
     std::string_view directory = "/";
@@ -429,6 +432,26 @@ std::optional<bionic::vfs::RoutedPath> resolve_path(int dirfd, const char* path)
     }
     auto routed = bionic::vfs::route_path(mounts(), directory, path);
     if (!routed) fail(2);
+    if (routed && routed->kind == bionic::vfs::PathKind::disk) {
+        std::lock_guard lock(bind_mount_mutex);
+        std::string_view prefix = routed->guest;
+        while (prefix.size() > 1) {
+            const auto mount = bind_mounts.find(prefix);
+            if (mount != bind_mounts.end()) {
+                auto temporary_routes = mounts();
+                temporary_routes.temp = mount->second;
+                const auto redirected = bionic::vfs::route_path(temporary_routes, "/",
+                    "/data/local/tmp" + routed->guest.substr(prefix.size()));
+                if (!redirected || redirected->kind != bionic::vfs::PathKind::disk) {
+                    fail(2);
+                    return std::nullopt;
+                }
+                routed->host = redirected->host;
+                break;
+            }
+            prefix = prefix.substr(0, prefix.find_last_of('/'));
+        }
+    }
     return routed;
 }
 
@@ -1798,6 +1821,39 @@ static int set_disk_write_mode(HANDLE handle, uint32_t mode) {
 
 uint32_t umask(uint32_t mode) {
     return creation_mask.exchange(mode & 0777, std::memory_order_relaxed);
+}
+
+int mount(const char* source, const char* target, const char*, uint64_t flags, const void*) {
+    if (!target || (flags == MS_BIND && !source)) return fail(14);
+    if (flags != MS_BIND) return fail(95);
+    try {
+        const auto from = resolve_disk_mutation(AT_FDCWD, source);
+        const auto to = resolve_disk_mutation(AT_FDCWD, target);
+        if (!from || !to) return -1;
+        struct stat metadata{};
+        if (lstat(source, &metadata) < 0) return -1;
+        if (!S_ISDIR(metadata.st_mode)) return fail(20);
+        if (lstat(target, &metadata) < 0) return -1;
+        if (!S_ISDIR(metadata.st_mode)) return fail(20);
+        std::lock_guard lock(bind_mount_mutex);
+        if (!bind_mounts.try_emplace(to->guest, from->host).second) return fail(16);
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+int umount2(const char* target, int flags) {
+    if (!target) return fail(14);
+    if (flags != MNT_DETACH) return fail(95);
+    try {
+        const auto path = resolve_disk_mutation(AT_FDCWD, target);
+        if (!path) return -1;
+        std::lock_guard lock(bind_mount_mutex);
+        return bind_mounts.erase(path->guest) ? 0 : fail(22);
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
 }
 
 int mknodat(int dirfd, const char* path, uint32_t mode, uint64_t) {

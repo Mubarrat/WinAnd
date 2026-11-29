@@ -3,12 +3,15 @@
 #include "elf_image.h"
 #include "encoding.h"
 #include "package_file.h"
+#include "json.h"
 #include "libdl/dlfcn.h"
 #include "libc/sys/system_properties.h"
 #include "libc/tls.h"
 #include "winand/dl_backend.h"
 
 #include <algorithm>
+#include <bcrypt.h>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <filesystem>
@@ -21,6 +24,58 @@
 namespace {
 
 const wchar_t bridge_module_anchor = L'\0';
+
+struct TranslationSites {
+    std::vector<uint64_t> gs;
+    std::vector<uint64_t> syscalls;
+};
+
+TranslationSites ReadTranslationSites(const std::filesystem::path& path, std::span<const char> image) {
+    const auto plan = winand::JsonDeserializer::Load(path);
+    const auto digest = plan.string({L"sha256"});
+    const auto* field = plan.lookup({L"sites"});
+    const auto* sites = field ? std::get_if<winand::Value::Array>(&field->data) : nullptr;
+    const auto version = plan.number({L"version"});
+    if ((version != 3 && version != 4) || !digest || !sites || image.size() > UINT32_MAX)
+        throw std::runtime_error("Invalid guest GS plan");
+
+    BCRYPT_ALG_HANDLE algorithm{};
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
+        throw std::runtime_error("Cannot open guest GS plan hash provider");
+    unsigned char hash[32];
+    const auto status = BCryptHash(algorithm, nullptr, 0,
+        reinterpret_cast<unsigned char*>(const_cast<char*>(image.data())),
+        static_cast<ULONG>(image.size()), hash, sizeof(hash));
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (status < 0) throw std::runtime_error("Cannot hash ELF for guest GS plan");
+    constexpr wchar_t hex[] = L"0123456789abcdef";
+    std::wstring actual;
+    for (const auto byte : hash) {
+        actual += hex[byte >> 4];
+        actual += hex[byte & 15];
+    }
+    if (actual != *digest) throw std::runtime_error("Guest GS plan does not match the staged ELF");
+
+    const auto addresses = [](const winand::Value::Array& records) {
+        std::vector<uint64_t> result;
+        result.reserve(records.size());
+        for (const auto& entry : records) {
+            const auto address = entry.number({L"address"});
+            if (!address || *address < 0 || *address > UINT32_MAX || std::floor(*address) != *address)
+                throw std::runtime_error("Invalid address in ELF translation plan");
+            result.push_back(static_cast<uint64_t>(*address));
+        }
+        return result;
+    };
+    TranslationSites result{addresses(*sites), {}};
+    if (version == 4) {
+        const auto* syscall_field = plan.lookup({L"syscalls"});
+        const auto* syscalls = syscall_field ? std::get_if<winand::Value::Array>(&syscall_field->data) : nullptr;
+        if (!syscalls) throw std::runtime_error("Translation plan is missing inline syscall records");
+        result.syscalls = addresses(*syscalls);
+    }
+    return result;
+}
 
 struct JavaVmOption {
     char* option;
@@ -35,6 +90,48 @@ struct JavaVmArguments {
 };
 
 static_assert(sizeof(JavaVmOption) == 16 && sizeof(JavaVmArguments) == 24);
+
+thread_local bool tracing_vm_faults;
+thread_local unsigned vm_faults_logged;
+
+LONG CALLBACK TraceVmFault(EXCEPTION_POINTERS* exception) {
+    const auto& record = *exception->ExceptionRecord;
+    if (!tracing_vm_faults || record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        record.NumberParameters < 2 || vm_faults_logged == 12)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const auto pc = reinterpret_cast<const void*>(exception->ContextRecord->Rip);
+    Dl_info info{};
+    MEMORY_BASIC_INFORMATION mapping{};
+    VirtualQuery(pc, &mapping, sizeof(mapping));
+    dladdr(pc, &info);
+    // The libc guest FS handler recovers the canonical stack-canary load.
+    if (info.dli_fname && record.ExceptionInformation[0] == 0 &&
+        record.ExceptionInformation[1] == 0x28) {
+        const auto* code = static_cast<const unsigned char*>(pc);
+        if (code[0] == 0x64 && (code[1] & 0xfb) == 0x48 && code[2] == 0x8b)
+            return EXCEPTION_CONTINUE_SEARCH;
+    }
+    ++vm_faults_logged;
+    const auto base = reinterpret_cast<uintptr_t>(info.dli_fbase ? info.dli_fbase : mapping.AllocationBase);
+    std::fprintf(stderr, "ART VM access violation: pc=%p offset=0x%llx module=%s access=%llu address=%p\n",
+        pc, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(pc) - base),
+        info.dli_fname ? info.dli_fname : "(unmapped guest symbol)",
+        static_cast<unsigned long long>(record.ExceptionInformation[0]),
+        reinterpret_cast<void*>(record.ExceptionInformation[1]));
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+struct VmFaultTrace {
+    void* handler = AddVectoredExceptionHandler(1, TraceVmFault);
+    VmFaultTrace() {
+        vm_faults_logged = 0;
+        tracing_vm_faults = handler != nullptr;
+    }
+    ~VmFaultTrace() {
+        tracing_vm_faults = false;
+        if (handler) RemoveVectoredExceptionHandler(handler);
+    }
+};
 
 std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry) {
     std::string boot = "-Xbootclasspath:";
@@ -54,6 +151,7 @@ std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry) {
     using Create = int (BIONIC_CALL *)(void**, void**, JavaVmArguments*);
     const winand::GuestFsScope tls;
     if (!tls.active()) return L"ART VM probe could not install guest FS TLS.";
+    const VmFaultTrace trace;
     void* vm = nullptr;
     void* env = nullptr;
     const int result = reinterpret_cast<Create>(entry)(&vm, &env, &args);
@@ -108,8 +206,9 @@ public:
     using MissingImports = std::map<std::string, std::set<std::string>>;
 
     ArtLibraries(const std::filesystem::path& system, const std::vector<std::filesystem::path>& dirs,
-                 MissingImports* missing = nullptr)
+                 MissingImports* missing = nullptr, std::filesystem::path sanitizer_plan = {})
         : system_(system), dirs_(dirs), missing_(missing),
+          sanitizer_plan_(std::move(sanitizer_plan)),
           previous_backend_(winand_set_dl_backend(&backend_)) {}
 
     ~ArtLibraries() { winand_set_dl_backend(previous_backend_); }
@@ -131,7 +230,8 @@ public:
         return {};
     }
 
-    const winand::elf::Image& Load(const std::filesystem::path& path, bool uses_bionic = false) {
+    const winand::elf::Image& Load(const std::filesystem::path& path, bool uses_bionic = false,
+                                  const std::filesystem::path& gs_plan = {}) {
         const auto [entry, inserted] = images_.try_emplace(path);
         if (!inserted) {
             if (!entry->second)
@@ -140,6 +240,10 @@ public:
         }
         try {
             const winand::PackageFile file(path);
+            const auto& plan = gs_plan.empty() &&
+                path.filename() == L"libclang_rt.ubsan_standalone-x86_64-android.so" ?
+                sanitizer_plan_ : gs_plan;
+            const auto sites = plan.empty() ? TranslationSites{} : ReadTranslationSites(plan, file.bytes());
             const auto relative = path.lexically_relative(system_).generic_u8string();
             std::string guest_path;
             if (!relative.empty() && !relative.starts_with(u8"../")) {
@@ -190,7 +294,7 @@ public:
                         if (auto symbol = dependency->FindTlsSymbol(name)) return symbol;
                     }
                     return std::nullopt;
-                });
+                }, std::span<const winand::elf::Image::CodePatch>{}, sites.gs, sites.syscalls);
             entry->second->Initialize();
             return *entry->second;
         } catch (...) {
@@ -203,11 +307,28 @@ public:
 private:
     const winand::elf::Image* unwinder_ = nullptr;
     static void* OpenLibrary(void* context, const char* name, int flags) noexcept {
+        return Open(context, name, flags, false);
+    }
+
+    static void* OpenSystemLibrary(void* context, const char* name, int flags) noexcept {
+        return Open(context, name, flags, true);
+    }
+
+    static void* Open(void* context, const char* name, int flags, bool system_namespace) noexcept {
         auto& libraries = *static_cast<ArtLibraries*>(context);
         try {
             void* handle = &libraries;
             if (name && !ProvidedByBionic(name)) {
-                const auto path = libraries.Find(name);
+                std::filesystem::path path;
+                if (system_namespace) {
+                    const std::filesystem::path filename(winand::decode_text(name));
+                    if (filename.empty() || filename != filename.filename() ||
+                        filename == L"." || filename == L"..") return nullptr;
+                    path = libraries.system_ / L"lib64" / filename;
+                    if (!std::filesystem::is_regular_file(path)) return nullptr;
+                } else {
+                    path = libraries.Find(name);
+                }
                 if (path.empty() || ((flags & RTLD_NOLOAD) && !libraries.images_.contains(path)))
                     return nullptr;
                 handle = const_cast<winand::elf::Image*>(&libraries.Load(path));
@@ -264,10 +385,12 @@ private:
     const std::filesystem::path& system_;
     const std::vector<std::filesystem::path>& dirs_;
     MissingImports* missing_;
+    std::filesystem::path sanitizer_plan_;
     HMODULE bionic_ = GetModuleHandleW(L"libbionic-win.dll");
     std::map<std::filesystem::path, std::unique_ptr<winand::elf::Image>> images_;
     std::map<void*, size_t> handles_;
-    const WinAndDlBackend backend_{this, OpenLibrary, FindSymbol, CloseLibrary, FindAddress};
+    const WinAndDlBackend backend_{this, OpenLibrary, FindSymbol, CloseLibrary, FindAddress,
+                                  OpenSystemLibrary};
     const WinAndDlBackend* previous_backend_;
 };
 
@@ -373,17 +496,31 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 const auto message = L"ELF import audit passed for " + selected.filename().wstring() + L".";
                 return Fail(error, capacity, message, ERROR_NOT_SUPPORTED);
             }
-            ArtLibraries libraries(system, library_dirs);
+            wchar_t probe[2]{};
+            const bool probe_vm = GetEnvironmentVariableW(L"WINAND_ART_VM_PROBE", probe, 2) == 1 &&
+                                  probe[0] == L'1';
+            wchar_t plan_path[32768]{};
+            const auto plan_length = probe_vm ?
+                GetEnvironmentVariableW(L"WINAND_ART_GS_PLAN", plan_path, std::size(plan_path)) : 0;
+            if (plan_length >= std::size(plan_path))
+                throw std::runtime_error("Guest GS plan path is too long");
+            wchar_t sanitizer_plan[32768]{};
+            if (probe_vm && GetEnvironmentVariableW(L"WINAND_ART_UBSAN_PLAN", sanitizer_plan,
+                    std::size(sanitizer_plan)) >= std::size(sanitizer_plan))
+                throw std::runtime_error("UBSan translation plan path is too long");
+            ArtLibraries libraries(system, library_dirs, nullptr, sanitizer_plan);
             libraries.LoadGuestUnwinder();
             SeedBuildProperties(system);
-
-            const auto& image = libraries.Load(art);
+            const auto& image = libraries.Load(art, false, plan_path);
             auto* create = image.FindFunction("JNI_CreateJavaVM");
             if (!create)
                 return Fail(error, capacity, L"The staged ART library has no JNI_CreateJavaVM export.",
                             ERROR_PROC_NOT_FOUND);
-            wchar_t probe[2]{};
-            if (GetEnvironmentVariableW(L"WINAND_ART_VM_PROBE", probe, 2) == 1 && probe[0] == L'1')
+            if (probe_vm && plan_length) {
+                const winand::GuestGsTranslationScope gs;
+                return Fail(error, capacity, ProbeJavaVm(system, create), ERROR_NOT_SUPPORTED);
+            }
+            if (probe_vm)
                 return Fail(error, capacity, ProbeJavaVm(system, create), ERROR_NOT_SUPPORTED);
         } catch (const std::exception& failure) {
             return Fail(error, capacity, L"Android library could not be loaded:\n" + selected.wstring() + L"\n" +

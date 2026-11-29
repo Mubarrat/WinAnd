@@ -52,6 +52,7 @@ EXPORTS
     inet_aton=bionic_inet_aton PRIVATE
     inet_ntoa=bionic_inet_ntoa PRIVATE
     inet_pton=bionic_inet_pton PRIVATE
+    if_nametoindex=bionic_if_nametoindex PRIVATE
     inet_ntop=bionic_inet_ntop PRIVATE
     freeaddrinfo=bionic_freeaddrinfo PRIVATE
     abort=bionic_abort PRIVATE

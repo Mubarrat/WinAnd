@@ -3,7 +3,10 @@
 #include "libc/linux/ashmem.h"
 #include "libc/malloc.h"
 #include "libc/netdb.h"
+#include "libc/net/if.h"
 #include "libc/poll.h"
+#include "libc/resolv.h"
+#include "libc/sched.h"
 #include "libc/sys/sendfile.h"
 #include "libc/sys/eventfd.h"
 #include "libc/sys/epoll.h"
@@ -39,6 +42,7 @@
 #include "libc/signal.h"
 #include "libc/sys/socket.h"
 #include "libc/unistd.h"
+#include "winand/guest_syscall.h"
 
 #include <Windows.h>
 #include <cstdlib>
@@ -198,6 +202,38 @@ void dup3_replaces_destination_and_sets_its_flag() {
     require(fcntl(target, F_GETFD) == FD_CLOEXEC && fcntl(source, F_GETFD) == 0);
     require(fcntl(target, F_GETFL) == O_RDONLY);
     require(close(target) == 0 && close(source) == 0);
+}
+
+void guest_descriptor_syscalls_dispatch_to_the_guest_table() {
+    const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
+    using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
+    const auto syscall = reinterpret_cast<Syscall>(GetProcAddress(
+        bionic, "syscall"));
+    require(syscall != nullptr);
+    const int source = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    require(source >= 3);
+
+    const auto duplicate = static_cast<int>(syscall(32, source));
+    require(duplicate >= 3 && duplicate != source && fcntl(duplicate, F_GETFD) == 0);
+    require(syscall(33, source, duplicate) == duplicate && fcntl(duplicate, F_GETFD) == 0);
+    require(syscall(292, source, duplicate, O_CLOEXEC) == duplicate);
+    require(fcntl(duplicate, F_GETFD) == FD_CLOEXEC);
+    require(syscall(32, -1) == -1 && errno == EBADF);
+    require(close(duplicate) == 0 && close(source) == 0);
+}
+
+void raw_guest_syscalls_return_negative_errno_without_changing_libc_errno() {
+    const int source = open("/dev/null", O_RDONLY);
+    require(source >= 3);
+    errno = EINVAL;
+    const auto duplicate = winand_guest_raw_syscall(32, source, 0, 0, 0, 0, 0);
+    require(duplicate >= 3 && duplicate != source && errno == EINVAL);
+    require(winand_guest_raw_syscall(32, UINTPTR_MAX, 0, 0, 0, 0, 0) == -EBADF);
+    require(errno == EINVAL);
+    constexpr int linux_enosys = 38;
+    require(winand_guest_raw_syscall(INT64_MAX, 0, 0, 0, 0, 0, 0) == -linux_enosys);
+    require(errno == EINVAL);
+    require(close(static_cast<int>(duplicate)) == 0 && close(source) == 0);
 }
 
 void stat_reports_same_identity_by_path_and_descriptor() {
@@ -1895,6 +1931,68 @@ static void guest_socketpair_moves_data_both_directions() {
     require(close(fds[0]) == 0 && close(fds[1]) == 0);
 }
 
+static void guest_network_resolver_uses_the_default_network_only() {
+    bionic_addrinfo hints{};
+    hints.ai_flags = BIONIC_AI_NUMERICHOST;
+    hints.ai_family = BIONIC_AF_INET;
+    bionic_addrinfo* addresses = nullptr;
+    require(android_getaddrinfofornet("127.0.0.1", nullptr, &hints, 0, 0, &addresses) == 0);
+    require(addresses && addresses->ai_family == BIONIC_AF_INET);
+    bionic_freeaddrinfo(addresses);
+    require(android_getaddrinfofornet("127.0.0.1", nullptr, &hints, 1, 0, &addresses) == 11);
+    require(!addresses && errno == 95);
+}
+
+static void guest_interface_names_resolve_to_windows_indices() {
+    const auto loopback = bionic_if_nametoindex("loopback_0");
+    require(loopback != 0 && if_nametoindex("lo") == loopback);
+    require(if_nametoindex("winand-missing") == 0 && errno == 19);
+    require(if_nametoindex("1234567890123456") == 0 && errno == 19);
+}
+
+static void guest_base64_encodes_padding_and_checks_capacity() {
+    const unsigned char source[] = {0xff, 0xee, 0xdd};
+    char output[5]{};
+
+    require(b64_ntop(source, 3, output, sizeof(output)) == 4);
+    require(std::string_view(output) == "/+7d");
+    require(b64_ntop(source, 2, output, sizeof(output)) == 4);
+    require(std::string_view(output) == "/+4=");
+    require(b64_ntop(source, 1, output, sizeof(output)) == 4);
+    require(std::string_view(output) == "/w==");
+    require(b64_ntop(source, 1, output, 4) == -1);
+    require(b64_ntop(nullptr, 0, output, 1) == 0 && output[0] == 0);
+}
+
+static void guest_fortified_io_forwards_bounded_buffers() {
+    const auto library = GetModuleHandleW(L"libbionic-win.dll");
+    using Poll = int (BIONIC_CALL *)(pollfd*, nfds_t, int, size_t);
+    using Send = int64_t (BIONIC_CALL *)(int, const void*, size_t, size_t, int,
+                                         const bionic_sockaddr*, bionic_socklen_t);
+    const auto checked_poll = reinterpret_cast<Poll>(GetProcAddress(library, "__poll_chk"));
+    const auto checked_send = reinterpret_cast<Send>(GetProcAddress(library, "__sendto_chk"));
+    require(checked_poll && checked_send);
+
+    int fds[2]{};
+    require(bionic_socketpair(BIONIC_AF_UNIX, BIONIC_SOCK_STREAM, 0, fds) == 0);
+    pollfd item{fds[1], POLLIN, 0};
+
+    require(checked_send(fds[0], "x", 1, 1, 0, nullptr, 0) == 1);
+    require(checked_poll(&item, 1, 0, sizeof(item)) == 1);
+    require(item.revents & POLLIN);
+    require(close(fds[0]) == 0 && close(fds[1]) == 0);
+}
+
+static void guest_cpu_count_matches_mask_and_windows_topology() {
+    const uint64_t mask[] = {0x8000000000000001, 0x70};
+
+    require(__sched_cpucount(sizeof(mask), mask) == 5);
+    require(__sched_cpucount(sizeof(mask[0]) + 1, mask) == 2);
+    require(__sched_cpucount(0, nullptr) == 0);
+    require(get_nprocs_conf() == static_cast<int>(GetMaximumProcessorCount(ALL_PROCESSOR_GROUPS)));
+    require(get_nprocs() == static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
+}
+
 static void guest_ppoll_checks_ready_descriptors_and_invalid_timeouts() {
     int ends[2]{};
     require(pipe(ends) == 0 && write(ends[1], "x", 1) == 1);
@@ -1940,8 +2038,29 @@ static void guest_process_and_mount_apis_report_unsupported_operations() {
     require(execvp("", arguments) == -1 && errno == 2);
     require(execvp(program, arguments) == -1 && errno == 38);
     require(vfork() == -1 && errno == 38);
-    require(mount(nullptr, "/mnt", "incremental-fs", 0, nullptr) == -1 && errno == 38);
-    require(umount2("/mnt", 0) == -1 && errno == 38);
+    require(mount(nullptr, "/mnt", "incremental-fs", 0, nullptr) == -1 && errno == 95);
+}
+
+static void guest_bind_mount_routes_reads_until_detached() {
+    const auto root = create_test_directory();
+    const auto source = root + "/source";
+    const auto target = root + "/target";
+    const auto marker = source + "/marker";
+    const auto alias = target + "/marker";
+    require(mkdir(source.c_str(), 0700) == 0 && mkdir(target.c_str(), 0700) == 0);
+    const int original = open(marker.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    require(original >= 0 && write(original, "B", 1) == 1 && close(original) == 0);
+
+    const int mounted = mount(source.c_str(), target.c_str(), nullptr, MS_BIND, nullptr);
+    const int fd = open(alias.c_str(), O_RDONLY);
+    const int detached = umount2(target.c_str(), MNT_DETACH);
+
+    require(mounted == 0 && fd >= 0 && detached == 0);
+    char value{};
+    require(open(alias.c_str(), O_RDONLY) == -1 && errno == 2);
+    require(read(fd, &value, 1) == 1 && value == 'B' && close(fd) == 0);
+    require(bionic_remove(marker.c_str()) == 0 && bionic_remove(source.c_str()) == 0);
+    require(bionic_remove(target.c_str()) == 0 && bionic_remove(root.c_str()) == 0);
 }
 
 static void guest_mknod_creates_regular_files_exclusively() {
@@ -2273,7 +2392,13 @@ void run_vfs_io_tests() {
     guest_statx_returns_basic_descriptor_metadata();
     guest_mknod_creates_regular_files_exclusively();
     guest_process_and_mount_apis_report_unsupported_operations();
+    guest_bind_mount_routes_reads_until_detached();
     guest_umask_applies_to_new_files_only();
+    guest_base64_encodes_padding_and_checks_capacity();
+    guest_interface_names_resolve_to_windows_indices();
+    guest_network_resolver_uses_the_default_network_only();
+    guest_fortified_io_forwards_bounded_buffers();
+    guest_cpu_count_matches_mask_and_windows_topology();
     guest_ppoll_checks_ready_descriptors_and_invalid_timeouts();
     guest_socketpair_moves_data_both_directions();
     guest_timerfd_reports_expiration_and_rearms();
@@ -2317,6 +2442,8 @@ void run_vfs_io_tests() {
     proc_exe_readlink_writes_only_target_bytes();
     fcntl_duplicates_at_lowest_requested_slot();
     dup3_replaces_destination_and_sets_its_flag();
+    guest_descriptor_syscalls_dispatch_to_the_guest_table();
+    raw_guest_syscalls_return_negative_errno_without_changing_libc_errno();
     stat_reports_same_identity_by_path_and_descriptor();
     fstatat_resolves_relative_path_against_directory();
     vfs_mutations_preserve_open_file_after_unlink();

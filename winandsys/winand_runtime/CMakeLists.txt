@@ -30,7 +30,7 @@ target_link_libraries(winand_elf PRIVATE libbionic-win)
 
 add_library(winand_art_bridge SHARED src/art_bridge.cpp)
 winand_apply_defaults(winand_art_bridge)
-target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win)
+target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win bcrypt)
 add_dependencies(winand_runtime winand_art_bridge)
 
 set(WINAND_ANDROID_UNWIND_ARCHIVE "" CACHE FILEPATH "Android x86-64 libunwind-exported.a")

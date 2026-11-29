@@ -1,4 +1,5 @@
 #include "futex.h"
+#include "winand/guest_syscall.h"
 
 #include "libc/fcntl.h"
 #include "libc/sched.h"
@@ -36,6 +37,8 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
     case 18: return pwrite64(fd, reinterpret_cast<const void*>(b), c, static_cast<int64_t>(d));
     case 24: return sched_yield();
     case 28: return madvise(reinterpret_cast<void*>(a), b, static_cast<int>(c));
+    case 32: return dup(fd);
+    case 33: return dup2(fd, static_cast<int>(b));
     case 39: return getpid();
     case 57: return fork();
     case 59: return execve(reinterpret_cast<const char*>(a), reinterpret_cast<char* const*>(b),
@@ -62,6 +65,7 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
     case 286: return timerfd_settime(fd, static_cast<int>(b),
         reinterpret_cast<const bionic_itimerspec*>(c), reinterpret_cast<bionic_itimerspec*>(d));
     case 287: return timerfd_gettime(fd, reinterpret_cast<bionic_itimerspec*>(b));
+    case 292: return dup3(fd, static_cast<int>(b), static_cast<int>(c));
     case 294: return inotify_init1(fd);
     case 319: return memfd_create(reinterpret_cast<const char*>(a), static_cast<unsigned>(b));
     case 332: return statx(fd, reinterpret_cast<const char*>(b), static_cast<int>(c),
@@ -72,4 +76,14 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
         errno = 38;
         return -1;
     }
+}
+
+int64_t winand_guest_raw_syscall(int64_t number, uintptr_t a, uintptr_t b, uintptr_t c,
+                                 uintptr_t d, uintptr_t e, uintptr_t f) {
+    const int saved = errno;
+    errno = 0;
+    const auto result = bionic_syscall_dispatch(number, a, b, c, d, e, f);
+    const int error = errno;
+    errno = saved;
+    return result == -1 && error ? -error : result;
 }

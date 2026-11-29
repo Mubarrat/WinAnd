@@ -990,6 +990,54 @@ void guest_arch_prctl_reports_managed_fs_and_rejects_windows_gs() {
     require(set == 0 && set_gs == -1 && gs_error == 95);
 }
 
+uintptr_t read_guest_gs_operand(uint64_t layout, int32_t displacement) {
+    const auto index = static_cast<uintptr_t>(layout >> 32);
+    const auto offset = static_cast<uintptr_t>(static_cast<uint32_t>(layout));
+    const auto operand = static_cast<intptr_t>(displacement);
+    uintptr_t result;
+    unsigned char carry;
+    __asm__ volatile(
+        "stc\n\t"
+        "movq %%gs:0x58, %[result]\n\t"
+        "movq (%[result], %[index], 8), %[result]\n\t"
+        "movq (%[result], %[offset]), %[result]\n\t"
+        "movq (%[result], %[operand]), %[result]\n\t"
+        "setc %[carry]\n\t"
+        : [result] "=&r"(result), [carry] "=qm"(carry)
+        : [index] "r"(index), [offset] "r"(offset), [operand] "r"(operand)
+        : "cc", "memory");
+    require(carry == 1);
+    return result;
+}
+
+void translated_guest_gs_keeps_windows_teb() {
+    using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
+    const auto syscall = reinterpret_cast<Syscall>(
+        GetProcAddress(GetModuleHandleW(L"libbionic-win.dll"), "syscall"));
+    require(syscall != nullptr);
+
+    const auto* teb = NtCurrentTeb();
+    uintptr_t base = 1;
+    {
+        const winand::GuestGsTranslationScope translated;
+        require(syscall(158, 0x1004, &base) == 0 && base == 0);
+        require(syscall(158, 0x1001, uintptr_t{0x12345000}) == 0);
+        require(syscall(158, 0x1004, &base) == 0 && base == 0x12345000);
+        const auto layout = winand_guest_gs_static_tls_layout();
+        const auto* blocks = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58));
+        const auto* slot = reinterpret_cast<const uintptr_t*>(
+            blocks[layout >> 32] + static_cast<uint32_t>(layout));
+        require(*slot == base);
+        uintptr_t guest_thread[] = {0x1234, 0x5678, 0xabcd};
+        require(syscall(158, 0x1001, &guest_thread[1]) == 0);
+        require(read_guest_gs_operand(layout, -8) == guest_thread[0]);
+        require(read_guest_gs_operand(layout, 0) == guest_thread[1]);
+        require(read_guest_gs_operand(layout, 8) == guest_thread[2]);
+        require(NtCurrentTeb() == teb);
+    }
+    require(syscall(158, 0x1004, &base) == -1 && errno == 95);
+}
+
 void guest_mprotect_can_install_a_guard_below_the_windows_stack_guard() {
     pthread_attr_t attr{};
     require(pthread_getattr_np(pthread_self(), &attr) == 0);
@@ -1062,6 +1110,7 @@ int main(int argc, char** argv) {
     guest_signal_preserves_previous_disposition();
     guest_sigqueue_preserves_realtime_payload_order();
     guest_arch_prctl_reports_managed_fs_and_rejects_windows_gs();
+    translated_guest_gs_keeps_windows_teb();
     guest_mprotect_can_install_a_guard_below_the_windows_stack_guard();
     guest_assert_exits_without_a_dialog();
     recursive_mutex_tracks_lock_depth();

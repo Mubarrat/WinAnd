@@ -1,6 +1,7 @@
 #include "elf_image.h"
 #include "libc/tls.h"
 #include "winand/mapped_image.h"
+#include "winand/guest_syscall.h"
 
 #include <windows.h>
 
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <format>
 #include <optional>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 
@@ -18,6 +20,33 @@ namespace {
 
 using Bytes = std::span<const char>;
 using Init = void (BIONIC_CALL *)();
+
+std::mutex syscall_traps_mutex;
+std::set<uintptr_t> syscall_traps;
+
+LONG CALLBACK HandleGuestSyscall(EXCEPTION_POINTERS* exception) {
+    if (exception->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    auto& cpu = *exception->ContextRecord;
+    {
+        const std::lock_guard lock(syscall_traps_mutex);
+        if (!syscall_traps.contains(cpu.Rip)) return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const auto result = winand_guest_raw_syscall(
+        cpu.Rax, cpu.Rdi, cpu.Rsi, cpu.Rdx, cpu.R10, cpu.R8, cpu.R9);
+    cpu.Rax = static_cast<uint64_t>(result);
+    cpu.Rip += 2;
+    cpu.Rcx = cpu.Rip;
+    cpu.R11 = cpu.EFlags;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+struct GuestSyscallHandler {
+    void* registration = AddVectoredExceptionHandler(1, HandleGuestSyscall);
+    ~GuestSyscallHandler() {
+        if (registration) RemoveVectoredExceptionHandler(registration);
+    }
+};
 
 struct InitializerFault {
     DWORD code;
@@ -275,7 +304,10 @@ std::vector<std::string> Image::NeededLibraries(Bytes bytes) {
 
 Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependency,
              std::string_view guest_path, ReportMissingImport report_missing,
-             Initialization initialization, ResolveTls resolve_tls) : path_(guest_path) {
+             Initialization initialization, ResolveTls resolve_tls,
+             std::span<const CodePatch> code_patches,
+             std::span<const uint64_t> gs_sites, std::span<const uint64_t> syscall_sites) :
+    path_(guest_path) {
     File file(bytes);
     const auto strings = file.At(file.Tag(5), file.Tag(10));
     for (const auto& dependency : ReadNeededLibraries(file)) {
@@ -298,7 +330,12 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             throw std::runtime_error("Unsupported ELF segment alignment, extent, or permissions");
         end = RoundUp(segment.address + segment.memory_size, page);
     }
-    memory_ = VirtualAlloc(nullptr, static_cast<size_t>(end), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    constexpr uint64_t thunk_stride = 64;
+    if (gs_sites.size() > (limit - end) / thunk_stride)
+        throw std::runtime_error("Too many guest GS sites");
+    const auto allocation_size = end + RoundUp(gs_sites.size() * thunk_stride, page);
+    memory_ = VirtualAlloc(nullptr, static_cast<size_t>(allocation_size),
+                           MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!memory_)
         throw std::runtime_error("Cannot allocate ELF module memory");
 
@@ -525,7 +562,203 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             }
         }
 
+        // Patches must identify complete instructions in ascending address order.
+        std::uint64_t previous_patch_end = 0;
+        for (const auto& patch : code_patches) {
+            const auto length = patch.expected.size();
+            if (!length || length != patch.replacement.size() ||
+                patch.address < previous_patch_end || !segment_at(patch.address, length, 1))
+                throw std::runtime_error("Invalid ELF code patch range");
+            auto* destination = base + patch.address;
+            if (std::memcmp(destination, patch.expected.data(), length) != 0)
+                throw std::runtime_error("ELF code patch does not match relocated instructions");
+            std::memcpy(destination, patch.replacement.data(), length);
+            previous_patch_end = patch.address + length;
+        }
+
+        if (!gs_sites.empty()) {
+            const auto layout = winand_guest_gs_static_tls_layout();
+            const auto index = static_cast<uint32_t>(layout >> 32);
+            const auto slot = static_cast<uint32_t>(layout);
+            if (index > INT32_MAX / 8 || slot > INT32_MAX)
+                throw std::runtime_error("Windows static TLS layout is outside GS thunk range");
+
+            const auto put32 = [](unsigned char* destination, uint32_t bits) {
+                std::memcpy(destination, &bits, sizeof(bits));
+            };
+            const auto jump = [&](unsigned char* destination, uint64_t from, uint64_t to) {
+                destination[0] = 0xe9;
+                put32(destination + 1, static_cast<uint32_t>(to - (from + 5)));
+            };
+            uint64_t previous_site_end = 0;
+            uint64_t thunk_address = end;
+            for (const auto address : gs_sites) {
+                if (address < previous_site_end || !segment_at(address, 5, 1))
+                    throw std::runtime_error("Invalid ELF guest GS site");
+                auto* site = reinterpret_cast<unsigned char*>(base + address);
+                constexpr unsigned char indexed_load[] = {0x65, 0x67, 0x4c, 0x8b, 0x30};
+                if (std::memcmp(site, indexed_load, sizeof(indexed_load)) == 0) {
+                    // movq %gs:(%eax), %r14: zero-extend EAX in a saved scratch
+                    // register before adding it to the full-width guest GS base.
+                    unsigned char thunk[] = {
+                        0x48, 0x8d, 0x64, 0x24, 0x80, 0x41, 0x53,
+                        0x65, 0x4c, 0x8b, 0x34, 0x25, 0x58, 0, 0, 0,
+                        0x4d, 0x8b, 0xb6, 0, 0, 0, 0,
+                        0x4d, 0x8b, 0xb6, 0, 0, 0, 0,
+                        0x41, 0x89, 0xc3, 0x4f, 0x8b, 0x34, 0x1e,
+                        0x41, 0x5b, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0, 0, 0,
+                    };
+                    static_assert(sizeof(thunk) + 5 <= thunk_stride);
+                    put32(thunk + 19, index * 8);
+                    put32(thunk + 26, slot);
+                    auto* destination = reinterpret_cast<unsigned char*>(base + thunk_address);
+                    std::memcpy(destination, thunk, sizeof(thunk));
+                    previous_site_end = address + sizeof(indexed_load);
+                    jump(destination + sizeof(thunk), thunk_address + sizeof(thunk), previous_site_end);
+                    jump(site, address, thunk_address);
+                    thunk_address += thunk_stride;
+                    continue;
+                }
+                if (!segment_at(address, 8, 1))
+                    throw std::runtime_error("Truncated ELF guest GS instruction");
+                const bool narrow_compare = site[1] == 0x83;
+                const bool test = site[1] == 0xf7;
+                const bool immediate_store = site[1] == 0xc7;
+                const bool narrow_load = site[1] == 0x8b;
+                const bool call = site[1] == 0xff && site[2] == 0x14;
+                const bool push = site[1] == 0xff && site[2] == 0x34;
+                const bool no_rex = narrow_compare || test || immediate_store || narrow_load || call || push;
+                const bool zero_extend = site[1] == 0x0f && site[2] == 0xb7;
+                const bool word_store = site[1] == 0x66 && site[2] == 0x89;
+                const auto* opcode = site + (no_rex ? 1 : 2);
+                const bool compare = opcode[0] == 0x83;
+                const bool compare_register = opcode[0] == 0x39;
+                const bool store = opcode[0] == 0x89 || immediate_store;
+                const bool load = opcode[0] == 0x8b || zero_extend;
+                const unsigned length = test || immediate_store ? 12 :
+                    compare && !narrow_compare ? 10 : narrow_load || call || push ? 8 : 9;
+                const bool narrow_register = compare_register && site[1] == 0x44;
+                if (site[0] != 0x65 || (!no_rex && !zero_extend && !word_store &&
+                    !narrow_register &&
+                    site[1] != 0x48 && site[1] != 0x4c) ||
+                    (!call && !push && !test && !load && !store && !compare && !compare_register) ||
+                    ((test || immediate_store) && opcode[1] != 0x04) || (opcode[1] & 0xc7) != 4 ||
+                    opcode[2] != 0x25 || (compare && (opcode[1] != 0x3c ||
+                    (!narrow_compare && site[1] != 0x48))) || !segment_at(address, length, 1))
+                    throw std::runtime_error("Unsupported ELF guest GS encoding at virtual address " + std::to_string(address));
+                const unsigned reg = (opcode[1] >> 3) & 7;
+                const unsigned extension = no_rex || zero_extend || word_store ?
+                    0 : (site[1] >> 2) & 1;
+                const bool stack_operand = reg == 4 && !extension;
+                if (load && stack_operand)
+                    throw std::runtime_error("Guest GS thunk cannot use RSP as a scratch register");
+
+                auto* cursor = reinterpret_cast<unsigned char*>(base + thunk_address);
+                const auto emit = [&](std::initializer_list<unsigned char> bytes) {
+                    cursor = std::copy(bytes.begin(), bytes.end(), cursor);
+                };
+                const unsigned source = reg + 8 * extension;
+                const unsigned scratch = load ? source : (source == 11 ? 10 : 11);
+                if (!load && !call) {
+                    // Keep the SysV red zone intact and preserve flags with LEA.
+                    emit({0x48, 0x8d, 0x64, 0x24, 0x80});
+                    emit({0x41, static_cast<unsigned char>(0x50 + (scratch & 7))});
+                    if (stack_operand) {
+                        emit({0x41, 0x52});
+                        emit({0x4c, 0x8d, 0x94, 0x24, 0x90, 0, 0, 0});
+                    }
+                }
+                const auto low = scratch & 7;
+                const auto high = scratch >> 3;
+                emit({0x65, static_cast<unsigned char>(0x48 | (high << 2)), 0x8b,
+                      static_cast<unsigned char>((low << 3) | 4), 0x25});
+                put32(cursor, 0x58);
+                cursor += 4;
+                const auto memory = [&](unsigned char operation, unsigned operand,
+                                        uint32_t displacement, bool wide = true,
+                                        bool escaped = false) {
+                    *cursor++ = static_cast<unsigned char>((wide ? 0x48 : 0x40) | ((operand >> 3) << 2) | high);
+                    if (escaped) *cursor++ = 0x0f;
+                    *cursor++ = operation;
+                    *cursor++ = static_cast<unsigned char>(0x80 | ((operand & 7) << 3) | low);
+                    if (low == 4) *cursor++ = 0x24;
+                    put32(cursor, displacement);
+                    cursor += 4;
+                };
+                uint32_t displacement;
+                std::memcpy(&displacement, opcode + 3, sizeof(displacement));
+                memory(0x8b, scratch, index * 8);
+                memory(0x8b, scratch, slot);
+                if (call) {
+                    memory(0x8b, scratch, displacement);
+                    emit({0x41, 0xff, 0xe3}); // jmp *%r11, a SysV call-clobbered register
+                    // Put the direct call last so the return address remains the guest PC.
+                    const auto prefix = length - 5;
+                    std::memset(site, 0x90, prefix);
+                    jump(site + prefix, address + prefix, thunk_address);
+                    site[prefix] = 0xe8;
+                    previous_site_end = address + length;
+                    thunk_address += thunk_stride;
+                    continue;
+                }
+                if (push) {
+                    memory(0x8b, scratch, displacement);
+                    // Write the pushed value at original RSP - 8, above the spill.
+                    emit({0x4c, 0x89, 0x9c, 0x24, 0x80, 0, 0, 0});
+                } else if (test || immediate_store) {
+                    memory(opcode[0], 0, displacement, false);
+                    std::memcpy(cursor, opcode + 7, 4);
+                    cursor += 4;
+                } else if (compare) {
+                    memory(0x83, 7, displacement, !narrow_compare);
+                    *cursor++ = opcode[7];
+                } else if (compare_register) {
+                    memory(0x39, stack_operand ? 10 : source, displacement, !narrow_register);
+                } else if (zero_extend) {
+                    memory(0xb7, source, displacement, false, true);
+                } else if (word_store) {
+                    *cursor++ = 0x66;
+                    memory(0x89, stack_operand ? 10 : source, displacement, false);
+                } else {
+                    memory(store ? 0x89 : 0x8b, stack_operand ? 10 : source, displacement, !narrow_load);
+                }
+                if (!load) {
+                    if (stack_operand) emit({0x41, 0x5a});
+                    emit({0x41, static_cast<unsigned char>(0x58 + low)});
+                    emit({0x48, 0x8d, 0xa4, 0x24,
+                          static_cast<unsigned char>(push ? 0x78 : 0x80), 0, 0, 0});
+                }
+                jump(cursor, static_cast<uint64_t>(reinterpret_cast<char*>(cursor) - base), address + length);
+                jump(site, address, thunk_address);
+                std::memset(site + 5, 0x90, length - 5);
+                previous_site_end = address + length;
+                thunk_address += thunk_stride;
+            }
+        }
+
+        if (!syscall_sites.empty()) {
+            static const GuestSyscallHandler handler;
+            if (!handler.registration) throw std::runtime_error("Cannot install guest syscall handler");
+            syscall_traps_.reserve(syscall_sites.size());
+            for (const auto address : syscall_sites) {
+                constexpr unsigned char instruction[] = {0x0f, 0x05};
+                if (!segment_at(address, sizeof(instruction), 1) ||
+                    std::memcmp(base + address, instruction, sizeof(instruction)) != 0)
+                    throw std::runtime_error("Invalid inline guest syscall site");
+                auto* site = reinterpret_cast<unsigned char*>(base + address);
+                site[1] = 0x0b; // UD2, dispatched only for registered ELF instruction addresses.
+                const auto pc = reinterpret_cast<uintptr_t>(site);
+                const std::lock_guard lock(syscall_traps_mutex);
+                syscall_traps.insert(pc);
+                syscall_traps_.push_back(pc);
+            }
+        }
+
         DWORD previous = 0;
+        if (allocation_size != end &&
+            !VirtualProtect(base + end, static_cast<size_t>(allocation_size - end),
+                            PAGE_EXECUTE_READ, &previous))
+            throw std::runtime_error("Cannot protect guest GS thunks");
         std::vector<winand_image_segment> regions;
         if (!VirtualProtect(base, static_cast<size_t>(end), PAGE_NOACCESS, &previous))
             throw std::runtime_error("Cannot restrict ELF image memory");
@@ -546,7 +779,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     segment.offset / page * page});
             }
         }
-        if (!FlushInstructionCache(GetCurrentProcess(), memory_, static_cast<size_t>(end)))
+        if (!FlushInstructionCache(GetCurrentProcess(), memory_, static_cast<size_t>(allocation_size)))
             throw std::runtime_error("Cannot flush ELF instruction cache");
         if (!regions.empty()) {
             const std::string path(guest_path);
@@ -590,6 +823,10 @@ Image::~Image() {
 }
 
 void Image::Release() noexcept {
+    if (!syscall_traps_.empty()) {
+        const std::lock_guard lock(syscall_traps_mutex);
+        for (const auto pc : syscall_traps_) syscall_traps.erase(pc);
+    }
     if (phdrs_registered_) {
         winand_unregister_phdrs(memory_);
         return;

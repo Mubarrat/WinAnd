@@ -3,6 +3,7 @@
 #include "libdl/image_lifetime.h"
 
 #include <Windows.h>
+#include <intrin.h>
 
 #include <algorithm>
 #include <bit>
@@ -15,6 +16,7 @@
 #include <vector>
 #include "libc/errno.h"
 
+extern "C" unsigned long _tls_index;
 extern "C" uintptr_t winand_read_fs();
 extern "C" void winand_write_fs(uintptr_t);
 bool winand_is_guest_code(uintptr_t pc) noexcept;
@@ -97,6 +99,8 @@ ThreadState& thread_state() {
 }
 alignas(16) thread_local uintptr_t guest_slots[11]{};
 thread_local unsigned guest_fs_depth;
+thread_local unsigned guest_gs_translation_depth;
+thread_local uintptr_t guest_gs_base;
 
 LONG CALLBACK recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
     const auto& fault = *pointers->ExceptionRecord;
@@ -170,6 +174,26 @@ void winand_leave_guest_fs(uintptr_t previous) {
     winand_write_fs(previous);
 }
 
+void winand_enter_guest_gs_translation() {
+    if (guest_gs_translation_depth++ == 0) guest_gs_base = 0;
+}
+
+void winand_leave_guest_gs_translation() {
+    if (--guest_gs_translation_depth == 0) guest_gs_base = 0;
+}
+
+uintptr_t winand_guest_gs_base() {
+    return guest_gs_base;
+}
+
+// The packed layout uses a TLS vector index in the upper half and a byte
+// offset within the module TLS block in the lower half.
+uint64_t winand_guest_gs_static_tls_layout() {
+    const auto* blocks = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58));
+    const auto offset = reinterpret_cast<uintptr_t>(&guest_gs_base) - blocks[_tls_index];
+    return (uint64_t{_tls_index} << 32) | static_cast<uint32_t>(offset);
+}
+
 int winand_guest_arch_prctl(int operation, uintptr_t argument) {
     constexpr int set_gs = 0x1001;
     constexpr int set_fs = 0x1002;
@@ -188,12 +212,31 @@ int winand_guest_arch_prctl(int operation, uintptr_t argument) {
                 winand_write_fs(argument);
                 return 0;
             }
-            [[fallthrough]];
-        case set_gs:
-        case get_gs:
-            // GS belongs to the Windows TEB. Guest FS is managed by GuestFsScope.
             errno = 95;
             return -1;
+        case set_gs:
+        case get_gs:
+            if (!guest_gs_translation_depth) {
+                errno = 95;
+                return -1;
+            }
+            if (operation == set_gs) {
+                // Linux user-space bases occupy the lower canonical address range.
+                if (argument >= (uintptr_t{1} << 47)) {
+                    errno = 1;
+                    return -1;
+                }
+                guest_gs_base = argument;
+                return 0;
+            }
+            __try {
+                *reinterpret_cast<uintptr_t*>(argument) = winand_guest_gs_base();
+                return 0;
+            } __except(GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ?
+                       EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+                errno = 14;
+                return -1;
+            }
         default:
             errno = 22;
             return -1;

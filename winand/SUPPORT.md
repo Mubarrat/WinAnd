@@ -124,7 +124,7 @@ cmake --build --preset build-ninja-clang-aosp-debug --target aosp_prebuilts
 ```
 
 CMake verifies the downloaded extraction tools. The Windows staging step
-extracts the system filesystem and ART APEX using those portable tools.
+extracts the system filesystem and the ART, ICU, and tethering APEX packages using those portable tools.
 It checks the ART ELF architecture and rejects recognized Google app and
 APEX names in the system image. Verify the image's provenance and shipped
 file licenses separately.
@@ -135,8 +135,7 @@ The extracted system goes to `build/winand/winandsys/system`. The system
 framework stays under `framework/`. ART retains its APEX paths under
 `apex/com.android.art/`, including `lib64/libart.so` and
 `javalib/core-oj.jar`. Any precompiled boot files present in those trees
-stay at their original relative paths. Other APEX packages are retained
-as archives for future classpath resolution.
+stay at their original relative paths. The original APEX archives are retained alongside the extracted modules.
 
 The target also copies a small set of development libraries into
 `winandsys/bin/android` under the build tree. The selected libraries are
@@ -163,82 +162,71 @@ images will accept a replacement boot JAR.
 
 ## ART startup diagnostics
 
-The bridge first looks for `android/libart.so` beside its DLL, then for
-`system/apex/com.android.art/lib64/libart.so` in the staged runtime. The
-import audit walks the dependency graph before running ELF constructors.
-On a normal launch, the bridge reports the loaded ART path, the completed
-import and initializer checks, and the observed VM startup blocker.
-If an audit reports unresolved symbols, open the **Full report** path at the top
-of the dialog. The complete report is also written to stderr and Windows
-debug output. An import listed with multiple libraries needs to be available
-to each of those callers.
+The bridge prefers `android/libart.so` beside its DLL and falls back to
+`system/apex/com.android.art/lib64/libart.so` in the staged runtime.
 
-### Staged library import audit
+### ELF import audit
 
-Set `WINAND_ANDROID_SO_AUDIT` to a staged library's filename before launching
-WinAnd to audit that library before running its constructors. These results
-are for AOSP CI build 16968706 (Android 17, x86-64).
+Set `WINAND_ANDROID_SO_AUDIT` to a staged library filename before launching
+WinAnd. The audit checks strong imports across its dependency graph before
+running constructors. The dialog shows the **Full report** path. The
+complete symbol list also goes to stderr and Windows debug output.
 
-| Library | Unresolved imports |
+| Library audited | Unresolved strong imports |
 | --- | --- |
-| `libart.so` and `libsqlite.so` | None |
-| `libandroidfw.so` and `libhwui.so` | None |
-| `libopenjdk.so` | None |
+| `libart.so` | 0 |
+| `libandroid.so` | 25 |
+| `libandroid_runtime.so` | 25 |
 
-The staging script extracts the Android ICU APEX alongside ART so the loader
-can find its native libraries. An import audit verifies ELF symbol resolution.
-VM startup and Activity launch require separate verification.
-WinAnd resolves the process and mount entry points. Guest process
-replacement, vfork, and Linux mount operations still return ENOSYS.
+These results use AOSP CI build 16968706 (Android 17, x86-64). Both framework
+audits report the same 25 symbols. The extracted tethering APEX supplies
+the connectivity library required by `libandroid.so`.
+`android_getaddrinfofornet` supports the default network. Explicit network
+IDs and socket marks return `EAI_SYSTEM` with `ENOTSUP`.
+
+### ART VM startup probe
+
+With the guest unwinder configured, generate plans using Python and
+`llvm-objdump` and launch WinAnd from the same prompt.
+
+```powershell
+$runtime = 'build/winand/winandsys'
+$planner = 'winandsys/winand_runtime/tools/plan_guest_gs.py'
+$env:WINAND_ART_GS_PLAN = python $planner "$runtime/bin/android/libart.so" --cache "$runtime/translated"
+$env:WINAND_ART_UBSAN_PLAN = python $planner "$runtime/system/lib64/libclang_rt.ubsan_standalone-x86_64-android.so" --cache "$runtime/translated"
+$env:WINAND_ART_VM_PROBE = '1'
+```
+
+The bridge checks the ELF SHA-256 before applying each plan. The probe runs
+in interpreted mode and reached native library preload after guest GS setup
+and sanitizer syscall translation. ART JIT output remains open. The latest
+verification covered tests and imports. A successful `JNI_CreateJavaVM`
+call, a DEX method, and a visible Activity in an offline APK remain unverified.
 
 ### Runtime regression tests
-
-Run the focused suite from a configured x64 clang-cl build directory.
 
 ```powershell
 cmake --build build/winand --target libbionic-win_tests winand_elf_tests winand_runtime_tests
 ctest --test-dir build/winand --output-on-failure -R 'libbionic-win\.all|winand_runtime\.'
 ```
 
-The ELF and native-window tests use locally built fixtures. The staged ART
-audit exercises the real Android library graph. All eight configured
-CTest suites passed in `build/winand`, including the four focused suites
-for libc, framework handoff, ELF execution, and a native guest window.
+All nine suites passed in the main build with `WINAND_GS_ELF` configured.
+That option adds the translation planner test. The ELF fixtures cover
+guest GS instructions, inline Linux syscalls, the system linker namespace,
+and mapped unwind metadata. The native-window fixture exercises the Windows host.
 
-The libc tests cover file allocation and transfer, allocator statistics,
-binary128 conversion and scaling, thread CPU time, reentrant user and group lookups,
-caller-owned mount records from `getmntent_r`, and hostname lookup. The
-inotify tests cover directory events and watch removal. The implementation
-currently supports Windows-backed directories and a subset of Linux event
-masks. The account lookups use WinAnd's guest account table. The signal tests exercise
-blocked signals directed to a guest thread waiting in `sigwaitinfo64`.
-Asynchronous delivery to an unblocked remote thread remains unsupported.
-The ELF fixtures verify SysV variadic scanning and discovery of mapped
-`PT_GNU_EH_FRAME` metadata through `dl_iterate_phdr`.
+### Compatibility limits
 
-### ART VM startup probe
+- Guest process replacement and `vfork` return `ENOSYS`.
+- The guest VFS supports process-local directory bind mounts (`MS_BIND`)
+  and lazy unmount (`MNT_DETACH`). Other mount modes return `ENOTSUP`.
+- The signal tests cover blocked signals delivered to a thread waiting
+  in `sigwaitinfo64`. Asynchronous delivery to unblocked remote threads
+  remains unsupported.
+- Guest `user.*` extended attributes require host filesystem support.
+  Privileged Linux namespaces are unavailable.
+- Stream scanning supports decimal integer conversions with field widths,
+  length modifiers, and assignment suppression.
 
-With the guest unwinder configured, the main build resolves the initial ART
-import graph and runs its ELF constructors. Set `WINAND_ART_VM_PROBE=1` in
-the launch environment to attempt VM initialization with the same build.
-On AOSP CI build 16968706, the probe loads `libartpalette-system.so`
-and passes ART's anonymous mapping tail trim and the observed x86-64 TLS
-loads. WinAnd allows ART to protect inactive pages below the Windows stack
-growth guard. A stack sample places the current startup stall in the
-abort path of ART's `Thread::InitCpu`. The staged x86-64 binary calls
-`arch_prctl(ARCH_SET_GS, ...)` and then reads the ART thread pointer
-through GS. Windows uses GS for its Thread Environment Block. WinAnd
-currently supports querying and restoring its managed guest FS base.
-Guest GS operations return `ENOTSUP`.
-Guest `user.*` extended attributes use Windows filesystem extended attributes.
-The host filesystem must support them, and privileged Linux namespaces are
-unavailable. The stream
-scanner currently supports decimal integer conversions with field widths,
-length modifiers, and assignment suppression. Before claiming ART startup, verify that
-`JNI_CreateJavaVM` succeeds with matching boot artifacts and that the VM
-can invoke a small DEX method. A visible Activity in an offline APK is the
-next app-level check.
-
-If the linker reports permission denied when writing a runtime DLL, close
-the WinAnd app using that DLL before rebuilding. A separate CMake build
-directory also lets you run the fixture suite while an app is open.
+If the linker reports permission denied while writing a runtime DLL, close
+the WinAnd app using that DLL before rebuilding.

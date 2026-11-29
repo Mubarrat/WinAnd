@@ -74,6 +74,29 @@ static void check_deferred_initializers(const winand::PackageFile& dependency) {
     if (*value != 19) throw std::runtime_error("Deferred ELF constructor did not execute");
 }
 
+static void check_android_system_namespace() {
+    int calls = 0;
+    const WinAndDlBackend backend{&calls, nullptr, nullptr, nullptr, nullptr,
+        [](void* context, const char* name, int flags) noexcept -> void* {
+            if (std::string_view(name) != "libandroid.so" || flags != RTLD_NOW) return nullptr;
+            ++*static_cast<int*>(context);
+            return context;
+        }};
+    const auto* previous = winand_set_dl_backend(&backend);
+    android_dlextinfo options{};
+    options.flags = ANDROID_DLEXT_USE_NAMESPACE;
+    options.library_namespace = android_get_exported_namespace("system");
+    const auto* unknown = android_get_exported_namespace("unknown");
+    const auto* opened = android_dlopen_ext("libandroid.so", RTLD_NOW, &options);
+    const auto* invalid_flags = android_dlopen_ext("libandroid.so", -1, &options);
+    options.library_namespace = nullptr;
+    const auto* invalid_namespace = android_dlopen_ext("libandroid.so", RTLD_NOW, &options);
+    dlerror();
+    winand_set_dl_backend(previous);
+    if (unknown || opened != &calls || invalid_flags || invalid_namespace || calls != 1)
+        throw std::runtime_error("Guest system namespace did not validate or dispatch its open");
+}
+
 static void check_android_dlopen_ext() {
     // Arrange
     int opened = 0;
@@ -363,6 +386,144 @@ static void check_imported_dynamic_tls(const winand::elf::Image& module) {
         throw std::runtime_error("Imported TLS did not share its dependency's per-thread block");
 }
 
+static void check_code_patch_execution(const winand::PackageFile& file) {
+    using Image = winand::elf::Image;
+    using Fixture = int (BIONIC_CALL *)();
+    const Image original(file.bytes());
+    const auto function = original.FindFunction("elf_patch_fixture");
+    Image::AddressInfo location{};
+    if (!function || !original.DescribeAddress(function, location))
+        throw std::runtime_error("Could not locate ELF code patch fixture");
+    const auto address = reinterpret_cast<uintptr_t>(function) -
+        reinterpret_cast<uintptr_t>(location.base);
+    const char expected[] = {char(0xb8), 17, 0, 0, 0};
+    const char replacement[] = {char(0xb8), 42, 0, 0, 0};
+    const Image::CodePatch patch{address, expected, replacement};
+    const Image translated(file.bytes(), {}, {}, {}, {},
+        Image::Initialization::immediate, {}, {&patch, 1});
+    const auto translated_function = translated.FindFunction("elf_patch_fixture");
+    if (!translated_function || reinterpret_cast<Fixture>(translated_function)() != 42 ||
+        reinterpret_cast<Fixture>(function)() != 17)
+        throw std::runtime_error("ELF code patch did not execute in the target image");
+}
+
+static void check_code_patch_rejection(const winand::PackageFile& file) {
+    using Image = winand::elf::Image;
+    const char byte = 0;
+    const Image::CodePatch patch{UINT64_MAX, {&byte, 1}, {&byte, 1}};
+    try {
+        const Image rejected(file.bytes(), {}, {}, {}, {},
+            Image::Initialization::immediate, {}, {&patch, 1});
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()) == "Invalid ELF code patch range") return;
+        throw;
+    }
+    throw std::runtime_error("ELF accepted a patch outside the executable segments");
+}
+
+static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
+    using Image = winand::elf::Image;
+    using Load = uintptr_t (BIONIC_CALL *)();
+    const Image original(file.bytes());
+    const auto address = [&](const char* name) {
+        const auto function = original.FindFunction(name);
+        Image::AddressInfo location{};
+        if (!function || !original.DescribeAddress(function, location))
+            throw std::runtime_error("Could not locate guest GS fixture");
+        return reinterpret_cast<uintptr_t>(function) -
+               reinterpret_cast<uintptr_t>(location.base);
+    };
+    uint64_t sites[] = {address("elf_gs_load_fixture"), address("elf_gs_store_fixture"),
+        address("elf_gs_compare_fixture"), address("elf_gs_compare_wide_fixture"),
+        address("elf_gs_compare_register_fixture") + 3, address("elf_gs_test_fixture"),
+        address("elf_gs_word_load_fixture"), address("elf_gs_word_store_fixture"),
+        address("elf_gs_dword_fixture"), address("elf_gs_dword_fixture") + 12,
+        address("elf_gs_call_fixture"), address("elf_gs_push_fixture") + 6,
+        address("elf_gs_indexed_fixture") + 12};
+    std::ranges::sort(sites);
+    const Image rewritten(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+        {}, {}, sites);
+    const auto load = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_load_fixture"));
+    const auto store = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_store_fixture"));
+    const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
+    using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
+    const auto syscall = reinterpret_cast<Syscall>(GetProcAddress(bionic, "syscall"));
+    const winand::GuestGsTranslationScope scope;
+    uintptr_t values[] = {0x1234, 0xabcd};
+    const auto teb = NtCurrentTeb();
+    if (!load || !syscall || syscall(158, 0x1001, values) != 0 ||
+        load() != values[1] || NtCurrentTeb() != teb)
+        throw std::runtime_error("Patched ELF GS load did not read guest TLS");
+    if (!store || store() != values[1] || load() != values[1] || NtCurrentTeb() != teb)
+        throw std::runtime_error("Patched ELF GS store did not preserve the original stack pointer");
+    const auto narrow = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_compare_fixture"));
+    const auto wide = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_compare_wide_fixture"));
+    values[1] = UINT32_MAX;
+    if (!narrow || !wide || narrow() != 1 || wide() != 0)
+        throw std::runtime_error("Patched ELF GS comparisons did not preserve operand width or flags");
+    values[1] = UINT64_MAX;
+    if (narrow() != 1 || wide() != 1)
+        throw std::runtime_error("Patched ELF GS comparisons did not sign-extend the immediate");
+    using Compare = uintptr_t (BIONIC_CALL *)(unsigned);
+    const auto compare = reinterpret_cast<Compare>(rewritten.FindFunction("elf_gs_compare_register_fixture"));
+    if (!compare || compare(UINT32_MAX) != 1 || compare(0) != 0)
+        throw std::runtime_error("Patched ELF GS register comparison returned incorrect flags");
+    const auto test = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_test_fixture"));
+    if (!test || test() != 0)
+        throw std::runtime_error("Patched ELF GS test lost a set bit");
+    values[1] = 8;
+    if (test() != 1 || values[1] != 8)
+        throw std::runtime_error("Patched ELF GS test did not preserve masked result or source");
+    using StoreWord = void (BIONIC_CALL *)(unsigned);
+    const auto load_word = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_word_load_fixture"));
+    const auto store_word = reinterpret_cast<StoreWord>(rewritten.FindFunction("elf_gs_word_store_fixture"));
+    values[1] = 0x123456789abcffff;
+    if (!load_word || !store_word || load_word() != 0xffff)
+        throw std::runtime_error("Patched ELF GS word load failed to zero-extend");
+    store_word(0xabcda123);
+    if (values[1] != 0x123456789abca123 || load_word() != 0xa123)
+        throw std::runtime_error("Patched ELF GS word store modified adjacent bytes");
+    const auto dword = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_dword_fixture"));
+    if (!dword || dword() != 0x89abcdef || values[1] != 0x1234567889abcdef)
+        throw std::runtime_error("Patched ELF GS dword moves failed to preserve operand width");
+    const auto call = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_call_fixture"));
+    values[1] = reinterpret_cast<uintptr_t>(rewritten.FindFunction("elf_gs_call_target"));
+    if (!call || !values[1] || call() != reinterpret_cast<uintptr_t>(call) + 8)
+        throw std::runtime_error("Patched ELF GS call did not preserve the guest return PC");
+    const auto push = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_push_fixture"));
+    values[1] = 0x123456789abcdef0;
+    if (!push || push() != (values[1] ^ 123))
+        throw std::runtime_error("Patched ELF GS push did not preserve the value or scratch register");
+    const auto indexed = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_indexed_fixture"));
+    if (!indexed || indexed() != values[1])
+        throw std::runtime_error("Patched ELF GS indexed load did not zero-extend the address index");
+}
+
+static void check_inline_syscall_execution(const winand::PackageFile& file) {
+    using Image = winand::elf::Image;
+    using Dup = int64_t (BIONIC_CALL *)(int);
+    const Image original(file.bytes());
+    const auto function = original.FindFunction("elf_inline_dup_fixture");
+    Image::AddressInfo location{};
+    if (!function || !original.DescribeAddress(function, location))
+        throw std::runtime_error("Could not locate inline syscall fixture");
+    const uint64_t site = reinterpret_cast<uintptr_t>(function) -
+        reinterpret_cast<uintptr_t>(location.base) + 5;
+    const Image rewritten(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+        {}, {}, {}, {&site, 1});
+    const auto duplicate = reinterpret_cast<Dup>(rewritten.FindFunction("elf_inline_dup_fixture"));
+    if (!duplicate || duplicate(-1) != -9)
+        throw std::runtime_error("Inline syscall did not return Linux EBADF");
+    const auto fd = duplicate(1);
+    if (fd < 3)
+        throw std::runtime_error("Inline syscall did not duplicate the guest descriptor");
+    const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
+    using Close = int (BIONIC_CALL *)(int);
+    const auto close_guest = reinterpret_cast<Close>(GetProcAddress(bionic, "close"));
+    if (!close_guest || close_guest(static_cast<int>(fd)) != 0)
+        throw std::runtime_error("Inline syscall did not use the guest descriptor table");
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc != 3 && argc != 6)
         return 1;
@@ -371,10 +532,15 @@ int wmain(int argc, wchar_t** argv) {
         const winand::PackageFile file(argv[1]);
         check_missing_import_audit(file);
         const winand::PackageFile dependency_file(argv[2]);
+        check_code_patch_execution(dependency_file);
+        check_code_patch_rejection(dependency_file);
+        check_guest_gs_patch_execution(dependency_file);
+        check_inline_syscall_execution(dependency_file);
         check_image_mapping_lifetime(dependency_file);
         check_thread_destructors_pin_guest_image(dependency_file);
         check_dynamic_linker(dependency_file);
         check_android_dlopen_ext();
+        check_android_system_namespace();
         check_program_header_iteration(dependency_file);
         check_deferred_initializers(dependency_file);
         std::unique_ptr<winand::elf::Image> dependency;

@@ -1,6 +1,7 @@
 #include <WinSock2.h>
 #include <WS2tcpip.h>
 #include <afunix.h>
+#include <iphlpapi.h>
 #include <algorithm>
 #include <climits>
 #include <cstdio>
@@ -11,6 +12,9 @@
 
 #include "libc/sys/socket.h"
 #include "libc/netdb.h"
+#define WINAND_BIONIC_NATIVE_INTERFACE_NAMES
+#include "libc/net/if.h"
+#undef WINAND_BIONIC_NATIVE_INTERFACE_NAMES
 #include "libc/sys/random.h"
 #include "libc/unistd.h"
 #include "libc/malloc.h"
@@ -386,6 +390,20 @@ const char* bionic_gai_strerror(int error) {
     return error >= 0 && error < 15 ? messages[error] : "Unknown address resolution error";
 }
 
+unsigned bionic_if_nametoindex(const char* name) {
+    if (!name) {
+        errno = 14;
+        return 0;
+    }
+    if (std::strlen(name) >= BIONIC_IF_NAMESIZE) {
+        errno = 19;
+        return 0;
+    }
+    const auto index = ::if_nametoindex(std::strcmp(name, "lo") == 0 ? "loopback_0" : name);
+    if (!index) errno = 19;
+    return index;
+}
+
 int bionic_inet_pton(int family, const char* text, void* address) {
     if (family != BIONIC_AF_INET && family != BIONIC_AF_INET6) return fail(97);
     if (!text || !address) return fail(14);
@@ -508,6 +526,17 @@ int bionic_getaddrinfo(const char* node, const char* service,
     }
     freeaddrinfo(addresses);
     return *output ? 0 : 7;
+}
+
+int android_getaddrinfofornet(const char* node, const char* service,
+                             const bionic_addrinfo* hints, unsigned netid,
+                             unsigned mark, bionic_addrinfo** output) {
+    if (netid || mark) {
+        *output = nullptr;
+        errno = 95;
+        return 11; // Android EAI_SYSTEM.
+    }
+    return bionic_getaddrinfo(node, service, hints, output);
 }
 
 bionic_cmsghdr* __cmsg_nxthdr(bionic_msghdr* message, bionic_cmsghdr* current) {

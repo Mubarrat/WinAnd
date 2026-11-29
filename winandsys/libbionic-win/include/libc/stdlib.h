@@ -32,6 +32,7 @@ BIONIC_API float bionic_strtof_l(const char* text, char** end, bionic_locale_t l
 BIONIC_API char* bionic_getenv(const char* name);
 BIONIC_API char* secure_getenv(const char* name);
 BIONIC_API const char* getprogname(void);
+BIONIC_API void setprogname(const char* name);
 typedef int (BIONIC_CALL *bionic_compare_fn)(const void*, const void*);
 BIONIC_API void bionic_qsort(void* base, size_t count, size_t size, bionic_compare_fn compare);
 BIONIC_API int bionic_rand(void);

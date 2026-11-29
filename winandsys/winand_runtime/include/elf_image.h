@@ -23,13 +23,20 @@ public:
         std::uint64_t block_size;
     };
     using ResolveTls = std::function<std::optional<TlsSymbol>(std::string_view)>;
+    struct CodePatch {
+        std::uint64_t address;
+        std::span<const char> expected;
+        std::span<const char> replacement;
+    };
     enum class Initialization { immediate, deferred };
     static std::vector<std::string> NeededLibraries(std::span<const char> bytes);
     explicit Image(std::span<const char> file, ResolveFunction resolve = {},
                    LoadDependency load_dependency = {}, std::string_view guest_path = {},
                    ReportMissingImport report_missing = {},
                    Initialization initialization = Initialization::immediate,
-                   ResolveTls resolve_tls = {});
+                   ResolveTls resolve_tls = {}, std::span<const CodePatch> code_patches = {},
+                   std::span<const std::uint64_t> gs_sites = {},
+                   std::span<const std::uint64_t> syscall_sites = {});
     ~Image();
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;
@@ -64,6 +71,7 @@ private:
     std::vector<Symbol> functions_;
     std::vector<Symbol> objects_;
     std::vector<std::uintptr_t> initializers_;
+    std::vector<std::uintptr_t> syscall_traps_;
 };
 
 } // namespace winand::elf

@@ -16,6 +16,8 @@ struct sysinfo {
 extern "C" {
 #endif
 BIONIC_API int sysinfo(struct sysinfo* result);
+BIONIC_API int get_nprocs_conf(void);
+BIONIC_API int get_nprocs(void);
 #ifdef __cplusplus
 }
 #endif
