@@ -19,6 +19,7 @@
 #include "libc/sys/prctl.h"
 #include "libc/sys/pidfd.h"
 #include "libc/sys/wait.h"
+#include "libc/sys/mount.h"
 #include "libc/sys/sysinfo.h"
 #include "libc/sys/timerfd.h"
 #include "libc/sys/inotify.h"
@@ -1933,6 +1934,16 @@ static void guest_umask_applies_to_new_files_only() {
     require(bionic_remove(root.c_str()) == 0);
 }
 
+static void guest_process_and_mount_apis_report_unsupported_operations() {
+    char program[] = "/system/bin/fixture";
+    char* arguments[] = {program, nullptr};
+    require(execvp("", arguments) == -1 && errno == 2);
+    require(execvp(program, arguments) == -1 && errno == 38);
+    require(vfork() == -1 && errno == 38);
+    require(mount(nullptr, "/mnt", "incremental-fs", 0, nullptr) == -1 && errno == 38);
+    require(umount2("/mnt", 0) == -1 && errno == 38);
+}
+
 static void guest_mknod_creates_regular_files_exclusively() {
     const auto root = create_test_directory();
     const auto file = root + "/node";
@@ -2261,6 +2272,7 @@ static void guest_mount_table_decodes_escaped_fields() {
 void run_vfs_io_tests() {
     guest_statx_returns_basic_descriptor_metadata();
     guest_mknod_creates_regular_files_exclusively();
+    guest_process_and_mount_apis_report_unsupported_operations();
     guest_umask_applies_to_new_files_only();
     guest_ppoll_checks_ready_descriptors_and_invalid_timeouts();
     guest_socketpair_moves_data_both_directions();

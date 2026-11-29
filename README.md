@@ -11,8 +11,8 @@ The main build loads and initializes `libart.so` from AOSP CI build 16968706 (An
 | Staged library | ELF import audit |
 | --- | --- |
 | `libart.so` and `libsqlite.so` | Passed |
-| `libandroidfw.so` and `libhwui.so` | 3 unresolved each |
-| `libopenjdk.so` | 2 unresolved |
+| `libandroidfw.so` and `libhwui.so` | Passed |
+| `libopenjdk.so` | Passed |
 
 If a launch reports unresolved symbols, open **Full report** in the dialog for the complete list and each importing library. See the [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics).
 

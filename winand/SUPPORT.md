@@ -182,12 +182,14 @@ are for AOSP CI build 16968706 (Android 17, x86-64).
 | Library | Unresolved imports |
 | --- | --- |
 | `libart.so` and `libsqlite.so` | None |
-| `libandroidfw.so` and `libhwui.so` | `execvp`, `mount`, `umount2` |
-| `libopenjdk.so` | `execvp`, `vfork` |
+| `libandroidfw.so` and `libhwui.so` | None |
+| `libopenjdk.so` | None |
 
 The staging script extracts the Android ICU APEX alongside ART so the loader
 can find its native libraries. An import audit verifies ELF symbol resolution.
 VM startup and Activity launch require separate verification.
+WinAnd resolves the process and mount entry points. Guest process
+replacement, vfork, and Linux mount operations still return ENOSYS.
 
 ### Runtime regression tests
 

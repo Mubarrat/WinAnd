@@ -39,6 +39,8 @@ BIONIC_API int close(int fd);
 BIONIC_API int getpid(void);
 BIONIC_API int gettid(void);
 BIONIC_API int fork(void);
+BIONIC_API int vfork(void);
+BIONIC_API int execvp(const char* file, char* const argv[]);
 BIONIC_API int execv(const char* path, char* const argv[]);
 BIONIC_API int execve(const char* path, char* const argv[], char* const envp[]);
 BIONIC_API uint32_t getuid(void);
