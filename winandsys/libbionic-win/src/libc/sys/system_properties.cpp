@@ -85,6 +85,11 @@ int winand_property_seed(const char* name, const char* value) {
     return set_property(name, value, true);
 }
 
+int __system_properties_zygote_reload() {
+    // The process-local property area has no zygote override store.
+    return -1;
+}
+
 int __system_property_foreach(bionic_property_visitor callback, void* cookie) {
     if (!callback) return -1;
     std::vector<const prop_info*> snapshot;

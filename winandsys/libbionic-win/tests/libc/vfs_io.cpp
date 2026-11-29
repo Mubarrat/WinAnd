@@ -7,14 +7,17 @@
 #include "libc/poll.h"
 #include "libc/resolv.h"
 #include "libc/sched.h"
+#include "libc/search.h"
 #include "libc/sys/sendfile.h"
 #include "libc/sys/eventfd.h"
+#include "libc/sys/capability.h"
 #include "libc/sys/epoll.h"
 #include "libc/sys/file.h"
 #include "libc/sys/ioctl.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/sys/random.h"
+#include "libc/sys/resource.h"
 #include "libc/sys/stat.h"
 #include "libc/sys/statfs.h"
 #include "libc/sys/statvfs.h"
@@ -45,8 +48,10 @@
 #include "winand/guest_syscall.h"
 
 #include <Windows.h>
+#include <algorithm>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <source_location>
 #include <string>
 #include <thread>
@@ -220,6 +225,91 @@ void guest_descriptor_syscalls_dispatch_to_the_guest_table() {
     require(fcntl(duplicate, F_GETFD) == FD_CLOEXEC);
     require(syscall(32, -1) == -1 && errno == EBADF);
     require(close(duplicate) == 0 && close(source) == 0);
+}
+
+void BIONIC_CALL capture_heap_entry(uintptr_t address, size_t size, void* context) {
+    auto* values = static_cast<uintptr_t*>(context);
+    values[0] = address;
+    values[1] = size;
+}
+
+static int BIONIC_CALL compare_tree_keys(const void* left, const void* right) {
+    const auto a = *static_cast<const int*>(left);
+    const auto b = *static_cast<const int*>(right);
+    return (a > b) - (a < b);
+}
+
+static void BIONIC_CALL clear_tree_key(void* key) {
+    *static_cast<int*>(key) = 0;
+}
+
+static void guest_search_tree_preserves_keys_and_deletes_root() {
+    int keys[] = {4, 2, 8, 6, 7, 4};
+    void* root = nullptr;
+    for (auto& key : keys) require(tsearch(&key, &root, compare_tree_keys));
+    require(*static_cast<const void**>(tfind(&keys[5], &root, compare_tree_keys)) == &keys[0]);
+    tdelete(&keys[0], &root, compare_tree_keys);
+    require(!tfind(&keys[0], &root, compare_tree_keys));
+    for (int index = 1; index < 5; ++index) require(tfind(&keys[index], &root, compare_tree_keys));
+    tdestroy(root, clear_tree_key);
+    require(keys[0] == 4 && keys[5] == 4);
+    for (int index = 1; index < 5; ++index) require(keys[index] == 0);
+}
+
+void guest_malloc_iterate_reports_live_allocations() {
+    auto* pointer = memalign(64, 123);
+    require(pointer);
+    const auto address = reinterpret_cast<uintptr_t>(pointer);
+    uintptr_t values[2]{};
+    malloc_disable();
+    const int status = malloc_iterate(address, 1, capture_heap_entry, values);
+    malloc_enable();
+    require(status == 0 && values[0] == address && values[1] == malloc_usable_size(pointer));
+    require(malloc_backtrace(pointer, nullptr, 0) == 0);
+    bionic_free(pointer);
+    values[0] = 0;
+    require(malloc_iterate(address, 1, capture_heap_entry, values) == 0 && values[0] == 0);
+}
+
+static void guest_malloc_info_writes_allocator_statistics() {
+    char output[256]{};
+    auto* stream = fmemopen(output, sizeof(output), "w");
+    require(stream);
+    auto* block = bionic_malloc(32);
+    require(block);
+    const auto expected = "<allocated>" + std::to_string(mallinfo().uordblks) + "</allocated>";
+    require(malloc_info(1, stream) == -1 && errno == 22);
+    require(malloc_info(0, stream) == 0 && bionic_fclose(stream) == 0);
+    bionic_free(block);
+    require(std::string_view(output).starts_with("<malloc version=\"winand-1\">"));
+    require(std::string_view(output).find(expected) != std::string_view::npos);
+}
+
+static void guest_fmemopen_reads_and_appends_in_caller_buffer() {
+    char storage[8] = "ab";
+    auto* stream = fmemopen(storage, sizeof(storage), "a+");
+    require(stream && bionic_ftell(stream) == 2);
+    require(bionic_fileno(stream) == -1 && errno == 9);
+    require(bionic_fseek(stream, 0, SEEK_SET) == 0);
+    require(bionic_fwrite("cd", 1, 2, stream) == 2);
+    require(bionic_fseek(stream, 0, SEEK_SET) == 0);
+    char output[8]{};
+    require(bionic_fread(output, 1, sizeof(output), stream) == 4);
+    require(std::string_view(output) == "abcd");
+    require(bionic_fclose(stream) == 0 && std::string_view(storage) == "abcd");
+}
+
+void raw_guest_readlink_syscalls_use_the_guest_executable_path() {
+    char expected[1024]{}, direct[1024]{}, relative[1024]{};
+    const auto length = readlink("/proc/self/exe", expected, sizeof(expected));
+    require(length > 0);
+    const auto path = reinterpret_cast<uintptr_t>("/proc/self/exe");
+    require(winand_guest_raw_syscall(89, path, reinterpret_cast<uintptr_t>(direct),
+                                   sizeof(direct), 0, 0, 0) == length);
+    require(winand_guest_raw_syscall(267, AT_FDCWD, path, reinterpret_cast<uintptr_t>(relative),
+                                   sizeof(relative), 0, 0) == length);
+    require(std::string_view(direct, length) == std::string_view(expected, length));
+    require(std::string_view(relative, length) == std::string_view(expected, length));
 }
 
 void raw_guest_syscalls_return_negative_errno_without_changing_libc_errno() {
@@ -419,6 +509,41 @@ void numeric_address_lookup_uses_android_ipv6_layout() {
     require(addresses->ai_addr && addresses->ai_addr->sa_family == BIONIC_AF_INET6);
     require(addresses->ai_addrlen == 28 && addresses->ai_socktype == BIONIC_SOCK_STREAM);
     bionic_freeaddrinfo(addresses);
+}
+
+void resolver_builds_queries_and_rejects_small_buffers() {
+    // Arrange
+    unsigned char packet[64];
+    std::memset(packet, 0xa5, sizeof(packet));
+
+    // Act
+    const int length = res_mkquery(0, "www.example.com.", 1, 1, nullptr, 0, nullptr,
+                                  packet, sizeof(packet));
+
+    // Assert
+    constexpr unsigned char question[] = {
+        3, 'w', 'w', 'w', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+        3, 'c', 'o', 'm', 0, 0, 1, 0, 1
+    };
+    require(length == 33 && packet[2] == 1 && packet[4] == 0 && packet[5] == 1);
+    require(std::memcmp(packet + 12, question, sizeof(question)) == 0);
+
+    unsigned char inverse[32]{};
+    constexpr unsigned char address[]{192, 0, 2, 1};
+    const int inverse_length = res_mkquery(1, nullptr, 1, 1, address, sizeof(address),
+        nullptr, inverse, sizeof(inverse));
+    require(inverse_length == 27 && inverse[2] == 8 && inverse[6] == 0 && inverse[7] == 1);
+    require(inverse[21] == 0 && inverse[22] == 4 &&
+            std::memcmp(inverse + 23, address, sizeof(address)) == 0);
+
+    unsigned char short_buffer[8];
+    std::memset(short_buffer, 0xa5, sizeof(short_buffer));
+    errno = 0;
+    require(res_mkquery(0, "example.com", 1, 1, nullptr, 0, nullptr,
+        short_buffer, sizeof(short_buffer)) == -1 && errno == 90);
+    constexpr unsigned char unchanged[sizeof(short_buffer)]{0xa5, 0xa5, 0xa5, 0xa5,
+        0xa5, 0xa5, 0xa5, 0xa5};
+    require(std::memcmp(short_buffer, unchanged, sizeof(short_buffer)) == 0);
 }
 
 void ancillary_headers_reject_truncated_and_overflowing_lengths() {
@@ -1863,6 +1988,10 @@ static void guest_terminal_attributes_distinguish_pipes_and_consoles() {
 
     require(queried == -1 && query_error == 25 && configured == -1 && configuration_error == 25);
     require(tcsetattr(fds[0], -1, &attributes) == -1 && errno == 22);
+    require(tcflush(fds[0], TCIFLUSH) == -1 && errno == 25);
+    require(tcflush(fds[0], -1) == -1 && errno == 22);
+    require(tcsendbreak(fds[1], 0) == -1 && errno == 25);
+    require(tcsendbreak(-1, 0) == -1 && errno == 9);
     require(close(fds[0]) == 0 && close(fds[1]) == 0);
     if (isatty(0)) {
         require(tcgetattr(0, &attributes) == 0);
@@ -2039,6 +2168,51 @@ static void guest_process_and_mount_apis_report_unsupported_operations() {
     require(execvp(program, arguments) == -1 && errno == 38);
     require(vfork() == -1 && errno == 38);
     require(mount(nullptr, "/mnt", "incremental-fs", 0, nullptr) == -1 && errno == 95);
+}
+
+static int BIONIC_CALL guest_clone_entry(void*) {
+    std::abort();
+}
+
+static void guest_clone_reports_unsupported_process_creation() {
+    constexpr int linux_sigchld = 17;
+    alignas(16) char stack[256]{};
+    require(clone(guest_clone_entry, stack + sizeof(stack), linux_sigchld, nullptr) == -1 &&
+            errno == 38);
+    require(clone(guest_clone_entry, nullptr, linux_sigchld, nullptr) == -1 && errno == 22);
+}
+
+static void guest_capabilities_report_empty_sets_and_reject_grants() {
+    __user_cap_header_struct header{0, 0};
+    __user_cap_data_struct words[] = {{1, 2, 3}, {4, 5, 6}};
+    require(capget(&header, nullptr) == 0 && header.version == _LINUX_CAPABILITY_VERSION_3);
+    header.version = _LINUX_CAPABILITY_VERSION_1;
+    require(capget(&header, words) == 0 && words[0].effective == 0 && words[1].effective == 4);
+    header.version = _LINUX_CAPABILITY_VERSION_3;
+    require(capget(&header, words) == 0 && words[1].effective == 0);
+    require(capset(&header, words) == 0);
+    words[1].permitted = 1;
+    require(capset(&header, words) == -1 && errno == 1);
+}
+
+static void guest_credentials_preserve_the_fixed_app_identity() {
+    require(setresuid(getuid(), UINT32_MAX, getuid()) == 0);
+    require(setresgid(UINT32_MAX, getgid(), getgid()) == 0);
+    require(setresuid(0, UINT32_MAX, UINT32_MAX) == -1 && errno == 1);
+    require(setresgid(UINT32_MAX, 0, UINT32_MAX) == -1 && errno == 1);
+    const uint32_t group = getgid();
+    require(setgroups(0, nullptr) == 0 && getgroups(0, nullptr) == 0);
+    require(setgroups(1, &group) == -1 && errno == 1);
+}
+
+static void guest_setrlimit_reports_fixed_host_limits() {
+    struct rlimit current{};
+    require(getrlimit(RLIMIT_NOFILE, &current) == 0 && current.rlim_cur > 0);
+    require(setrlimit(RLIMIT_NOFILE, &current) == 0);
+    const struct rlimit64 reduced{current.rlim_cur - 1, current.rlim_max};
+    require(setrlimit64(RLIMIT_NOFILE, &reduced) == -1 && errno == 95);
+    const struct rlimit invalid{current.rlim_max + 1, current.rlim_max};
+    require(setrlimit(RLIMIT_NOFILE, &invalid) == -1 && errno == 22);
 }
 
 static void guest_bind_mount_routes_reads_until_detached() {
@@ -2392,6 +2566,10 @@ void run_vfs_io_tests() {
     guest_statx_returns_basic_descriptor_metadata();
     guest_mknod_creates_regular_files_exclusively();
     guest_process_and_mount_apis_report_unsupported_operations();
+    guest_clone_reports_unsupported_process_creation();
+    guest_credentials_preserve_the_fixed_app_identity();
+    guest_capabilities_report_empty_sets_and_reject_grants();
+    guest_setrlimit_reports_fixed_host_limits();
     guest_bind_mount_routes_reads_until_detached();
     guest_umask_applies_to_new_files_only();
     guest_base64_encodes_padding_and_checks_capacity();
@@ -2444,6 +2622,11 @@ void run_vfs_io_tests() {
     dup3_replaces_destination_and_sets_its_flag();
     guest_descriptor_syscalls_dispatch_to_the_guest_table();
     raw_guest_syscalls_return_negative_errno_without_changing_libc_errno();
+    raw_guest_readlink_syscalls_use_the_guest_executable_path();
+    guest_fmemopen_reads_and_appends_in_caller_buffer();
+    guest_malloc_info_writes_allocator_statistics();
+    guest_malloc_iterate_reports_live_allocations();
+    guest_search_tree_preserves_keys_and_deletes_root();
     stat_reports_same_identity_by_path_and_descriptor();
     fstatat_resolves_relative_path_against_directory();
     vfs_mutations_preserve_open_file_after_unlink();
@@ -2458,6 +2641,7 @@ void run_vfs_io_tests() {
     fdopen_preserves_offset_and_applies_append_to_duplicates();
     terminal_query_distinguishes_virtual_devices_from_invalid_fds();
     numeric_address_lookup_uses_android_ipv6_layout();
+    resolver_builds_queries_and_rejects_small_buffers();
     ancillary_headers_reject_truncated_and_overflowing_lengths();
     temporary_vfs_entries_preserve_suffix_and_are_canonicalized();
     pathconf_reports_vfs_limits_and_distinguishes_indeterminate_values();

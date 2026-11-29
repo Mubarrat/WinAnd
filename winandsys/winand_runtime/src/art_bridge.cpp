@@ -6,6 +6,7 @@
 #include "json.h"
 #include "libdl/dlfcn.h"
 #include "libc/sys/system_properties.h"
+#include "libc/stdlib.h"
 #include "libc/tls.h"
 #include "winand/dl_backend.h"
 
@@ -135,9 +136,13 @@ struct VmFaultTrace {
 
 std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry) {
     std::string boot = "-Xbootclasspath:";
-    for (const wchar_t* jar : {L"core-oj.jar", L"core-libart.jar", L"okhttp.jar",
-                               L"bouncycastle.jar", L"apache-xml.jar"}) {
-        const auto relative = std::filesystem::path(L"apex/com.android.art/javalib") / jar;
+    for (const wchar_t* jar : {L"apex/com.android.art/javalib/core-oj.jar",
+                               L"apex/com.android.art/javalib/core-libart.jar",
+                               L"apex/com.android.art/javalib/okhttp.jar",
+                               L"apex/com.android.art/javalib/bouncycastle.jar",
+                               L"apex/com.android.art/javalib/apache-xml.jar",
+                               L"apex/com.android.i18n/javalib/core-icu4j.jar"}) {
+        const std::filesystem::path relative(jar);
         if (!std::filesystem::is_regular_file(system / relative))
             return L"ART VM probe is missing " + relative.wstring();
         if (!boot.ends_with(':')) boot += ':';
@@ -306,25 +311,43 @@ public:
 
 private:
     const winand::elf::Image* unwinder_ = nullptr;
+    enum class Namespace { Default, System, Art };
     static void* OpenLibrary(void* context, const char* name, int flags) noexcept {
-        return Open(context, name, flags, false);
+        return Open(context, name, flags, Namespace::Default);
     }
 
     static void* OpenSystemLibrary(void* context, const char* name, int flags) noexcept {
-        return Open(context, name, flags, true);
+        return Open(context, name, flags, Namespace::System);
     }
 
-    static void* Open(void* context, const char* name, int flags, bool system_namespace) noexcept {
+    static void* OpenArtLibrary(void* context, const char* name, int flags) noexcept {
+        return Open(context, name, flags, Namespace::Art);
+    }
+
+    static void* Open(void* context, const char* name, int flags, Namespace library_namespace) noexcept {
         auto& libraries = *static_cast<ArtLibraries*>(context);
         try {
             void* handle = &libraries;
             if (name && !ProvidedByBionic(name)) {
                 std::filesystem::path path;
-                if (system_namespace) {
+                if (library_namespace != Namespace::Default) {
                     const std::filesystem::path filename(winand::decode_text(name));
                     if (filename.empty() || filename != filename.filename() ||
                         filename == L"." || filename == L"..") return nullptr;
-                    path = libraries.system_ / L"lib64" / filename;
+                    if (library_namespace == Namespace::Art) {
+                        path = libraries.system_ / L"apex/com.android.art/lib64" / filename;
+                        if (filename == L"libicu_jni.so" && !std::filesystem::is_regular_file(path))
+                            path = libraries.system_ / L"apex/com.android.i18n/lib64" / filename;
+                    } else {
+                        path = libraries.system_ / L"lib64" / filename;
+                        // The staged system public library list exports these i18n APEX libraries.
+                        const bool public_icu = filename == L"libicu.so" || filename == L"libicui18n.so" ||
+                            filename == L"libicuuc.so";
+                        if (public_icu && !std::filesystem::is_regular_file(path))
+                            path = libraries.system_ / L"apex/com.android.i18n/lib64" / filename;
+                        if (filename == L"libnativehelper.so" && !std::filesystem::is_regular_file(path))
+                            path = libraries.system_ / L"apex/com.android.art/lib64" / filename;
+                    }
                     if (!std::filesystem::is_regular_file(path)) return nullptr;
                 } else {
                     path = libraries.Find(name);
@@ -390,7 +413,7 @@ private:
     std::map<std::filesystem::path, std::unique_ptr<winand::elf::Image>> images_;
     std::map<void*, size_t> handles_;
     const WinAndDlBackend backend_{this, OpenLibrary, FindSymbol, CloseLibrary, FindAddress,
-                                  OpenSystemLibrary};
+                                  OpenSystemLibrary, OpenArtLibrary};
     const WinAndDlBackend* previous_backend_;
 };
 
@@ -511,6 +534,9 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             ArtLibraries libraries(system, library_dirs, nullptr, sanitizer_plan);
             libraries.LoadGuestUnwinder();
             SeedBuildProperties(system);
+            if (probe_vm && (setenv("ANDROID_I18N_ROOT", "/apex/com.android.i18n", 0) != 0 ||
+                             setenv("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata", 0) != 0))
+                throw std::runtime_error("Cannot initialize the guest ICU environment");
             const auto& image = libraries.Load(art, false, plan_path);
             auto* create = image.FindFunction("JNI_CreateJavaVM");
             if (!create)

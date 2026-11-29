@@ -77,9 +77,14 @@ extern struct guest_stream *stdin, *stdout, *stderr;
 extern unsigned char __sF[];
 extern void __cfi_slowpath(unsigned long, void*);
 static volatile int guest_cfi_checked;
+static volatile int guest_cfi_data_checked;
 static void guest_cfi_target(void) {}
+static const unsigned char guest_cfi_data_target[] = {0};
 __attribute__((visibility("default"))) void __cfi_check(unsigned long type, void* target, void* diagnostic) {
-    guest_cfi_checked = type == 42 && target == (void*)&guest_cfi_target && !diagnostic;
+    if (type == 42 && target == (void*)&guest_cfi_target && !diagnostic)
+        guest_cfi_checked = 1;
+    if (type == 43 && target == (void*)guest_cfi_data_target && !diagnostic)
+        guest_cfi_data_checked = 1;
 }
 extern int fileno(struct guest_stream*);
 extern int fflush(struct guest_stream*);
@@ -252,6 +257,8 @@ __attribute__((visibility("default"))) int fixture_answer(int tens, int ones) {
     if (!check_guest_format()) return 102;
     __cfi_slowpath(42, (void*)&guest_cfi_target);
     if (!guest_cfi_checked) return 116;
+    __cfi_slowpath(43, (void*)guest_cfi_data_target);
+    if (!guest_cfi_data_checked) return 117;
     if (!check_guest_nonlocal_jump()) return 114;
     if (!check_direct_format()) return 103;
     if (!check_guest_scan()) return 109;

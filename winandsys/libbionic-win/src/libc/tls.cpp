@@ -1,5 +1,6 @@
 #include "libc/tls.h"
 #include "libc/sys/random.h"
+#include "libc/stdlib.h"
 #include "libdl/image_lifetime.h"
 
 #include <Windows.h>
@@ -158,15 +159,23 @@ LONG winand_recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
 int winand_enter_guest_fs(uintptr_t* previous) {
     if (!previous) return -1;
     if (!guest_slots[0]) {
-        uintptr_t guard = 0;
-        if (getrandom(&guard, sizeof(guard), 0) != sizeof(guard)) return -1;
-        guest_slots[5] = guard & ~uintptr_t{0xff};
+        if (!guest_slots[5]) {
+            uintptr_t guard = 0;
+            if (getrandom(&guard, sizeof(guard), 0) != sizeof(guard)) return -1;
+            guest_slots[5] = guard & ~uintptr_t{0xff};
+        }
         guest_slots[0] = reinterpret_cast<uintptr_t>(guest_slots);
     }
     static const StackGuardRecovery recovery;
     if (!recovery.handler || !set_guest_fs(guest_slots[0], previous)) return -1;
     ++guest_fs_depth;
     return 0;
+}
+
+void android_reset_stack_guards() {
+    uintptr_t guard = 0;
+    if (getrandom(&guard, sizeof(guard), 0) != sizeof(guard)) bionic_abort();
+    guest_slots[5] = guard & ~uintptr_t{0xff};
 }
 
 void winand_leave_guest_fs(uintptr_t previous) {

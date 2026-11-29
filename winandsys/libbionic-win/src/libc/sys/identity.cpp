@@ -1,10 +1,11 @@
 #include "libc/pwd.h"
 #include "libc/grp.h"
 #include "libc/signal.h"
+#include "libc/sys/capability.h"
 #include "libc/unistd.h"
-#include "libc/errno.h"
-
 #include <cstring>
+
+#include "libc/errno.h"
 
 namespace {
 
@@ -77,7 +78,40 @@ int fail(int error) {
     return -1;
 }
 
+unsigned capability_words(cap_user_header_t header) {
+    switch (header->version) {
+    case _LINUX_CAPABILITY_VERSION_1: return 1;
+    case _LINUX_CAPABILITY_VERSION_2:
+    case _LINUX_CAPABILITY_VERSION_3: return 2;
+    default:
+        header->version = _LINUX_CAPABILITY_VERSION_3;
+        return 0;
+    }
+}
+
 } // namespace
+
+int capget(cap_user_header_t header, cap_user_data_t data) {
+    if (!header) return fail(14);
+    const unsigned words = capability_words(header);
+    if (!data) return 0;
+    if (!words || header->pid < 0) return fail(22);
+    if (header->pid != 0 && header->pid != gettid() && header->pid != getpid()) return fail(3);
+    for (unsigned i = 0; i < words; ++i) data[i] = {};
+    return 0;
+}
+
+int capset(cap_user_header_t header, const struct __user_cap_data_struct* data) {
+    if (!header) return fail(14);
+    const unsigned words = capability_words(header);
+    if (!words || header->pid < 0) return fail(22);
+    if (header->pid != 0 && header->pid != gettid()) return fail(1);
+    if (!data) return fail(14);
+    for (unsigned i = 0; i < words; ++i) {
+        if (data[i].effective || data[i].permitted || data[i].inheritable) return fail(1);
+    }
+    return 0;
+}
 
 uint32_t getuid() { return guest_app_id; }
 uint32_t geteuid() { return getuid(); }
@@ -85,6 +119,25 @@ uint32_t getgid() { return guest_app_id; }
 uint32_t getegid() { return getgid(); }
 int setuid(uint32_t uid) { return uid == getuid() ? 0 : fail(1); }
 int setgid(uint32_t gid) { return gid == getgid() ? 0 : fail(1); }
+
+int setresuid(uint32_t real, uint32_t effective, uint32_t saved) {
+    const auto uid = getuid();
+    return (real == uid || real == UINT32_MAX) &&
+           (effective == uid || effective == UINT32_MAX) &&
+           (saved == uid || saved == UINT32_MAX) ? 0 : fail(1);
+}
+
+int setresgid(uint32_t real, uint32_t effective, uint32_t saved) {
+    const auto gid = getgid();
+    return (real == gid || real == UINT32_MAX) &&
+           (effective == gid || effective == UINT32_MAX) &&
+           (saved == gid || saved == UINT32_MAX) ? 0 : fail(1);
+}
+
+int setgroups(size_t count, const uint32_t*) {
+    if (count > 65536) return fail(22);
+    return count == 0 ? 0 : fail(1);
+}
 
 int getgroups(int count, uint32_t*) {
     return count < 0 ? fail(22) : 0;

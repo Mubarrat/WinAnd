@@ -92,7 +92,8 @@ extern "C" BIONIC_API void __cfi_slowpath_diag(uint64_t type, void* target, void
             if (address < image->base) continue;
             const auto offset = address - image->base;
             for (const auto& header : image->headers) {
-                if (header.p_type != 1 || !(header.p_flags & 1) || offset < header.p_vaddr ||
+                // CFI slow paths may receive vtables from non-executable load segments.
+                if (header.p_type != 1 || offset < header.p_vaddr ||
                     offset - header.p_vaddr >= header.p_memsz) continue;
                 owner = image;
                 break;

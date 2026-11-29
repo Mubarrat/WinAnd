@@ -30,6 +30,7 @@ void* ResolveBionic(std::string_view name) {
 struct NativeGuest {
     winand::elf::Image image;
     bool has_window = false;
+    bool preview = false;
 };
 #endif
 
@@ -40,8 +41,10 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t*, std::uint
 #ifdef WINAND_TEST_ELF_ENGINE
     if (std::wstring_view(package.name) == L"fixture.so") {
         try {
+            const bool preview = guest->argc == 1 && std::wstring_view(guest->argv[0]) == L"--preview";
             *session = new NativeGuest{winand::elf::Image(
-                {static_cast<const char*>(package.data), static_cast<size_t>(package.size)}, ResolveBionic)};
+                {static_cast<const char*>(package.data), static_cast<size_t>(package.size)}, ResolveBionic),
+                false, preview};
             return 0;
         } catch (...) {
             return 94;
@@ -64,7 +67,9 @@ int WINAPI Frame(void* session) {
     const auto& guest = *static_cast<NativeGuest*>(session);
     using Answer = int (__attribute__((sysv_abi)) *)(int, int);
     const auto answer = reinterpret_cast<Answer>(guest.image.FindFunction("fixture_answer"));
-    return guest.has_window && answer ? answer(3, 5) : 95;
+    if (!guest.has_window || !answer) return 95;
+    const int result = answer(3, 5);
+    return guest.preview && result == 42 ? 0 : result;
 #else
     return 0;
 #endif

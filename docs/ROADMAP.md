@@ -1,0 +1,551 @@
+# WinAnd roadmap
+
+See the [README](../README.md#project-status) for current capabilities and app-launch milestones.
+
+## Future Windows desktop integration
+
+WinAnd is intended to provide more than a Windows window containing an Android application. Its long-term desktop integration goal is to make Android applications behave naturally within the Windows environment while retaining their Android application semantics.
+
+The runtime should translate Android application behavior into appropriate Windows interactions rather than introducing unnecessary artificial behavior associated with traditional virtual machines.
+
+### Native application windows
+
+Android applications are intended to appear in independent Windows-native windows.
+
+The windowing experience should integrate with standard Windows conventions, including:
+
+- Native Windows caption and window frame.
+- Minimize, maximize, restore, move, resize, and close.
+- Standard Windows system-menu operations.
+- Application-specific window actions.
+- Window activation and focus management.
+- Native desktop window behavior.
+- Application-specific information and controls.
+
+The intended system menu could combine ordinary Windows window operations with Android-specific actions.
+
+For example, clicking an application's window icon could expose:
+
+- Application information.
+- Application-specific settings.
+- Input binding.
+- Screenshot capture.
+- Window management.
+- Application restart or termination.
+
+The design should use native Windows window-management behavior wherever practical instead of unnecessarily recreating standard desktop functionality.
+
+### Input handling and device semantics
+
+WinAnd aims to provide direct and predictable input handling.
+
+Input should preserve the semantics of the physical device rather than converting every interaction into a simulated touchscreen event.
+
+| Physical input | Intended Android-side behavior |
+| --- | --- |
+| Mouse click | Mouse interaction |
+| Mouse drag | Immediate pointer dragging |
+| Mouse right-click | Context-menu or application-specific mouse action |
+| Mouse wheel | Scroll interaction |
+| Keyboard | Keyboard input with text composition |
+| Touchscreen | Native touch and multitouch events |
+| Controller | Configurable controller bindings |
+
+The intended mouse behavior includes:
+
+- Immediate dragging without artificial hold delays.
+- Native-style text selection.
+- Context-menu interaction.
+- Smooth scrolling.
+- Drag-and-drop where supported.
+- Appropriate mouse-button semantics.
+
+Touchscreen input should retain Android touch behavior, including taps, swipes, pinch gestures, and multitouch interactions.
+
+Keyboard integration should account for Windows text input and IME composition rather than relying only on raw key codes. This includes translating composed text and candidate-selection behavior into Android-compatible input operations.
+
+The goal is to avoid the input latency and unnatural device simulation that can occur when a runtime treats every Windows input device as a touchscreen.
+
+### Advanced input binding
+
+A dedicated input-binding system is planned for mapping keyboard and controller inputs to Android application controls.
+
+Unlike conventional coordinate-only mapping, WinAnd is intended to support several targeting strategies.
+
+| Targeting method | Description |
+| --- | --- |
+| Coordinate-based | Bind an input to a screen coordinate |
+| Layout-based | Resolve a target relative to an application layout |
+| Accessibility-node-based | Identify a control through its accessibility representation |
+| Android-native-node-based | Identify a native Android view or node directly |
+
+Coordinate-based bindings are useful for applications without accessible semantic information. Layout-based bindings can adapt to different window dimensions. Accessibility and Android-native node targeting can provide more stable semantic references when those nodes are exposed.
+
+Accessibility-node-based and Android-native-node-based targeting are preferred where practical because they can avoid many of the problems associated with fixed coordinates.
+
+A binding should resolve its target against the current application hierarchy rather than assuming that a previously observed node remains valid indefinitely. If a target disappears or becomes detached, WinAnd should report the unresolved binding instead of silently activating an unrelated control.
+
+Bindings are intended to be editable and persistent.
+
+Changes should be saved immediately to the machine-generated `.winand-generated.json` configuration, without requiring the user to manually edit configuration files.
+
+The long-term goal is to make input binding work across different resolutions, window sizes, and application layouts while retaining explicit control over how each binding is resolved.
+
+### Windows file associations and URI integration
+
+WinAnd is intended to integrate Android applications with the Windows shell.
+
+Potential integrations include:
+
+- Opening Android-supported files through registered Windows associations.
+- Registering supported URI schemes.
+- Routing incoming URI requests to Android applications.
+- Passing selected files into Android applications.
+- Translating selected Android application identities to Windows applications.
+- Supporting application-specific file and protocol registration.
+
+For example, an Android application registered to handle a particular URI scheme could eventually receive matching Windows-originated URI requests.
+
+Android `ACTION_VIEW` requests for HTTPS resources could also be routed to the Windows default browser where the requested behavior is compatible.
+
+This requires intent-aware routing rather than assuming every Android intent has a direct Windows equivalent.
+
+Package translation should distinguish application-launch substitution from intent-level translation. Replacing an Android package launch with a Windows application does not automatically reproduce every Android intent, permission, or callback.
+
+### Windows-native file dialogs
+
+WinAnd is intended to bridge Android file-selection workflows to Windows-native file dialogs.
+
+Potential integrations include:
+
+- File opening.
+- File saving.
+- Folder selection.
+- Multiple-file selection.
+- Drag-and-drop.
+- Windows shell integration.
+
+Android applications commonly use the Storage Access Framework rather than receiving arbitrary host filesystem paths.
+
+Consequently, a Windows file selection must eventually be represented through appropriate Android-compatible document URIs, permissions, streams, or file descriptors.
+
+Returning a Windows path alone would not provide full Storage Access Framework compatibility.
+
+### Windows-backed storage
+
+The guest filesystem is intended to provide Android-style storage paths over Windows-backed storage.
+
+The longer-term goal includes:
+
+- Shared internal storage.
+- Application-private data.
+- Application-specific cache.
+- Temporary storage.
+- Android system files.
+- Windows-backed capacity reporting.
+- Appropriate guest filesystem permissions.
+- Native Windows filesystem integration.
+
+Application data should remain separate from ordinary shared storage, and the runtime should preserve the distinction between application-private data and user-accessible files.
+
+The filesystem abstraction should make Windows storage available through Android-compatible interfaces without pretending that Windows permissions provide Android-style application isolation.
+
+## Future Android application diagnostics and Developer Tools
+
+A major long-term ambition is to make WinAnd a useful development and inspection environment, not merely an application launcher.
+
+WinAnd Developer Tools is intended to expose the internal behavior of applications running through WinAnd.
+
+The idea is to provide visibility across the Android application, ART, Android framework, native ELF libraries, Bionic, and the Windows compatibility layer.
+
+This would allow developers to inspect an application's execution without treating the Android runtime as an opaque black box.
+
+### Application and process inspection
+
+Potential capabilities include:
+
+- Running application identification.
+- Application package information.
+- Process and thread inspection.
+- Loaded native libraries.
+- Runtime configuration.
+- Android system properties.
+- Application logs.
+- Application lifecycle information.
+- Runtime errors and diagnostics.
+- Memory and resource information.
+- Native and managed execution state.
+
+The tooling should make it possible to understand which application is running, which runtime it uses, which libraries it has loaded, and where execution is currently taking place.
+
+### Filesystem and application-data inspector
+
+A filesystem inspector is intended to expose application-visible storage.
+
+Potential inspection areas include:
+
+- Application-private files.
+- Shared preferences.
+- SQLite databases.
+- Cache directories.
+- External application storage.
+- Shared storage.
+- Temporary files.
+- Android system files.
+- Filesystem metadata.
+- File-access diagnostics.
+
+Developers should be able to navigate application data and inspect relevant files without manually searching through the Windows backing directories.
+
+Database inspection could provide structured views of SQLite databases rather than exposing only raw files.
+
+Sensitive information, such as credentials, tokens, and private application data, should require appropriate authorization and explicit developer access.
+
+### Network inspector
+
+A network inspector is intended to provide visibility into application networking.
+
+Potential features include:
+
+- Active connections.
+- Connection endpoints.
+- DNS activity.
+- Request and response metadata.
+- Transfer sizes.
+- Connection timing.
+- Network errors.
+- Application-associated network activity.
+- Runtime-level network diagnostics.
+
+Where application-level instrumentation is available and authorized, the tooling could also inspect request and response information.
+
+However, merely observing Windows network connections does not reveal all application-level information. TLS-encrypted payloads, remote service state, and data stored only in remote cloud accounts require additional authorized access or application-level integration.
+
+For example, local application backup artifacts and an actual remote Google Drive backup are different things. A local filesystem inspector cannot automatically reveal the contents of a remote backup.
+
+### Android element-tree inspector
+
+The Developer Tools are intended to expose the Android application's UI hierarchy.
+
+Potential views include:
+
+- Android view hierarchy.
+- Element relationships.
+- View identifiers.
+- Text and content descriptions.
+- Bounds and dimensions.
+- Visibility.
+- Enabled and selected state.
+- Accessibility information.
+- Native Android node information.
+
+The accessibility tree and Android-native view hierarchy are related but distinct.
+
+A developer should be able to inspect both where available, understand how elements relate to one another, and identify the actual nodes used by input bindings.
+
+This functionality would also support debugging of layout-dependent and accessibility-dependent input bindings.
+
+### Accessibility and Android-native node inspection
+
+The accessibility inspector is intended to expose the semantic representation of interactive controls.
+
+Potential information includes:
+
+- Accessibility node identity.
+- Content descriptions.
+- Accessible text.
+- Role and class information.
+- Parent-child relationships.
+- Bounds.
+- Available actions.
+- Focus state.
+- Clickability.
+- Accessibility properties.
+
+A separate Android-native node inspector could expose additional native view and node information that is not necessarily represented by the accessibility tree.
+
+The two inspectors would provide complementary views of the application UI.
+
+This is particularly useful for input binding, UI automation, and understanding application accessibility behavior.
+
+### Managed code inspection
+
+Android applications commonly contain DEX bytecode executed by ART.
+
+Developer Tools are intended to provide a way to inspect managed code.
+
+Potential features include:
+
+- DEX file inspection.
+- Class and method browsing.
+- Method signatures.
+- Field information.
+- JNI declarations.
+- Java-like decompilation.
+- Managed execution information.
+- ART method metadata.
+- Relevant runtime diagnostics.
+
+Java-like decompilation would reconstruct readable representations from DEX bytecode. It would not necessarily reproduce the original source code, comments, local variable names, or original formatting.
+
+Obfuscation and compiler transformations can further limit source reconstruction.
+
+### Native code inspection and disassembly
+
+Native Android libraries are ELF shared objects containing machine code.
+
+Developer Tools are intended to provide native inspection capabilities, including:
+
+- ELF module browsing.
+- Exported and imported symbols.
+- Symbol information.
+- Relocations.
+- Native function inspection.
+- Assembly disassembly.
+- Address navigation.
+- Call relationships where available.
+- Native execution diagnostics.
+
+The disassembly view should allow developers to inspect the actual native machine instructions rather than relying only on reconstructed high-level source.
+
+Where symbols and debug information exist, the inspector can provide more meaningful function names and source mappings.
+
+### Cross-layer code navigation
+
+One of the most ambitious Developer Tools features is unified navigation between managed and native execution.
+
+An Android application can begin in Java or Kotlin, enter JNI, execute native code, call Bionic, and eventually reach a Windows API through WinAnd.
+
+The intended inspection experience could follow this chain:
+
+```text
+DEX method
+	|
+	+-- ART managed execution
+		|
+		+-- JNI transition
+			|
+			+-- Native ELF function
+				|
+				+-- Bionic function
+					|
+					+-- WinAnd compatibility implementation
+						|
+						+-- Windows API
+```
+
+This would allow a developer to move between different representations of the same execution path.
+
+For example, a developer could inspect a DEX method, follow its JNI call, inspect the native implementation, examine its Bionic calls, and then inspect the corresponding Windows compatibility operation.
+
+The objective is to make the entire execution pipeline understandable rather than exposing only isolated Android or Windows-level information.
+
+### Interactive execution and development console
+
+Developer Tools are also intended to provide an interactive development environment.
+
+Potential execution environments include:
+
+- Java and ART execution.
+- Native Android ELF functions.
+- C and C++ code compiled for a supported guest environment.
+- Assembly-level inspection and execution.
+- JavaScript where an appropriate runtime is available.
+
+These environments would operate within explicitly selected execution contexts.
+
+Native execution must respect the authority of the target process. It should not silently execute arbitrary code or imply that a separate diagnostic interface creates an independent security boundary.
+
+The intended purpose is application development, runtime investigation, compatibility testing, and controlled diagnostics.
+
+### Developer Tools architecture
+
+The Developer Tools UI is intended to be separate from the Android application's execution process.
+
+A possible architecture is:
+
+```mermaid
+flowchart TB
+	subgraph APP["Android application process"]
+		A["Android application"]
+		B["ART / Android framework"]
+		C["Bionic"]
+		D["Runtime instrumentation"]
+		A --> B --> C --> D
+	end
+
+	subgraph HOST["WinAnd host"]
+		E["Diagnostic service"]
+		F["Event collection"]
+		G["Runtime inspection interface"]
+		E --> F --> G
+	end
+
+	subgraph DEVTOOLS["WinAnd Developer Tools process"]
+		H["Developer Tools UI"]
+		I["Diagnostic client"]
+		H --> I
+	end
+
+	D -->|"Diagnostic events"| E
+	I <-->|"IPC / diagnostic ABI"| G
+```
+
+The runtime-facing diagnostic interface should be stable and independent of the UI implementation.
+
+A possible implementation direction is:
+
+| Layer | Potential technology |
+| --- | --- |
+| Runtime and instrumentation | C++ |
+| Diagnostic interface | Stable C ABI |
+| Communication | IPC |
+| Managed/native bridge | C++/CLI |
+| User interface | WPF with MVVM |
+
+This keeps .NET outside the Android application's normal execution path.
+
+The architecture should also support selective instrumentation so that diagnostic features do not impose unnecessary overhead when they are not being used.
+
+Potential optimization techniques include buffered asynchronous events, compact records, selective tracing, sampling, and on-demand disassembly.
+
+The actual performance impact of each diagnostic feature must be measured rather than assumed to be negligible.
+
+## Future WinAnd Task Manager
+
+A dedicated WinAnd Task Manager is another long-term ambition.
+
+It would provide a Windows-native management interface for applications and processes running through WinAnd.
+
+The Task Manager and Developer Tools would have different responsibilities.
+
+| Component | Main responsibility |
+| --- | --- |
+| WinAnd Task Manager | Process management and resource monitoring |
+| WinAnd Developer Tools | Application internals, debugging, and diagnostics |
+
+Potential Task Manager capabilities include:
+
+- Listing running Android applications.
+- Viewing application process information.
+- Inspecting threads.
+- Viewing loaded native modules.
+- Monitoring memory usage.
+- Monitoring CPU utilization.
+- Inspecting application lifecycle state.
+- Terminating applications.
+- Restarting applications.
+- Displaying runtime information.
+- Identifying the WinAndSys environment used by each process.
+
+The interface should expose Android application information while retaining the conventions of a native Windows management application.
+
+This is a later-stage project and depends on the runtime providing reliable process and resource information.
+
+## Future Android framework and application services
+
+Completing ART initialization is only one part of Android compatibility.
+
+Applications also depend on Android framework APIs and services.
+
+After a successful VM boot, WinAnd needs to progressively implement the framework functionality required by real applications.
+
+Potential areas include:
+
+- Application and Activity lifecycle.
+- Application context.
+- Package management.
+- Resource access.
+- Android message loops.
+- Handler and Looper behavior.
+- Binder-related interfaces.
+- Content providers.
+- Application services.
+- Notifications.
+- Permissions.
+- Storage Access Framework.
+- Android IPC.
+- Window and display APIs.
+- Input and event dispatch.
+
+The implementation should be driven by actual application requirements and compatibility tests rather than assuming that loading ART alone provides a usable Android environment.
+
+A small offline application is an appropriate early target because it can exercise the framework and Activity lifecycle without immediately depending on remote services or Google Play.
+
+## Future graphics and media integration
+
+The current Windows runtime provides Win32 window and DirectComposition infrastructure.
+
+Full Android graphics and media compatibility requires additional work.
+
+Potential graphics backends include:
+
+- ANGLE.
+- Vulkan.
+- Windows graphics APIs.
+- DirectComposition presentation.
+
+The objective is to translate Android rendering requirements into suitable Windows graphics operations while preserving the expected Android application behavior.
+
+Media integration may use Windows-native facilities such as:
+
+- Media Foundation.
+- WASAPI.
+- Windows audio devices.
+- Windows media decoding and encoding capabilities.
+
+These APIs are potential implementation backends, not replacements for the Android-facing APIs themselves. WinAnd would still need to implement the required Android behavior and lifecycle semantics.
+
+## Future application identity and desktop integration
+
+WinAnd is intended to support configurable translation between selected Android package identities and Windows applications.
+
+For example, an Android application might request that a URL be opened through a browser. Depending on the configured policy, WinAnd could route that operation to the Windows default browser instead of launching a separate Android browser.
+
+This should be implemented as an explicit compatibility and integration policy.
+
+Potential areas include:
+
+- Android package-to-Windows application mappings.
+- URI scheme routing.
+- Intent-level translation.
+- Default application integration.
+- File associations.
+- Application-specific desktop behavior.
+
+Package-level substitution and intent-level translation must remain distinct because they have different semantics.
+
+A Windows application that replaces an Android package launch does not automatically implement every Android API, intent, permission, or result callback.
+
+## Future compatibility profiles and device configuration
+
+Android applications sometimes depend on device properties, platform configuration, hardware capabilities, or system-reported environment information.
+
+WinAnd is intended to support configurable runtime profiles for compatibility testing and application-specific behavior.
+
+Potential configuration areas include:
+
+- Android API level.
+- Device model and manufacturer properties.
+- Supported ABI information.
+- Display characteristics.
+- System properties.
+- Runtime feature availability.
+- Selected hardware capabilities.
+- Application-specific compatibility overrides.
+
+Related properties should remain internally consistent. For example, reported device characteristics should agree with the capabilities actually implemented by the runtime.
+
+Profiles should be intended for legitimate compatibility testing and application behavior configuration. WinAnd cannot guarantee that a Windows execution environment is indistinguishable from a physical Android device because the host operating system, hardware, timing, graphics, sensors, and platform services differ.
+
+## Project scope
+
+WinAnd packages existing Android binaries for local Windows use. Android packages keep their compiled code and remain in Android formats inside the EXE.
+
+The project does not transpile Android source into a Windows app or produce a replacement artifact for Google Play.
+
+The runtime design implements the Android APIs apps need on Windows, with phone hardware stacks and a full Android system environment outside its scope.
+
+Google Play Store, Google Mobile Services, and microG compatibility are unverified.
+
+WinAnd does not currently claim compatibility with arbitrary Android applications. Compatibility depends on the Android APIs, native libraries, framework services, and platform behavior required by each application.

@@ -3252,6 +3252,42 @@ int tcsetattr(int fd, int action, const struct termios* attributes) {
     return 0;
 }
 
+int tcflush(int fd, int queue) {
+    if (queue != TCIFLUSH && queue != TCOFLUSH && queue != TCIOFLUSH) return fail(22);
+    const auto file = descriptors().get(fd);
+    if (!file) return fail(9);
+    if (!file->handle || file->handle == INVALID_HANDLE_VALUE) return fail(25);
+    const std::lock_guard lock(file->io);
+    DCB settings{};
+    settings.DCBlength = sizeof(settings);
+    if (GetCommState(file->handle, &settings)) {
+        DWORD flags = 0;
+        if (queue != TCOFLUSH) flags |= PURGE_RXCLEAR;
+        if (queue != TCIFLUSH) flags |= PURGE_TXCLEAR;
+        return PurgeComm(file->handle, flags) ? 0 : fail(windows_error(GetLastError()));
+    }
+    DWORD mode, pending;
+    if (!console_mode(*file, mode)) return fail(25);
+    if (queue != TCIFLUSH || !GetNumberOfConsoleInputEvents(file->handle, &pending)) return fail(95);
+    return FlushConsoleInputBuffer(file->handle) ? 0 : fail(windows_error(GetLastError()));
+}
+
+int tcsendbreak(int fd, int) {
+    const auto file = descriptors().get(fd);
+    if (!file) return fail(9);
+    if (!file->handle || file->handle == INVALID_HANDLE_VALUE) return fail(25);
+    const std::lock_guard lock(file->io);
+    DCB settings{};
+    settings.DCBlength = sizeof(settings);
+    if (!GetCommState(file->handle, &settings)) {
+        DWORD mode;
+        return fail(console_mode(*file, mode) ? 95 : 25);
+    }
+    if (!SetCommBreak(file->handle)) return fail(windows_error(GetLastError()));
+    Sleep(250);
+    return ClearCommBreak(file->handle) ? 0 : fail(windows_error(GetLastError()));
+}
+
 int isatty(int fd) {
     try {
         const auto file = descriptors().get(fd);

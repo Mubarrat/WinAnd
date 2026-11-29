@@ -20,6 +20,13 @@
 
 extern "C" BIONIC_CALL int bionic_fcntl_impl(int fd, int command, int argument);
 
+struct MemoryStream {
+    std::unique_ptr<char[]> owned;
+    char* data = nullptr;
+    size_t capacity = 0, length = 0, position = 0;
+    bool append = false;
+};
+
 struct StreamState {
     int access;
     bool owned;
@@ -31,6 +38,7 @@ struct StreamState {
     size_t buffered = 0;
     bionic_stream* next_buffered = nullptr;
     std::recursive_mutex io;
+    MemoryStream memory;
     std::atomic<int> locking{FSETLOCKING_INTERNAL};
 
     StreamState(int mode, bool dynamic = false) : access(mode & O_ACCMODE), owned(dynamic) {}
@@ -85,11 +93,48 @@ std::mutex buffered_mutex;
 bionic_stream* buffered_streams = nullptr;
 constexpr size_t guest_bufsiz = 1024;
 
+int64_t write_stream(bionic_stream& stream, const char* bytes, size_t size) {
+    auto& memory = stream.state->memory;
+    if (!memory.data) return write(stream.fd, bytes, size);
+    if (!size) return 0;
+    if (memory.append) memory.position = memory.length;
+    const size_t available = memory.capacity - memory.position;
+    const size_t terminator = bytes[size - 1] != '\0';
+    if (available <= terminator) {
+        errno = 28;
+        return -1;
+    }
+    const auto amount = (std::min)(size, available - terminator);
+    const bool terminate = bytes[amount - 1] != '\0';
+    std::memmove(memory.data + memory.position, bytes, amount);
+    memory.position += amount;
+    if (memory.position >= memory.length) {
+        if (terminate && memory.position < memory.capacity) memory.data[memory.position] = '\0';
+        memory.length = memory.position;
+    }
+    return static_cast<int64_t>(amount);
+}
+
+int64_t seek_stream(bionic_stream& stream, int64_t offset, int origin) {
+    auto& memory = stream.state->memory;
+    if (!memory.data) return lseek(stream.fd, offset, origin);
+    const int64_t start = origin == SEEK_SET ? 0 : origin == SEEK_CUR ?
+        static_cast<int64_t>(memory.position) : static_cast<int64_t>(memory.length);
+    if ((origin != SEEK_SET && origin != SEEK_CUR && origin != SEEK_END) ||
+        (origin == SEEK_END && offset > 0) ||
+        offset < -start || offset > static_cast<int64_t>(memory.capacity) - start) {
+        errno = 22;
+        return -1;
+    }
+    memory.position = static_cast<size_t>(start + offset);
+    return start + offset;
+}
+
 // Called with the stream lock held.
 int flush_output(bionic_stream& stream) {
     size_t written = 0;
     while (written < stream.state->buffered) {
-        const auto amount = write(stream.fd, stream.state->buffer + written, stream.state->buffered - written);
+        const auto amount = write_stream(stream, stream.state->buffer + written, stream.state->buffered - written);
         if (amount <= 0) {
             if (amount == 0) errno = 5;
             stream.state->buffered -= written;
@@ -147,7 +192,17 @@ int64_t read_stream(bionic_stream& stream, char* buffer, size_t size) {
         return 1;
     }
     if (stream.state->eof.load(std::memory_order_relaxed)) return 0;
-    const auto result = read(stream.fd, buffer, size);
+    auto& memory = stream.state->memory;
+    int64_t result;
+    if (memory.data) {
+        const auto available = memory.length - (std::min)(memory.position, memory.length);
+        const auto amount = (std::min)(size, available);
+        if (amount) std::memmove(buffer, memory.data + memory.position, amount);
+        memory.position += amount;
+        result = static_cast<int64_t>(amount);
+    } else {
+        result = read(stream.fd, buffer, size);
+    }
     if (result == 0) stream.state->eof.store(true, std::memory_order_relaxed);
     if (result < 0) stream.state->failed.store(true, std::memory_order_relaxed);
     return result;
@@ -161,7 +216,42 @@ bionic_stream* bionic_stderr = &bionic_sF[2];
 }
 
 int bionic_fileno(bionic_stream* stream) {
+    if (stream->state->memory.data) errno = 9;
     return stream->fd;
+}
+
+bionic_stream* fmemopen(void* buffer, size_t capacity, const char* mode) {
+    const int flags = open_flags(mode);
+    if (flags == -1 || capacity > INT64_MAX) {
+        errno = 22;
+        return nullptr;
+    }
+    std::unique_ptr<bionic_stream> stream(allocate_stream(-1, flags));
+    if (!stream) {
+        errno = 12;
+        return nullptr;
+    }
+    auto& memory = stream->state->memory;
+    memory.capacity = capacity;
+    memory.data = static_cast<char*>(buffer);
+    if (!memory.data) {
+        memory.owned.reset(new (std::nothrow) char[capacity ? capacity : 1]{});
+        if (!memory.owned) {
+            errno = 12;
+            return nullptr;
+        }
+        memory.data = memory.owned.get();
+    }
+    if (flags & O_APPEND) {
+        const auto* end = static_cast<const char*>(std::memchr(memory.data, 0, capacity));
+        memory.position = memory.length = end ? static_cast<size_t>(end - memory.data) : capacity;
+        memory.append = true;
+    } else if (flags & O_TRUNC) {
+        if (capacity) memory.data[0] = '\0';
+    } else {
+        memory.length = capacity;
+    }
+    return stream.release();
 }
 
 bionic_stream* bionic_fopen(const char* path, const char* mode) {
@@ -233,7 +323,7 @@ int bionic_fclose(bionic_stream* stream) {
         stream->state->buffer = nullptr;
     }
     const int saved = errno;
-    const int result = close(stream->fd);
+    const int result = stream->state->memory.data ? 0 : close(stream->fd);
     if (stream->state->owned) delete stream;
     if (flush != 0) {
         errno = saved;
@@ -480,7 +570,7 @@ int bionic_fseek(bionic_stream* stream, int64_t offset, int origin) {
     auto lock = stream->state->lock_io();
     if (flush_output(*stream) != 0) return -1;
     if (origin == SEEK_CUR && stream->state->pushed) {
-        const auto position = lseek(stream->fd, 0, SEEK_CUR);
+        const auto position = seek_stream(*stream, 0, SEEK_CUR);
         if (position < 0) return -1;
         if (position > 0) {
             const auto rewind = (std::min)(position, static_cast<int64_t>(stream->state->pushed));
@@ -491,7 +581,7 @@ int bionic_fseek(bionic_stream* stream, int64_t offset, int origin) {
             offset -= rewind;
         }
     }
-    if (lseek(stream->fd, offset, origin) < 0) return -1;
+    if (seek_stream(*stream, offset, origin) < 0) return -1;
     stream->state->pushed = 0;
     stream->state->eof.store(false, std::memory_order_relaxed);
     return 0;
@@ -499,7 +589,7 @@ int bionic_fseek(bionic_stream* stream, int64_t offset, int origin) {
 
 int64_t bionic_ftell(bionic_stream* stream) {
     auto lock = stream->state->lock_io();
-    const auto position = lseek(stream->fd, 0, SEEK_CUR);
+    const auto position = seek_stream(*stream, 0, SEEK_CUR);
     if (position >= 0 && stream->state->buffered) {
         if (position > INT64_MAX - static_cast<int64_t>(stream->state->buffered)) {
             errno = 75;
@@ -566,7 +656,7 @@ size_t bionic_fwrite(const void* data, size_t size, size_t count, bionic_stream*
             written += chunk;
             continue;
         }
-        const auto result = write(stream->fd, bytes + written, total - written);
+        const auto result = write_stream(*stream, bytes + written, total - written);
         if (result <= 0) {
             if (result == 0) errno = 5;
             stream->state->failed.store(true, std::memory_order_relaxed);

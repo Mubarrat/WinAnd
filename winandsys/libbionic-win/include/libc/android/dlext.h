@@ -38,6 +38,9 @@ BIONIC_API void* android_dlopen_ext(const char* filename, int flags, const andro
 BIONIC_API void android_get_LD_LIBRARY_PATH(char* buffer, size_t size);
 BIONIC_API void android_set_application_target_sdk_version(int target);
 BIONIC_API int android_get_application_target_sdk_version(void);
+typedef void (BIONIC_CALL *bionic_dlwarning_callback)(void*, const char*);
+BIONIC_API void android_dlwarning(void* context, bionic_dlwarning_callback callback);
+BIONIC_API void android_set_16kb_appcompat_mode(bool enable);
 BIONIC_API struct android_namespace_t* android_get_exported_namespace(const char* name);
 BIONIC_API struct android_namespace_t* android_create_namespace(const char* name,
     const char* library_path, const char* default_path, uint64_t type,

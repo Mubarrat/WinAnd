@@ -1,4 +1,5 @@
 #include <array>
+#include <algorithm>
 #include "libc/bionic/malloc.h"
 #include "libc/unwind/exception.h"
 #include "libc/string.h"
@@ -16,6 +17,7 @@
 
 #include <Windows.h>
 #include <bit>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
@@ -383,6 +385,17 @@ void guest_log_mask_reports_previous_state() {
     require(std::string_view(strsignal(42)) == "Real-time signal 0");
 }
 
+void guest_setenv_updates_environ_and_honors_overwrite() {
+    const char name[] = "WINAND_LIBC_TEST_SETENV";
+    require(setenv(name, "initial", 1) == 0);
+    require(setenv(name, "ignored", 0) == 0);
+    require(std::string_view(bionic_getenv(name)) == "initial");
+    require(setenv(name, "", 1) == 0 && bionic_getenv(name) && !*bionic_getenv(name));
+    require(setenv("WINAND_LIBC_TEST_setenv", "lower", 1) == 0 && !*bionic_getenv(name));
+    require(std::string_view(bionic_getenv("WINAND_LIBC_TEST_setenv")) == "lower");
+    require(setenv("bad=name", "x", 1) == -1 && errno == 22);
+}
+
 void guest_environment_exports_a_terminated_entry_list() {
     // Arrange
     const auto module = GetModuleHandleW(L"libbionic-win.dll");
@@ -394,7 +407,15 @@ void guest_environment_exports_a_terminated_entry_list() {
     if (variable && *variable && expected) {
         for (const char* const* entry = *variable; *entry; ++entry) {
             const std::string_view text(*entry);
-            if (text.starts_with("SystemRoot=") && text.substr(11) == expected) found = true;
+            constexpr std::string_view name = "SystemRoot=";
+            const auto equal_case_insensitive = [](unsigned char left, unsigned char right) {
+                return std::tolower(left) == std::tolower(right);
+            };
+            if (text.size() >= name.size() &&
+                std::equal(text.begin(), text.begin() + name.size(), name.begin(),
+                           equal_case_insensitive) &&
+                text.substr(name.size()) == expected)
+                found = true;
         }
     }
 
@@ -552,6 +573,8 @@ void system_property_updates_preserve_handles_and_wake_waiters() {
     require(property != nullptr);
     const auto old_serial = __system_property_serial(property);
     const auto old_area = __system_property_area_serial();
+    require(__system_properties_zygote_reload() == -1);
+    require(__system_property_area_serial() == old_area);
     const bionic_timespec timeout{1, 0};
     uint32_t serial = 0;
 
@@ -757,6 +780,7 @@ void run_string_tests() {
     heap_statistics_track_live_bytes_across_resize_and_free();
     guest_log_mask_reports_previous_state();
     guest_environment_exports_a_terminated_entry_list();
+    guest_setenv_updates_environ_and_honors_overwrite();
     guest_wide_numbers_preserve_lp64_ranges_and_input_positions();
     guest_wide_classification_uses_unicode_scalar_values();
     guest_wide_string_operations_use_four_byte_elements();

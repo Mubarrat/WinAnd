@@ -21,6 +21,14 @@ int unsupported() {
 int fork() { return unsupported(); }
 int vfork() { return fork(); }
 
+int clone(int (BIONIC_CALL *entry)(void*), void* child_stack, int, void*, ...) {
+    if (!entry || !child_stack) {
+        errno = 22;
+        return -1;
+    }
+    return unsupported();
+}
+
 int execve(const char*, char* const[], char* const[]) { return unsupported(); }
 
 int execv(const char* path, char* const argv[]) { return execve(path, argv, nullptr); }

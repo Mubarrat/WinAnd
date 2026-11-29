@@ -27,6 +27,7 @@ BIONIC_API void __system_property_read_callback(const prop_info* property,
     winand_property_callback callback, void* cookie);
 BIONIC_API uint32_t __system_property_serial(const prop_info* property);
 BIONIC_API uint32_t __system_property_area_serial(void);
+BIONIC_API int __system_properties_zygote_reload(void);
 BIONIC_API bool __system_property_wait(const prop_info* property, uint32_t old_serial,
     uint32_t* new_serial, const struct bionic_timespec* timeout);
 BIONIC_API int winand_property_seed(const char* name, const char* value);

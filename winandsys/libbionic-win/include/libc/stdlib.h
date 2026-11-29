@@ -30,6 +30,7 @@ BIONIC_API bionic_long_double bionic_strtold_l(const char* text, char** end, bio
 #endif
 BIONIC_API float bionic_strtof_l(const char* text, char** end, bionic_locale_t locale);
 BIONIC_API char* bionic_getenv(const char* name);
+BIONIC_API int setenv(const char* name, const char* value, int overwrite);
 BIONIC_API char* secure_getenv(const char* name);
 BIONIC_API const char* getprogname(void);
 BIONIC_API void setprogname(const char* name);

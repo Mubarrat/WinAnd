@@ -6,7 +6,7 @@ Contributions can include compatibility reports, fixes, C++ tests, and documenta
 
 Include the WinAnd revision, command and options, Windows version and architecture, and the runtime revision or folder in use. Describe what you expected and what happened. For launch failures, include the complete diagnostic and the output of `winand doctor --json`. Identify the input format and whether split APKs were involved when relevant.
 
-For an ART import failure, attach the file shown under **Full report** in the launch dialog. Include the Android image revision so the imports can be compared against the same staged libraries. See the [ART diagnostics guide](winand/SUPPORT.md#art-startup-diagnostics).
+For an ART import failure, attach the file shown under **Full report** in the launch dialog. Include the AOSP branch, target, and build ID. For a VM probe failure, include the last startup stage and the translation plans used. See the [ART diagnostics guide](winand/SUPPORT.md#art-startup-diagnostics).
 
 Use a small, redistributable reproduction when possible. Remove credentials and personal information from logs. Send suspected vulnerabilities through the [private security reporting process](SECURITY.md).
 

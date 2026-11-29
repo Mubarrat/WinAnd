@@ -42,6 +42,7 @@ EXPORTS
     getwchar=bionic_getwchar PRIVATE
     putwchar=bionic_putwchar PRIVATE
     getaddrinfo=bionic_getaddrinfo PRIVATE
+    res_mkquery=bionic_res_mkquery PRIVATE
     open
     open64
     openat

@@ -81,6 +81,11 @@ static void check_android_system_namespace() {
             if (std::string_view(name) != "libandroid.so" || flags != RTLD_NOW) return nullptr;
             ++*static_cast<int*>(context);
             return context;
+        },
+        [](void* context, const char* name, int flags) noexcept -> void* {
+            if (std::string_view(name) != "libopenjdk.so" || flags != RTLD_NOW) return nullptr;
+            ++*static_cast<int*>(context);
+            return context;
         }};
     const auto* previous = winand_set_dl_backend(&backend);
     android_dlextinfo options{};
@@ -89,15 +94,27 @@ static void check_android_system_namespace() {
     const auto* unknown = android_get_exported_namespace("unknown");
     const auto* opened = android_dlopen_ext("libandroid.so", RTLD_NOW, &options);
     const auto* invalid_flags = android_dlopen_ext("libandroid.so", -1, &options);
+    const auto* system_namespace = options.library_namespace;
+    options.library_namespace = android_get_exported_namespace("com_android_art");
+    const bool distinct = options.library_namespace && options.library_namespace != system_namespace;
+    const auto* art = android_dlopen_ext("libopenjdk.so", RTLD_NOW, &options);
     options.library_namespace = nullptr;
     const auto* invalid_namespace = android_dlopen_ext("libandroid.so", RTLD_NOW, &options);
     dlerror();
     winand_set_dl_backend(previous);
-    if (unknown || opened != &calls || invalid_flags || invalid_namespace || calls != 1)
-        throw std::runtime_error("Guest system namespace did not validate or dispatch its open");
+    if (unknown || opened != &calls || invalid_flags || !distinct || art != &calls ||
+        invalid_namespace || calls != 2)
+        throw std::runtime_error("Guest namespaces did not validate or dispatch their opens");
 }
 
 static void check_android_dlopen_ext() {
+    bool warned = false;
+    android_dlwarning(&warned, [](void* context, const char* message) BIONIC_CALL {
+        *static_cast<bool*>(context) = message == nullptr;
+    });
+    if (!warned) throw std::runtime_error("Guest linker did not report an empty warning");
+    android_set_16kb_appcompat_mode(true);
+    android_set_16kb_appcompat_mode(false);
     // Arrange
     int opened = 0;
     const WinAndDlBackend backend{&opened,

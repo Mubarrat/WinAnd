@@ -79,6 +79,23 @@ int getrlimit64(int resource, struct rlimit64* limit) {
     return result;
 }
 
+int setrlimit(int resource, const struct rlimit* limit) {
+    if (!limit) return fail(14);
+    if (limit->rlim_cur > limit->rlim_max) return fail(22);
+    struct rlimit current{};
+    if (const int result = getrlimit(resource, &current); result != 0) return result;
+    if (limit->rlim_max > current.rlim_max) return fail(1);
+    if (limit->rlim_cur != current.rlim_cur || limit->rlim_max != current.rlim_max)
+        return fail(95);
+    return 0;
+}
+
+int setrlimit64(int resource, const struct rlimit64* limit) {
+    if (!limit) return fail(14);
+    const struct rlimit value{limit->rlim_cur, limit->rlim_max};
+    return setrlimit(resource, &value);
+}
+
 int getrusage(int who, bionic_rusage* usage) {
     static_assert(sizeof(bionic_rusage) == 144 && offsetof(bionic_rusage, ru_maxrss) == 32);
     if (!usage) return fail(14);

@@ -3,9 +3,11 @@
 
 #include <filesystem>
 #include <iostream>
+#include <string_view>
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 2 && argc != 3)
+    const bool preview = argc == 4 && std::wstring_view(argv[3]) == L"--preview";
+    if (argc != 2 && argc != 3 && !preview)
         return 1;
 
     // Arrange
@@ -23,8 +25,16 @@ int wmain(int argc, wchar_t** argv) {
 
     // Act
     const auto launch = [&](const WinAndPackageV1& guest) {
-        return entry ? entry(GetModuleHandleW(nullptr), argv[0], folder.c_str(), 1, &guest, 0, nullptr) : 0;
+        const wchar_t* options[] = {L"--preview"};
+        return entry ? entry(GetModuleHandleW(nullptr), argv[0], folder.c_str(), 1, &guest,
+                             preview ? 1 : 0, preview ? options : nullptr) : 0;
     };
+    if (preview) {
+        const winand::PackageFile elf(argv[2]);
+        const auto code = launch({L"fixture.so", elf.bytes().data(), elf.bytes().size()});
+        FreeLibrary(module);
+        return compatible && entry && code == 0 ? 0 : 1;
+    }
     auto code = launch(package);
     if (code == 42 && argc == 3) {
         const winand::PackageFile elf(argv[2]);

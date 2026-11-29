@@ -21,6 +21,7 @@ BIONIC_API void* __tls_get_addr(const struct bionic_tls_index* index);
 BIONIC_API int winand_enter_guest_fs(uintptr_t* previous);
 BIONIC_API void winand_leave_guest_fs(uintptr_t previous);
 BIONIC_API uintptr_t winand_guest_gs_base(void);
+BIONIC_API void android_reset_stack_guards(void);
 BIONIC_API uint64_t winand_guest_gs_static_tls_layout(void);
 BIONIC_API void winand_enter_guest_gs_translation(void);
 BIONIC_API void winand_leave_guest_gs_translation(void);

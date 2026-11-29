@@ -75,13 +75,18 @@ void* android_dlopen_ext(const char* filename, int flags, const android_dlextinf
         return nullptr;
     }
     if (info && info->flags == ANDROID_DLEXT_USE_NAMESPACE) {
-        if (!backend || !backend->open_system || !info->library_namespace ||
-            info->library_namespace != reinterpret_cast<const android_namespace_t*>(backend) ||
-            !filename || (flags & ~supported_open_flags)) {
-            set_error("android_dlopen_ext failed", "invalid system namespace request");
+        decltype(WinAndDlBackend::open_system) open = nullptr;
+        if (backend && info->library_namespace) {
+            if (info->library_namespace == reinterpret_cast<const android_namespace_t*>(&backend->open_system))
+                open = backend->open_system;
+            else if (info->library_namespace == reinterpret_cast<const android_namespace_t*>(&backend->open_art))
+                open = backend->open_art;
+        }
+        if (!open || !filename || (flags & ~supported_open_flags)) {
+            set_error("android_dlopen_ext failed", "invalid namespace request");
             return nullptr;
         }
-        auto* handle = backend->open_system(backend->context, filename, flags);
+        auto* handle = open(backend->context, filename, flags);
         if (!handle) set_error("android_dlopen_ext failed", filename);
         return handle;
     }
@@ -105,10 +110,23 @@ int android_get_application_target_sdk_version() {
     return target_sdk.load(std::memory_order_relaxed);
 }
 
+void android_dlwarning(void* context, bionic_dlwarning_callback callback) {
+    // WinAnd has no advisory linker warnings. Errors are reported by dlerror.
+    if (callback) callback(context, nullptr);
+}
+
+void android_set_16kb_appcompat_mode(bool) {
+    // Windows x64 uses 4 KiB commit pages, so 4 KiB ELF mappings need no 16 KiB fallback.
+}
+
 android_namespace_t* android_get_exported_namespace(const char* name) {
-    if (!backend || !backend->open_system || !name || std::strcmp(name, "system") != 0)
-        return nullptr;
-    return reinterpret_cast<android_namespace_t*>(const_cast<WinAndDlBackend*>(backend));
+    if (!backend || !name) return nullptr;
+    auto* active = const_cast<WinAndDlBackend*>(backend);
+    if (active->open_system && std::strcmp(name, "system") == 0)
+        return reinterpret_cast<android_namespace_t*>(&active->open_system);
+    if (active->open_art && std::strcmp(name, "com_android_art") == 0)
+        return reinterpret_cast<android_namespace_t*>(&active->open_art);
+    return nullptr;
 }
 
 android_namespace_t* android_create_namespace(const char*, const char*, const char*,

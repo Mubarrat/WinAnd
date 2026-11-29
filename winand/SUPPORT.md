@@ -178,7 +178,7 @@ complete symbol list also goes to stderr and Windows debug output.
 | `libandroid.so` | 25 |
 | `libandroid_runtime.so` | 25 |
 
-These results use AOSP CI build 16968706 (Android 17, x86-64). Both framework
+This earlier audit used AOSP CI build 16968706 (Android 17, x86-64). Both framework
 audits report the same 25 symbols. The extracted tethering APEX supplies
 the connectivity library required by `libandroid.so`.
 `android_getaddrinfofornet` supports the default network. Explicit network
@@ -197,11 +197,12 @@ $env:WINAND_ART_UBSAN_PLAN = python $planner "$runtime/system/lib64/libclang_rt.
 $env:WINAND_ART_VM_PROBE = '1'
 ```
 
-The bridge checks the ELF SHA-256 before applying each plan. The probe runs
-in interpreted mode and reached native library preload after guest GS setup
-and sanitizer syscall translation. ART JIT output remains open. The latest
-verification covered tests and imports. A successful `JNI_CreateJavaVM`
-call, a DEX method, and a visible Activity in an offline APK remain unverified.
+The bridge checks the ELF SHA-256 before applying each plan. On AOSP CI
+build 16968706, the interpreted probe passed guest GS setup and ICU
+initialization. The bridge seeds the guest ICU and timezone APEX paths
+and adds the staged ICU JAR to the boot classpath. The next observed
+blocker was 18 unresolved imports while loading libjavacore.so. A successful
+JNI_CreateJavaVM call, DEX execution, and a visible Activity remain unverified.
 
 ### Runtime regression tests
 

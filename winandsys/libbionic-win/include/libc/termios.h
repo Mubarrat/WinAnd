@@ -23,6 +23,9 @@ typedef uint8_t cc_t;
 #define TCSANOW 0
 #define TCSADRAIN 1
 #define TCSAFLUSH 2
+#define TCIFLUSH 0
+#define TCOFLUSH 1
+#define TCIOFLUSH 2
 
 struct termios {
     tcflag_t c_iflag, c_oflag, c_cflag, c_lflag;
@@ -35,6 +38,8 @@ extern "C" {
 #endif
 BIONIC_API int tcgetattr(int fd, struct termios* attributes);
 BIONIC_API int tcsetattr(int fd, int action, const struct termios* attributes);
+BIONIC_API int tcflush(int fd, int queue);
+BIONIC_API int tcsendbreak(int fd, int duration);
 #ifdef __cplusplus
 }
 #endif

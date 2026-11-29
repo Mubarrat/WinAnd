@@ -43,6 +43,7 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
     case 57: return fork();
     case 59: return execve(reinterpret_cast<const char*>(a), reinterpret_cast<char* const*>(b),
                            reinterpret_cast<char* const*>(c));
+    case 89: return readlink(reinterpret_cast<const char*>(a), reinterpret_cast<char*>(b), c);
     case 95: return umask(static_cast<uint32_t>(a));
     case 97: return getrlimit(fd, reinterpret_cast<struct rlimit*>(b));
     case 99: return sysinfo(reinterpret_cast<struct sysinfo*>(a));
@@ -60,6 +61,7 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
     case 257: return openat(fd, reinterpret_cast<const char*>(b), static_cast<int>(c),
                             static_cast<unsigned>(d));
     case 259: return mknodat(fd, reinterpret_cast<const char*>(b), static_cast<uint32_t>(c), d);
+    case 267: return readlinkat(fd, reinterpret_cast<const char*>(b), reinterpret_cast<char*>(c), d);
     case 272: return unshare(static_cast<int>(a));
     case 283: return timerfd_create(fd, static_cast<int>(b));
     case 286: return timerfd_settime(fd, static_cast<int>(b),

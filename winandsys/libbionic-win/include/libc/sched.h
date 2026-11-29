@@ -13,6 +13,8 @@ extern "C" {
 
 BIONIC_API int __sched_cpucount(size_t size, const void* set);
 BIONIC_API int sched_yield(void);
+BIONIC_API int clone(int (BIONIC_CALL *entry)(void*), void* child_stack, int flags,
+                     void* argument, ...);
 BIONIC_API int unshare(int flags);
 BIONIC_API int sched_getparam(int thread, struct sched_param* param);
 BIONIC_API int sched_getscheduler(int thread);

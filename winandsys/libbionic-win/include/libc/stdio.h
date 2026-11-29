@@ -19,6 +19,7 @@ BIONIC_API int renameat2(int old_dirfd, const char* old_path, int new_dirfd,
                         const char* new_path, unsigned flags);
 typedef struct bionic_stream bionic_stream;
 BIONIC_API bionic_stream* bionic_fopen(const char* path, const char* mode);
+BIONIC_API bionic_stream* fmemopen(void* buffer, size_t capacity, const char* mode);
 BIONIC_API bionic_stream* bionic_fdopen(int fd, const char* mode);
 BIONIC_API bionic_stream* bionic_tmpfile(void);
 BIONIC_API bionic_stream* bionic_tmpfile64(void);

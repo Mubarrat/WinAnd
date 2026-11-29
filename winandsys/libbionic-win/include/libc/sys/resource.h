@@ -26,6 +26,8 @@ extern "C" {
 BIONIC_API int getrusage(int who, struct bionic_rusage* usage);
 BIONIC_API int getrlimit(int resource, struct rlimit* limit);
 BIONIC_API int getrlimit64(int resource, struct rlimit64* limit);
+BIONIC_API int setrlimit(int resource, const struct rlimit* limit);
+BIONIC_API int setrlimit64(int resource, const struct rlimit64* limit);
 BIONIC_API int getpriority(int which, uint32_t who);
 BIONIC_API int setpriority(int which, uint32_t who, int priority);
 
