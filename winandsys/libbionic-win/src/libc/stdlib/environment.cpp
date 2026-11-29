@@ -77,6 +77,28 @@ int setenv(const char* name, const char* value, int overwrite) {
     }
 }
 
+int bionic_unsetenv(const char* name) {
+    if (!name || !*name || std::strchr(name, '=')) {
+        errno = 22;
+        return -1;
+    }
+    const std::lock_guard lock(environment_mutex);
+    try {
+        const std::string_view key(name);
+        std::vector<char*> next;
+        for (auto** entry = bionic_environ; entry && *entry; ++entry) {
+            if (!matches(*entry, key)) next.push_back(*entry);
+        }
+        next.push_back(nullptr);
+        environment_entries.swap(next);
+        bionic_environ = environment_entries.data();
+        return 0;
+    } catch (const std::bad_alloc&) {
+        errno = 12;
+        return -1;
+    }
+}
+
 char* secure_getenv(const char* name) {
     // Windows launches the host with its final token and environment.
     return bionic_getenv(name);

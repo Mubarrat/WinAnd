@@ -12,6 +12,7 @@
 
 #include "libc/sys/socket.h"
 #include "libc/netdb.h"
+#undef getnameinfo
 #define WINAND_BIONIC_NATIVE_INTERFACE_NAMES
 #include "libc/net/if.h"
 #undef WINAND_BIONIC_NATIVE_INTERFACE_NAMES
@@ -395,13 +396,53 @@ unsigned bionic_if_nametoindex(const char* name) {
         errno = 14;
         return 0;
     }
-    if (std::strlen(name) >= BIONIC_IF_NAMESIZE) {
-        errno = 19;
-        return 0;
-    }
     const auto index = ::if_nametoindex(std::strcmp(name, "lo") == 0 ? "loopback_0" : name);
-    if (!index) errno = 19;
-    return index;
+    if (index) return index;
+
+    if (name[0] == 'i' && name[1] == 'f' && name[2]) {
+        unsigned parsed = 0;
+        for (const char* digit = name + 2; *digit; ++digit) {
+            if (*digit < '0' || *digit > '9' ||
+                parsed > (UINT_MAX - static_cast<unsigned>(*digit - '0')) / 10) {
+                errno = 19;
+                return 0;
+            }
+            parsed = parsed * 10 + static_cast<unsigned>(*digit - '0');
+        }
+        char native_name[256]{};
+        if (parsed && ::if_indextoname(parsed, native_name) &&
+            std::strlen(native_name) >= BIONIC_IF_NAMESIZE)
+            return parsed;
+    }
+    errno = 19;
+    return 0;
+}
+
+char* bionic_if_indextoname(unsigned index, char* name) {
+    if (!name) {
+        errno = 14;
+        return nullptr;
+    }
+    char native_name[256]{};
+    if (!index || !::if_indextoname(index, native_name)) {
+        errno = 19;
+        return nullptr;
+    }
+    if (std::strcmp(native_name, "loopback_0") == 0) {
+        std::memcpy(name, "lo", 3);
+        return name;
+    }
+    const size_t length = std::strlen(native_name);
+    if (length >= BIONIC_IF_NAMESIZE) {
+        const int written = std::snprintf(name, BIONIC_IF_NAMESIZE, "if%u", index);
+        if (written < 0 || written >= BIONIC_IF_NAMESIZE) {
+            errno = 19;
+            return nullptr;
+        }
+    } else {
+        std::memcpy(name, native_name, length + 1);
+    }
+    return name;
 }
 
 int bionic_inet_pton(int family, const char* text, void* address) {
@@ -526,6 +567,26 @@ int bionic_getaddrinfo(const char* node, const char* service,
     }
     freeaddrinfo(addresses);
     return *output ? 0 : 7;
+}
+
+int bionic_getnameinfo(const bionic_sockaddr* address, bionic_socklen_t address_length,
+                       char* host, bionic_socklen_t host_length, char* service,
+                       bionic_socklen_t service_length, int flags) {
+    constexpr int accepted = BIONIC_NI_NOFQDN | BIONIC_NI_NUMERICHOST |
+        BIONIC_NI_NAMEREQD | BIONIC_NI_NUMERICSERV | BIONIC_NI_DGRAM;
+    if (flags & ~accepted) return 3;
+    if ((!host && host_length) || (!service && service_length)) {
+        errno = 14;
+        return 11;
+    }
+    sockaddr_storage native{};
+    int native_length = 0;
+    if (!input_address(address, address_length, native, native_length)) return 11;
+    const int startup = winsock_startup();
+    if (startup) return address_error(startup);
+    const int status = ::getnameinfo(reinterpret_cast<const sockaddr*>(&native), native_length,
+        host, host_length, service, service_length, flags);
+    return status ? address_error(status) : 0;
 }
 
 int android_getaddrinfofornet(const char* node, const char* service,

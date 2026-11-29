@@ -1,5 +1,6 @@
 #include "libc/fcntl.h"
 #include "libc/dirent.h"
+#include "libc/ifaddrs.h"
 #include "libc/linux/ashmem.h"
 #include "libc/malloc.h"
 #include "libc/netdb.h"
@@ -509,6 +510,28 @@ void numeric_address_lookup_uses_android_ipv6_layout() {
     require(addresses->ai_addr && addresses->ai_addr->sa_family == BIONIC_AF_INET6);
     require(addresses->ai_addrlen == 28 && addresses->ai_socktype == BIONIC_SOCK_STREAM);
     bionic_freeaddrinfo(addresses);
+}
+
+void interface_addresses_use_android_socket_families() {
+    // Arrange
+    bionic_ifaddrs* addresses = nullptr;
+
+    // Act
+    const int status = bionic_getifaddrs(&addresses);
+    const int invalid_status = bionic_getifaddrs(nullptr);
+    const int invalid_error = errno;
+
+    // Assert
+    require(status == 0);
+    require(invalid_status == -1 && invalid_error == 14);
+    for (const auto* address = addresses; address; address = address->ifa_next) {
+        require(address->ifa_name && address->ifa_name[0]);
+        require(address->ifa_addr && address->ifa_netmask);
+        const auto family = address->ifa_addr->sa_family;
+        require(family == BIONIC_AF_INET || family == BIONIC_AF_INET6);
+        require(address->ifa_netmask->sa_family == family);
+    }
+    bionic_freeifaddrs(addresses);
 }
 
 void resolver_builds_queries_and_rejects_small_buffers() {
@@ -2641,6 +2664,7 @@ void run_vfs_io_tests() {
     fdopen_preserves_offset_and_applies_append_to_duplicates();
     terminal_query_distinguishes_virtual_devices_from_invalid_fds();
     numeric_address_lookup_uses_android_ipv6_layout();
+    interface_addresses_use_android_socket_families();
     resolver_builds_queries_and_rejects_small_buffers();
     ancillary_headers_reject_truncated_and_overflowing_lengths();
     temporary_vfs_entries_preserve_suffix_and_are_canonicalized();

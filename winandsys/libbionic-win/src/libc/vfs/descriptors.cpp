@@ -2655,6 +2655,14 @@ uint64_t android_fdsan_create_owner_tag(int type, uint64_t value) {
     return (static_cast<uint64_t>(type) << 56) | (value & UINT64_C(0x00ffffffffffffff));
 }
 
+uint8_t android_fdsan_get_tag_type(uint64_t tag) {
+    return static_cast<uint8_t>(tag >> 56);
+}
+
+uint64_t android_fdsan_get_tag_value(uint64_t tag) {
+    return tag & UINT64_C(0x00ffffffffffffff);
+}
+
 int android_fdsan_close_with_tag(int fd, uint64_t tag) {
     const int result = descriptors().remove(fd, tag);
     if (result == 0) notify_poll();
@@ -3249,6 +3257,14 @@ int tcsetattr(int fd, int action, const struct termios* attributes) {
     if (!SetConsoleMode(file->handle, mode)) return fail(windows_error(GetLastError()));
     if (input && action == TCSAFLUSH && !FlushConsoleInputBuffer(file->handle))
         return fail(windows_error(GetLastError()));
+    return 0;
+}
+
+int tcdrain(int fd) {
+    const auto file = descriptors().get(fd);
+    if (!file) return fail(9);
+    DWORD mode;
+    if (!console_mode(*file, mode)) return fail(25);
     return 0;
 }
 

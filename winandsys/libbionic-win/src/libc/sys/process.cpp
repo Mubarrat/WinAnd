@@ -2,6 +2,9 @@
 #include "libc/unistd.h"
 #include "libc/stdlib.h"
 
+#include <Windows.h>
+#include <TlHelp32.h>
+
 #include <new>
 #include <string>
 #include <string_view>
@@ -23,6 +26,47 @@ int vfork() { return fork(); }
 
 int clone(int (BIONIC_CALL *entry)(void*), void* child_stack, int, void*, ...) {
     if (!entry || !child_stack) {
+        errno = 22;
+        return -1;
+    }
+    return unsupported();
+}
+
+int getppid() {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        errno = 5;
+        return -1;
+    }
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (entry.th32ProcessID == GetCurrentProcessId()) {
+                CloseHandle(snapshot);
+                return static_cast<int>(entry.th32ParentProcessID);
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    errno = 5;
+    return -1;
+}
+
+int setsid() {
+    return getpid();
+}
+
+int bionic_mkfifo(const char* path, uint32_t) {
+    if (!path) {
+        errno = 14;
+        return -1;
+    }
+    return unsupported();
+}
+
+int64_t bionic_splice(int, int64_t*, int, int64_t*, size_t, unsigned int flags) {
+    if (flags & ~0x0fU) {
         errno = 22;
         return -1;
     }

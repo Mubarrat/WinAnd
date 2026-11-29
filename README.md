@@ -9,7 +9,7 @@ WinAnd packages Android apps as Windows executables and provides a Windows-nativ
 | Area | Current result |
 | --- | --- |
 | Windows launcher | Inspect and package APKs and bundles, select a runtime, and open the Win32 host. |
-| Android native code | ELF fixtures cover relocations, dynamic TLS, unwinding, guest GS translation, and inline Linux syscalls. Bionic coverage is partial. |
+| Android native code | ELF fixtures cover relocations, dynamic TLS, unwinding, guest GS translation, and inline Linux syscalls. Bionic coverage is partial and includes Windows-backed IPv4 and IPv6 interface enumeration. |
 | Stock ART | The Android 17 x86-64 probe passed guest GS setup and ICU initialization before stopping on 18 unresolved imports while loading libjavacore.so. |
 | VM and app launch | Successful JNI_CreateJavaVM, DEX execution, and a visible Activity remain unverified. |
 

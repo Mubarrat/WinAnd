@@ -134,6 +134,15 @@ int setresgid(uint32_t real, uint32_t effective, uint32_t saved) {
            (saved == gid || saved == UINT32_MAX) ? 0 : fail(1);
 }
 
+int seteuid(uint32_t uid) { return setresuid(UINT32_MAX, uid, UINT32_MAX); }
+int setegid(uint32_t gid) { return setresgid(UINT32_MAX, gid, UINT32_MAX); }
+int setreuid(uint32_t real, uint32_t effective) {
+    return setresuid(real, effective, UINT32_MAX);
+}
+int setregid(uint32_t real, uint32_t effective) {
+    return setresgid(real, effective, UINT32_MAX);
+}
+
 int setgroups(size_t count, const uint32_t*) {
     if (count > 65536) return fail(22);
     return count == 0 ? 0 : fail(1);

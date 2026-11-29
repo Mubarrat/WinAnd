@@ -216,6 +216,10 @@ That option adds the translation planner test. The ELF fixtures cover
 guest GS instructions, inline Linux syscalls, the system linker namespace,
 and mapped unwind metadata. The native-window fixture exercises the Windows host.
 
+The libc networking tests cover numeric IPv6 lookup, interface address
+enumeration with Android socket families, and DNS query construction.
+The interface test allows an empty list on hosts without available addresses.
+
 ### Compatibility limits
 
 - Guest process replacement and `vfork` return `ENOSYS`.

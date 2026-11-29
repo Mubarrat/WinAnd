@@ -94,6 +94,7 @@ BIONIC_API int fstat64(int fd, struct stat64* result);
 BIONIC_API int fstatat64(int dirfd, const char* path, struct stat64* result, int flags);
 BIONIC_API int mkdir(const char* path, uint32_t mode);
 BIONIC_API int mkdirat(int dirfd, const char* path, uint32_t mode);
+BIONIC_API int bionic_mkfifo(const char* path, uint32_t mode);
 BIONIC_API int mknod(const char* path, uint32_t mode, uint64_t device);
 BIONIC_API int mknodat(int dirfd, const char* path, uint32_t mode, uint64_t device);
 BIONIC_API uint32_t umask(uint32_t mode);
@@ -106,3 +107,5 @@ BIONIC_API int futimens(int fd, const struct bionic_timespec times[2]);
 #ifdef __cplusplus
 }
 #endif
+
+#define mkfifo bionic_mkfifo

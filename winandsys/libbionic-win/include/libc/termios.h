@@ -39,6 +39,7 @@ extern "C" {
 BIONIC_API int tcgetattr(int fd, struct termios* attributes);
 BIONIC_API int tcsetattr(int fd, int action, const struct termios* attributes);
 BIONIC_API int tcflush(int fd, int queue);
+BIONIC_API int tcdrain(int fd);
 BIONIC_API int tcsendbreak(int fd, int duration);
 #ifdef __cplusplus
 }

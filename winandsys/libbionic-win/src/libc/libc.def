@@ -42,6 +42,7 @@ EXPORTS
     getwchar=bionic_getwchar PRIVATE
     putwchar=bionic_putwchar PRIVATE
     getaddrinfo=bionic_getaddrinfo PRIVATE
+    getnameinfo=bionic_getnameinfo PRIVATE
     res_mkquery=bionic_res_mkquery PRIVATE
     open
     open64
@@ -54,6 +55,10 @@ EXPORTS
     inet_ntoa=bionic_inet_ntoa PRIVATE
     inet_pton=bionic_inet_pton PRIVATE
     if_nametoindex=bionic_if_nametoindex PRIVATE
+    if_indextoname=bionic_if_indextoname PRIVATE
+    getifaddrs=bionic_getifaddrs PRIVATE
+    freeifaddrs=bionic_freeifaddrs PRIVATE
+    unsetenv=bionic_unsetenv PRIVATE
     inet_ntop=bionic_inet_ntop PRIVATE
     freeaddrinfo=bionic_freeaddrinfo PRIVATE
     abort=bionic_abort PRIVATE

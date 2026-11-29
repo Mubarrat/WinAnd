@@ -37,7 +37,9 @@ extern "C" {
 
 BIONIC_API int close(int fd);
 BIONIC_API int getpid(void);
+BIONIC_API int getppid(void);
 BIONIC_API int gettid(void);
+BIONIC_API int setsid(void);
 BIONIC_API int fork(void);
 BIONIC_API int vfork(void);
 BIONIC_API int execvp(const char* file, char* const argv[]);
@@ -48,6 +50,10 @@ BIONIC_API uint32_t geteuid(void);
 BIONIC_API uint32_t getgid(void);
 BIONIC_API int setuid(uint32_t uid);
 BIONIC_API int setgid(uint32_t gid);
+BIONIC_API int seteuid(uint32_t uid);
+BIONIC_API int setegid(uint32_t gid);
+BIONIC_API int setreuid(uint32_t real, uint32_t effective);
+BIONIC_API int setregid(uint32_t real, uint32_t effective);
 BIONIC_API int setresuid(uint32_t real, uint32_t effective, uint32_t saved);
 BIONIC_API int setresgid(uint32_t real, uint32_t effective, uint32_t saved);
 BIONIC_API uint32_t getegid(void);
@@ -77,6 +83,8 @@ BIONIC_API int64_t pread(int fd, void* buffer, size_t size, int64_t offset);
 BIONIC_API int64_t pread64(int fd, void* buffer, size_t size, int64_t offset);
 BIONIC_API int64_t pwrite(int fd, const void* buffer, size_t size, int64_t offset);
 BIONIC_API int64_t pwrite64(int fd, const void* buffer, size_t size, int64_t offset);
+BIONIC_API int64_t bionic_splice(int fd_in, int64_t* offset_in, int fd_out,
+                                 int64_t* offset_out, size_t length, unsigned int flags);
 BIONIC_API int ftruncate(int fd, int64_t length);
 BIONIC_API int ftruncate64(int fd, int64_t length);
 BIONIC_API int truncate(const char* path, int64_t length);
@@ -106,3 +114,5 @@ BIONIC_API int faccessat(int dirfd, const char* path, int mode, int flags);
 #ifdef __cplusplus
 }
 #endif
+
+#define splice bionic_splice
