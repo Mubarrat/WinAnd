@@ -80,6 +80,67 @@ std::wstring ProbeActivityClass(void* env, std::wstring_view class_name) {
     return result + (instance ? L" Activity instance constructed." : L" Activity construction failed.");
 }
 
+std::wstring TakeJavaException(void* env) {
+    const auto* table = *static_cast<void***>(env);
+    using GetException = void* (BIONIC_CALL *)(void*);
+    using Clear = void (BIONIC_CALL *)(void*);
+    using GetClass = void* (BIONIC_CALL *)(void*, void*);
+    using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using CallObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using GetChars = const char* (BIONIC_CALL *)(void*, void*, unsigned char*);
+    using ReleaseChars = void (BIONIC_CALL *)(void*, void*, const char*);
+    using DeleteRef = void (BIONIC_CALL *)(void*, void*);
+    const auto clear = reinterpret_cast<Clear>(table[17]);
+    const auto delete_ref = reinterpret_cast<DeleteRef>(table[23]);
+    auto* exception = reinterpret_cast<GetException>(table[15])(env);
+    clear(env);
+    if (!exception) return {};
+
+    auto* type = reinterpret_cast<GetClass>(table[31])(env, exception);
+    auto* to_string = type ? reinterpret_cast<GetMethod>(table[33])(
+        env, type, "toString", "()Ljava/lang/String;") : nullptr;
+    auto* text = to_string ? reinterpret_cast<CallObject>(table[36])(env, exception, to_string, nullptr) : nullptr;
+    const auto* chars = text ? reinterpret_cast<GetChars>(table[169])(env, text, nullptr) : nullptr;
+    const auto detail = chars ? winand::decode_text(chars) : std::wstring{};
+    if (chars) reinterpret_cast<ReleaseChars>(table[170])(env, text, chars);
+    clear(env);
+    if (text) delete_ref(env, text);
+    if (type) delete_ref(env, type);
+    delete_ref(env, exception);
+    return detail;
+}
+
+// ART can throw a preallocated NoClassDefFoundError without the missing class
+// name. Resolve dependencies of ContextImpl.createSystemContext separately.
+std::wstring DiagnoseSystemContextDependencies(void* env) {
+    const auto* table = *static_cast<void***>(env);
+    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
+    using DeleteRef = void (BIONIC_CALL *)(void*, void*);
+    const auto find = reinterpret_cast<FindClass>(table[6]);
+    const auto delete_ref = reinterpret_cast<DeleteRef>(table[23]);
+    std::wstring result;
+    for (const auto* name : {
+        "android/content/ContextParams",
+        "android/content/AttributionSource",
+        "android/app/ContextImpl$ApplicationContentResolver",
+        "android/app/ResourcesManager",
+        "android/view/DisplayAdjustments",
+        "android/hardware/display/DisplayManagerGlobal",
+        "android/view/DisplayInfo",
+        "android/util/DisplayMetrics",
+    }) {
+        if (auto* type = find(env, name)) {
+            delete_ref(env, type);
+            continue;
+        }
+        const auto detail = TakeJavaException(env);
+        result += L" Could not resolve " + winand::decode_text(name);
+        if (!detail.empty()) result += L": " + detail;
+        result += L".";
+    }
+    return result;
+}
+
 std::wstring ProbeMainLooper(void* env) {
     const auto* table = *static_cast<void***>(env);
     using FindClass = void* (BIONIC_CALL *)(void*, const char*);
@@ -150,9 +211,10 @@ std::wstring ProbeMainLooper(void* env) {
     auto* context = get_context
         ? reinterpret_cast<CallObject>(table[36])(env, instance, get_context, nullptr) : nullptr;
     if (has_exception(env)) {
-        reinterpret_cast<ExceptionAction>(table[16])(env);
-        reinterpret_cast<ExceptionAction>(table[17])(env);
-        return result + L" System context creation raised a Java exception.";
+        const auto detail = TakeJavaException(env);
+        result += detail.empty() ? L" System context creation raised a Java exception."
+                                 : L" System context creation failed: " + detail + L".";
+        return result + DiagnoseSystemContextDependencies(env);
     }
     return result + (context ? L" Android system ContextImpl created." : L" Android system context unavailable.");
 }
@@ -221,7 +283,8 @@ struct ProbePackage {
 } // namespace
 
 std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry, const WinAndGuestV1& guest,
-                          void* register_framework) {
+                          void* register_framework, bool* vm_created) {
+    if (vm_created) *vm_created = false;
     std::string boot = "-Xbootclasspath:";
     for (const wchar_t* jar : {L"apex/com.android.art/javalib/core-oj.jar",
                                L"apex/com.android.art/javalib/core-libart.jar",
@@ -299,10 +362,10 @@ std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry, const
     char interpreted[] = "-Xint";
     char no_image_compilation[] = "-Xnoimage-dex2oat";
     wchar_t dex_path[32768]{};
-    const auto dex_length = GetEnvironmentVariableW(L"WINAND_ART_DEX_PROBE", dex_path, std::size(dex_path));
+    const auto dex_length = vm_created ? 0 : GetEnvironmentVariableW(L"WINAND_ART_DEX_PROBE", dex_path, std::size(dex_path));
     if (dex_length >= std::size(dex_path)) return L"ART DEX probe path is too long.";
     wchar_t activity_name[1024]{};
-    const auto activity_length = GetEnvironmentVariableW(L"WINAND_ART_ACTIVITY_PROBE", activity_name,
+    const auto activity_length = vm_created ? 0 : GetEnvironmentVariableW(L"WINAND_ART_ACTIVITY_PROBE", activity_name,
                                                          std::size(activity_name));
     if (activity_length >= std::size(activity_name)) return L"ART Activity class name is too long.";
     if (activity_length && (!dex_length || !register_framework))
@@ -318,12 +381,13 @@ std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry, const
     using Create = int (BIONIC_CALL *)(void**, void**, JavaVmArguments*);
     const winand::GuestFsScope tls;
     if (!tls.active()) return L"ART VM probe could not install guest FS TLS.";
-    std::fputs("ART probe: calling JNI_CreateJavaVM\n", stderr);
+    if (!vm_created) std::fputs("ART probe: calling JNI_CreateJavaVM\n", stderr);
     void* vm = nullptr;
     void* env = nullptr;
     const int result = reinterpret_cast<Create>(entry)(&vm, &env, &args);
     if (result != 0 || !vm || !env)
         return L"ART JNI_CreateJavaVM returned " + std::to_wstring(result) + L".";
+    if (vm_created) *vm_created = true;
     std::wstring registration_result;
     if (register_framework) {
         using Register = int (BIONIC_CALL *)(void*);

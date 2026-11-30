@@ -1147,6 +1147,23 @@ void guest_assert_exits_without_a_dialog() {
     require(wait == WAIT_OBJECT_0 && read && exit_code == 134);
 }
 
+static void guest_pthread_guard_size_round_trips_without_rounding() {
+    // Arrange
+    pthread_attr_t attr{};
+    require(pthread_attr_init(&attr) == 0);
+    size_t guard = 0;
+
+    // Act
+    const int custom = pthread_attr_setguardsize(&attr, 4097);
+    const int read_custom = pthread_attr_getguardsize(&attr, &guard);
+
+    // Assert
+    require(custom == 0 && read_custom == 0 && guard == 4097);
+    require(pthread_attr_setguardsize(&attr, 0) == 0);
+    require(pthread_attr_getguardsize(&attr, &guard) == 0 && guard == 0);
+    require(pthread_attr_destroy(&attr) == 0);
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--assert-child") __assert2(__FILE__, __LINE__, __func__, "intentional test failure");
     _set_error_mode(_OUT_TO_STDERR);
@@ -1162,6 +1179,7 @@ int main(int argc, char** argv) {
     guest_resource_queries_report_windows_cpu_time_and_identity();
     guest_calendar_formats_time_zone_from_android_tm();
     guest_thread_attributes_report_windows_stack_and_identity();
+    guest_pthread_guard_size_round_trips_without_rounding();
     guest_cpu_clocks_report_live_thread_and_process_time();
     unavailable_linux_process_operations_report_enosys();
     guest_signal_sets_cover_the_android_signal_number_range();

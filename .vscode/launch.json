@@ -1,0 +1,11 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "WinAnd: Launch diagnostics",
+            "type": "winand",
+            "request": "launch",
+            "program": "${command:winand.pickExecutable}"
+        }
+    ]
+}

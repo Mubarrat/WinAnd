@@ -152,7 +152,7 @@ The filesystem abstraction should make Windows storage available through Android
 
 ## Android application diagnostics and Developer Tools
 
-The standalone native Win32 starter app is available in devtools/. The first planned workflow is to capture a packaged launch from EXE entry to the first failure. The GUI and a loopback HTTP API will use the same runtime diagnostics. [Developer Tools build instructions](../devtools/README.md).
+The headless adapter captures packaged launches over DAP and exposes structured startup events to clients. VS Code can start diagnostic launches through the local extension. The adapter can query the version of an existing local JDWP endpoint. ART-hosted JDWP, interactive debugging, a loopback HTTP API, and a future GUI remain planned. The previous workbench is archived. [Developer Tools setup and protocol](../devtools/README.md).
 
 WinAnd Developer Tools is intended to expose the internal behavior of applications running through WinAnd.
 
@@ -393,17 +393,16 @@ flowchart TB
 
 The runtime-facing diagnostic interface should be stable and independent of the UI implementation.
 
-A possible implementation direction is:
+The diagnostic UI runs in its own process. The current workbench and proposed runtime connection use these layers.
 
 | Layer | Potential technology |
 | --- | --- |
 | Runtime and instrumentation | C++ |
 | Diagnostic interface | Stable C ABI |
 | Communication | IPC |
-| Managed/native bridge | C++/CLI |
-| User interface | WPF with MVVM |
+| User interface | C++/WinRT with a WinUI 3 window |
 
-This keeps .NET outside the Android application's normal execution path.
+The headless adapter and workbench use the same capture reader.
 
 The architecture should also support selective instrumentation so that diagnostic features do not impose unnecessary overhead when they are not being used.
 

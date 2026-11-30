@@ -1,0 +1,8 @@
+namespace WinAnd.DevTools
+{
+    runtimeclass WorkbenchView : Microsoft.UI.Xaml.Controls.UserControl
+    {
+        WorkbenchView();
+        Microsoft.UI.Xaml.Controls.NavigationView Navigation { get; };
+    }
+}

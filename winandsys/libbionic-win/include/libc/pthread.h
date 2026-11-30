@@ -111,6 +111,7 @@ BIONIC_API int pthread_attr_getdetachstate(const pthread_attr_t* attr, int* stat
 BIONIC_API int pthread_attr_setdetachstate(pthread_attr_t* attr, int state);
 BIONIC_API int pthread_attr_getstacksize(const pthread_attr_t* attr, size_t* size);
 BIONIC_API int pthread_attr_getstack(const pthread_attr_t* attr, void** base, size_t* size);
+BIONIC_API int pthread_attr_setguardsize(pthread_attr_t* attr, size_t size);
 BIONIC_API int pthread_attr_getguardsize(const pthread_attr_t* attr, size_t* size);
 struct sched_param;
 BIONIC_API int pthread_attr_getschedparam(const pthread_attr_t* attr, struct sched_param* param);

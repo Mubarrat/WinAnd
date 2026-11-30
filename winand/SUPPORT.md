@@ -161,14 +161,14 @@ images will accept a replacement boot JAR.
 
 ## ART startup diagnostics
 
-The current commands run the built-in runtime probes. Structured launch
-capture and a loopback HTTP API are planned for the optional
-[Developer Tools app](../devtools/README.md).
+Use the [headless DevTools adapter](../devtools/README.md) or its VS Code
+extension to capture a packaged launch. The adapter reports import results,
+startup stages, and failures through DAP. A loopback HTTP API is planned.
 
 The bridge prefers `android/libart.so` beside its DLL and falls back to
 `system/apex/com.android.art/lib64/libart.so` in the staged runtime.
 
-### ELF import audit
+### Legacy ELF import audit
 
 Set `WINAND_ANDROID_SO_AUDIT` to a staged library filename before launching
 WinAnd. The audit checks strong imports across its dependency graph before
@@ -185,6 +185,22 @@ The main-build audits used AOSP CI build 16968706 (Android 17, x86-64). The extr
 the connectivity library required by `libandroid.so`.
 `android_getaddrinfofornet` supports the default network. Explicit network
 IDs and socket marks return `EAI_SYSTEM` with `ENOTSUP`.
+
+### ART VM startup through DevTools
+
+The packaged EXE attempts interpreted ART startup when validated guest GS
+translation plans are staged. Use the DevTools adapter to read the
+structured import and startup events. In the verified Breezy Weather run,
+ART and framework ELF import resolution passed, the VM started, framework
+JNI registration returned 0, and the main Looper was prepared.
+System context creation failed with a boot-class-loader
+NoClassDefFoundError. The exception did not expose the class name.
+
+Generate the plans using the commands below and copy each generated JSON
+beside its corresponding ELF with the suffix .winand-gs.json. For example,
+the plan for libart.so goes in bin/android/libart.so.winand-gs.json when
+that is the selected ELF. The sanitizer plan belongs beside the sanitizer
+ELF in system/lib64. The bridge validates both plans against the ELF bytes.
 
 ### ART VM startup probe
 

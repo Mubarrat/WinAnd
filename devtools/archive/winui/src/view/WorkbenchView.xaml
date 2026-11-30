@@ -1,0 +1,64 @@
+<NavigationView
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    PaneDisplayMode="Left" OpenPaneLength="196" IsBackButtonVisible="Collapsed"
+    IsSettingsVisible="False" AlwaysShowHeader="False" Background="Transparent">
+    <NavigationView.MenuItems>
+        <NavigationViewItem x:Name="OverviewItem" Content="Overview" Icon="Home" />
+        <NavigationViewItem x:Name="EventsItem" Content="Events" Icon="List" />
+    </NavigationView.MenuItems>
+    <Grid Padding="16,12" RowSpacing="8" Background="Transparent">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <CommandBar DefaultLabelPosition="Right" Background="Transparent">
+            <AppBarButton x:Name="OpenCaptureButton" Label="Open EXE or capture" Icon="OpenFile" />
+        </CommandBar>
+        <StackPanel x:Name="OverviewPanel" Grid.Row="1" Spacing="8">
+            <TextBlock Text="Launch Overview" Style="{StaticResource SubtitleTextBlockStyle}" />
+            <Border Padding="12,10" CornerRadius="8" BorderThickness="1"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                <TextBlock x:Name="Metrics" TextWrapping="Wrap" />
+            </Border>
+            <Border Padding="12,10" CornerRadius="8" BorderThickness="1"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                <TextBlock x:Name="Pipeline" TextWrapping="Wrap" />
+            </Border>
+            <InfoBar x:Name="Failure" Title="First recorded failure" Severity="Error" IsClosable="False" />
+        </StackPanel>
+        <Grid Grid.Row="2" ColumnSpacing="12" RowSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="2*" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <TextBlock x:Name="TimelineTitle" Text="Event timeline" Style="{StaticResource SubtitleTextBlockStyle}" />
+            <TextBlock Grid.Column="1" Text="Selection details" Style="{StaticResource SubtitleTextBlockStyle}" />
+            <Border Grid.Row="1" Padding="8" CornerRadius="8" BorderThickness="1"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                <ListView x:Name="Timeline" SelectionMode="Single" />
+            </Border>
+            <Border Grid.Row="1" Grid.Column="1" Padding="12,10" CornerRadius="8" BorderThickness="1"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                <ScrollViewer>
+                    <StackPanel Spacing="10">
+                        <TextBlock x:Name="SelectedDetails" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <Button x:Name="OpenFailureButton" Content="Open first failure" />
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+        </Grid>
+        <TextBlock x:Name="CaptureStatus" Grid.Row="3" TextWrapping="Wrap"
+                   Style="{StaticResource CaptionTextBlockStyle}" />
+    </Grid>
+</NavigationView>

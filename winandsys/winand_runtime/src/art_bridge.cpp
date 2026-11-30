@@ -25,6 +25,31 @@
 
 namespace {
 
+void RecordDiagnostic(std::wstring event, std::wstring stage, std::wstring severity,
+                      std::wstring message, std::wstring module = {}, std::wstring symbol = {}) noexcept {
+    try {
+        SYSTEMTIME utc{};
+        ::GetSystemTime(&utc);
+        wchar_t timestamp[32]{};
+        swprintf_s(timestamp, L"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ",
+                   utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond, utc.wMilliseconds);
+        using winand::Value;
+        Value::Object fields{{L"protocolVersion", Value{1.0}}, {L"timestamp", Value{std::wstring(timestamp)}},
+            {L"event", Value{std::move(event)}}, {L"stage", Value{std::move(stage)}},
+            {L"severity", Value{std::move(severity)}}, {L"message", Value{std::move(message)}},
+            {L"processId", Value{static_cast<double>(::GetCurrentProcessId())}},
+            {L"threadId", Value{static_cast<double>(::GetCurrentThreadId())}}};
+        if (!module.empty()) fields.emplace(L"module", Value{std::move(module)});
+        if (!symbol.empty()) fields.emplace(L"symbol", Value{std::move(symbol)});
+        auto line = "WINAND_DIAGNOSTIC " + winand::encode_text(Value{std::move(fields)}.serialize(0),
+                                                             winand::Encoding::Utf8) + "\n";
+        std::fputs(line.c_str(), stderr);
+        std::fflush(stderr);
+    } catch (...) {
+        // Diagnostics must not interrupt Android startup.
+    }
+}
+
 const wchar_t bridge_module_anchor = L'\0';
 
 struct TranslationSites {
@@ -414,6 +439,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 bundled.wstring() + L"\n" + staged.wstring(), ERROR_FILE_NOT_FOUND);
 
         auto selected = art;
+        const wchar_t* stage = L"elf.loading";
         try {
             std::vector<std::filesystem::path> library_dirs{
                 android, staged.parent_path(), system / L"lib64"};
@@ -445,12 +471,18 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 audit.LoadGuestUnwinder();
                 std::wstring missing;
                 for (const auto& name : winand::elf::Image::NeededLibraries(library.bytes())) {
-                    if (!ProvidedByBionic(name) && audit.Find(name).empty())
-                        missing += L"\n" + winand::decode_text(name);
+                    if (!ProvidedByBionic(name) && audit.Find(name).empty()) {
+                        const auto dependency = winand::decode_text(name);
+                        RecordDiagnostic(L"elf.dependency.missing", stage, L"error",
+                                         L"Missing staged dependency: " + dependency, selected.filename().wstring());
+                        missing += L"\n" + dependency;
+                    }
                 }
                 if (!missing.empty())
                     return Fail(error, capacity, L"The staged Android image is missing library dependencies:\n" +
                         selected.wstring() + missing, ERROR_MOD_NOT_FOUND);
+                RecordDiagnostic(L"elf.imports.started", L"elf.loading", L"information",
+                                 L"Resolving staged ELF dependencies", selected.filename().wstring());
                 audit.Load(selected);
             }
             if (!imports.empty()) {
@@ -459,6 +491,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     message += "  " + name + " [";
                     const char* separator = "";
                     for (const auto& module : modules) {
+                        RecordDiagnostic(L"elf.import.unresolved", L"elf.loading", L"error",
+                                         L"Unresolved ELF import", winand::decode_text(module), winand::decode_text(name));
                         message += separator + module;
                         separator = ", ";
                     }
@@ -477,6 +511,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 const auto message = L"ELF import audit passed for " + selected.filename().wstring() + L".";
                 return Fail(error, capacity, message, ERROR_NOT_SUPPORTED);
             }
+            RecordDiagnostic(L"elf.imports.completed", L"elf.loading", L"information",
+                             L"ART dependencies resolved", art.filename().wstring());
             wchar_t probe[2]{};
             const bool probe_vm = GetEnvironmentVariableW(L"WINAND_ART_VM_PROBE", probe, 2) == 1 &&
                                   probe[0] == L'1';
@@ -489,18 +525,39 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             if (probe_vm && GetEnvironmentVariableW(L"WINAND_ART_UBSAN_PLAN", sanitizer_plan,
                     std::size(sanitizer_plan)) >= std::size(sanitizer_plan))
                 throw std::runtime_error("UBSan translation plan path is too long");
-            ArtLibraries libraries(system, library_dirs, nullptr, sanitizer_plan);
+            auto art_plan = std::filesystem::path(plan_path);
+            auto ubsan_plan = std::filesystem::path(sanitizer_plan);
+            if (!probe_vm) {
+                art_plan = art;
+                art_plan += L".winand-gs.json";
+                const auto sanitizer = system / L"lib64/libclang_rt.ubsan_standalone-x86_64-android.so";
+                ubsan_plan = sanitizer;
+                ubsan_plan += L".winand-gs.json";
+                if (!std::filesystem::is_regular_file(art_plan) ||
+                    (std::filesystem::is_regular_file(sanitizer) && !std::filesystem::is_regular_file(ubsan_plan))) {
+                    const auto message = L"ART startup requires staged guest translation plans: " +
+                        art_plan.wstring() + L" and " + ubsan_plan.wstring();
+                    RecordDiagnostic(L"art.translation.missing", L"art.vm.startup", L"error", message);
+                    return Fail(error, capacity, message, ERROR_FILE_NOT_FOUND);
+                }
+            }
+            ArtLibraries libraries(system, library_dirs, nullptr, ubsan_plan);
             libraries.LoadGuestUnwinder();
             SeedBuildProperties(system);
-            if (probe_vm && (setenv("ANDROID_I18N_ROOT", "/apex/com.android.i18n", 0) != 0 ||
-                             setenv("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata", 0) != 0))
+            if (setenv("ANDROID_I18N_ROOT", "/apex/com.android.i18n", 0) != 0 ||
+                             setenv("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata", 0) != 0)
                 throw std::runtime_error("Cannot initialize the guest ICU environment");
             std::optional<VmFaultTrace> trace;
             if (probe_vm) {
                 trace.emplace();
                 std::fputs("ART probe: loading staged ELF and running initializers\n", stderr);
             }
-            const auto& image = libraries.Load(art, false, plan_path);
+            stage = L"art.initialization";
+            RecordDiagnostic(L"art.initializers.started", stage, L"information",
+                             L"Mapping ART and running ELF initializers", art.filename().wstring());
+            const auto& image = libraries.Load(art, false, art_plan);
+            RecordDiagnostic(L"art.initializers.completed", L"art.initialization", L"information",
+                             L"ART ELF initializers returned", art.filename().wstring());
             void* register_framework = nullptr;
             wchar_t framework_probe[2]{};
             if (probe_vm && GetEnvironmentVariableW(L"WINAND_ART_FRAMEWORK_PROBE", framework_probe,
@@ -520,23 +577,63 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             if (!create)
                 return Fail(error, capacity, L"The staged ART library has no JNI_CreateJavaVM export.",
                             ERROR_PROC_NOT_FOUND);
-            if (probe_vm && plan_length) {
+            if (!probe_vm) {
+                stage = L"framework.imports";
+                selected = system / L"lib64/libandroid_runtime.so";
+                const auto module = selected.filename().wstring();
+                RecordDiagnostic(L"framework.imports.started", stage, L"information",
+                                 L"Resolving framework ELF dependencies", module);
+                ArtLibraries::MissingImports framework_imports;
+                {
+                    ArtLibraries framework(system, library_dirs, &framework_imports);
+                    framework.LoadGuestUnwinder();
+                    framework.Load(selected);
+                }
+                for (const auto& [symbol, requesters] : framework_imports) {
+                    for (const auto& requester : requesters)
+                        RecordDiagnostic(L"elf.import.unresolved", stage, L"error",
+                                         L"Unresolved ELF import", winand::decode_text(requester),
+                                         winand::decode_text(symbol));
+                }
+                if (!framework_imports.empty()) {
+                    const auto message = L"Unresolved framework ELF symbols: " +
+                        std::to_wstring(framework_imports.size());
+                    RecordDiagnostic(L"framework.imports.failed", stage, L"error", message, module);
+                    return Fail(error, capacity, message, ERROR_PROC_NOT_FOUND);
+                }
+                RecordDiagnostic(L"framework.imports.completed", stage, L"information",
+                                 L"Framework ELF dependencies resolved", module);
+                stage = L"framework.initialization";
+                RecordDiagnostic(L"framework.initializers.started", stage, L"information",
+                                 L"Loading Android framework runtime", module);
+                const auto& framework = libraries.Load(selected);
+                register_framework = framework.FindFunction("registerFrameworkNatives");
+                if (!register_framework)
+                    throw std::runtime_error("Missing registerFrameworkNatives export");
+                RecordDiagnostic(L"framework.initializers.completed", stage, L"information",
+                                 L"Framework ELF initializers returned", module);
+                stage = L"art.vm.startup";
+                RecordDiagnostic(L"art.vm.started", stage, L"information", L"Calling JNI_CreateJavaVM");
+                const winand::GuestGsTranslationScope gs;
+                bool created = false;
+                const auto result = winand::runtime::ProbeJavaVm(system, create, *guest, register_framework, &created);
+                RecordDiagnostic(created ? L"art.vm.created" : L"art.vm.failed", stage,
+                                 created ? L"information" : L"error", result);
+                if (created)
+                    RecordDiagnostic(L"activity.launch.unavailable", L"activity.launch", L"error", result);
+                return Fail(error, capacity, result, ERROR_NOT_SUPPORTED);
+            }
+            if (plan_length) {
                 const winand::GuestGsTranslationScope gs;
                 return Fail(error, capacity, winand::runtime::ProbeJavaVm(system, create, *guest, register_framework), ERROR_NOT_SUPPORTED);
             }
-            if (probe_vm)
-                return Fail(error, capacity, winand::runtime::ProbeJavaVm(system, create, *guest, register_framework), ERROR_NOT_SUPPORTED);
+            return Fail(error, capacity, winand::runtime::ProbeJavaVm(system, create, *guest, register_framework), ERROR_NOT_SUPPORTED);
         } catch (const std::exception& failure) {
+            RecordDiagnostic(L"android.library.load.failed", stage, L"error",
+                             winand::decode_text(failure.what()), selected.filename().wstring());
             return Fail(error, capacity, L"Android library could not be loaded:\n" + selected.wstring() + L"\n" +
                 winand::decode_text(failure.what()), ERROR_NOT_SUPPORTED);
         }
-        return Fail(error, capacity,
-            L"ART loaded from:\n" + art.wstring() +
-            L"\n\nThe initial ELF import audit passed and ART's library initializers ran."
-            L"\nAndroid Activity launch is unavailable in this build."
-            L"\n\nSet WINAND_ART_VM_PROBE=1 and provide the guest translation plans to run the interpreted startup probe."
-            L"\nTo audit a staged library, set WINAND_ANDROID_SO_AUDIT to its filename before launching WinAnd.",
-            ERROR_NOT_SUPPORTED);
     } catch (...) {
         return Fail(error, capacity, L"Unable to inspect the staged ART library.", ERROR_INVALID_DATA);
     }

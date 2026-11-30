@@ -1,0 +1,55 @@
+{
+  "name": "winand-debug",
+  "displayName": "WinAnd Diagnostics",
+  "publisher": "winand-local",
+  "version": "0.0.2",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./extension.js",
+  "files": ["extension.js"],
+  "activationEvents": [
+    "onDebugResolve:winand",
+    "onCommand:winand.pickExecutable"
+  ],
+  "contributes": {
+    "configuration": {
+      "title": "WinAnd",
+      "properties": {
+        "winand.adapterPath": {
+          "type": "string",
+          "scope": "resource",
+          "default": "build/winand/devtools/bin/winand_devtools_adapter.exe",
+          "description": "Path to the headless adapter. Relative paths are resolved from the workspace."
+        }
+      }
+    },
+    "debuggers": [
+      {
+        "type": "winand",
+        "label": "WinAnd Launch Diagnostics",
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to the packaged WinAnd executable."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "name": "WinAnd: Launch diagnostics",
+            "type": "winand",
+            "request": "launch",
+            "program": "${command:winand.pickExecutable}"
+          }
+        ]
+      }
+    ]
+  }
+}
