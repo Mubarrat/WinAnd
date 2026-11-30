@@ -20,7 +20,7 @@
 extern "C" unsigned long _tls_index;
 extern "C" uintptr_t winand_read_fs();
 extern "C" void winand_write_fs(uintptr_t);
-bool winand_is_guest_code(uintptr_t pc) noexcept;
+bool winand_is_guest_code_range(uintptr_t pc, size_t length) noexcept;
 
 __asm__(R"(
     .att_syntax
@@ -112,7 +112,7 @@ LONG CALLBACK recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
     const auto offset = fault.ExceptionInformation[1];
     if (offset >= sizeof(guest_slots) || offset % sizeof(uintptr_t) ||
         (fault.ExceptionFlags & EXCEPTION_NONCONTINUABLE) ||
-        !winand_is_guest_code(cpu.Rip) || !winand_is_guest_code(cpu.Rip + 8))
+        !winand_is_guest_code_range(cpu.Rip, 9))
         return EXCEPTION_CONTINUE_SEARCH;
 
     // Windows can reset FS on a kernel transition. Recover the canonical
@@ -181,6 +181,10 @@ void android_reset_stack_guards() {
 void winand_leave_guest_fs(uintptr_t previous) {
     --guest_fs_depth;
     winand_write_fs(previous);
+}
+
+bool winand_guest_gs_translation_active() {
+    return guest_gs_translation_depth != 0;
 }
 
 void winand_enter_guest_gs_translation() {

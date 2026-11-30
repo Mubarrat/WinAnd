@@ -18,6 +18,7 @@ struct AndroidVectorPath {
 struct AndroidManifest {
     std::wstring label;
     std::wstring package;
+    std::wstring launcher_activity;
     std::wstring version_name;
     std::uint32_t version_code = 0;
     std::wstring publisher;

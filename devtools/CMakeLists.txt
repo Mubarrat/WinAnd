@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.24)
+project(WinAndDevTools LANGUAGES CXX)
+
+add_executable(winand_devtools WIN32 src/main.cpp)
+set_target_properties(winand_devtools PROPERTIES OUTPUT_NAME "WinAnd.DevTools")
+target_compile_features(winand_devtools PRIVATE cxx_std_20)
+target_compile_definitions(winand_devtools PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(winand_devtools PRIVATE user32 gdi32)
+if(MSVC)
+    target_compile_options(winand_devtools PRIVATE /W4 /utf-8)
+endif()

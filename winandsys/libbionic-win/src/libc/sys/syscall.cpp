@@ -3,6 +3,8 @@
 
 #include "libc/fcntl.h"
 #include "libc/sched.h"
+#include "libc/sys/epoll.h"
+#include "libc/sys/eventfd.h"
 #include "libc/sys/mman.h"
 #include "libc/sys/pidfd.h"
 #include "libc/sys/random.h"
@@ -52,9 +54,11 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
     case 158: return winand_guest_arch_prctl(static_cast<int>(a), b);
     case 186: return gettid();
     case 202: return guest_futex(reinterpret_cast<uint32_t*>(a), static_cast<int>(b),
-        static_cast<uint32_t>(c), reinterpret_cast<const bionic_timespec*>(d),
-        static_cast<uint32_t>(f));
+        static_cast<uint32_t>(c), d, reinterpret_cast<uint32_t*>(e), static_cast<uint32_t>(f));
+    case 213: return epoll_create(fd);
     case 228: return clock_gettime(static_cast<int>(a), reinterpret_cast<bionic_timespec*>(b));
+    case 232: return epoll_wait(fd, reinterpret_cast<epoll_event*>(b), static_cast<int>(c), static_cast<int>(d));
+    case 233: return epoll_ctl(fd, static_cast<int>(b), static_cast<int>(c), reinterpret_cast<epoll_event*>(d));
     case 253: return inotify_init();
     case 254: return inotify_add_watch(fd, reinterpret_cast<const char*>(b), static_cast<uint32_t>(c));
     case 255: return inotify_rm_watch(fd, static_cast<int>(b));
@@ -64,9 +68,12 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
     case 267: return readlinkat(fd, reinterpret_cast<const char*>(b), reinterpret_cast<char*>(c), d);
     case 272: return unshare(static_cast<int>(a));
     case 283: return timerfd_create(fd, static_cast<int>(b));
+    case 284: return eventfd(static_cast<unsigned>(a), 0);
     case 286: return timerfd_settime(fd, static_cast<int>(b),
         reinterpret_cast<const bionic_itimerspec*>(c), reinterpret_cast<bionic_itimerspec*>(d));
     case 287: return timerfd_gettime(fd, reinterpret_cast<bionic_itimerspec*>(b));
+    case 290: return eventfd(static_cast<unsigned>(a), static_cast<int>(b));
+    case 291: return epoll_create1(fd);
     case 292: return dup3(fd, static_cast<int>(b), static_cast<int>(c));
     case 294: return inotify_init1(fd);
     case 319: return memfd_create(reinterpret_cast<const char*>(a), static_cast<unsigned>(b));

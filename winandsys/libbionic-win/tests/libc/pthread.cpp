@@ -796,6 +796,35 @@ void guest_syscall_dispatch_wakes_futex_waiters_and_reports_errors() {
     require(unknown == -1 && unknown_error == 38 && call(186) == gettid());
 }
 
+void guest_futex_requeues_waiters_to_the_target_word() {
+    // Arrange
+    const auto module = GetModuleHandleW(L"libbionic-win.dll");
+    using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
+    const auto call = reinterpret_cast<Syscall>(GetProcAddress(module, "syscall"));
+    require(call != nullptr);
+    uint32_t source = 0;
+    uint32_t target = 0;
+    const bionic_timespec timeout{3, 0};
+    int64_t waited = -2;
+
+    // Act
+    const auto mismatch = call(202, &source, FUTEX_CMP_REQUEUE, 0, 1, &target, 1);
+    const int error = errno;
+    std::thread worker([&] { waited = call(202, &source, FUTEX_WAIT, 0, &timeout); });
+    int64_t moved = 0;
+    for (unsigned attempt = 0; attempt < 1000 && !moved; ++attempt) {
+        moved = call(202, &source, FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG, 0, 1, &target, 0);
+        if (!moved) Sleep(1);
+    }
+    const auto source_woken = call(202, &source, FUTEX_WAKE, 1);
+    const auto target_woken = call(202, &target, FUTEX_WAKE, 1);
+    worker.join();
+
+    // Assert
+    require(mismatch == -1 && error == 11);
+    require(moved == 1 && source_woken == 0 && target_woken == 1 && waited == 0);
+}
+
 void guest_resource_queries_report_windows_cpu_time_and_identity() {
     // Arrange
     bionic_rusage process{}, thread{};
@@ -1010,6 +1039,41 @@ uintptr_t read_guest_gs_operand(uint64_t layout, int32_t displacement) {
     return result;
 }
 
+int64_t set_test_guest_gs(uintptr_t base) {
+    const auto library = GetModuleHandleW(L"libbionic-win.dll");
+    using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
+    const auto syscall = reinterpret_cast<Syscall>(GetProcAddress(library, "syscall"));
+    require(syscall != nullptr);
+    return syscall(158, 0x1001, base);
+}
+
+void* BIONIC_CALL translated_gs_child(void* argument) {
+    if (winand_guest_gs_base() != 0) return nullptr;
+    const auto base = reinterpret_cast<uintptr_t>(argument);
+    if (set_test_guest_gs(base) != 0 || winand_guest_gs_base() != base)
+        return nullptr;
+    return argument;
+}
+
+void translated_gs_threads_start_with_an_independent_base() {
+    // Arrange
+    winand::GuestGsTranslationScope gs;
+    uintptr_t parent{};
+    uintptr_t child{};
+    require(set_test_guest_gs(reinterpret_cast<uintptr_t>(&parent)) == 0);
+    pthread_t thread{};
+    void* result = nullptr;
+
+    // Act
+    const int created = pthread_create(&thread, nullptr, translated_gs_child, &child);
+    require(created == 0);
+    const int joined = pthread_join(thread, &result);
+
+    // Assert
+    require(joined == 0 && result == &child);
+    require(winand_guest_gs_base() == reinterpret_cast<uintptr_t>(&parent));
+}
+
 void translated_guest_gs_keeps_windows_teb() {
     using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
     const auto syscall = reinterpret_cast<Syscall>(
@@ -1094,6 +1158,7 @@ int main(int argc, char** argv) {
     directed_signals_wake_a_guest_thread_waiting_with_sigwaitinfo();
     guest_signal_handler_runs_on_its_registered_alternate_stack();
     guest_syscall_dispatch_wakes_futex_waiters_and_reports_errors();
+    guest_futex_requeues_waiters_to_the_target_word();
     guest_resource_queries_report_windows_cpu_time_and_identity();
     guest_calendar_formats_time_zone_from_android_tm();
     guest_thread_attributes_report_windows_stack_and_identity();
@@ -1111,6 +1176,7 @@ int main(int argc, char** argv) {
     guest_sigqueue_preserves_realtime_payload_order();
     guest_arch_prctl_reports_managed_fs_and_rejects_windows_gs();
     translated_guest_gs_keeps_windows_teb();
+    translated_gs_threads_start_with_an_independent_base();
     guest_mprotect_can_install_a_guard_below_the_windows_stack_guard();
     guest_assert_exits_without_a_dialog();
     recursive_mutex_tracks_lock_depth();

@@ -1,6 +1,7 @@
 #include "libc/sched.h"
 #include "libc/unistd.h"
 #include "libc/stdlib.h"
+#include "libc/sys/stat.h"
 
 #include <Windows.h>
 #include <TlHelp32.h>
@@ -60,14 +61,6 @@ int setsid() {
 int bionic_mkfifo(const char* path, uint32_t) {
     if (!path) {
         errno = 14;
-        return -1;
-    }
-    return unsupported();
-}
-
-int64_t bionic_splice(int, int64_t*, int, int64_t*, size_t, unsigned int flags) {
-    if (flags & ~0x0fU) {
-        errno = 22;
         return -1;
     }
     return unsupported();

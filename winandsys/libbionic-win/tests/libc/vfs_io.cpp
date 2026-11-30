@@ -1327,6 +1327,29 @@ void epoll_rearms_oneshot_registration_and_preserves_guest_data() {
     require(close(waiter) == 0 && close(counter) == 0);
 }
 
+void raw_guest_epoll_observes_eventfd_readiness() {
+    // Arrange
+    const auto counter = static_cast<int>(winand_guest_raw_syscall(290, 0, EFD_NONBLOCK, 0, 0, 0, 0));
+    const auto poller = static_cast<int>(winand_guest_raw_syscall(291, EPOLL_CLOEXEC, 0, 0, 0, 0, 0));
+    require(counter >= 0 && poller >= 0);
+    epoll_event registration{};
+    registration.events = EPOLLIN;
+    registration.data.u64 = 0x123456789ULL;
+    epoll_event received{};
+
+    // Act
+    const auto added = winand_guest_raw_syscall(233, poller, EPOLL_CTL_ADD, counter,
+        reinterpret_cast<uintptr_t>(&registration), 0, 0);
+    const auto empty = winand_guest_raw_syscall(232, poller, reinterpret_cast<uintptr_t>(&received), 1, 0, 0, 0);
+    const auto written = eventfd_write(counter, 1);
+    const auto ready = winand_guest_raw_syscall(232, poller, reinterpret_cast<uintptr_t>(&received), 1, 0, 0, 0);
+
+    // Assert
+    require(added == 0 && empty == 0 && written == 0 && ready == 1);
+    require((received.events & EPOLLIN) && received.data.u64 == registration.data.u64);
+    require(close(poller) == 0 && close(counter) == 0);
+}
+
 void epoll_keeps_registration_until_last_duplicate_closes() {
     // Arrange
     const int waiter = epoll_create(1);
@@ -1680,6 +1703,32 @@ void sendfile_preserves_explicit_offset_and_reports_partial_pipe_writes() {
     require(sequential == 3 && lseek(fd, 0, SEEK_CUR) == 4);
     require(close(sink) == 0 && close(pipe_fds[1]) == 0 && close(pipe_fds[0]) == 0);
     require(close(fd) == 0 && unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
+void splice_copies_file_data_to_a_pipe_at_an_explicit_offset() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto path = directory + "/source";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    int ends[2]{};
+    require(fd >= 3 && pipe2(ends, O_NONBLOCK) == 0);
+    require(write(fd, "abc", 3) == 3);
+    int64_t offset = 1;
+    int64_t pipe_offset = 0;
+    char data[2]{};
+
+    // Act
+    const auto invalid = splice(fd, &offset, ends[1], &pipe_offset, 2, 0);
+    const int error = errno;
+    const auto transferred = splice(fd, &offset, ends[1], nullptr, 2, 2);
+    const auto received = read(ends[0], data, sizeof(data));
+
+    // Assert
+    require(invalid == -1 && error == 29);
+    require(transferred == 2 && received == 2 && std::string_view(data, 2) == "bc");
+    require(offset == 3 && lseek(fd, 0, SEEK_CUR) == 3);
+    require(close(ends[0]) == 0 && close(ends[1]) == 0 && close(fd) == 0);
+    require(unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
 }
 
 void file_mode_updates_are_visible_by_path_and_descriptor() {
@@ -2197,6 +2246,24 @@ static int BIONIC_CALL guest_clone_entry(void*) {
     std::abort();
 }
 
+static void guest_mkfifo_reports_unsupported_without_creating_a_file() {
+    // Arrange
+    const auto directory = create_test_directory();
+    const auto path = directory + "/fifo";
+
+    // Act
+    const int result = mkfifo(path.c_str(), 0600);
+    const int error = errno;
+    struct stat info{};
+    const int found = stat(path.c_str(), &info);
+    const int lookup_error = errno;
+
+    // Assert
+    require(result == -1 && error == 38);
+    require(found == -1 && lookup_error == 2);
+    require(rmdir(directory.c_str()) == 0);
+}
+
 static void guest_clone_reports_unsupported_process_creation() {
     constexpr int linux_sigchld = 17;
     alignas(16) char stack[256]{};
@@ -2589,6 +2656,7 @@ void run_vfs_io_tests() {
     guest_statx_returns_basic_descriptor_metadata();
     guest_mknod_creates_regular_files_exclusively();
     guest_process_and_mount_apis_report_unsupported_operations();
+    guest_mkfifo_reports_unsupported_without_creating_a_file();
     guest_clone_reports_unsupported_process_creation();
     guest_credentials_preserve_the_fixed_app_identity();
     guest_capabilities_report_empty_sets_and_reject_grants();
@@ -2633,6 +2701,7 @@ void run_vfs_io_tests() {
     process_memory_read_gathers_vectors_and_stops_at_invalid_memory();
     temporary_stream_supports_readback_and_closes_its_descriptor();
     sendfile_preserves_explicit_offset_and_reports_partial_pipe_writes();
+    splice_copies_file_data_to_a_pipe_at_an_explicit_offset();
     file_mode_updates_are_visible_by_path_and_descriptor();
     file_allocation_preserves_data_and_descriptor_offset();
     duplicated_disk_descriptors_share_the_file_offset();
@@ -2690,6 +2759,7 @@ void run_vfs_io_tests() {
     poll_reports_pipe_data_hangup_and_invalid_descriptors();
     loopback_socket_integrates_with_guest_descriptors();
     epoll_rearms_oneshot_registration_and_preserves_guest_data();
+    raw_guest_epoll_observes_eventfd_readiness();
     epoll_keeps_registration_until_last_duplicate_closes();
     udp_reports_source_address_and_discards_truncated_tail();
     ipv6_message_io_scatters_data_and_marks_truncation();

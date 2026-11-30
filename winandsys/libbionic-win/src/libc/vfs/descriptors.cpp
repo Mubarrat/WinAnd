@@ -2994,10 +2994,10 @@ int64_t write(int fd, const void* buffer, size_t size) {
     }
 }
 
-int64_t sendfile64(int out_fd, int in_fd, int64_t* offset, size_t count) {
+static int64_t send_file(const std::shared_ptr<FileDescription>& destination,
+                         const std::shared_ptr<FileDescription>& source, int64_t* offset,
+                         size_t count) {
     try {
-        const auto source = descriptors().get(in_fd);
-        const auto destination = descriptors().get(out_fd);
         if (!source || !destination || (source->flags & O_ACCMODE) == O_WRONLY ||
             (destination->flags & O_ACCMODE) == O_RDONLY) return fail(9);
         if (source == destination || source->directory || destination->directory ||
@@ -3053,6 +3053,29 @@ int64_t sendfile64(int out_fd, int in_fd, int64_t* offset, size_t count) {
     } catch (const std::bad_alloc&) {
         return fail(12);
     }
+}
+
+int64_t sendfile64(int out_fd, int in_fd, int64_t* offset, size_t count) {
+    return send_file(descriptors().get(out_fd), descriptors().get(in_fd), offset, count);
+}
+
+int64_t bionic_splice(int in_fd, int64_t* offset_in, int out_fd, int64_t* offset_out,
+                      size_t count, unsigned int flags) {
+    if (flags & ~0x0fU) return fail(22);
+    const auto source = descriptors().get(in_fd);
+    const auto destination = descriptors().get(out_fd);
+    if (!source || !destination || (source->flags & O_ACCMODE) == O_WRONLY ||
+        (destination->flags & O_ACCMODE) == O_RDONLY) return fail(9);
+    const bool input_pipe = source->kind == NodeKind::pipe;
+    const bool output_pipe = destination->kind == NodeKind::pipe;
+    if (!input_pipe && !output_pipe) return fail(22);
+    if ((input_pipe && offset_in) || (output_pipe && offset_out)) return fail(29);
+    if (input_pipe && output_pipe && source->pipe == destination->pipe) return fail(22);
+    if (!count) return 0;
+    constexpr unsigned nonblocking = 0x02;
+    if (input_pipe || ((flags & nonblocking) && !(destination->flags & O_NONBLOCK)))
+        return fail(95);
+    return send_file(destination, source, offset_in, count);
 }
 
 int64_t sendfile(int out_fd, int in_fd, int64_t* offset, size_t count) {

@@ -10,8 +10,8 @@ WinAnd packages Android apps as Windows executables and provides a Windows-nativ
 | --- | --- |
 | Windows launcher | Inspect and package APKs and bundles, select a runtime, and open the Win32 host. |
 | Android native code | ELF fixtures cover relocations, dynamic TLS, unwinding, guest GS translation, and inline Linux syscalls. Bionic coverage is partial and includes Windows-backed IPv4 and IPv6 interface enumeration. |
-| Stock ART | The Android 17 x86-64 probe passed guest GS setup and ICU initialization before stopping on 18 unresolved imports while loading libjavacore.so. |
-| VM and app launch | Successful JNI_CreateJavaVM, DEX execution, and a visible Activity remain unverified. |
+| Stock ART | The Android 17 x86-64 interpreted probe successfully calls JNI_CreateJavaVM and DestroyJavaVM. The ELF audit passes for libart.so and libjavacore.so. |
+| VM and app launch | Stock ART returned 42 from a standalone DEX and from classes.dex in an APK-format fixture. A packaged Windows EXE also executed the DEX probe through the launch ABI. Activity startup and rendering remain unverified. |
 
 See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import audit, and probe setup.
 
@@ -69,22 +69,25 @@ For a trusted package that exceeds the ZIP-bomb thresholds, pass `--no-scan` to 
 | Component | Role |
 | --- | --- |
 | WinAnd CLI and stub | Package inspection, executable generation, Windows registration, and runtime selection. |
-| winand_runtime.dll | Win32 window, DirectComposition swapchain, and Windows input. |
-| winand_framework.dll and winand_art_bridge.dll | Android engine handoff, ELF import audit, and interpreted ART startup probe. |
+| winand_runtime.dll | Windows launch ABI, embedded APK handoff, and Bionic loading. |
+| winand_framework.dll | Android engine session, Win32 windows and menus, DirectComposition presentation, and Windows input. |
+| winand_art_bridge.dll | ELF import audit and interpreted ART startup probe. |
 | libbionic-win.dll | Windows-backed Android libc, libm, and libdl interfaces. |
 
 The [staging guide](winand/SUPPORT.md#aosp-image-staging) covers non-GMS x86-64 images from AOSP CI or local AOSP builds.
 
 ## Next milestones
 
-1. Resolve the libjavacore.so imports and exercise the APIs ART calls until JNI_CreateJavaVM succeeds and a small DEX method returns its expected result.
-2. Load the framework JNI libraries and start the declared Activity in a small offline APK.
+1. Capture a packaged launch in Developer Tools, including startup stages, ELF audit results, and the first failure.
+2. Complete system context creation and application binding, then start the declared Activity in a small offline APK.
 3. Render the Activity in the Windows host and verify that its UI responds to input.
 
 See the [roadmap](docs/ROADMAP.md) for proposed desktop integration, diagnostics, and framework work.
 
 
 ## Repository layout
+
+Developer Tools is an optional native C++20 Win32 app with a standalone CMake build. The current window displays its process ID. Launch diagnostics and the HTTP API are planned. [Build and run Developer Tools](devtools/README.md).
 
 | Directory | Contents |
 | --- | --- |

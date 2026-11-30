@@ -1,7 +1,7 @@
 add_library(winand_runtime SHARED src/runtime.cpp)
 winand_apply_defaults(winand_runtime)
 target_link_libraries(winand_runtime PRIVATE winand_framework winand_common
-    d3d11 dxgi dcomp ole32 user32 shell32)
+    user32)
 add_dependencies(winand_runtime libbionic-win)
 
 add_library(winand_engine_fixture SHARED tests/engine_fixture.cpp)
@@ -11,9 +11,9 @@ set(test_runtime_dir "${CMAKE_CURRENT_BINARY_DIR}/test-runtime")
 set_target_properties(winand_engine_fixture PROPERTIES OUTPUT_NAME winand_art_bridge
     RUNTIME_OUTPUT_DIRECTORY "${test_runtime_dir}" ARCHIVE_OUTPUT_DIRECTORY "${test_runtime_dir}")
 
-add_executable(winand_runtime_tests tests/runtime_tests.cpp)
+add_executable(winand_runtime_tests tests/runtime_tests.cpp ../winand_framework/src/menu.cpp)
 winand_apply_defaults(winand_runtime_tests)
-target_link_libraries(winand_runtime_tests PRIVATE winand_common)
+target_link_libraries(winand_runtime_tests PRIVATE winand_common user32 comctl32 gdi32)
 add_custom_target(winand_runtime_test_dependencies
     DEPENDS winand_runtime winand_framework libbionic-win winand_engine_fixture
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -28,7 +28,7 @@ winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(winand_elf PRIVATE libbionic-win)
 
-add_library(winand_art_bridge SHARED src/art_bridge.cpp)
+add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_vm_probe.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win bcrypt)
 add_dependencies(winand_runtime winand_art_bridge)

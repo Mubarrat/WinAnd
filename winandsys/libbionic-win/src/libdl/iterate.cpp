@@ -32,7 +32,7 @@ struct Image {
     }
 };
 
-std::mutex images_mutex;
+std::recursive_mutex images_mutex;
 std::vector<std::shared_ptr<const Image>> images;
 unsigned long long loads = 0;
 unsigned long long unloads = 0;
@@ -52,19 +52,23 @@ std::shared_ptr<const void> bionic::pin_elf_image(uintptr_t address) {
     return {};
 }
 
-bool winand_is_guest_code(uintptr_t pc) noexcept {
-    std::unique_lock lock(images_mutex, std::try_to_lock);
-    if (!lock) return false;
+bool winand_is_guest_code_range(uintptr_t pc, size_t length) noexcept {
+    std::lock_guard lock(images_mutex);
     for (const auto& image : images) {
         if (pc < image->base) continue;
         const auto offset = pc - image->base;
         for (const auto& header : image->headers) {
             if (header.p_type == 1 && (header.p_flags & 1) &&
-                offset >= header.p_vaddr && offset - header.p_vaddr < header.p_memsz)
+                offset >= header.p_vaddr && offset - header.p_vaddr < header.p_memsz &&
+                length <= header.p_memsz - (offset - header.p_vaddr))
                 return true;
         }
     }
     return false;
+}
+
+bool winand_is_guest_code(uintptr_t pc) noexcept {
+    return winand_is_guest_code_range(pc, 1);
 }
 
 int winand_register_phdrs(const void* base, const char* path, const void* headers,

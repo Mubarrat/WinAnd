@@ -42,6 +42,7 @@ struct Thread {
     void* argument;
     HANDLE handle = nullptr;
     void* result = nullptr;
+    bool translated_gs = false;
     bool detached = false;
     bool joining = false;
     bool finished = false;
@@ -119,6 +120,7 @@ unsigned __stdcall start_thread(void* context) {
     }
     thread_started.notify_all();
     const winand::GuestFsScope tls;
+    const winand::GuestGsTranslationScope gs(thread->translated_gs);
     void* result = thread->start(thread->argument);
     finish_thread(result);
     return 0;
@@ -188,6 +190,7 @@ int pthread_create(pthread_t* output, const pthread_attr_t* attr,
         thread->id = allocate_id();
         thread->start = start;
         thread->argument = argument;
+        thread->translated_gs = winand_guest_gs_translation_active();
         thread->detached = attr && (attr->flags & kDetached);
         thread->signals.blocked = bionic::thread_signal_mask();
         std::lock_guard lock(threads_mutex);

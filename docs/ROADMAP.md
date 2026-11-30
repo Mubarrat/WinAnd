@@ -150,9 +150,9 @@ Application data should remain separate from ordinary shared storage, and the ru
 
 The filesystem abstraction should make Windows storage available through Android-compatible interfaces without pretending that Windows permissions provide Android-style application isolation.
 
-## Future Android application diagnostics and Developer Tools
+## Android application diagnostics and Developer Tools
 
-A major long-term ambition is to make WinAnd a useful development and inspection environment, not merely an application launcher.
+The standalone native Win32 starter app is available in devtools/. The first planned workflow is to capture a packaged launch from EXE entry to the first failure. The GUI and a loopback HTTP API will use the same runtime diagnostics. [Developer Tools build instructions](../devtools/README.md).
 
 WinAnd Developer Tools is intended to expose the internal behavior of applications running through WinAnd.
 

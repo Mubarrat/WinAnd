@@ -25,6 +25,7 @@ void MergeManifest(AppMetadata& metadata, const AndroidManifest& manifest) {
     CopyField(metadata.title, manifest.label);
     CopyField(metadata.product_name, manifest.label);
     CopyField(metadata.package_id, manifest.package);
+    CopyField(metadata.launcher_activity, manifest.launcher_activity);
     CopyField(metadata.company_name, manifest.publisher);
     CopyField(metadata.version, manifest.version_name);
     if (!metadata.version_code)

@@ -135,7 +135,18 @@ void WriteIconApk(const std::filesystem::path& path, bool oversized = false) {
     };
     const std::pair<std::string_view, std::string_view> files[] = {
         {"AndroidManifest.xml", R"(<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-            package="org.winand.icon"><application android:icon="@mipmap/pick"/></manifest>)"},
+            package="org.winand.icon"><application android:icon="@mipmap/pick">
+                <activity android:name=".Wrong"><intent-filter>
+                    <action android:name="android.intent.action.MAIN"/>
+                </intent-filter><intent-filter>
+                    <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter></activity>
+                <activity android:name=".Main"/>
+                <activity-alias android:name=".Launcher" android:targetActivity=".Main"><intent-filter>
+                    <action android:name="android.intent.action.MAIN"/>
+                    <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter></activity-alias>
+            </application></manifest>)"},
         {"res/mipmap-anydpi-v26/pick.xml", R"(<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
             <background android:drawable="#ffffff"/><foreground android:drawable="@drawable/mark"/></adaptive-icon>)"},
         {"res/drawable/mark.xml", R"(<vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -185,6 +196,19 @@ void WriteIconApk(const std::filesystem::path& path, bool oversized = false) {
     std::ofstream(path, std::ios::binary) << archive;
 }
 
+void TestLauncherActivity(const std::filesystem::path& cli, const std::filesystem::path& work) {
+    // Arrange
+    const auto apk = work / L"launcher.apk";
+    WriteIconApk(apk);
+
+    // Act
+    const auto result = Run(cli, {L"app", L"inspect", apk.wstring(), L"--json"}, work / L"launcher.log");
+
+    // Assert
+    Require(result.code == 0 && result.output.find("\"launcher_activity\":\"org.winand.icon.Main\"") !=
+        std::string::npos, "Launcher alias target was not reported");
+}
+
 void TestAdaptiveIcon(const std::filesystem::path& cli, const std::filesystem::path& work) {
     // Arrange
     const auto apk = work / L"adaptive.apk";
@@ -226,6 +250,7 @@ int wmain(int argc, wchar_t** argv) {
         TestStubUpdate(argv[1], argv[3]);
         TestJsonCommands(argv[1], argv[2], argv[3]);
         TestAdaptiveIcon(argv[1], argv[3]);
+        TestLauncherActivity(argv[1], argv[3]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

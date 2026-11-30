@@ -402,3 +402,6 @@ EXPORTS
     recvmsg=bionic_recvmsg
     getsockopt=bionic_getsockopt
     setsockopt=bionic_setsockopt
+    splice=bionic_splice PRIVATE
+    bionic_mkfifo
+    mkfifo=bionic_mkfifo PRIVATE

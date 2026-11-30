@@ -1,11 +1,41 @@
 #include "package_launch.h"
 #include "package_file.h"
+#include "../../winand_framework/src/menu.h"
 
 #include <filesystem>
 #include <iostream>
 #include <string_view>
 
+namespace {
+
+bool menu_preserves_command_state_and_handles_empty_popups() {
+    using namespace winand::framework;
+    // Arrange
+    CMenu menu;
+    const CAndroidPopupMenu::Item items[] = {{0, L"Copy & paste"}, {-1, L"Disabled", false}};
+    CAndroidPopupMenu android_menu(items);
+    CAndroidPopupMenu material(items, CAndroidPopupMenu::Presentation::AndroidMaterial);
+    CAndroidPopupMenu empty({});
+
+    // Act
+    const bool inserted = menu.AppendCommand(7, L"Checked", false, true) && menu.AppendSeparator();
+    const auto state = GetMenuState(menu.Handle(), 7, MF_BYCOMMAND);
+    const auto cancelled = android_menu.Show(nullptr, POINT{});
+
+    // Assert
+    return inserted && GetMenuItemCount(menu.Handle()) == 2 && state != UINT(-1) &&
+        (state & MF_GRAYED) && (state & MF_CHECKED) &&
+        android_menu.IsValid() && material.IsValid() && !empty.IsValid() && !cancelled &&
+        material.Style() == CAndroidPopupMenu::Presentation::AndroidMaterial;
+}
+
+} // namespace
+
 int wmain(int argc, wchar_t** argv) {
+    if (!menu_preserves_command_state_and_handles_empty_popups()) {
+        std::cerr << "Native menu assertions failed\n";
+        return 1;
+    }
     const bool preview = argc == 4 && std::wstring_view(argv[3]) == L"--preview";
     if (argc != 2 && argc != 3 && !preview)
         return 1;

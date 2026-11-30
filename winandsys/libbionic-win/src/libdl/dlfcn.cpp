@@ -81,6 +81,8 @@ void* android_dlopen_ext(const char* filename, int flags, const android_dlextinf
                 open = backend->open_system;
             else if (info->library_namespace == reinterpret_cast<const android_namespace_t*>(&backend->open_art))
                 open = backend->open_art;
+            else if (info->library_namespace == reinterpret_cast<const android_namespace_t*>(&backend->open_conscrypt))
+                open = backend->open_conscrypt;
         }
         if (!open || !filename || (flags & ~supported_open_flags)) {
             set_error("android_dlopen_ext failed", "invalid namespace request");
@@ -126,6 +128,8 @@ android_namespace_t* android_get_exported_namespace(const char* name) {
         return reinterpret_cast<android_namespace_t*>(&active->open_system);
     if (active->open_art && std::strcmp(name, "com_android_art") == 0)
         return reinterpret_cast<android_namespace_t*>(&active->open_art);
+    if (active->open_conscrypt && std::strcmp(name, "com_android_conscrypt") == 0)
+        return reinterpret_cast<android_namespace_t*>(&active->open_conscrypt);
     return nullptr;
 }
 

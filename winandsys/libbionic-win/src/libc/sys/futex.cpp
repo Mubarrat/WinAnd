@@ -36,14 +36,41 @@ bool valid_time(const bionic_timespec& value) {
 } // namespace
 
 int guest_futex(uint32_t* address, int operation, uint32_t value,
-                const bionic_timespec* timeout, uint32_t bits) {
+                uintptr_t timeout_or_count, uint32_t* target, uint32_t bits) {
     if (!address) return fail(14);
     if (reinterpret_cast<uintptr_t>(address) % alignof(uint32_t)) return fail(22);
     const bool realtime = (operation & FUTEX_CLOCK_REALTIME) != 0;
     const int command = operation & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
     if (realtime && command != FUTEX_WAIT_BITSET) return fail(38);
     if (command == FUTEX_WAKE || command == FUTEX_WAIT) bits = FUTEX_BITSET_MATCH_ANY;
-    if (!bits) return fail(22);
+    if (command == FUTEX_REQUEUE || command == FUTEX_CMP_REQUEUE) {
+        const auto count = static_cast<uint32_t>(timeout_or_count);
+        if (!target) return fail(14);
+        if (reinterpret_cast<uintptr_t>(target) % alignof(uint32_t) ||
+            value > INT32_MAX || count > INT32_MAX) return fail(22);
+        std::lock_guard lock(mutex);
+        if (command == FUTEX_CMP_REQUEUE &&
+            std::atomic_ref<uint32_t>(*address).load(std::memory_order_relaxed) != bits)
+            return fail(11);
+        uint32_t woken = 0;
+        uint32_t moved = 0;
+        for (auto* waiter : waiters) {
+            if (waiter->address != address || waiter->ready) continue;
+            if (woken < value) {
+                waiter->ready = true;
+                waiter->changed.notify_one();
+                ++woken;
+            } else if (moved < count) {
+                waiter->address = target;
+                ++moved;
+            } else {
+                break;
+            }
+        }
+        return static_cast<int>(woken + moved);
+    }
+    if (!bits && (command == FUTEX_WAIT_BITSET || command == FUTEX_WAKE_BITSET))
+        return fail(22);
 
     if (command == FUTEX_WAKE || command == FUTEX_WAKE_BITSET) {
         if (value > INT32_MAX) return fail(22);
@@ -59,6 +86,7 @@ int guest_futex(uint32_t* address, int operation, uint32_t value,
         return static_cast<int>(woken);
     }
     if (command != FUTEX_WAIT && command != FUTEX_WAIT_BITSET) return fail(38);
+    const auto* timeout = reinterpret_cast<const bionic_timespec*>(timeout_or_count);
     if (timeout && !valid_time(*timeout)) return fail(22);
 
     using namespace std::chrono;

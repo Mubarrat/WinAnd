@@ -24,6 +24,7 @@ public:
     void Activity(WinAndActivityV1 state) const;
     void Input(const WinAndInputV1& input) const;
     int Frame() const;
+    int RunWindow(const wchar_t* host_exe, std::wstring& error);
 
 private:
     HMODULE module_ = nullptr;

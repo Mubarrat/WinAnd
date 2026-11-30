@@ -222,6 +222,7 @@ void Inspect(const AppSelector& selector) {
             document.emplace(L"package", Value{metadata.package_id});
             document.emplace(L"publisher", Value{metadata.company_name});
             document.emplace(L"version", Value{metadata.version});
+            document.emplace(L"launcher_activity", Value{metadata.launcher_activity});
         }
     } else {
         if (installed || CompareStringOrdinal(file.extension().c_str(), -1, L".exe", -1, TRUE) == CSTR_EQUAL)
@@ -231,6 +232,7 @@ void Inspect(const AppSelector& selector) {
         document.emplace(L"package", Value{metadata.package_id});
         document.emplace(L"publisher", Value{metadata.company_name});
         document.emplace(L"version", Value{metadata.version});
+        document.emplace(L"launcher_activity", Value{metadata.launcher_activity});
         files.push_back(Value{Value::Object{
             {L"name", Value{file.filename().wstring()}},
             {L"bytes", Value{std::to_wstring(data.bytes().size())}}

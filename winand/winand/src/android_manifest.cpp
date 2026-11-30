@@ -124,12 +124,21 @@ public:
             const auto key = Attribute(attributes, L"name");
             if (key == L"companyName" || key == L"publisher" || key == L"developer")
                 result.publisher = Attribute(attributes, L"value");
+        } else if (name == L"activity" || name == L"activity-alias") {
+            if (Attribute(attributes, L"enabled") != L"false")
+                activity_ = Attribute(attributes, name == L"activity" ? L"name" : L"targetActivity");
         } else if (name == L"intent-filter") {
+            main_ = false;
+            launcher_ = false;
             extensions_.clear();
             view_ = false;
             in_filter_ = true;
         } else if (in_filter_ && name == L"action") {
-            view_ = view_ || Attribute(attributes, L"name") == L"android.intent.action.VIEW";
+            const auto action = Attribute(attributes, L"name");
+            view_ = view_ || action == L"android.intent.action.VIEW";
+            main_ = main_ || action == L"android.intent.action.MAIN";
+        } else if (in_filter_ && name == L"category") {
+            launcher_ = launcher_ || Attribute(attributes, L"name") == L"android.intent.category.LAUNCHER";
         } else if (in_filter_ && name == L"data") {
             AddExtension(Attribute(attributes, L"pathSuffix"));
             const auto pattern = Attribute(attributes, L"pathPattern");
@@ -142,8 +151,17 @@ public:
     void End(std::wstring_view name) {
         if (name == L"vector")
             vector_ = false;
+        if (name == L"activity" || name == L"activity-alias") activity_.clear();
         if (name != L"intent-filter")
             return;
+        if (main_ && launcher_ && !activity_.empty() && result.launcher_activity.empty()) {
+            if (activity_.front() == L'.')
+                result.launcher_activity = result.package + activity_;
+            else if (activity_.find(L'.') == activity_.npos)
+                result.launcher_activity = result.package + L"." + activity_;
+            else
+                result.launcher_activity = activity_;
+        }
         if (view_)
             for (const auto& extension : extensions_)
                 if (std::ranges::find(result.extensions, extension) == result.extensions.end())
@@ -164,6 +182,9 @@ private:
     bool vector_ = false;
     bool in_filter_ = false;
     bool view_ = false;
+    bool main_ = false;
+    bool launcher_ = false;
+    std::wstring activity_;
     std::vector<std::wstring> extensions_;
 };
 

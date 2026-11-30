@@ -4,17 +4,10 @@
 
 namespace winand::framework {
 
-Session::Session() = default;
+namespace {
 
-Session::~Session() {
-    if (session_)
-        engine_->stop(session_);
-    if (module_)
-        FreeLibrary(module_);
-}
-
-int Session::Start(const WinAndGuestV1& guest, std::wstring& error) {
-    if (module_ || !guest.runtime_folder || !guest.host_exe || !guest.package_count || !guest.packages ||
+int ValidateGuest(const WinAndGuestV1& guest, std::wstring& error) {
+    if (!guest.runtime_folder || !guest.host_exe || !guest.package_count || !guest.packages ||
         guest.argc < 0 || (guest.argc && !guest.argv)) {
         error = L"Invalid Android framework launch request.";
         return ERROR_INVALID_PARAMETER;
@@ -26,6 +19,27 @@ int Session::Start(const WinAndGuestV1& guest, std::wstring& error) {
             return ERROR_INVALID_DATA;
         }
     }
+    return 0;
+}
+
+} // namespace
+
+Session::Session() = default;
+
+Session::~Session() {
+    if (session_)
+        engine_->stop(session_);
+    if (module_)
+        FreeLibrary(module_);
+}
+
+int Session::Start(const WinAndGuestV1& guest, std::wstring& error) {
+    if (module_) {
+        error = L"The Android framework session has already been started.";
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (const auto status = ValidateGuest(guest, error)) return status;
+
 
     const auto bridge = std::filesystem::path(guest.runtime_folder) / L"winand_art_bridge.dll";
     module_ = LoadLibraryExW(bridge.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);

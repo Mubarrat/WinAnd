@@ -1,4 +1,4 @@
-#include "android_engine.h"
+#include "art_vm_probe.h"
 
 #include "elf_image.h"
 #include "encoding.h"
@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <fstream>
 #include <filesystem>
+#include <optional>
 #include <map>
 #include <memory>
 #include <set>
@@ -78,26 +79,11 @@ TranslationSites ReadTranslationSites(const std::filesystem::path& path, std::sp
     return result;
 }
 
-struct JavaVmOption {
-    char* option;
-    void* extra;
-};
-
-struct JavaVmArguments {
-    int version;
-    int count;
-    JavaVmOption* options;
-    unsigned char ignore_unrecognized;
-};
-
-static_assert(sizeof(JavaVmOption) == 16 && sizeof(JavaVmArguments) == 24);
-
-thread_local bool tracing_vm_faults;
 thread_local unsigned vm_faults_logged;
 
 LONG CALLBACK TraceVmFault(EXCEPTION_POINTERS* exception) {
     const auto& record = *exception->ExceptionRecord;
-    if (!tracing_vm_faults || record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
         record.NumberParameters < 2 || vm_faults_logged == 12)
         return EXCEPTION_CONTINUE_SEARCH;
     const auto pc = reinterpret_cast<const void*>(exception->ContextRecord->Rip);
@@ -124,51 +110,12 @@ LONG CALLBACK TraceVmFault(EXCEPTION_POINTERS* exception) {
 
 struct VmFaultTrace {
     void* handler = AddVectoredExceptionHandler(1, TraceVmFault);
-    VmFaultTrace() {
-        vm_faults_logged = 0;
-        tracing_vm_faults = handler != nullptr;
-    }
+    VmFaultTrace() { vm_faults_logged = 0; }
     ~VmFaultTrace() {
-        tracing_vm_faults = false;
+
         if (handler) RemoveVectoredExceptionHandler(handler);
     }
 };
-
-std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry) {
-    std::string boot = "-Xbootclasspath:";
-    for (const wchar_t* jar : {L"apex/com.android.art/javalib/core-oj.jar",
-                               L"apex/com.android.art/javalib/core-libart.jar",
-                               L"apex/com.android.art/javalib/okhttp.jar",
-                               L"apex/com.android.art/javalib/bouncycastle.jar",
-                               L"apex/com.android.art/javalib/apache-xml.jar",
-                               L"apex/com.android.i18n/javalib/core-icu4j.jar"}) {
-        const std::filesystem::path relative(jar);
-        if (!std::filesystem::is_regular_file(system / relative))
-            return L"ART VM probe is missing " + relative.wstring();
-        if (!boot.ends_with(':')) boot += ':';
-        boot += "/" + winand::encode_text(relative.generic_wstring(), winand::Encoding::Utf8);
-    }
-    char interpreted[] = "-Xint";
-    char no_image_compilation[] = "-Xnoimage-dex2oat";
-    JavaVmOption options[] = {{boot.data(), nullptr}, {interpreted, nullptr},
-                              {no_image_compilation, nullptr}};
-    JavaVmArguments args{0x00010006, static_cast<int>(std::size(options)), options, 0};
-    using Create = int (BIONIC_CALL *)(void**, void**, JavaVmArguments*);
-    const winand::GuestFsScope tls;
-    if (!tls.active()) return L"ART VM probe could not install guest FS TLS.";
-    const VmFaultTrace trace;
-    void* vm = nullptr;
-    void* env = nullptr;
-    const int result = reinterpret_cast<Create>(entry)(&vm, &env, &args);
-    if (result != 0 || !vm || !env)
-        return L"ART JNI_CreateJavaVM returned " + std::to_wstring(result) + L".";
-    // The first three invocation slots are reserved by JNI.
-    using Destroy = int (BIONIC_CALL *)(void*);
-    const auto* functions = *static_cast<void***>(vm);
-    const int destroyed = reinterpret_cast<Destroy>(functions[3])(vm);
-    return L"ART JNI_CreateJavaVM succeeded. DestroyJavaVM returned " +
-        std::to_wstring(destroyed) + L". Android Activity startup is unavailable.";
-}
 
 std::filesystem::path BridgeDirectory() {
     HMODULE module = nullptr;
@@ -188,6 +135,11 @@ bool ProvidedByBionic(std::string_view name) {
 }
 
 void SeedBuildProperties(const std::filesystem::path& system) {
+    // Android init normally publishes these from partition properties.
+    // Advertise the ABIs this host can execute.
+    winand_property_seed("ro.product.cpu.abilist", "x86_64");
+    winand_property_seed("ro.product.cpu.abilist32", "");
+    winand_property_seed("ro.product.cpu.abilist64", "x86_64");
     const auto path = system / L"build.prop";
     if (!std::filesystem::is_regular_file(path)) return;
     const winand::PackageFile file(path);
@@ -311,7 +263,7 @@ public:
 
 private:
     const winand::elf::Image* unwinder_ = nullptr;
-    enum class Namespace { Default, System, Art };
+    enum class Namespace { Default, System, Art, Conscrypt };
     static void* OpenLibrary(void* context, const char* name, int flags) noexcept {
         return Open(context, name, flags, Namespace::Default);
     }
@@ -324,6 +276,10 @@ private:
         return Open(context, name, flags, Namespace::Art);
     }
 
+    static void* OpenConscryptLibrary(void* context, const char* name, int flags) noexcept {
+        return Open(context, name, flags, Namespace::Conscrypt);
+    }
+
     static void* Open(void* context, const char* name, int flags, Namespace library_namespace) noexcept {
         auto& libraries = *static_cast<ArtLibraries*>(context);
         try {
@@ -334,7 +290,9 @@ private:
                     const std::filesystem::path filename(winand::decode_text(name));
                     if (filename.empty() || filename != filename.filename() ||
                         filename == L"." || filename == L"..") return nullptr;
-                    if (library_namespace == Namespace::Art) {
+                    if (library_namespace == Namespace::Conscrypt) {
+                        path = libraries.system_ / L"apex/com.android.conscrypt/lib64" / filename;
+                    } else if (library_namespace == Namespace::Art) {
                         path = libraries.system_ / L"apex/com.android.art/lib64" / filename;
                         if (filename == L"libicu_jni.so" && !std::filesystem::is_regular_file(path))
                             path = libraries.system_ / L"apex/com.android.i18n/lib64" / filename;
@@ -413,7 +371,7 @@ private:
     std::map<std::filesystem::path, std::unique_ptr<winand::elf::Image>> images_;
     std::map<void*, size_t> handles_;
     const WinAndDlBackend backend_{this, OpenLibrary, FindSymbol, CloseLibrary, FindAddress,
-                                  OpenSystemLibrary, OpenArtLibrary};
+                                  OpenSystemLibrary, OpenArtLibrary, OpenConscryptLibrary};
     const WinAndDlBackend* previous_backend_;
 };
 
@@ -537,17 +495,37 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             if (probe_vm && (setenv("ANDROID_I18N_ROOT", "/apex/com.android.i18n", 0) != 0 ||
                              setenv("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata", 0) != 0))
                 throw std::runtime_error("Cannot initialize the guest ICU environment");
+            std::optional<VmFaultTrace> trace;
+            if (probe_vm) {
+                trace.emplace();
+                std::fputs("ART probe: loading staged ELF and running initializers\n", stderr);
+            }
             const auto& image = libraries.Load(art, false, plan_path);
+            void* register_framework = nullptr;
+            wchar_t framework_probe[2]{};
+            if (probe_vm && GetEnvironmentVariableW(L"WINAND_ART_FRAMEWORK_PROBE", framework_probe,
+                    std::size(framework_probe)) == 1 &&
+                    (framework_probe[0] == L'1' || framework_probe[0] == L'2')) {
+                selected = system / L"lib64/libandroid_runtime.so";
+                std::fputs("ART probe: initializing libandroid_runtime.so\n", stderr);
+                const auto& framework = libraries.Load(selected);
+                if (framework_probe[0] == L'2') {
+                    register_framework = framework.FindFunction("registerFrameworkNatives");
+                    if (!register_framework)
+                        throw std::runtime_error("Missing registerFrameworkNatives export");
+                }
+                std::fputs("ART probe: libandroid_runtime.so initializers returned\n", stderr);
+            }
             auto* create = image.FindFunction("JNI_CreateJavaVM");
             if (!create)
                 return Fail(error, capacity, L"The staged ART library has no JNI_CreateJavaVM export.",
                             ERROR_PROC_NOT_FOUND);
             if (probe_vm && plan_length) {
                 const winand::GuestGsTranslationScope gs;
-                return Fail(error, capacity, ProbeJavaVm(system, create), ERROR_NOT_SUPPORTED);
+                return Fail(error, capacity, winand::runtime::ProbeJavaVm(system, create, *guest, register_framework), ERROR_NOT_SUPPORTED);
             }
             if (probe_vm)
-                return Fail(error, capacity, ProbeJavaVm(system, create), ERROR_NOT_SUPPORTED);
+                return Fail(error, capacity, winand::runtime::ProbeJavaVm(system, create, *guest, register_framework), ERROR_NOT_SUPPORTED);
         } catch (const std::exception& failure) {
             return Fail(error, capacity, L"Android library could not be loaded:\n" + selected.wstring() + L"\n" +
                 winand::decode_text(failure.what()), ERROR_NOT_SUPPORTED);
@@ -555,8 +533,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
         return Fail(error, capacity,
             L"ART loaded from:\n" + art.wstring() +
             L"\n\nThe initial ELF import audit passed and ART's library initializers ran."
-            L"\nAndroid VM startup and Activity launch are unavailable in this build."
-            L"\n\nThe staged x86-64 AOSP ART probe has stalled at Linux guest GS thread setup."
+            L"\nAndroid Activity launch is unavailable in this build."
+            L"\n\nSet WINAND_ART_VM_PROBE=1 and provide the guest translation plans to run the interpreted startup probe."
             L"\nTo audit a staged library, set WINAND_ANDROID_SO_AUDIT to its filename before launching WinAnd.",
             ERROR_NOT_SUPPORTED);
     } catch (...) {

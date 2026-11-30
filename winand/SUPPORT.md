@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Windows SCM registration, startup, recovery, status, start, stop, restart, and removal. The elevated lifecycle test below is opt-in |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. The main build loads staged AOSP CI `libart.so` with the guest unwinder. ART VM startup and Android Activity rendering remain open |
+| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. The main build loads staged AOSP CI `libart.so` with the guest unwinder. Interpreted ART VM startup and shutdown pass. Android Activity rendering remains open |
 
 ## Windows services
 
@@ -92,8 +92,7 @@ arguments after the first literal `--` are passed through to the guest.
 
 The Windows build produces `winand_runtime.dll`, `winand_framework.dll`,
 `winand_art_bridge.dll`, and `libbionic-win.dll`. The runtime accepts an existing package launch
-ABI and exports `WinAndLaunchV1` as well. It owns the HWND, DirectComposition
-swapchain, message loop, and normalized mouse and keyboard events.
+ABI and exports `WinAndLaunchV1` as well. The framework DLL owns the HWND, DirectComposition swapchain, message loop, and normalized mouse and keyboard events. It opens the host window after the engine reports a successful session start.
 
 The framework loads `winand_art_bridge.dll` from the runtime folder using
 `WinAndGetAndroidEngineV1`. The contract in
@@ -124,7 +123,7 @@ cmake --build --preset build-ninja-clang-aosp-debug --target aosp_prebuilts
 ```
 
 CMake verifies the downloaded extraction tools. The Windows staging step
-extracts the system filesystem and the ART, ICU, and tethering APEX packages using those portable tools.
+extracts the system filesystem and the ART, ICU, Conscrypt, and tethering APEX packages using those portable tools.
 It checks the ART ELF architecture and rejects recognized Google app and
 APEX names in the system image. Verify the image's provenance and shipped
 file licenses separately.
@@ -162,6 +161,10 @@ images will accept a replacement boot JAR.
 
 ## ART startup diagnostics
 
+The current commands run the built-in runtime probes. Structured launch
+capture and a loopback HTTP API are planned for the optional
+[Developer Tools app](../devtools/README.md).
+
 The bridge prefers `android/libart.so` beside its DLL and falls back to
 `system/apex/com.android.art/lib64/libart.so` in the staged runtime.
 
@@ -175,11 +178,10 @@ complete symbol list also goes to stderr and Windows debug output.
 | Library audited | Unresolved strong imports |
 | --- | --- |
 | `libart.so` | 0 |
-| `libandroid.so` | 25 |
-| `libandroid_runtime.so` | 25 |
+| `libandroid.so` | 0 |
+| `libandroid_runtime.so` | 0 |
 
-This earlier audit used AOSP CI build 16968706 (Android 17, x86-64). Both framework
-audits report the same 25 symbols. The extracted tethering APEX supplies
+The main-build audits used AOSP CI build 16968706 (Android 17, x86-64). The extracted tethering APEX supplies
 the connectivity library required by `libandroid.so`.
 `android_getaddrinfofornet` supports the default network. Explicit network
 IDs and socket marks return `EAI_SYSTEM` with `ENOTSUP`.
@@ -198,11 +200,34 @@ $env:WINAND_ART_VM_PROBE = '1'
 ```
 
 The bridge checks the ELF SHA-256 before applying each plan. On AOSP CI
-build 16968706, the interpreted probe passed guest GS setup and ICU
-initialization. The bridge seeds the guest ICU and timezone APEX paths
-and adds the staged ICU JAR to the boot classpath. The next observed
-blocker was 18 unresolved imports while loading libjavacore.so. A successful
-JNI_CreateJavaVM call, DEX execution, and a visible Activity remain unverified.
+build 16968706, the interpreted probe returned successfully from
+JNI_CreateJavaVM and DestroyJavaVM returned 0. The main-build ELF audits
+passed for libart.so and libjavacore.so. The JNI probe returned 42 from DexProbe.answer in both a standalone DEX and an APK-format fixture containing classes.dex. The fixture exercises ART class loading through the probe classpath. The packaged EXE probe also returns 42 through the normal Windows launcher. JIT behavior and a visible Activity remain unverified.
+To run the optional DEX check, generate a fixture with
+winandsys/winand_runtime/tools/make_dex_probe.py and make the output file
+read-only in Windows. Use a .dex output for a standalone fixture or .apk for a ZIP containing classes.dex. Set WINAND_ART_DEX_PROBE to its guest path, such as
+/mnt/f/Projects/WinAnd/build/winand/dex-probe.dex, before launching the
+interpreted probe. The result should include DexProbe.answer returned 42.
+
+To exercise the packaged launcher, generate the .apk fixture, build it
+with winand app build, and set WINAND_ART_DEX_PROBE to package. Launch the
+resulting EXE with --winandsys pointing at the staged bin folder.
+The probe temporarily stages the embedded APK as read-only and reports
+DexProbe.answer returned 42 before exiting with status 50 because the
+Activity host remains unavailable. Redirect stderr to capture the result.
+
+Set WINAND_ART_FRAMEWORK_PROBE=1 alongside the interpreted VM settings to
+load libandroid_runtime.so and run its ELF initializers before creating the
+VM. On AOSP CI build 16968706, the initializers returned, JNI_CreateJavaVM
+succeeded, and DestroyJavaVM returned 0. This check covers native library
+initialization. Use WINAND_ART_FRAMEWORK_PROBE=2 to add framework.jar to the boot classpath and call registerFrameworkNatives after VM creation. On the same AOSP build, registration and shutdown both returned 0. The probe also prepared the main Looper and constructed ActivityThread on the launch thread. With the matching Conscrypt APEX staged, the framework resource probe also resolved android.R.string.ok from framework-res.apk. Application binding and Activity startup remain open.
+
+To check a real APK class, use the package probe with framework mode 2 and
+set WINAND_ART_ACTIVITY_PROBE to the launcher_activity reported by
+winand app inspect --json. This checks class loading and the Activity
+superclass and attempts to construct the Activity. The Breezy Weather 6.2.2
+probe constructed its MainActivity. System context creation still raises
+NoClassDefFoundError, and application binding and Activity rendering remain open.
 
 ### Runtime regression tests
 
@@ -211,7 +236,7 @@ cmake --build build/winand --target libbionic-win_tests winand_elf_tests winand_
 ctest --test-dir build/winand --output-on-failure -R 'libbionic-win\.all|winand_runtime\.'
 ```
 
-All nine suites passed in the main build with `WINAND_GS_ELF` configured.
+The current main build passed all eight configured suites. For a translation planner test, configure `WINAND_GS_ELF`.
 That option adds the translation planner test. The ELF fixtures cover
 guest GS instructions, inline Linux syscalls, the system linker namespace,
 and mapped unwind metadata. The native-window fixture exercises the Windows host.
