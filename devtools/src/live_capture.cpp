@@ -8,6 +8,7 @@
 #include <memory>
 #include <cwchar>
 #include <cstring>
+#include <chrono>
 
 namespace winand::devtools {
 namespace {
@@ -37,9 +38,9 @@ struct AttributeList {
 LiveCapture::~LiveCapture() {
     if (native_debug_ && running_) {
         if (owns_launch_) StopOwnedLaunch();
+        else Detach();
         CancelStep();
         ReleaseRearmThreads();
-        ::DebugActiveProcessStop(pid_);
     }
     CleanupSymbols();
     if (pipe_) ::CloseHandle(pipe_);
@@ -132,6 +133,8 @@ void LiveCapture::Launch(const std::filesystem::path& path, bool native_debug, u
     pid_ = process.dwProcessId;
     source_breakpoints_.clear();
     threads_.clear();
+    modules_.clear(); guest_modules_.clear();
+    pause_pending_ = pause_stop_ = false; pause_target_ = pause_helper_ = 0; pause_existing_.clear();
     ReleaseRearmThreads();
     exit_code_ = 0;
     running_ = true;
@@ -141,6 +144,7 @@ void LiveCapture::Launch(const std::filesystem::path& path, bool native_debug, u
     debug_stop_.reset();
     stepping_thread_ = breakpoint_thread_ = 0;
     breakpoint_stop_ = step_stop_ = exception_stop_ = false;
+    data_thread_ = data_count_ = 0; data_stop_ = false;
     step_plan_.reset();
     rearm_address_ = step_return_ = 0;
     rearm_thread_ = step_return_thread_ = 0;
@@ -148,6 +152,68 @@ void LiveCapture::Launch(const std::filesystem::path& path, bool native_debug, u
         ::SymSetOptions((::SymGetOptions() | SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS | SYMOPT_EXACT_SYMBOLS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_UNDNAME) & ~SYMOPT_LOAD_ANYTHING);
         symbols_ = ::SymInitializeW(process_, symbol_path_.c_str(), FALSE) != FALSE;
     }
+}
+
+void LiveCapture::Attach(DWORD pid, const std::wstring& symbol_path) {
+    if (running_ || !pid || pid == ::GetCurrentProcessId()) throw std::runtime_error("Invalid native attach target.");
+    Handle target(::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_SUSPEND_RESUME | PROCESS_CREATE_THREAD | SYNCHRONIZE, FALSE, pid));
+    if (!target) throw std::runtime_error("Could not open target process for debugging.");
+    BOOL wow64 = FALSE;
+    if (!::IsWow64Process(target.get(), &wow64) || wow64) throw std::runtime_error("Only native x64 Windows processes are supported.");
+    if (!::DebugActiveProcess(pid)) throw std::runtime_error("DebugActiveProcess failed: " + std::to_string(::GetLastError()));
+    ::DebugSetProcessKillOnExit(FALSE);
+    CleanupSymbols();
+    if (pipe_) ::CloseHandle(pipe_);
+    if (process_) ::CloseHandle(process_);
+    pipe_ = nullptr; process_ = target.release(); pid_ = pid; owns_launch_ = false;
+    running_ = native_debug_ = entry_pending_ = true;
+    truncated_ = false; exit_code_ = 0; output_.clear();
+    threads_.clear(); modules_.clear(); guest_modules_.clear(); source_breakpoints_.clear();
+    pause_pending_ = pause_stop_ = false; pause_target_ = pause_helper_ = 0; pause_existing_.clear();
+    ReleaseRearmThreads(); debug_stop_.reset(); step_plan_.reset();
+    stepping_thread_ = breakpoint_thread_ = data_thread_ = data_count_ = rearm_thread_ = step_return_thread_ = 0;
+    rearm_address_ = step_return_ = 0; breakpoint_stop_ = step_stop_ = exception_stop_ = data_stop_ = false;
+    symbol_path_ = symbol_path;
+    ::SymSetOptions((::SymGetOptions() | SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS | SYMOPT_EXACT_SYMBOLS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_UNDNAME) & ~SYMOPT_LOAD_ANYTHING);
+    symbols_ = ::SymInitializeW(process_, symbol_path_.empty() ? nullptr : symbol_path_.c_str(), FALSE) != FALSE;
+}
+
+bool LiveCapture::Detach() noexcept {
+    if (!running_ || !native_debug_) return true;
+    if (owns_launch_) return false;
+    try {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!debug_stop_ && std::chrono::steady_clock::now() < deadline) {
+            if (!pause_pending_ && !entry_pending_ && !threads_.empty()) Pause();
+            PollDebugStop();
+            if (!debug_stop_) ::Sleep(1);
+        }
+        if (!debug_stop_) return false;
+        // Restore only our own breakpoints before releasing an external process.
+        if (!RestoreSourceBreakpoint()) return false;
+        CancelStep();
+        if (!SetInstructionBreakpoint(0) || !SetDataBreakpoints(0, {})) return false;
+        if (!ContinueDebugStop()) return false;
+        if (!::DebugActiveProcessStop(pid_)) return false;
+        running_ = native_debug_ = false;
+        threads_.clear(); modules_.clear(); guest_modules_.clear(); CleanupSymbols();
+        return true;
+    } catch (...) { return false; }
+}
+
+bool LiveCapture::EndForRestart() noexcept {
+    if (!owns_launch_) return false;
+    if (!running_) return true;
+    if (!StopOwnedLaunch()) return false;
+    try {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (running_ && std::chrono::steady_clock::now() < deadline) {
+            if (native_debug_) { PollDebugStop(); if (debug_stop_ && !ContinueDebugStop()) return false; }
+            Poll();
+            if (running_) ::Sleep(1);
+        }
+        return !running_;
+    } catch (...) { return false; }
 }
 
 std::optional<DEBUG_EVENT> LiveCapture::PollDebugStop(bool watch_modules) {
@@ -161,7 +227,11 @@ std::optional<DEBUG_EVENT> LiveCapture::PollDebugStop(bool watch_modules) {
             LoadSymbols(event.u.CreateProcessInfo.hFile, reinterpret_cast<DWORD64>(event.u.CreateProcessInfo.lpBaseOfImage));
             if (event.u.CreateProcessInfo.hFile) ::CloseHandle(event.u.CreateProcessInfo.hFile);
         }
-        if (event.dwDebugEventCode == CREATE_THREAD_DEBUG_EVENT) threads_.insert(event.dwThreadId);
+        if (event.dwDebugEventCode == CREATE_THREAD_DEBUG_EVENT) {
+            threads_.insert(event.dwThreadId);
+            if (pause_pending_ && reinterpret_cast<DWORD64>(event.u.CreateThread.lpStartAddress) == pause_entry_)
+                pause_helper_ = event.dwThreadId;
+        }
         if (event.dwDebugEventCode == EXIT_THREAD_DEBUG_EVENT) threads_.erase(event.dwThreadId);
         if (event.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) {
             LoadSymbols(event.u.LoadDll.hFile, reinterpret_cast<DWORD64>(event.u.LoadDll.lpBaseOfDll));
@@ -169,6 +239,7 @@ std::optional<DEBUG_EVENT> LiveCapture::PollDebugStop(bool watch_modules) {
         }
         if (event.dwDebugEventCode == UNLOAD_DLL_DEBUG_EVENT) {
             const auto base = reinterpret_cast<DWORD64>(event.u.UnloadDll.lpBaseOfDll);
+            modules_.erase(base);
             if (symbols_) ::SymUnloadModule64(process_, base);
             for (auto it = source_breakpoints_.begin(); it != source_breakpoints_.end();) {
                 if (it->second.module == base) it = source_breakpoints_.erase(it); else ++it;
@@ -178,10 +249,12 @@ std::optional<DEBUG_EVENT> LiveCapture::PollDebugStop(bool watch_modules) {
             if (step_return_thread_ == event.dwThreadId) { step_return_thread_ = 0; step_return_ = 0; }
             if (stepping_thread_ == event.dwThreadId) stepping_thread_ = 0;
             if (breakpoint_thread_ == event.dwThreadId) breakpoint_thread_ = 0;
+            if (data_thread_ == event.dwThreadId) { data_thread_ = data_count_ = 0; }
             if (step_plan_ && step_plan_->thread == event.dwThreadId) CancelStep();
             if (rearm_thread_ == event.dwThreadId) RearmSourceBreakpoint();
         }
-        if (watch_modules && !entry_pending_ && event.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) {
+        const bool guest_module_event = event.dwDebugEventCode == OUTPUT_DEBUG_STRING_EVENT && HandleGuestMapping(event);
+        if (watch_modules && !entry_pending_ && (event.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT || guest_module_event)) {
             debug_stop_ = event;
             return debug_stop_;
         }
@@ -192,6 +265,22 @@ std::optional<DEBUG_EVENT> LiveCapture::PollDebugStop(bool watch_modules) {
                 return debug_stop_;
             }
             const auto address = reinterpret_cast<DWORD64>(event.u.Exception.ExceptionRecord.ExceptionAddress);
+            if (pause_pending_ && event.u.Exception.dwFirstChance &&
+                event.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT &&
+                (event.dwThreadId == pause_helper_ || (address == pause_break_ && !pause_existing_.count(event.dwThreadId)))) {
+                pause_pending_ = false;
+                pause_existing_.clear();
+                pause_helper_ = event.dwThreadId;
+                if (!threads_.count(pause_target_) || pause_target_ == pause_helper_) {
+                    pause_target_ = 0;
+                    for (auto id : threads_) if (id != pause_helper_) { pause_target_ = id; break; }
+                }
+                if (!pause_target_) pause_target_ = pause_helper_;
+                debug_stop_ = event;
+                CancelStep();
+                pause_stop_ = true;
+                return debug_stop_;
+            }
             const auto software = source_breakpoints_.find(address);
             if (software != source_breakpoints_.end() && event.u.Exception.dwFirstChance && event.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT) {
                 debug_stop_ = event;
@@ -210,7 +299,7 @@ std::optional<DEBUG_EVENT> LiveCapture::PollDebugStop(bool watch_modules) {
                 context.Rip = address;
                 if (!::SetThreadContext(thread.get(), &context)) throw std::runtime_error("Could not rewind native breakpoint.");
                 breakpoint_stop_ = true;
-                CancelStep();
+                // The DAP condition/logpoint policy decides whether to discard the step.
                 return debug_stop_;
             }
             if (event.u.Exception.dwFirstChance && event.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_SINGLE_STEP) {
@@ -219,18 +308,20 @@ std::optional<DEBUG_EVENT> LiveCapture::PollDebugStop(bool watch_modules) {
                 context.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
                 if (thread && ::GetThreadContext(thread.get(), &context)) {
                     const bool user_break = event.dwThreadId == breakpoint_thread_ && (context.Dr6 & 1);
+                    const auto data_mask = event.dwThreadId == data_thread_ ? (data_count_ == 2 ? 12ULL : data_count_ == 1 ? 4ULL : 0ULL) : 0ULL;
+                    const bool data_break = event.dwThreadId == data_thread_ && (context.Dr6 & data_mask);
                     const bool temporary = event.dwThreadId == step_return_thread_ && (context.Dr6 & 2);
                     const bool tracing = event.dwThreadId == stepping_thread_;
                     const bool rearming = event.dwThreadId == rearm_thread_ && rearm_address_;
-                    if (user_break || temporary || tracing || rearming) {
+                    if (user_break || data_break || temporary || tracing || rearming) {
                         context.EFlags &= ~0x100UL;
-                        context.Dr6 &= ~0x4003ULL;
+                        context.Dr6 &= ~(0x4003ULL | data_mask);
                         if (!::SetThreadContext(thread.get(), &context)) throw std::runtime_error("Could not clear native trap state.");
                         stepping_thread_ = 0;
                         debug_stop_ = event;
                         if (rearming && !RearmSourceBreakpoint()) throw std::runtime_error("Could not rearm source breakpoint.");
-                        if (user_break) {
-                            breakpoint_stop_ = true;
+                        if (user_break || data_break) {
+                            breakpoint_stop_ = true; data_stop_ = data_break;
                             CancelStep();
                             return debug_stop_;
                         }
@@ -265,7 +356,7 @@ std::optional<DEBUG_EVENT> LiveCapture::PollDebugStop(bool watch_modules) {
 
 bool LiveCapture::ContinueDebugStop(bool single_step) noexcept {
     if (!debug_stop_) return false;
-    const DWORD thread_id = debug_stop_->dwThreadId;
+    const DWORD thread_id = StoppedThread();
     Handle thread;
     CONTEXT original{};
     const bool trace = !exception_stop_ && (single_step || (rearm_address_ && rearm_thread_ == thread_id));
@@ -278,38 +369,16 @@ bool LiveCapture::ContinueDebugStop(bool single_step) noexcept {
         if (breakpoint_stop_) context.EFlags |= 0x10000;
         if (!::SetThreadContext(thread.get(), &context)) return false;
     }
-    if (!::ContinueDebugEvent(debug_stop_->dwProcessId, thread_id, exception_stop_ ? DBG_EXCEPTION_NOT_HANDLED : DBG_CONTINUE)) {
+    if (!::ContinueDebugEvent(debug_stop_->dwProcessId, debug_stop_->dwThreadId, exception_stop_ ? DBG_EXCEPTION_NOT_HANDLED : DBG_CONTINUE)) {
         if (thread) ::SetThreadContext(thread.get(), &original);
         return false;
     }
     if (trace) stepping_thread_ = thread_id;
     else if (debug_stop_->dwDebugEventCode == EXCEPTION_DEBUG_EVENT && stepping_thread_ == thread_id) stepping_thread_ = 0;
-    breakpoint_stop_ = step_stop_ = exception_stop_ = false;
+    breakpoint_stop_ = step_stop_ = exception_stop_ = pause_stop_ = data_stop_ = false;
+    pause_target_ = pause_pending_ ? pause_target_ : 0;
     debug_stop_.reset();
     return true;
-}
-
-void LiveCapture::CleanupSymbols() noexcept {
-    if (symbols_) ::SymCleanup(process_);
-    symbols_ = false;
-}
-
-void LiveCapture::LoadSymbols(HANDLE file, DWORD64 base) {
-    if (!symbols_) return;
-    wchar_t path[32768]{};
-    const DWORD length = file && file != INVALID_HANDLE_VALUE ? ::GetFinalPathNameByHandleW(file, path, static_cast<DWORD>(std::size(path)), FILE_NAME_NORMALIZED) : 0;
-    std::wstring image = length && length < std::size(path) ? std::wstring(path, length) : L"";
-    if (image.starts_with(L"\\\\?\\UNC\\")) image = L"\\\\" + image.substr(8);
-    else if (image.starts_with(L"\\\\?\\")) image.erase(0, 4);
-    if (!image.empty()) {
-        const auto folder = std::filesystem::path(image).parent_path().wstring();
-        const auto token = L";" + folder + L";";
-        if (!folder.empty() && (L";" + symbol_path_ + L";").find(token) == std::wstring::npos) {
-            symbol_path_ += L";" + folder;
-            ::SymSetSearchPathW(process_, symbol_path_.c_str());
-        }
-    }
-    ::SymLoadModuleExW(process_, image.empty() ? file : nullptr, image.empty() ? nullptr : image.c_str(), nullptr, base, 0, nullptr, 0);
 }
 
 void LiveCapture::ReleaseRearmThreads() noexcept {
@@ -420,29 +489,18 @@ bool LiveCapture::FinishStep() {
     return false;
 }
 
-std::optional<DWORD64> LiveCapture::ResolveSourceLine(const std::wstring& path, DWORD line) const {
-    if (!StoppedThread()) return std::nullopt;
-    IMAGEHLP_LINEW64 location{};
-    location.SizeOfStruct = sizeof(location);
-    LONG displacement = 0;
-    const bool found = symbols_ && ::SymGetLineFromNameW64(
-        process_, nullptr, path.c_str(), line, &displacement, &location) && location.LineNumber == line;
-    if (!found || !location.Address) return std::nullopt;
-    return location.Address;
-}
-
 bool LiveCapture::RestoreSourceBreakpoint() noexcept {
     bool success = true;
-    for (const auto& [address, point] : source_breakpoints_) {
-        if (address == rearm_address_) continue;
+    for (auto it = source_breakpoints_.begin(); it != source_breakpoints_.end();) {
+        const auto address = it->first;
         auto* target = reinterpret_cast<void*>(address);
-        if (!::WriteProcessMemory(process_, target, &point.byte, 1, nullptr)) success = false;
-        else ::FlushInstructionCache(process_, target, 1);
+        if (address != rearm_address_ && !::WriteProcessMemory(process_, target, &it->second.byte, 1, nullptr)) {
+            success = false; ++it; continue;
+        }
+        if (address != rearm_address_) ::FlushInstructionCache(process_, target, 1);
+        it = source_breakpoints_.erase(it);
     }
-    source_breakpoints_.clear();
-    rearm_address_ = 0;
-    rearm_thread_ = 0;
-    ReleaseRearmThreads();
+    if (success) { rearm_address_ = 0; rearm_thread_ = 0; ReleaseRearmThreads(); }
     return success;
 }
 
@@ -502,190 +560,29 @@ CONTEXT LiveCapture::NativeRegisters(DWORD id) const {
     return context;
 }
 
-std::optional<std::pair<std::wstring, DWORD>> LiveCapture::NativeSource(DWORD64 address) const {
-    IMAGEHLP_LINEW64 location{};
-    location.SizeOfStruct = sizeof(location);
-    DWORD displacement = 0;
-    std::optional<std::pair<std::wstring, DWORD>> result;
-    if (symbols_ && ::SymGetLineFromAddrW64(process_, address, &displacement, &location) &&
-        location.FileName && location.LineNumber)
-        result.emplace(location.FileName, location.LineNumber);
-    return result;
-}
-
 std::optional<EXCEPTION_DEBUG_INFO> LiveCapture::ExceptionInfo() const {
     if (!exception_stop_ || !debug_stop_) return {};
     return debug_stop_->u.Exception;
 }
 
-namespace {
-struct LocalReadContext { HANDLE process; CONTEXT context; DWORD64 frame, stack; bool top; std::vector<NativeLocal> values; };
-std::optional<DWORD64> ReadCvRegister(const CONTEXT& c, ULONG reg) {
-    switch (reg) {
-    case 328: return c.Rax; case 329: return c.Rbx; case 330: return c.Rcx; case 331: return c.Rdx;
-    case 332: return c.Rsi; case 333: return c.Rdi; case 334: return c.Rbp; case 335: return c.Rsp;
-    case 336: return c.R8; case 337: return c.R9; case 338: return c.R10; case 339: return c.R11;
-    case 340: return c.R12; case 341: return c.R13; case 342: return c.R14; case 343: return c.R15;
-    case 33: return c.Rip; case 17: return DWORD(c.Rax); case 18: return DWORD(c.Rcx); case 19: return DWORD(c.Rdx);
-    case 20: return DWORD(c.Rbx); case 21: return DWORD(c.Rsp); case 22: return DWORD(c.Rbp); case 23: return DWORD(c.Rsi); case 24: return DWORD(c.Rdi);
-    default: return {};
-    }
-}
-BOOL CALLBACK EnumNativeLocal(PSYMBOL_INFOW sym, ULONG, PVOID context) {
-    auto& c = *static_cast<LocalReadContext*>(context);
-    if (!(sym->Flags & (SYMFLAG_LOCAL | SYMFLAG_PARAMETER)) || c.values.size() >= 1024) return TRUE;
-    NativeLocal local{std::wstring(sym->Name, sym->NameLen), L"<unavailable>"};
-    DWORD64 length = sym->Size;
-    if (!length && sym->TypeIndex) ::SymGetTypeInfo(c.process, sym->ModBase, sym->TypeIndex, TI_GET_LENGTH, &length);
-    DWORD64 value = 0, address = 0; bool read = false;
-    if (length && length <= 8) {
-        if (sym->Flags & SYMFLAG_REGISTER) {
-            if (c.top) { if (auto r = ReadCvRegister(c.context, sym->Register)) { value = *r; read = true; } }
-        } else if (sym->Flags & SYMFLAG_VALUEPRESENT) { value = sym->Value; read = true; }
-        else {
-            if (sym->Flags & SYMFLAG_REGREL) {
-                if (c.top) { if (auto r = ReadCvRegister(c.context, sym->Register)) address = *r + sym->Address; }
-                else if (sym->Register == 335 || sym->Register == 21) address = c.stack + sym->Address;
-            } else if (sym->Flags & SYMFLAG_FRAMEREL) address = c.frame + sym->Address;
-            else if (!(sym->Flags & (SYMFLAG_TLSREL | SYMFLAG_ILREL))) address = sym->Address;
-            SIZE_T got = 0; if (address) read = ::ReadProcessMemory(c.process, reinterpret_cast<void*>(address), &value, static_cast<SIZE_T>(length), &got) && got == length;
-        }
-        if (read) {
-            if (length < 8) value &= (1ULL << (length*8))-1;
-            DWORD basic = 0, tag = 0;
-            ::SymGetTypeInfo(c.process, sym->ModBase, sym->TypeIndex, TI_GET_SYMTAG, &tag);
-            ::SymGetTypeInfo(c.process, sym->ModBase, sym->TypeIndex, TI_GET_BASETYPE, &basic);
-            if (tag == 16 && (basic == 6 || basic == 13)) {
-                if (length < 8 && (value & (1ULL << (length*8-1)))) value |= ~((1ULL << (length*8))-1);
-                local.value = std::to_wstring(static_cast<long long>(value));
-            } else if (tag == 16 && (basic == 7 || basic == 14 || basic == 2 || basic == 3)) local.value = std::to_wstring(value);
-            else if (tag == 16 && basic == 10) local.value = value ? L"true" : L"false";
-            else if (tag == 16 && basic == 8 && length == 4) { float f; auto bits = static_cast<DWORD>(value); std::memcpy(&f, &bits, 4); local.value = std::to_wstring(f); }
-            else if (tag == 16 && basic == 8 && length == 8) { double f; std::memcpy(&f, &value, 8); local.value = std::to_wstring(f); }
-            else { wchar_t hex[20]{}; swprintf_s(hex, L"0x%llx", static_cast<unsigned long long>(value)); local.value = hex; }
-        }
-    }
-    c.values.push_back(std::move(local)); return TRUE;
-}
-}
-std::vector<NativeLocal> LiveCapture::NativeLocals(DWORD id, unsigned depth) const {
-    if (!symbols_ || depth >= 64) return {};
-    auto context = NativeRegisters(id);
-    Handle thread(::OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, id ? id : StoppedThread()));
-    STACKFRAME64 frame{}; frame.AddrPC = {context.Rip, 0, AddrModeFlat}; frame.AddrStack = {context.Rsp, 0, AddrModeFlat}; frame.AddrFrame = {context.Rbp, 0, AddrModeFlat};
-    for (unsigned i = 0; i < depth; ++i) {
-        const auto old = frame.AddrPC.Offset; const auto old_stack = frame.AddrStack.Offset;
-        unsigned attempts = 0;
-        do { if (++attempts > 3 || !::StackWalk64(IMAGE_FILE_MACHINE_AMD64, process_, thread.get(), &frame, &context, nullptr, ::SymFunctionTableAccess64, ::SymGetModuleBase64, nullptr) || !frame.AddrPC.Offset) return {}; } while (frame.AddrPC.Offset == old && frame.AddrStack.Offset == old_stack);
-    }
-    IMAGEHLP_STACK_FRAME scope{}; scope.InstructionOffset = frame.AddrPC.Offset - (depth ? 1 : 0); scope.FrameOffset = frame.AddrFrame.Offset; scope.StackOffset = frame.AddrStack.Offset;
-    ::SetLastError(ERROR_SUCCESS);
-    if (!::SymSetContext(process_, &scope, nullptr) && ::GetLastError() != ERROR_SUCCESS) return {};
-    LocalReadContext state{process_, context, scope.FrameOffset, scope.StackOffset, depth == 0, {}};
-    ::SymEnumSymbolsW(process_, 0, nullptr, EnumNativeLocal, &state);
-    return state.values;
-}
-
-std::wstring LiveCapture::NativeFunction(DWORD64 address) const {
-    if (!symbols_) return {};
-    alignas(SYMBOL_INFOW) unsigned char storage[sizeof(SYMBOL_INFOW) + 1024 * sizeof(wchar_t)]{};
-    auto* symbol = reinterpret_cast<SYMBOL_INFOW*>(storage);
-    symbol->SizeOfStruct = sizeof(SYMBOL_INFOW);
-    symbol->MaxNameLen = 1024;
-    DWORD64 displacement = 0;
-    if (!::SymFromAddrW(process_, address, &displacement, symbol)) return {};
-    return std::wstring(symbol->Name, symbol->NameLen);
-}
-
-std::vector<DWORD64> LiveCapture::NativeStack(DWORD id) const {
-    auto context = NativeRegisters(id);
-    Handle thread(::OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, id ? id : StoppedThread()));
-    std::vector<DWORD64> frames{context.Rip};
-    if (!symbols_) return frames;
-    STACKFRAME64 frame{};
-    frame.AddrPC = {context.Rip, 0, AddrModeFlat};
-    frame.AddrStack = {context.Rsp, 0, AddrModeFlat};
-    frame.AddrFrame = {context.Rbp, 0, AddrModeFlat};
-    DWORD64 previous_pc = frame.AddrPC.Offset, previous_sp = frame.AddrStack.Offset;
-    unsigned repeats = 0;
-    for (unsigned attempt = 0; attempt < 128 && frames.size() < 64 && ::StackWalk64(IMAGE_FILE_MACHINE_AMD64, process_, thread.get(),
-            &frame, &context, nullptr, ::SymFunctionTableAccess64, ::SymGetModuleBase64, nullptr); ++attempt) {
-        if (!frame.AddrPC.Offset) break;
-        if (previous_pc == frame.AddrPC.Offset && previous_sp == frame.AddrStack.Offset) { if (++repeats >= 2) break; continue; }
-        repeats = 0; previous_pc = frame.AddrPC.Offset; previous_sp = frame.AddrStack.Offset;
-        frames.push_back(previous_pc);
-    }
-    return frames;
-}
-
-std::vector<NativeInstruction> LiveCapture::Disassemble(DWORD64 address, unsigned count) const {
-    wchar_t path[32768]{};
-    const DWORD length = ::GetEnvironmentVariableW(L"WINAND_LLVM_DISASSEMBLER", path, std::size(path));
-    std::filesystem::path decoder_path;
-    if (length) {
-        if (length >= std::size(path) || !std::filesystem::path(path).is_absolute())
-            throw std::runtime_error("WINAND_LLVM_DISASSEMBLER must be an absolute DLL path.");
-        decoder_path = path;
-    } else {
-        const auto executable_length = ::GetModuleFileNameW(nullptr, path, std::size(path));
-        if (!executable_length || executable_length >= std::size(path))
-            throw std::runtime_error("Could not locate the adapter directory.");
-        decoder_path = std::filesystem::path(path).parent_path() / L"LLVM-C.dll";
-    }
-    struct Library {
-        HMODULE handle;
-        ~Library() { if (handle) ::FreeLibrary(handle); }
-    } library{::LoadLibraryExW(decoder_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)};
-    if (!library.handle) throw std::runtime_error("Could not load LLVM-C.dll.");
-
-    using Initialize = void (*)();
-    using Create = void* (*)(const char*, void*, int, void*, void*);
-    using Dispose = void (*)(void*);
-    using Decode = size_t (*)(void*, uint8_t*, uint64_t, uint64_t, char*, size_t);
-    const auto create = reinterpret_cast<Create>(::GetProcAddress(library.handle, "LLVMCreateDisasm"));
-    const auto dispose = reinterpret_cast<Dispose>(::GetProcAddress(library.handle, "LLVMDisasmDispose"));
-    const auto decode = reinterpret_cast<Decode>(::GetProcAddress(library.handle, "LLVMDisasmInstruction"));
-    if (!create || !dispose || !decode) throw std::runtime_error("LLVM disassembly exports are unavailable.");
-    for (const auto* name : {"LLVMInitializeX86TargetInfo", "LLVMInitializeX86Target",
-                             "LLVMInitializeX86TargetMC", "LLVMInitializeX86Disassembler"}) {
-        const auto initialize = reinterpret_cast<Initialize>(::GetProcAddress(library.handle, name));
-        if (!initialize) throw std::runtime_error("LLVM x86 target is unavailable.");
-        initialize();
-    }
-
-    struct Decoder {
-        void* handle;
-        Dispose dispose;
-        ~Decoder() { if (handle) dispose(handle); }
-    } decoder{create("x86_64-pc-windows-msvc", nullptr, 0, nullptr, nullptr), dispose};
-    if (!decoder.handle) throw std::runtime_error("Could not initialize LLVM disassembly.");
-
-    std::vector<NativeInstruction> instructions;
-    for (unsigned index = 0; index < count; ++index) {
-        uint8_t bytes[15]{};
-        SIZE_T available = 0;
-        const auto* source = reinterpret_cast<const void*>(address);
-        if (!::ReadProcessMemory(process_, source, bytes, sizeof(bytes), &available) && !available) {
-            if (!::ReadProcessMemory(process_, source, bytes, 1, &available)) available = 0;
-        }
-        char text[256]{};
-        const auto length = available ? decode(decoder.handle, bytes, available, address, text, sizeof(text)) : 0;
-        instructions.push_back({address, length ? text : "<unavailable>"});
-        if (UINT64_MAX - address < (length ? length : 1)) break;
-        address += length ? length : 1;
-    }
-    return instructions;
-}
-
 DWORD LiveCapture::StoppedThread() const noexcept {
-    return debug_stop_ ? debug_stop_->dwThreadId : 0;
+    return debug_stop_ ? (pause_stop_ ? pause_target_ : debug_stop_->dwThreadId) : 0;
 }
 
 bool LiveCapture::StopOwnedLaunch() noexcept {
     if (!owns_launch_ || !running_ || ::WaitForSingleObject(process_, 0) == WAIT_OBJECT_0) return true;
     if (!::TerminateProcess(process_, ERROR_CANCELLED))
         return ::WaitForSingleObject(process_, 0) == WAIT_OBJECT_0;
-    ContinueDebugStop();
+    // The process is terminating: do not try to set trace/resume flags on
+    // a dying thread, which can fail and strand the exit debug event.
+    if (debug_stop_) {
+        if (!::ContinueDebugEvent(debug_stop_->dwProcessId, debug_stop_->dwThreadId, DBG_CONTINUE)) return false;
+        debug_stop_.reset();
+    }
+    ReleaseRearmThreads();
+    stepping_thread_ = breakpoint_thread_ = data_thread_ = data_count_ = 0;
+    rearm_thread_ = step_return_thread_ = 0; rearm_address_ = step_return_ = 0;
+    step_plan_.reset(); breakpoint_stop_ = step_stop_ = exception_stop_ = pause_stop_ = data_stop_ = false;
     return true;
 }
 
@@ -695,7 +592,7 @@ bool LiveCapture::Poll() {
     constexpr DWORD budget = 64 * 1024;
     DWORD remaining = budget;
     bool changed = false;
-    while (remaining) {
+    while (pipe_ && remaining) {
         DWORD available = 0;
         if (!::PeekNamedPipe(pipe_, nullptr, 0, nullptr, &available, nullptr) || !available) break;
         char buffer[4096];
@@ -710,10 +607,11 @@ bool LiveCapture::Poll() {
     }
     if (remaining && ::WaitForSingleObject(process_, 0) == WAIT_OBJECT_0) {
         DWORD pending = 0;
-        if (!::PeekNamedPipe(pipe_, nullptr, 0, nullptr, &pending, nullptr) || !pending) {
+        if (!pipe_ || !::PeekNamedPipe(pipe_, nullptr, 0, nullptr, &pending, nullptr) || !pending) {
             ::GetExitCodeProcess(process_, &exit_code_);
             running_ = false;
-            threads_.clear();
+            threads_.clear(); modules_.clear(); guest_modules_.clear();
+            pause_pending_ = pause_stop_ = false; pause_existing_.clear();
             ReleaseRearmThreads();
             CleanupSymbols();
             changed = true;

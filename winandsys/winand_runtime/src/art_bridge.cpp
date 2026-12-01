@@ -240,6 +240,12 @@ public:
                     }
                     return std::nullopt;
                 }, std::span<const winand::elf::Image::CodePatch>{}, sites.gs, sites.syscalls);
+            if (!missing_ && ::IsDebuggerPresent()) {
+                try {
+                    const auto host = std::filesystem::absolute(path).u8string();
+                    entry->second->PublishDebugMapping(std::string_view(reinterpret_cast<const char*>(host.data()), host.size()));
+                } catch (...) {} // Debug announcements are optional.
+            }
             entry->second->Initialize();
             return *entry->second;
         } catch (...) {
@@ -498,7 +504,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 ArtLibraries framework(system, library_dirs, &framework_imports);
                 framework.LoadGuestUnwinder();
                 framework.Load(selected);
-                if (::GetEnvironmentVariableA("WINAND_ART_JDWP_PORT", nullptr, 0)) {
+                if (::GetEnvironmentVariableA("WINAND_ART_JDWP_CONNECT", nullptr, 0)) {
                     stage = L"jdwp.imports";
                     for (const auto* agent : {"libopenjdkjvmti.so", "libjdwp.so", "libdt_socket.so", "libnpt.so"}) {
                         const auto path = framework.Find(agent);

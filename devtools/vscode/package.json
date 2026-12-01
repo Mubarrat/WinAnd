@@ -43,14 +43,27 @@
               "debugNative": {
                 "type": "boolean",
                 "default": true,
-                "description": "Stop at the native Windows loader breakpoint."
+                "description": "Enable native debugging. Set false for diagnostics only."
               },
-              "javaPort": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 65535,
-                "default": 0,
-                "description": "Request embedded ART JDWP on this IPv4 loopback port. Zero disables it."
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": false,
+                "description": "Stop at the Windows loader and Java VM start."
+              },
+              "mixedDebug": {
+                "type": "boolean",
+                "default": true,
+                "description": "Automatically attach to embedded ART using a debugger-owned private loopback listener."
+              },
+              "javaSourcePaths": {
+                "type": "array",
+                "items": { "type": "string" },
+                "default": [],
+                "description": "Java source roots used to resolve JDWP source paths."
+              },
+              "symbolPath": {
+                "type": "string",
+                "description": "Optional DbgHelp symbol search path. Matching PDBs are also discovered automatically."
               }
             }
           }

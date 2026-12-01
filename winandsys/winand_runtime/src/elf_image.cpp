@@ -1,4 +1,5 @@
 #include "elf_image.h"
+#include "elf_debug_mapping.h"
 #include "libc/tls.h"
 #include "winand/mapped_image.h"
 #include "winand/guest_syscall.h"
@@ -818,11 +819,26 @@ void Image::Initialize() {
     }
 }
 
+void Image::PublishDebugMapping(std::string_view host_path) noexcept {
+    if (debug_published_ || !memory_ || !::IsDebuggerPresent()) return;
+    try {
+        uint64_t size = 0;
+        for (const auto& [start, length] : load_ranges_) size = (std::max)(size, start + length);
+        const auto message = winand::debug_mapping::Load(reinterpret_cast<uintptr_t>(memory_), size, host_path);
+        if (!message.empty()) { ::OutputDebugStringA(message.c_str()); debug_published_ = true; }
+    } catch (...) {} // Debug announcements must never alter guest execution.
+}
+
 Image::~Image() {
     Release();
 }
 
 void Image::Release() noexcept {
+    if (debug_published_) {
+        try { if (::IsDebuggerPresent()) ::OutputDebugStringA(winand::debug_mapping::Unload(reinterpret_cast<uintptr_t>(memory_)).c_str()); }
+        catch (...) {}
+        debug_published_ = false;
+    }
     if (!syscall_traps_.empty()) {
         const std::lock_guard lock(syscall_traps_mutex);
         for (const auto pc : syscall_traps_) syscall_traps.erase(pc);

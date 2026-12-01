@@ -280,20 +280,22 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
     char no_image_compilation[] = "-Xnoimage-dex2oat";
     std::vector<JavaVmOption> options{{boot.data(), nullptr}, {interpreted, nullptr},
                                       {no_image_compilation, nullptr}};
-    char jdwp_port[6]{};
-    const DWORD port_size = ::GetEnvironmentVariableA("WINAND_ART_JDWP_PORT", jdwp_port, std::size(jdwp_port));
-    unsigned port = 0;
-    if (port_size) {
-        if (port_size >= std::size(jdwp_port)) return L"Invalid ART JDWP port.";
-        const auto parsed = std::from_chars(jdwp_port, jdwp_port + port_size, port);
-        if (parsed.ec != std::errc{} || parsed.ptr != jdwp_port + port_size || port == 0 || port > 65535)
-            return L"Invalid ART JDWP port.";
-    }
+    // The debugger owns the listener. ART only makes an outbound loopback connection.
+    char jdwp_endpoint[32]{};
+    const DWORD endpoint_size = ::GetEnvironmentVariableA("WINAND_ART_JDWP_CONNECT", jdwp_endpoint, std::size(jdwp_endpoint));
     std::string jvmti = "-Xplugin:libopenjdkjvmti.so";
     std::string agent;
-    if (port) {
-        agent = "-agentpath:libjdwp.so=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:" +
-            std::to_string(port);
+    if (endpoint_size) {
+        if (endpoint_size >= std::size(jdwp_endpoint)) return L"Invalid ART debugger endpoint.";
+        const std::string_view endpoint(jdwp_endpoint, endpoint_size);
+        constexpr std::string_view prefix = "127.0.0.1:";
+        if (!endpoint.starts_with(prefix)) return L"ART debugger endpoint must use IPv4 loopback.";
+        const auto port_text = endpoint.substr(prefix.size());
+        unsigned port = 0;
+        const auto parsed = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port);
+        if (parsed.ec != std::errc{} || parsed.ptr != port_text.data() + port_text.size() || !port || port > 65535)
+            return L"Invalid ART debugger port.";
+        agent = "-agentpath:libjdwp.so=transport=dt_socket,server=n,suspend=y,address=" + std::string(endpoint);
         options.push_back({jvmti.data(), nullptr});
         options.push_back({agent.data(), nullptr});
     }

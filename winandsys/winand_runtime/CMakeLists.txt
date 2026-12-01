@@ -26,6 +26,7 @@ add_test(NAME winand_runtime.framework_handoff
 add_library(winand_elf STATIC src/elf_image.cpp)
 winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
 target_link_libraries(winand_elf PRIVATE libbionic-win)
 
 add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_vm_startup.cpp)

@@ -43,6 +43,7 @@ public:
 
     void* FindFunction(std::string_view name) const;
     void Initialize();
+    void PublishDebugMapping(std::string_view host_path) noexcept;
     void* FindSymbol(std::string_view name) const;
     std::optional<TlsSymbol> FindTlsSymbol(std::string_view name) const;
     struct AddressInfo {
@@ -66,6 +67,7 @@ private:
     std::vector<std::pair<std::string, std::uint64_t>> tls_symbols_;
     bool registered_ = false;
     bool phdrs_registered_ = false;
+    bool debug_published_ = false;
     std::string path_;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> load_ranges_;
     std::vector<Symbol> functions_;

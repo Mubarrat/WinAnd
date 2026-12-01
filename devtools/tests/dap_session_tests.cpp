@@ -1,0 +1,649 @@
+#include <winsock2.h>
+#include <windows.h>
+
+#include "json.h"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <source_location>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using winand::Value;
+using Object = Value::Object;
+using Array = Value::Array;
+using namespace std::chrono_literals;
+
+namespace {
+
+void Check(bool condition, const char* message,
+           std::source_location location = std::source_location::current()) {
+    if (!condition) throw std::runtime_error(std::string(message) + " (line " +
+        std::to_string(location.line()) + ")");
+}
+
+struct Handle {
+    HANDLE value = nullptr;
+    Handle() = default;
+    explicit Handle(HANDLE handle) : value(handle) {}
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    ~Handle() { Reset(); }
+    void Reset(HANDLE handle = nullptr) {
+        if (value && value != INVALID_HANDLE_VALUE) ::CloseHandle(value);
+        value = handle;
+    }
+};
+
+struct Socket {
+    SOCKET value = INVALID_SOCKET;
+    Socket() = default;
+    Socket(const Socket&) = delete;
+    Socket& operator=(const Socket&) = delete;
+    ~Socket() { if (value != INVALID_SOCKET) ::closesocket(value); }
+};
+
+struct Winsock {
+    Winsock() { WSADATA data{}; Check(::WSAStartup(MAKEWORD(2, 2), &data) == 0, "WSAStartup"); }
+    ~Winsock() { ::WSACleanup(); }
+};
+
+const Value& Field(const Value& value, Value::PathInit path) {
+    const auto* field = value.lookup(path);
+    Check(field != nullptr, "Missing JSON field");
+    return *field;
+}
+const Array& Items(const Value& value, Value::PathInit path) {
+    return std::get<Array>(Field(value, path).data);
+}
+std::wstring String(const Value& value, Value::PathInit path) { return value.string(path).value(); }
+double Number(const Value& value, Value::PathInit path) { return value.number(path).value(); }
+bool Boolean(const Value& value, Value::PathInit path) { return value.boolean(path).value(); }
+Value Text(std::wstring_view value) { return Value{std::wstring(value)}; }
+
+void Pipe(Handle& reader, Handle& writer, bool child_reads) {
+    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+    Check(::CreatePipe(&reader.value, &writer.value, &security, 0) != FALSE, "CreatePipe");
+    Check(::SetHandleInformation(child_reads ? writer.value : reader.value,
+        HANDLE_FLAG_INHERIT, 0) != FALSE, "SetHandleInformation");
+}
+
+void SendSocket(SOCKET socket, std::string_view bytes) {
+    while (!bytes.empty()) {
+        const int sent = ::send(socket, bytes.data(), static_cast<int>((std::min)(bytes.size(), size_t{65536})), 0);
+        Check(sent > 0, "Socket send");
+        bytes.remove_prefix(sent);
+    }
+}
+
+void SocketTimeout(SOCKET socket) {
+    const DWORD timeout = 5000;
+    Check(::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == 0,
+        "Socket receive timeout");
+    Check(::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == 0,
+        "Socket send timeout");
+}
+
+std::string ReceiveSocket(SOCKET socket, size_t size) {
+    std::string result(size, '\0');
+    size_t read = 0;
+    while (read < size) {
+        const int count = ::recv(socket, result.data() + read, static_cast<int>(size - read), 0);
+        Check(count > 0, "Socket receive");
+        read += count;
+    }
+    return result;
+}
+
+class DapSession {
+public:
+    DapSession(const std::filesystem::path& adapter, bool tcp, std::chrono::seconds timeout = 15s) : timeout_(timeout) {
+        Handle input, output, errors;
+        Pipe(input, writer_, true);
+        Pipe(reader_, output, false);
+        Pipe(errors_, errors, false);
+        job_.Reset(::CreateJobObjectW(nullptr, nullptr));
+        Check(job_.value != nullptr, "CreateJobObject");
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        Check(::SetInformationJobObject(job_.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) != FALSE,
+            "SetInformationJobObject");
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = input.value;
+        startup.hStdOutput = output.value;
+        startup.hStdError = errors.value;
+        PROCESS_INFORMATION process{};
+        auto command = L"\"" + adapter.wstring() + L"\"" + (tcp ? L" --tcp 0" : L"");
+        Check(::CreateProcessW(adapter.c_str(), command.data(), nullptr, nullptr, TRUE,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup, &process) != FALSE, "CreateProcess adapter");
+        process_.Reset(process.hProcess);
+        Handle thread(process.hThread);
+        if (!::AssignProcessToJobObject(job_.value, process_.value)) {
+            ::TerminateProcess(process_.value, 1);
+            throw std::runtime_error("AssignProcessToJobObject");
+        }
+        Check(::ResumeThread(thread.value) != DWORD(-1), "ResumeThread");
+        input.Reset(); output.Reset(); errors.Reset();
+        if (tcp) {
+            std::string banner;
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (banner.find('\n') == banner.npos) {
+                Check(std::chrono::steady_clock::now() < deadline && banner.size() < 4096, "DAP TCP banner timeout");
+                banner += ReadPipe(errors_.value);
+                if (banner.find('\n') == banner.npos) ::Sleep(5);
+            }
+            constexpr std::string_view prefix = "DAP listening on 127.0.0.1:";
+            Check(banner.starts_with(prefix), "Unexpected DAP TCP banner");
+            unsigned port = 0;
+            auto end = banner.data() + banner.find('\n');
+            auto parsed = std::from_chars(banner.data() + prefix.size(), end, port);
+            Check(parsed.ec == std::errc{} && port && port <= 65535, "Invalid DAP port");
+            peer_.value = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            Check(peer_.value != INVALID_SOCKET, "DAP socket");
+            SocketTimeout(peer_.value);
+            sockaddr_in address{};
+            address.sin_family = AF_INET; address.sin_port = htons(static_cast<unsigned short>(port));
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            Check(::connect(peer_.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0,
+                "Connect DAP TCP");
+        }
+    }
+
+    Value Call(std::wstring_view command, Object arguments = {}) {
+        const auto id = ++sequence_;
+        const auto json = winand::encode_text(winand::JsonSerializer::Serialize(Value{Object{
+            {L"seq", Value{id}}, {L"type", Text(L"request")}, {L"command", Text(command)},
+            {L"arguments", Value{std::move(arguments)}}}}, 0), winand::Encoding::Utf8);
+        const auto frame = "Content-Length: " + std::to_string(json.size()) + "\r\n\r\n" + json;
+        if (peer_.value != INVALID_SOCKET) SendSocket(peer_.value, frame);
+        else {
+            DWORD written = 0;
+            Check(::WriteFile(writer_.value, frame.data(), static_cast<DWORD>(frame.size()), &written, nullptr) &&
+                written == frame.size(), "Write DAP frame");
+        }
+        auto response = Take([&](const Value& value) { return value.string({L"type"}) == L"response" &&
+            value.number({L"request_seq"}) == id; });
+        if (!Boolean(response, {L"success"})) throw std::runtime_error(winand::encode_text(
+            std::wstring(command) + L": " + winand::JsonSerializer::Serialize(response), winand::Encoding::Utf8));
+        if (const auto* body = response.lookup({L"body"})) return *body;
+        return Value{Object{}};
+    }
+
+    Value Event(std::wstring_view name) {
+        return Take([&](const Value& value) { return value.string({L"type"}) == L"event" &&
+            value.string({L"event"}) == name; });
+    }
+    Value NextEvent() { return Take([](const Value& value) { return value.string({L"type"}) == L"event"; }); }
+    void Initialize() {
+        const auto caps = Call(L"initialize");
+        Check(Boolean(caps, {L"supportsExceptionInfoRequest"}), "Exception support");
+        Event(L"initialized");
+    }
+    double Launch(const std::filesystem::path& program, bool native, bool entry, bool mixed = false) {
+        const auto launch = Call(L"launch", {{L"program", Text(std::filesystem::absolute(program).wstring())},
+            {L"noDebug", Value{!native}}, {L"stopOnEntry", Value{entry}}, {L"mixedDebug", Value{mixed}}});
+        const auto pid = Number(launch, {L"pid"});
+        Check(Number(Event(L"process"), {L"body", L"systemProcessId"}) == pid, "Process event PID");
+        return pid;
+    }
+    double Stop(std::wstring_view reason) {
+        const auto event = Event(L"stopped");
+        Check(String(event, {L"body", L"reason"}) == reason, "Unexpected stop reason");
+        return Number(event, {L"body", L"threadId"});
+    }
+    Array Stack(double thread) { return Items(Call(L"stackTrace", {{L"threadId", Value{thread}}}), {L"stackFrames"}); }
+    void Finish() {
+        Call(L"disconnect");
+        Check(::WaitForSingleObject(process_.value, 5000) == WAIT_OBJECT_0, "Adapter exit timeout");
+        DWORD code = 0;
+        Check(::GetExitCodeProcess(process_.value, &code) && code == 0, "Adapter exit status");
+        if (peer_.value != INVALID_SOCKET) {
+            DWORD available = 0;
+            Check(!::PeekNamedPipe(reader_.value, nullptr, 0, nullptr, &available, nullptr) || !available,
+                "TCP adapter wrote to stdout");
+        }
+    }
+
+private:
+    static std::string ReadPipe(HANDLE pipe) {
+        DWORD available = 0;
+        Check(::PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) != FALSE, "DAP pipe closed");
+        if (!available) return {};
+        char bytes[8192]; DWORD count = 0;
+        Check(::ReadFile(pipe, bytes, (std::min)(available, static_cast<DWORD>(sizeof(bytes))), &count, nullptr) != FALSE,
+            "Read DAP pipe");
+        return std::string(bytes, count);
+    }
+    template<class Predicate> Value Take(Predicate predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout_;
+        for (;;) {
+            const auto match = std::find_if(pending_.begin(), pending_.end(), predicate);
+            if (match != pending_.end()) { auto result = std::move(*match); pending_.erase(match); return result; }
+            Check(std::chrono::steady_clock::now() < deadline, "DAP message timeout");
+            Check(pending_.size() < 4096, "Too many queued DAP events");
+            if (auto message = ReadFrame()) pending_.push_back(std::move(*message));
+            else ::Sleep(5);
+        }
+    }
+    std::optional<Value> ReadFrame() {
+        if (auto frame = ParseFrame()) return frame;
+        if (peer_.value == INVALID_SOCKET) buffered_ += ReadPipe(reader_.value);
+        else {
+            fd_set readers{}; FD_SET(peer_.value, &readers); timeval timeout{};
+            const int ready = ::select(0, &readers, nullptr, nullptr, &timeout);
+            Check(ready >= 0, "DAP select");
+            if (ready) { char bytes[8192]; const int count = ::recv(peer_.value, bytes, sizeof(bytes), 0);
+                Check(count > 0, "DAP TCP closed"); buffered_.append(bytes, count); }
+        }
+        return ParseFrame();
+    }
+    std::optional<Value> ParseFrame() {
+        const auto split = buffered_.find("\r\n\r\n");
+        if (split == buffered_.npos) { Check(buffered_.size() < 4096, "DAP header too large"); return {}; }
+        constexpr std::string_view prefix = "Content-Length: ";
+        Check(buffered_.starts_with(prefix), "DAP header prefix");
+        size_t length = 0;
+        auto parsed = std::from_chars(buffered_.data() + prefix.size(), buffered_.data() + split, length);
+        Check(parsed.ec == std::errc{} && parsed.ptr == buffered_.data() + split && length && length <= 1024 * 1024,
+            "DAP content length");
+        if (buffered_.size() - split - 4 < length) return {};
+        auto result = winand::JsonDeserializer::Deserialize(winand::utf16(std::string_view(buffered_).substr(split + 4, length)));
+        buffered_.erase(0, split + 4 + length);
+        return result;
+    }
+    Handle job_, process_, reader_, writer_, errors_;
+    Socket peer_;
+    std::chrono::seconds timeout_;
+    double sequence_ = 0;
+    std::string buffered_;
+    Array pending_;
+};
+
+void Append(std::string& bytes, uint64_t value, unsigned size = 4) {
+    while (size) bytes.push_back(static_cast<char>(value >> (--size * 8)));
+}
+uint32_t ReadInt(std::string_view bytes) {
+    Check(bytes.size() >= 4, "JDWP truncated int");
+    uint32_t result = 0;
+    for (unsigned char byte : bytes.substr(0, 4)) result = (result << 8) | byte;
+    return result;
+}
+void WireString(std::string& bytes, std::string_view text) { Append(bytes, text.size()); bytes += text; }
+
+class JdwpFixture {
+public:
+    explicit JdwpFixture(bool interactive) {
+        listener_.value = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        Check(listener_.value != INVALID_SOCKET, "JDWP fixture socket");
+        sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        Check(::bind(listener_.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 &&
+            ::listen(listener_.value, 1) == 0, "JDWP fixture bind");
+        int size = sizeof(address);
+        Check(::getsockname(listener_.value, reinterpret_cast<sockaddr*>(&address), &size) == 0, "JDWP fixture port");
+        port_ = ntohs(address.sin_port);
+        serving_ = std::async(std::launch::async, [this, interactive] { Serve(interactive); });
+    }
+    double Port() const { return port_; }
+    void Finish() { serving_.get(); }
+private:
+    void Serve(bool interactive) {
+        fd_set readers{}; FD_SET(listener_.value, &readers); timeval timeout{5, 0};
+        Check(::select(0, &readers, nullptr, nullptr, &timeout) == 1, "JDWP fixture accept timeout");
+        Socket peer; peer.value = ::accept(listener_.value, nullptr, nullptr);
+        Check(peer.value != INVALID_SOCKET, "JDWP fixture accept");
+        SocketTimeout(peer.value);
+        Check(ReceiveSocket(peer.value, 14) == "JDWP-Handshake", "JDWP handshake");
+        SendSocket(peer.value, "JDWP-Handshake");
+        uint32_t sequence = 0;
+        bool suspended = false, exception = false;
+        for (unsigned packets = 0; packets < 100; ++packets) {
+            auto header = ReceiveSocket(peer.value, 11);
+            const auto length = ReadInt(header), id = ReadInt(std::string_view(header).substr(4));
+            Check(length >= 11 && length < 65536 && id == ++sequence && header[8] == 0, "JDWP packet header");
+            auto args = ReceiveSocket(peer.value, length - 11);
+            const auto set = static_cast<unsigned char>(header[9]), op = static_cast<unsigned char>(header[10]);
+            std::string result;
+            unsigned error = 0;
+            if (set == 1 && op == 7) { Check(sequence == 1 && args.empty(), "JDWP IDSizes first"); for (int i = 0; i < 5; ++i) Append(result, 8); }
+            else if (set == 1 && op == 1) { Check(sequence == 2 && args.empty(), "JDWP Version second");
+                WireString(result, "Fixture debugger"); Append(result, 1); Append(result, 8); WireString(result, "17"); WireString(result, "Fixture VM"); }
+            else if (interactive && set == 15 && op == 1) {
+                std::string expected; Append(expected, 4, 1); Append(expected, 2, 1); Append(expected, 1);
+                Append(expected, 8, 1); Append(expected, 0, 8); Append(expected, 0, 1); Append(expected, 1, 1);
+                Check(args == expected, "JDWP uncaught-only exception modifier"); exception = true; Append(result, 7);
+            } else if (interactive && set == 1 && op == 4) { Append(result, 1); Append(result, 0x123, 8); }
+            else if (interactive && set == 11 && op == 1) { std::string expected; Append(expected, 0x123, 8); Check(args == expected, "JDWP thread name ID"); WireString(result, "Fixture thread"); }
+            else if (interactive && set == 1 && op == 8) { Check(!suspended, "Double suspension"); suspended = true; }
+            else if (interactive && set == 1 && op == 9) { Check(suspended, "Resume without suspend"); suspended = false; }
+            else if (interactive && set == 11 && op == 6) {
+                std::string expected; Append(expected, 0x123, 8); Append(expected, 0); Append(expected, 0xffffffff);
+                Check(suspended && args == expected, "JDWP stack request");
+                Append(result, 1); Append(result, 0x42, 8); Append(result, 1, 1); Append(result, 0x11, 8); Append(result, 0x22, 8); Append(result, 0x33, 8);
+            } else if (interactive && set == 2 && op == 1) WireString(result, "LFixture;");
+            else if (interactive && set == 2 && op == 7) WireString(result, "Fixture.java");
+            else if (interactive && set == 2 && op == 5) { Append(result, 1); Append(result, 0x22, 8); WireString(result, "run"); WireString(result, "()V"); Append(result, 0); }
+            else if (interactive && set == 6 && op == 1) { Append(result, 0, 8); Append(result, 0xff, 8); Append(result, 1); Append(result, 0x30, 8); Append(result, 12); }
+            else if (interactive && set == 1 && op == 6) { Check(exception && !suspended, "JDWP dispose before resume"); }
+            else { error = 99; throw std::runtime_error("Unexpected JDWP command " + std::to_string(set) + ":" + std::to_string(op)); }
+            std::string reply; Append(reply, 11 + result.size()); Append(reply, id); Append(reply, 0x80, 1); Append(reply, error, 2); reply += result;
+            SendSocket(peer.value, reply);
+            if ((!interactive && set == 1 && op == 1) || (interactive && set == 1 && op == 6)) return;
+        }
+        throw std::runtime_error("JDWP fixture packet limit");
+    }
+    Socket listener_;
+    unsigned short port_ = 0;
+    std::future<void> serving_;
+};
+
+void JavaProtocol(const std::filesystem::path& adapter, bool tcp) {
+    // Version-only and interactive connections use the current negotiated ID sizes.
+    DapSession session(adapter, tcp); session.Initialize();
+    {
+        JdwpFixture fixture(false);
+        const auto version = session.Call(L"winand/jdwpVersion", {{L"port", Value{fixture.Port()}}});
+        Check(String(version, {L"vmName"}) == L"Fixture VM" && Number(version, {L"jdwpMajor"}) == 1 &&
+            Number(version, {L"jdwpMinor"}) == 8 && String(version, {L"vmVersion"}) == L"17" &&
+            String(version, {L"description"}) == L"Fixture debugger", "JDWP Version");
+        fixture.Finish();
+    }
+    JdwpFixture fixture(true);
+    Check(Number(session.Call(L"winand/attachJava", {{L"port", Value{fixture.Port()}}}), {L"jdwpMajor"}) == 1, "JDWP attach");
+    Check(Boolean(session.Call(L"winand/suspendJava"), {L"suspended"}), "Java suspend");
+    const auto threads = Items(session.Call(L"winand/javaThreads"), {L"threads"});
+    Check(threads.size() == 1 && String(threads[0], {L"id"}) == L"0x123" && String(threads[0], {L"name"}) == L"Fixture thread", "Java threads");
+    const auto frames = Items(session.Call(L"winand/javaStack", {{L"threadId", Text(L"0x123")}}), {L"frames"});
+    Check(frames.size() == 1 && String(frames[0], {L"id"}) == L"0x42" && String(frames[0], {L"typeId"}) == L"0x11" &&
+        String(frames[0], {L"methodId"}) == L"0x22" && String(frames[0], {L"codeIndex"}) == L"0x33" &&
+        String(frames[0], {L"name"}) == L"LFixture;.run" && Number(frames[0], {L"line"}) == 12, "Java source stack");
+    Check(!Boolean(session.Call(L"winand/resumeJava"), {L"suspended"}), "Java resume");
+    session.Finish(); fixture.Finish();
+}
+
+DWORD SourceLine(const std::filesystem::path& source, std::string_view marker) {
+    std::ifstream file(source);
+    Check(static_cast<bool>(file), "Open source fixture");
+    DWORD number = 0;
+    for (std::string line; std::getline(file, line);) { ++number; if (line.find(marker) != line.npos) return number; }
+    throw std::runtime_error("Fixture source marker not found");
+}
+Object Breakpoint(const std::filesystem::path& source, DWORD line = 0) {
+    return {{L"source", Value{Object{{L"path", Text(std::filesystem::absolute(source).wstring())}}}},
+        {L"breakpoints", Value{line ? Array{Value{Object{{L"line", Value{double(line)}}}}} : Array{}}}};
+}
+Object Thread(double thread) { return {{L"threadId", Value{thread}}}; }
+
+void NativeInstruction(DapSession& session, double thread, const std::filesystem::path& adapter) {
+    const auto threads = Items(session.Call(L"threads"), {L"threads"});
+    Check(std::any_of(threads.begin(), threads.end(), [&](const auto& item) { return item.number({L"id"}) == thread; }), "Native thread enumeration");
+    const auto first = session.Stack(thread).at(0);
+    const auto scopes = Items(session.Call(L"scopes", {{L"frameId", Field(first, {L"id"})}}), {L"scopes"});
+    const auto registers = std::find_if(scopes.begin(), scopes.end(), [](const auto& s) { return s.string({L"name"}) == L"Registers"; });
+    Check(registers != scopes.end(), "Registers scope");
+    const auto values = Items(session.Call(L"variables", {{L"variablesReference", Field(*registers, {L"variablesReference"})}}), {L"variables"});
+    const auto ip = String(first, {L"instructionPointerReference"});
+    Check(std::any_of(values.begin(), values.end(), [&](const auto& v) { return v.string({L"name"}) == L"rip" && v.string({L"value"}) == ip; }), "RIP register");
+    Check(String(session.Call(L"evaluate", {{L"frameId", Field(first, {L"id"})}, {L"expression", Text(L"$rip")}}), {L"result"}) == ip, "RIP evaluate");
+    if (::GetEnvironmentVariableW(L"WINAND_LLVM_DISASSEMBLER", nullptr, 0) || std::filesystem::is_regular_file(adapter.parent_path() / L"LLVM-C.dll")) {
+        const auto instructions = Items(session.Call(L"disassemble", {{L"memoryReference", Text(ip)}, {L"instructionCount", Value{3.0}}}), {L"instructions"});
+        Check(instructions.size() == 3 && String(instructions[0], {L"address"}) == ip, "Disassembly range");
+        for (const auto& instruction : instructions) Check(String(instruction, {L"instruction"}) != L"<unavailable>", "Decoded instruction");
+    }
+    session.Call(L"next", {{L"threadId", Value{thread}}, {L"granularity", Text(L"instruction")}});
+    Check(session.Stop(L"step") == thread, "Instruction step thread");
+    const auto next = String(session.Stack(thread).at(0), {L"instructionPointerReference"});
+    Check(next != ip, "Instruction step changed RIP");
+    const auto installed = session.Call(L"setInstructionBreakpoints", {{L"breakpoints", Value{Array{Value{Object{{L"instructionReference", Text(next)}}}}}}});
+    Check(Boolean(Items(installed, {L"breakpoints"}).at(0), {L"verified"}), "Hardware breakpoint installed");
+    session.Call(L"continue", Thread(thread));
+    // Both native breakpoint kinds are reported as "breakpoint" by V2.
+    Check(session.Stop(L"breakpoint") == thread, "Hardware breakpoint hit");
+    Check(String(session.Stack(thread).at(0), {L"instructionPointerReference"}) == next, "Hardware breakpoint address");
+    Check(Items(session.Call(L"setInstructionBreakpoints", {{L"breakpoints", Value{Array{}}}}), {L"breakpoints"}).empty(), "Hardware breakpoint removed");
+}
+
+void Diagnostic(const std::filesystem::path& adapter, const std::filesystem::path& program,
+                const std::filesystem::path& source, bool native, bool tcp, std::wstring_view expected) {
+    DapSession session(adapter, tcp); session.Initialize();
+    const bool fixture = program.stem() == L"winand_devtools_diagnostic_fixture";
+    if (native) {
+        const auto pending = session.Call(L"setBreakpoints", Breakpoint(source, SourceLine(source, "Launching diagnostic fixture")));
+        Check(!Boolean(Items(pending, {L"breakpoints"}).at(0), {L"verified"}), "Pending source breakpoint");
+    }
+    const auto pid = session.Launch(program, native, native);
+    session.Call(L"configurationDone");
+    if (native) {
+        Check(Boolean(session.Event(L"breakpoint"), {L"body", L"breakpoint", L"verified"}), "PDB resolved source breakpoint");
+        const auto thread = session.Stop(L"entry");
+        NativeInstruction(session, thread, adapter);
+        session.Call(L"continue", Thread(thread));
+        const auto hit = session.Stop(L"breakpoint");
+        Check(Number(session.Stack(hit).at(0), {L"line"}) == SourceLine(source, "Launching diagnostic fixture"), "PDB source line");
+        Check(Items(session.Call(L"setBreakpoints", Breakpoint(source)), {L"breakpoints"}).empty(), "Source breakpoint removed");
+        session.Call(L"continue", Thread(hit));
+    }
+    std::wstring output; std::optional<double> exit;
+    for (;;) {
+        const auto event = session.NextEvent(); const auto name = String(event, {L"event"});
+        if (name == L"output") { Check(!exit, "Output after exit"); output += String(event, {L"body", L"output"}); }
+        else if (name == L"exited") { Check(!exit, "Duplicate exit"); exit = Number(event, {L"body", L"exitCode"}); }
+        else if (name == L"terminated") break;
+        else if (name != L"continued") throw std::runtime_error("Unexpected diagnostic event");
+    }
+    Check(exit.has_value() && !output.empty(), "Diagnostic output and exit");
+    if (fixture) Check(*exit == 23 && output == L"Launching diagnostic fixture\r\nDiagnostic fixture completed.\r\n[WinAnd fixture] Fixture completed\r\n", "Fixture output and exit");
+    const auto capture = session.Call(L"winand/readSessionEvents");
+    Check(!Boolean(capture, {L"running"}) && !Boolean(capture, {L"truncated"}) && Number(capture, {L"exitCode"}) == *exit, "Session status");
+    const auto& events = Items(capture, {L"events"});
+    Check(!events.empty(), "Structured events");
+    const Value* failure = nullptr; bool matched = expected.empty();
+    for (size_t index = 0; index < events.size(); ++index) {
+        const auto& event = events[index];
+        Check(Number(event, {L"sequence"}) == double(index + 1) && Number(event, {L"protocolVersion"}) == 1 &&
+            String(event, {L"sessionId"}) == String(capture, {L"sessionId"}) && Number(event, {L"processId"}) == pid &&
+            Number(event, {L"threadId"}) > 0 && String(event, {L"timestamp"}).ends_with(L"Z"), "Diagnostic event fields");
+        if (!failure && event.string({L"severity"}) == L"error") failure = &event;
+        if (event.string({L"event"}) == expected) matched = true;
+    }
+    Check(matched && failure, "Expected failure event");
+    Check(Field(capture, {L"firstFailure"}).serialize(0) == failure->serialize(0), "First failure");
+    Check(Items(session.Call(L"winand/readSessionEvents", {{L"offset", Field(capture, {L"nextOffset"})}}), {L"events"}).empty(), "Session pagination");
+    wchar_t directory[MAX_PATH]{}, path[MAX_PATH]{};
+    const DWORD directory_length = ::GetTempPathW(MAX_PATH, directory);
+    Check(directory_length && directory_length < MAX_PATH && ::GetTempFileNameW(directory, L"WAN", 0, path), "Temp capture file");
+    struct Remove { const wchar_t* path; ~Remove() { ::DeleteFileW(path); } } remove{path};
+    const auto exported = session.Call(L"winand/exportSession", {{L"path", Text(path)}});
+    const auto saved = winand::JsonDeserializer::Load(path);
+    Check(String(exported, {L"sessionId"}) == String(saved, {L"sessionId"}) && String(saved, {L"sessionId"}) == String(capture, {L"sessionId"}) &&
+        Number(saved, {L"protocolVersion"}) == 1 && Number(saved, {L"exitCode"}) == *exit &&
+        Field(saved, {L"events"}).serialize(0) == Field(capture, {L"events"}).serialize(0) &&
+        Field(saved, {L"firstFailure"}).serialize(0) == failure->serialize(0), "Exported session");
+    if (fixture) Check(events.size() == 1 && String(events[0], {L"event"}) == L"fixture.completed", "Fixture event");
+    session.Finish();
+}
+
+void StopLaunch(const std::filesystem::path& adapter, const std::filesystem::path& program, bool tcp) {
+    DapSession session(adapter, tcp); session.Initialize();
+    const auto pid = session.Launch(program, true, true);
+    session.Stop(L"entry");
+    Handle target(::OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid)));
+    Check(target.value != nullptr, "Open launched process");
+    if (tcp) { session.Call(L"terminate"); session.Event(L"terminated"); }
+    session.Finish();
+    Check(::WaitForSingleObject(target.value, 5000) == WAIT_OBJECT_0, "Owned target terminated");
+}
+
+void RestartLaunch(const std::filesystem::path& adapter, const std::filesystem::path& program, bool tcp) {
+    DapSession session(adapter, tcp); session.Initialize();
+    const auto first = session.Launch(program,true,true); session.Call(L"configurationDone"); session.Stop(L"entry");
+    Handle original(::OpenProcess(SYNCHRONIZE,FALSE,static_cast<DWORD>(first)));
+    Check(original.value != nullptr,"Open original target");
+    const auto restarted = session.Call(L"restart");
+    const auto second = Number(restarted,{L"pid"});
+    Check(second != first && Number(session.Event(L"process"),{L"body",L"systemProcessId"}) == second,"Restart process event");
+    Check(::WaitForSingleObject(original.value,5000) == WAIT_OBJECT_0,"Previous process ended");
+    session.Stop(L"entry"); session.Finish();
+}
+
+void NativeAttach(const std::filesystem::path& adapter, const std::filesystem::path& program, bool tcp) {
+    STARTUPINFOW startup{}; startup.cb = sizeof(startup); PROCESS_INFORMATION child{};
+    auto command = L"\"" + program.wstring() + L"\"";
+    Check(::CreateProcessW(program.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&child) != FALSE,"Start independent fixture");
+    Handle target(child.hProcess), main_thread(child.hThread);
+    struct Cleanup { HANDLE target; ~Cleanup() { ::TerminateProcess(target,1); ::WaitForSingleObject(target,5000); } } cleanup{target.value};
+    DapSession session(adapter,tcp); session.Initialize();
+    session.Call(L"attach",{{L"processId",Value{double(child.dwProcessId)}},{L"stopOnEntry",Value{true}}});
+    Check(String(session.Event(L"process"),{L"body",L"startMethod"}) == L"attach","Attach process event");
+    session.Call(L"configurationDone"); const auto thread = session.Stop(L"entry");
+    Check(!session.Stack(thread).empty(),"Attached native stack");
+    session.Finish();
+    Check(::WaitForSingleObject(target.value,0) == WAIT_TIMEOUT,"Detach does not terminate external process");
+}
+
+void SourceStepping(const std::filesystem::path& adapter, const std::filesystem::path& program, const std::filesystem::path& source, bool tcp) {
+    DapSession session(adapter, tcp); session.Initialize();
+    session.Launch(program, true, false);
+    session.Call(L"setExceptionBreakpoints", {{L"filters", Value{Array{Text(L"uncaught")}}}});
+    session.Call(L"setBreakpoints", Breakpoint(source, SourceLine(source, "x = inner(x)")));
+    session.Call(L"configurationDone");
+    auto thread = session.Stop(L"breakpoint");
+    const auto outer = session.Stack(thread).at(0);
+    Check(String(outer, {L"name"}).find(L"outer") != std::wstring::npos, "Outer source frame");
+    Check(std::filesystem::equivalent(std::filesystem::path(String(outer,{L"source",L"path"})),source),"Stack frame uses actual source file");
+    Check(Number(outer,{L"line"}) == SourceLine(source,"x = inner(x)"),"Stack frame uses actual source line");
+    const auto scopes = Items(session.Call(L"scopes", {{L"frameId", Field(outer, {L"id"})}}), {L"scopes"});
+    const auto locals = std::find_if(scopes.begin(), scopes.end(), [](const auto& scope) { return scope.string({L"name"}) == L"Locals"; });
+    Check(locals != scopes.end(), "Native locals scope");
+    const auto variables = Items(session.Call(L"variables", {{L"variablesReference", Field(*locals, {L"variablesReference"})}}), {L"variables"});
+    Check(std::any_of(variables.begin(), variables.end(), [](const auto& v) { return v.string({L"name"}) == L"x" && v.string({L"value"}) == L"1"; }), "Native local x");
+    session.Call(L"setBreakpoints", Breakpoint(source));
+    for (const auto& [command, function] : {std::pair{L"stepIn", L"inner"}, {L"stepOut", L"outer"}, {L"next", L"outer"}}) {
+        session.Call(command, {{L"threadId", Value{thread}}, {L"granularity", Text(L"line")}});
+        thread = session.Stop(L"step");
+        const auto frame = session.Stack(thread).at(0);
+        Check(String(frame, {L"name"}).find(function) != std::wstring::npos && Number(frame, {L"line"}) > 0, "Source step frame");
+        for (const auto& item : session.Stack(thread)) if (const auto path = item.string({L"source",L"path"}))
+            Check(std::filesystem::is_regular_file(std::filesystem::path(*path)),"No nonexistent build-machine source paths");
+    }
+    session.Call(L"continue", Thread(thread)); session.Event(L"terminated"); session.Finish();
+}
+
+void NativeInspection(const std::filesystem::path& adapter, const std::filesystem::path& program,
+                      const std::filesystem::path& source, bool tcp) {
+    DapSession session(adapter,tcp); session.Initialize();
+    const auto logline = SourceLine(source,"// logpoint"), stopline = SourceLine(source,"// conditional breakpoint");
+    const auto breaks = session.Call(L"setBreakpoints",{{L"source",Value{Object{{L"path",Text(source.wstring())}}}},
+        {L"breakpoints",Value{Array{Value{Object{{L"line",Value{double(logline)}},{L"hitCondition",Text(L"%2")},{L"logMessage",Text(L"i={i}")}}},
+            Value{Object{{L"line",Value{double(stopline)}},{L"condition",Text(L"i == 2")},{L"hitCondition",Text(L">=3")}}}}}}});
+    Check(Items(breaks,{L"breakpoints"}).size() == 2,"Breakpoint policies configured");
+    session.Launch(program,true,true); session.Call(L"configurationDone");
+    const auto thread = session.Stop(L"entry");
+    session.Call(L"continue",Thread(thread));
+    const auto hit = session.Stop(L"breakpoint");
+    Check(hit == thread,"Native thread identity");
+    const auto output = session.Event(L"output"); Check(String(output,{L"body",L"output"}) == L"i=1\n","Hit-count logpoint");
+    const auto frame = session.Stack(thread).at(0);
+    Check(Number(frame,{L"line"}) == stopline,"Conditional source breakpoint");
+    const auto scopes = Items(session.Call(L"scopes",{{L"frameId",Field(frame,{L"id"})}}),{L"scopes"});
+    const auto local = std::find_if(scopes.begin(),scopes.end(),[](const auto& scope){return scope.string({L"name"}) == L"Locals";});
+    Check(local != scopes.end(),"Locals scope");
+    const auto reference = Field(*local,{L"variablesReference"});
+    const auto values = Items(session.Call(L"variables",{{L"variablesReference",reference}}),{L"variables"});
+    const auto find = [](const Array& items,const wchar_t* name) -> const Value& {
+        for (const auto& item : items) if (item.string({L"name"}) == name) return item;
+        throw std::runtime_error("Native variable missing");
+    };
+    const auto children = [&](const wchar_t* name) { return Items(session.Call(L"variables",{{L"variablesReference",Field(find(values,name),{L"variablesReference"})}}),{L"variables"}); };
+    Check(String(find(children(L"data"),L"first"),{L"value"}) == L"7","Native member expansion");
+    Check(String(find(children(L"numbers"),L"[1]"),{L"value"}) == L"4","Native array expansion");
+    Check(String(children(L"pointer").at(0),{L"value"}) == L"7","Native pointer expansion");
+    Check(String(session.Call(L"evaluate",{{L"frameId",Field(frame,{L"id"})},{L"expression",Text(L"i == 2")}}),{L"result"}) == L"true","Native watch expression");
+    Check(String(session.Call(L"setVariable",{{L"variablesReference",reference},{L"name",Text(L"x")},{L"value",Text(L"20")}}),{L"value"}) == L"20","Native scalar edit");
+    const auto memory = Field(find(values,L"watched"),{L"memoryReference"});
+    Check(Number(session.Call(L"writeMemory",{{L"memoryReference",memory},{L"data",Text(L"YwAAAA==")}}),{L"bytesWritten"}) == 4,"Memory write");
+    Check(String(session.Call(L"readMemory",{{L"memoryReference",memory},{L"count",Value{4.0}}}),{L"data"}) == L"YwAAAA==","Memory readback");
+    const auto modules = Items(session.Call(L"modules"),{L"modules"}); Check(!modules.empty(),"Loaded native modules");
+    Check(!Items(session.Call(L"loadedSources"),{L"sources"}).empty(),"PDB source enumeration");
+    const auto info = session.Call(L"dataBreakpointInfo",{{L"variablesReference",reference},{L"name",Text(L"watched")}});
+    const auto installed = session.Call(L"setDataBreakpoints",{{L"breakpoints",Value{Array{Value{Object{{L"dataId",Field(info,{L"dataId"})},{L"accessType",Text(L"write")}}}}}}});
+    Check(Boolean(Items(installed,{L"breakpoints"}).at(0),{L"verified"}),"Hardware data breakpoint");
+    session.Call(L"setBreakpoints",Breakpoint(source)); session.Call(L"continue",Thread(thread));
+    Check(session.Stop(L"data breakpoint") == thread,"Data breakpoint stop");
+    session.Call(L"setDataBreakpoints",{{L"breakpoints",Value{Array{}}}});
+    const auto functions = session.Call(L"setFunctionBreakpoints",{{L"breakpoints",Value{Array{Value{Object{{L"name",Text(L"Work")}}}}}}});
+    Check(Boolean(Items(functions,{L"breakpoints"}).at(0),{L"verified"}),"Native function breakpoint");
+    session.Call(L"continue",Thread(thread)); session.Call(L"pause",Thread(thread));
+    Check(session.Stop(L"pause") == thread,"Native asynchronous pause");
+    session.Call(L"continue",Thread(thread));
+    Check(session.Stop(L"breakpoint") == thread && String(session.Stack(thread).at(0),{L"name"}).find(L"Work") != std::wstring::npos,"Function breakpoint hit");
+    session.Call(L"continue",Thread(thread)); session.Event(L"terminated"); session.Finish();
+}
+
+void UnhandledException(const std::filesystem::path& adapter, const std::filesystem::path& program, bool tcp) {
+    DapSession session(adapter, tcp); session.Initialize();
+    session.Launch(program, true, false);
+    session.Call(L"setExceptionBreakpoints", {{L"filters", Value{Array{Text(L"uncaught")}}}});
+    session.Call(L"configurationDone");
+    const auto thread = session.Stop(L"exception");
+    const auto info = session.Call(L"exceptionInfo", Thread(thread));
+    Check(String(info, {L"breakMode"}) == L"unhandled" && String(info, {L"exceptionId"}) == L"0xe0421002", "Only unhandled SEH should stop");
+    session.Call(L"continue", Thread(thread)); session.Event(L"terminated"); session.Finish();
+}
+
+
+void ArtStartup(const std::filesystem::path& adapter, const std::filesystem::path& program, bool tcp) {
+    DapSession session(adapter, tcp, 90s); session.Initialize();
+    session.Launch(program, true, true, true);
+    session.Call(L"configurationDone");
+    const auto native = session.Stop(L"entry");
+    session.Call(L"continue", Thread(native));
+    const auto java = session.Stop(L"entry");
+    Check(java != native, "Expected Java VMStart after native loader stop");
+    const auto sizes = session.Call(L"winand/jdwpIdSizes");
+    for (const auto* key : {L"field", L"method", L"object", L"referenceType", L"frame"}) {
+        const auto size = Number(sizes, {key}); Check(size >= 1 && size <= 8, "ART JDWP ID size");
+    }
+    const auto threads = Items(session.Call(L"threads"), {L"threads"});
+    Check(std::any_of(threads.begin(), threads.end(), [&](const auto& thread) { return thread.number({L"id"}) == java && String(thread, {L"name"}).starts_with(L"Java: "); }), "ART thread identity");
+    session.Call(L"stackTrace", Thread(java));
+    session.Call(L"continue", Thread(java));
+    session.Finish();
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    try {
+        Check(argc >= 3, "Usage: dap_session_tests adapter program [--native|--stop|--source-step|--inspection|--exception|--jdwp|--art] [--tcp] [--source path] [expected-event]");
+        Winsock winsock;
+        const auto adapter = std::filesystem::absolute(argv[1]);
+        const auto program = std::filesystem::absolute(argv[2]);
+        auto source = std::filesystem::path(__FILE__).parent_path() / L"diagnostic_fixture.cpp";
+        bool tcp = false; std::wstring mode, expected;
+        for (int i = 3; i < argc; ++i) {
+            const std::wstring_view arg(argv[i]);
+            if (arg == L"--tcp") tcp = true;
+            else if (arg == L"--source") { Check(i + 1 < argc, "Missing --source value"); source = argv[++i]; }
+            else if (arg.starts_with(L"--")) { Check(mode.empty(), "Multiple test modes"); mode = arg; }
+            else expected = arg;
+        }
+        if (mode == L"--jdwp") JavaProtocol(adapter, tcp);
+        else if (mode == L"--art") ArtStartup(adapter, program, tcp);
+        else if (mode == L"--stop") StopLaunch(adapter, program, tcp);
+        else if (mode == L"--restart") RestartLaunch(adapter,program,tcp);
+        else if (mode == L"--attach") NativeAttach(adapter,program,tcp);
+        else if (mode == L"--source-step") SourceStepping(adapter, program, source, tcp);
+        else if (mode == L"--inspection") NativeInspection(adapter, program, source, tcp);
+        else if (mode == L"--exception") UnhandledException(adapter, program, tcp);
+        else { Check(mode.empty() || mode == L"--native", "Unknown test mode"); Diagnostic(adapter, program, source, mode == L"--native", tcp, expected); }
+        return 0;
+    } catch (const std::exception& failure) { std::cerr << failure.what() << '\n'; return 1; }
+}

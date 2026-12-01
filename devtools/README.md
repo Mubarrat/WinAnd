@@ -32,22 +32,18 @@ Set winand.adapterPath in VS Code settings if you use a different build
 directory. Relative paths are evaluated from the workspace root.
 This configuration uses DAP diagnostic launch mode.
 
-The workspace uses one WinAnd DAP configuration. F5 enables native
-debugging by default and skips the Windows loader stop after configuration.
-Set stopOnEntry to true to inspect the loader. Set debugNative to false for a diagnostics-only
-launch. For a direct DAP client, send launch with noDebug set to
-false. The adapter stops at the Windows loader breakpoint and supports
-continuing the target. While stopped, request a native stack trace or set
-the stepping granularity to instruction to single-step. Stack frames are
-reported as addresses and use the Windows unwinder when available.
-The adapter supports one hardware instruction breakpoint on the stopped
-native thread. Send setInstructionBreakpoints with an absolute hexadecimal
-instructionReference. An empty list clears it. While stopped, the adapter
-also accepts one native source breakpoint through setBreakpoints. It
-resolves an exact executable source line through a loaded PDB and removes
-the source breakpoint after the first hit. Breakpoints sent during startup
-remain pending until the loader stop or a subsequent DLL load supplies
-the matching PDB.
+The workspace uses one WinAnd DAP configuration. F5 enables native and
+Java debugging by default and skips entry stops after configuration.
+Set stopOnEntry to true to inspect the Windows loader and Java VM start.
+Set debugNative to false for diagnostics-only launch, or mixedDebug to
+false for native-only debugging. For direct DAP clients, use noDebug: false.
+The adapter supports source and instruction stepping, native stack traces,
+registers, and PDB-backed local variables. Source breakpoints are persistent;
+pending breakpoints bind when an exact matching PDB is loaded. Set symbolPath
+for additional symbol search directories. The native hardware instruction
+breakpoint uses an absolute hexadecimal instructionReference; an empty
+setInstructionBreakpoints list clears it. The default uncaught exception
+filter stops on Windows second-chance exceptions and uncaught Java exceptions.
 
 The main CMake build stages x64 LLVM-C.dll beside the adapter when the
 LLVM toolchain supplies it. Set WINAND_LLVM_DECODER at configure time to
@@ -112,12 +108,18 @@ to save the current bounded capture as JSON, including all recorded events,
 session metadata, and the truncation flag. A running session exports a
 snapshot.
 
-The winand_devtools.dap_session test runs a child executable through the
-adapter and verifies framing, streamed output, and exit status. The same
-test runner accepts a packaged executable as its second argument and an
-expected event name as its optional third argument. Before creating the VM,
-the runtime checks the framework dependency graph and reports unresolved
-symbols with their requesting modules under the framework.imports stage.
+The winand_devtools_dap_tests executable is a native C++20 test runner. CTest
+runs it over stdio and TCP for diagnostics, native instruction/source stepping,
+PDB and locals, termination, exception filtering and simulated JDWP traffic.
+It also accepts a packaged executable as its second argument and an expected
+event name as an optional positional argument. No Python interpreter is needed
+for DevTools tests. Run `ctest --test-dir build/winand -C Debug -R winand_devtools --output-on-failure`.
+If a JDK is installed, CMake also builds `winand_devtools_jdwp_live_tests` and
+Java debuggee fixtures; it verifies actual reverse attachment, stepping,
+objects, arrays and uncaught exceptions. Set `WINAND_ART_TEST_PROGRAM` at
+configure time to enable the separate packaged ART startup/attach test.
+Before creating the VM, the runtime checks the framework dependency graph and
+reports unresolved symbols under the framework.imports stage.
 
 Send winand/jdwpVersion with arguments.port to query an existing JDWP
 endpoint on 127.0.0.1. The response contains the VM description, JDWP major
@@ -128,18 +130,19 @@ open. Then send winand/suspendJava or winand/resumeJava to control the
 attached VM. These requests can coexist with a native launch in the same
 adapter process. Coordinated stops and mixed stack frames remain pending.
 
-Set javaPort on a WinAnd launch request to opt into ART agent startup.
-WinAnd passes the staged JVMTI plugin and JDWP socket agent to ART, with
-suspend disabled and the listener restricted to 127.0.0.1. Use
-winand/jdwpVersion to check whether the endpoint responds before attaching.
-A packaged Breezy Weather launch returned JDWP 1.8 and reported the VM
-name Dalvik through the headless adapter.
+Mixed debug launches automatically use a debugger-owned ephemeral IPv4
+loopback listener. No javaPort launch argument is needed. ART receives the
+private endpoint through WINAND_ART_JDWP_CONNECT and starts the socket agent
+with server=n, suspend=y. The adapter verifies that the connecting Windows
+process belongs to its launch. The packaged Android app does not host a JDWP
+listener. Actual ART support depends on the staged agent and guest socket
+implementation; use the opt-in ART test to verify it on Windows.
 
-Use winand/javaThreads to enumerate JDWP thread IDs. Suspend the VM
-before calling winand/javaStack with a hexadecimal threadId. Frames include
-the JDWP reference type, method, and bytecode index.
-
-Java breakpoints, Java stepping, and the loopback HTTP API are pending.
+Use standard DAP threads, stackTrace, scopes, variables, setBreakpoints,
+stepIn, next, stepOut, continue and exceptionInfo for Java debugging. Legacy
+winand/javaThreads and winand/javaStack requests remain available for raw JDWP
+IDs. Cross-JNI stepping and interleaved native/Java stacks remain separate
+integration work; they are not implied by reverse attachment.
 
 ## GUI Notice
 

@@ -95,7 +95,7 @@ struct JdwpSession::Connection {
     explicit Connection(unsigned short port);
     explicit Connection(SocketHandle& accepted);
     void Handshake();
-    struct Field { uint64_t id; std::wstring name, signature; };
+    struct Field { uint64_t id, declaring_type; std::wstring name, signature; };
     std::vector<Field> InstanceFields(uint64_t object);
     Value::Object ReadValue(std::wstring name, std::wstring signature, std::string_view& data, unsigned tag);
     std::string Request(unsigned char command, unsigned char set = 1, std::string_view arguments = {});
@@ -407,7 +407,7 @@ std::vector<JdwpSession::Connection::Field> JdwpSession::Connection::InstanceFie
         if (n > 65536) throw std::runtime_error("Too many fields");
         for (unsigned i = 0; i < n; ++i) {
             auto id = ReadId(v, field_size); auto name = ReadString(v); auto signature = ReadString(v); auto flags = ReadInt(v);
-            if (!(flags & 8)) fields.push_back({id, std::move(name), std::move(signature)});
+            if (!(flags & 8)) fields.push_back({id, type, std::move(name), std::move(signature)});
         }
         if (kind != 1) break;
         r = Request(1, 3, a); v = r; type = ReadId(v, type_size);
@@ -510,6 +510,59 @@ std::vector<std::wstring> JdwpSession::LoadedNestedClasses(std::wstring_view sig
         if ((status & 2) && name.starts_with(prefix) && name.ends_with(L";")) result.push_back(std::move(name));
     }
     return result;
+}
+
+std::vector<JdwpLocation> JdwpSession::ResolveMethod(std::wstring_view signature, std::wstring_view name, std::wstring_view descriptor) {
+    auto& c = *connection_;
+    const auto text = encode_text(signature, Encoding::Utf8);
+    std::string args; AppendId(args, text.size(), 4); args += text;
+    const auto reply = c.Request(2, 1, args); std::string_view classes(reply);
+    const auto count = ReadInt(classes);
+    if (count > 4096) throw std::runtime_error("Too many matching Java classes");
+    std::vector<JdwpLocation> result;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto tag = static_cast<unsigned>(ReadId(classes, 1));
+        const auto type = ReadId(classes, c.type_size); const auto status = ReadInt(classes);
+        if (!(status & 2)) continue;
+        std::string type_args; AppendId(type_args, type, c.type_size);
+        const auto methods_reply = c.Request(5, 2, type_args); std::string_view methods(methods_reply);
+        const auto n = ReadInt(methods);
+        if (n > 65536) throw std::runtime_error("Too many Java methods");
+        for (uint32_t j = 0; j < n; ++j) {
+            const auto method = ReadId(methods, c.method_size); const auto method_name = ReadString(methods);
+            const auto method_descriptor = ReadString(methods); const auto flags = ReadInt(methods);
+            if (method_name != name || (!descriptor.empty() && descriptor != method_descriptor) || (flags & 0x500)) continue;
+            auto method_args = type_args; AppendId(method_args, method, c.method_size);
+            const auto table_reply = c.Request(1, 6, method_args); std::string_view table(table_reply);
+            const auto start = ReadId(table, 8); const auto end = ReadId(table, 8);
+            if (start != UINT64_MAX && end != UINT64_MAX && start <= end) result.push_back({tag,type,method,start});
+        }
+    }
+    return result;
+}
+
+std::optional<JdwpFieldWatch> JdwpSession::FindFieldWatch(uint64_t object, std::wstring_view name) {
+    if (!object || name.empty()) return {};
+    auto& c = *connection_;
+    const auto capabilities = c.Request(17);
+    if (capabilities.size() != 32) throw std::runtime_error("Invalid JDWP capabilities reply");
+    // CapabilitiesNew: modification/access, followed by instance filters at index 11.
+    if (!capabilities[11] || (!capabilities[0] && !capabilities[1])) return {};
+    std::optional<JdwpFieldWatch> result;
+    for (const auto& field : c.InstanceFields(object)) if (field.name == name) {
+        if (result) return {}; // hidden inherited member: never select by accident
+        result = JdwpFieldWatch{field.declaring_type, field.id, object, capabilities[1] != 0, capabilities[0] != 0, true};
+    }
+    return result;
+}
+uint32_t JdwpSession::WatchField(const JdwpFieldWatch& field, bool write) {
+    if (!field.type || !field.field || !field.object || !field.instance || (write ? !field.write : !field.read))
+        throw std::runtime_error("JDWP VM cannot watch this instance field");
+    auto& c = *connection_; std::string args;
+    AppendId(args, write ? 21 : 20, 1); AppendId(args, 2, 1); AppendId(args, 2, 4);
+    AppendId(args, 9, 1); AppendId(args, field.type, c.type_size); AppendId(args, field.field, c.field_size);
+    AppendId(args, 11, 1); AppendId(args, field.object, c.object_size);
+    const auto reply = c.Request(1, 15, args); std::string_view data(reply); return ReadInt(data);
 }
 
 std::vector<JdwpLocation> JdwpSession::ResolveLine(std::wstring_view signature, unsigned line) {

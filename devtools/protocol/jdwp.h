@@ -15,6 +15,7 @@ struct JdwpLocation {
     unsigned tag = 0;
     uint64_t type = 0, method = 0, index = 0;
 };
+struct JdwpFieldWatch { uint64_t type = 0, field = 0, object = 0; bool read = false, write = false, instance = false; };
 struct JdwpEvent {
     unsigned kind = 0, policy = 0;
     uint32_t request = 0;
@@ -37,6 +38,7 @@ public:
     Value::Array Threads();
     Value::Array Stack(std::wstring_view thread);
     Value::Array Locals(uint64_t thread, uint64_t frame, uint64_t type, uint64_t method, uint64_t index);
+    Value::Object SetLocal(uint64_t thread, uint64_t frame, uint64_t type, uint64_t method, uint64_t index, std::wstring_view name, std::wstring_view value);
     void Suspend();
     void Resume();
     void ResumeThread(uint64_t thread);
@@ -45,6 +47,9 @@ public:
     std::optional<std::string> TakeCompositePayload();
     uint32_t Step(uint64_t thread, unsigned depth, bool instruction = false);
     uint32_t Breakpoint(const JdwpLocation& location);
+    std::vector<JdwpLocation> ResolveMethod(std::wstring_view signature, std::wstring_view name, std::wstring_view descriptor = {});
+    std::optional<JdwpFieldWatch> FindFieldWatch(uint64_t object, std::wstring_view name);
+    uint32_t WatchField(const JdwpFieldWatch& field, bool write);
     uint32_t ClassPrepare(std::wstring_view pattern);
     void Clear(unsigned kind, uint32_t request);
     std::vector<std::wstring> LoadedNestedClasses(std::wstring_view signature);
