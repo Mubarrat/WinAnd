@@ -59,37 +59,6 @@ std::wstring TakeJavaException(void* env) {
     return detail;
 }
 
-// ART can throw a preallocated NoClassDefFoundError without the missing class
-// name. Resolve dependencies of ContextImpl.createSystemContext separately.
-std::wstring DiagnoseSystemContextDependencies(void* env) {
-    const auto* table = *static_cast<void***>(env);
-    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
-    using DeleteRef = void (BIONIC_CALL *)(void*, void*);
-    const auto find = reinterpret_cast<FindClass>(table[6]);
-    const auto delete_ref = reinterpret_cast<DeleteRef>(table[23]);
-    std::wstring result;
-    for (const auto* name : {
-        "android/content/ContextParams",
-        "android/content/AttributionSource",
-        "android/app/ContextImpl$ApplicationContentResolver",
-        "android/app/ResourcesManager",
-        "android/view/DisplayAdjustments",
-        "android/hardware/display/DisplayManagerGlobal",
-        "android/view/DisplayInfo",
-        "android/util/DisplayMetrics",
-    }) {
-        if (auto* type = find(env, name)) {
-            delete_ref(env, type);
-            continue;
-        }
-        const auto detail = TakeJavaException(env);
-        result += L" Could not resolve " + winand::decode_text(name);
-        if (!detail.empty()) result += L": " + detail;
-        result += L".";
-    }
-    return result;
-}
-
 std::wstring InitializeMainThread(void* env) {
     const auto* table = *static_cast<void***>(env);
     using FindClass = void* (BIONIC_CALL *)(void*, const char*);
@@ -134,28 +103,6 @@ std::wstring InitializeMainThread(void* env) {
     }
     if (!instance) return result + L" ActivityThread construction failed.";
     result += L" ActivityThread constructed.";
-    // Split the stock ContextImpl.createSystemContext path to distinguish
-    // package initialization from ContextImpl linkage and construction.
-    auto* loaded_apk = find_class(env, "android/app/LoadedApk");
-    auto* apk_constructor = loaded_apk ? get_instance_method(
-        env, loaded_apk, "<init>", "(Landroid/app/ActivityThread;)V") : nullptr;
-    const void* apk_argument = instance;
-    auto* system_package = apk_constructor ? reinterpret_cast<NewObject>(table[30])(
-        env, loaded_apk, apk_constructor, &apk_argument) : nullptr;
-    if (has_exception(env)) {
-        reinterpret_cast<ExceptionAction>(table[16])(env);
-        reinterpret_cast<ExceptionAction>(table[17])(env);
-        return result + L" Android system LoadedApk construction raised a Java exception.";
-    }
-    if (!system_package) return result + L" Android system LoadedApk unavailable.";
-    result += L" Android system LoadedApk constructed.";
-    auto* context_type = find_class(env, "android/app/ContextImpl");
-    if (has_exception(env)) {
-        reinterpret_cast<ExceptionAction>(table[16])(env);
-        reinterpret_cast<ExceptionAction>(table[17])(env);
-        return result + L" ContextImpl class resolution raised a Java exception.";
-    }
-    if (!context_type) return result + L" ContextImpl class unavailable.";
     auto* get_context = get_instance_method(env, activity_thread, "getSystemContext", "()Landroid/app/ContextImpl;");
     auto* context = get_context
         ? reinterpret_cast<CallObject>(table[36])(env, instance, get_context, nullptr) : nullptr;
@@ -163,38 +110,9 @@ std::wstring InitializeMainThread(void* env) {
         const auto detail = TakeJavaException(env);
         result += detail.empty() ? L" System context creation raised a Java exception."
                                  : L" System context creation failed: " + detail + L".";
-        return result + DiagnoseSystemContextDependencies(env);
+        return result;
     }
     return result + (context ? L" Android system ContextImpl created." : L" Android system context unavailable.");
-}
-
-std::wstring CheckFrameworkResources(void* env) {
-    const auto* table = *static_cast<void***>(env);
-    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
-    using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
-    using CallObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
-    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-    using ExceptionAction = void (BIONIC_CALL *)(void*);
-    using GetStringLength = int (BIONIC_CALL *)(void*, void*);
-    const auto has_exception = reinterpret_cast<ExceptionCheck>(table[228]);
-    auto* resources = reinterpret_cast<FindClass>(table[6])(env, "android/content/res/Resources");
-    auto* get_system = resources ? reinterpret_cast<GetMethod>(table[113])(
-        env, resources, "getSystem", "()Landroid/content/res/Resources;") : nullptr;
-    auto* system = get_system
-        ? reinterpret_cast<CallObject>(table[116])(env, resources, get_system, nullptr) : nullptr;
-    auto* get_string = system && !has_exception(env) ? reinterpret_cast<GetMethod>(table[33])(
-        env, resources, "getString", "(I)Ljava/lang/String;") : nullptr;
-    union Argument { int32_t integer; void* reference; };
-    const Argument id{0x0104000a}; // android.R.string.ok
-    auto* text = get_string ? reinterpret_cast<CallObject>(table[36])(env, system, get_string, &id) : nullptr;
-    if (has_exception(env)) {
-        reinterpret_cast<ExceptionAction>(table[16])(env);
-        reinterpret_cast<ExceptionAction>(table[17])(env);
-        return L" Framework resource lookup raised a Java exception.";
-    }
-    if (!text || reinterpret_cast<GetStringLength>(table[164])(env, text) <= 0)
-        return L" Framework resource lookup returned no string.";
-    return L" Framework resources resolved android.R.string.ok.";
 }
 
 } // namespace
@@ -324,10 +242,6 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
             const auto main_start = ::GetTickCount64();
             registration_result += InitializeMainThread(env);
             std::fprintf(stderr, "[WinAnd ART] InitializeMainThread: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - main_start));
-            std::fflush(stderr);
-            const auto resources_start = ::GetTickCount64();
-            registration_result += CheckFrameworkResources(env);
-            std::fprintf(stderr, "[WinAnd ART] CheckFrameworkResources: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - resources_start));
             std::fflush(stderr);
         }
     }

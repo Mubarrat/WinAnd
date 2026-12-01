@@ -2,10 +2,20 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "WinAnd: Launch diagnostics",
+            "name": "WinAnd: Just My Code",
             "type": "winand",
             "request": "launch",
-            "program": "${command:winand.pickExecutable}"
+            "program": "${command:winand.pickExecutable}",
+            "justMyCode": true,
+            "stopOnEntry": false
+        },
+        {
+            "name": "WinAnd: All Code",
+            "type": "winand",
+            "request": "launch",
+            "program": "${command:winand.pickExecutable}",
+            "justMyCode": false,
+            "stopOnEntry": false
         }
     ]
 }

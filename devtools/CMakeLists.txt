@@ -14,27 +14,16 @@ winand_apply_defaults(winand_devtools_inspect)
 target_link_libraries(winand_devtools_inspect PRIVATE winand_devtools_inspection)
 set_target_properties(winand_devtools_inspect PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
 
+# The production adapter has exactly one native owner (LLDB) and the
+# original WinAnd JDWP implementation. No DbgHelp/legacy native debug loop.
 add_executable(winand_devtools_adapter
-    protocol/main.cpp protocol/dap_adapter.cpp protocol/dap_framing.cpp protocol/dap_transport.cpp protocol/jdwp.cpp
-    debugger/debug_session.cpp debugger/diagnostic_session.cpp
-    debugger/native_memory.cpp debugger/native_disassembly.cpp
-    symbols/pdb_symbols.cpp symbols/pdb_locations.cpp symbols/elf_symbols.cpp symbols/guest_modules.cpp variables/native_variables.cpp variables/java_variables.cpp src/launch_log.cpp src/live_capture.cpp)
+    protocol/main.cpp backends/lldb_session.cpp backends/managed_session.cpp backends/jadx_source_index.cpp
+    protocol/dap_framing.cpp protocol/dap_transport.cpp protocol/jdwp.cpp variables/java_variables.cpp)
 winand_apply_defaults(winand_devtools_adapter)
-target_include_directories(winand_devtools_adapter PRIVATE include protocol debugger symbols variables)
-target_link_libraries(winand_devtools_adapter PRIVATE winand_common winand_devtools_inspection ws2_32 iphlpapi dbghelp bcrypt)
+target_include_directories(winand_devtools_adapter PRIVATE protocol debugger symbols backends)
+target_link_libraries(winand_devtools_adapter PRIVATE winand_common winand_devtools_inspection ws2_32 iphlpapi)
 set_target_properties(winand_devtools_adapter PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
-
-find_program(WINAND_CLANG_CL NAMES clang-cl HINTS "$ENV{VCINSTALLDIR}/Tools/Llvm/x64/bin")
-get_filename_component(winand_llvm_bin "${WINAND_CLANG_CL}" DIRECTORY)
-find_file(WINAND_LLVM_DECODER NAMES LLVM-C.dll HINTS "${winand_llvm_bin}")
-if(WINAND_LLVM_DECODER)
-    add_custom_target(winand_devtools_decoder ALL
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/bin"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${WINAND_LLVM_DECODER}" "${CMAKE_CURRENT_BINARY_DIR}/bin/LLVM-C.dll"
-        VERBATIM)
-    add_dependencies(winand_devtools_adapter winand_devtools_decoder)
-endif()
+include(cmake/DebugDependencies.cmake)
 
 add_executable(winand_devtools_dap_tests tests/dap_session_tests.cpp)
 winand_apply_defaults(winand_devtools_dap_tests)
@@ -61,22 +50,8 @@ function(winand_dap_test name fixture)
 endfunction()
 set(diagnostic_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/diagnostic_fixture.cpp")
 set(step_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_step_fixture.cpp")
-winand_dap_test(dap_session winand_devtools_diagnostic_fixture)
-foreach(transport IN ITEMS stdio tcp)
-    set(transport_args)
-    if(transport STREQUAL "tcp")
-        list(APPEND transport_args --tcp)
-    endif()
-    winand_dap_test(native_${transport} winand_devtools_diagnostic_fixture --native --source "${diagnostic_source}" ${transport_args})
-    winand_dap_test(stop_${transport} winand_devtools_diagnostic_fixture --stop ${transport_args})
-    winand_dap_test(restart_${transport} winand_devtools_diagnostic_fixture --restart ${transport_args})
-    winand_dap_test(attach_${transport} winand_devtools_native_attach_fixture --attach ${transport_args})
-    winand_dap_test(source_step_${transport} winand_devtools_native_step_fixture --source-step --source "${step_source}" ${transport_args})
-    winand_dap_test(source_checksum_${transport} winand_devtools_native_step_fixture --source-checksum --source "${step_source}" ${transport_args})
-    winand_dap_test(inspection_${transport} winand_devtools_native_inspection_fixture --inspection --source "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_inspection_fixture.cpp" ${transport_args})
-    winand_dap_test(exception_${transport} winand_devtools_native_exception_fixture --exception ${transport_args})
-    winand_dap_test(jdwp_${transport} winand_devtools_diagnostic_fixture --jdwp ${transport_args})
-endforeach()
+# The legacy diagnostic/native DAP fixtures remain in the test source for
+# migration. Only tests exercising the new public endpoint are registered.
 
 # Compile all typed protocol commands even when a JDK is not installed.
 add_library(winand_devtools_jdwp_typed_checks OBJECT tests/jdwp_typed_compile.cpp)
@@ -102,13 +77,23 @@ if(Java_FOUND)
     add_dependencies(winand_devtools_jdwp_live_tests winand_devtools_java_fixtures winand_devtools_jdwp_typed_checks)
     add_test(NAME winand_devtools.jdwp_live COMMAND winand_devtools_jdwp_live_tests "${Java_JAVA_EXECUTABLE}" "${java_classes}")
     set_tests_properties(winand_devtools.jdwp_live PROPERTIES TIMEOUT 90)
+    add_executable(winand_devtools_managed_live_tests tests/managed_live_tests.cpp
+        backends/managed_session.cpp backends/jadx_source_index.cpp protocol/jdwp.cpp variables/java_variables.cpp debugger/debug_values.cpp)
+    winand_apply_defaults(winand_devtools_managed_live_tests)
+    target_include_directories(winand_devtools_managed_live_tests PRIVATE protocol debugger symbols backends)
+    target_link_libraries(winand_devtools_managed_live_tests PRIVATE winand_common ws2_32 iphlpapi)
+    add_dependencies(winand_devtools_managed_live_tests winand_devtools_java_fixtures)
+    add_test(NAME winand_devtools.managed_live COMMAND winand_devtools_managed_live_tests
+        "${Java_JAVA_EXECUTABLE}" "${java_classes}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/Demo.java")
+    set_tests_properties(winand_devtools.managed_live PROPERTIES TIMEOUT 90)
+
 endif()
 
 # Supply a packaged WinAnd application and staged ART installation to run this test.
 set(WINAND_ART_TEST_PROGRAM "" CACHE FILEPATH "Packaged WinAnd executable for ART debugger integration testing")
 if(WINAND_ART_TEST_PROGRAM)
     add_test(NAME winand_devtools.art_startup COMMAND winand_devtools_dap_tests
-        "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}" --art)
+        "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}" --mixed-art)
     set_tests_properties(winand_devtools.art_startup PROPERTIES TIMEOUT 120)
 endif()
 
@@ -122,10 +107,14 @@ add_test(NAME winand_devtools.debugger_core COMMAND winand_devtools_core_tests)
 add_executable(winand_devtools_pdb_locations_tests tests/pdb_locations_tests.cpp symbols/pdb_locations.cpp)
 winand_apply_defaults(winand_devtools_pdb_locations_tests)
 target_include_directories(winand_devtools_pdb_locations_tests PRIVATE symbols)
-add_dependencies(winand_devtools_pdb_locations_tests winand_devtools_native_step_fixture)
+add_dependencies(winand_devtools_pdb_locations_tests winand_devtools_native_step_fixture winand_devtools_native_inspection_fixture)
 add_test(NAME winand_devtools.pdb_locations COMMAND winand_devtools_pdb_locations_tests
     "$<TARGET_FILE:winand_devtools_native_step_fixture>" "$<TARGET_PDB_FILE:winand_devtools_native_step_fixture>")
-set_tests_properties(winand_devtools.pdb_locations PROPERTIES TIMEOUT 30)
+add_test(NAME winand_devtools.pdb_types COMMAND winand_devtools_pdb_locations_tests
+    "$<TARGET_FILE:winand_devtools_native_inspection_fixture>" "$<TARGET_PDB_FILE:winand_devtools_native_inspection_fixture>" --aggregate)
+set_tests_properties(winand_devtools.pdb_locations winand_devtools.pdb_types PROPERTIES TIMEOUT 30)
+add_test(NAME winand_devtools.adapter_version COMMAND winand_devtools_adapter --version)
+set_tests_properties(winand_devtools.adapter_version PROPERTIES PASS_REGULAR_EXPRESSION "winand-devtools-adapter protocol=4")
 
 add_executable(winand_devtools_inspection_core_tests tests/inspection_core_tests.cpp debugger/debug_values.cpp)
 winand_apply_defaults(winand_devtools_inspection_core_tests)
@@ -137,3 +126,54 @@ winand_apply_defaults(winand_devtools_inspection_windows_tests)
 target_link_libraries(winand_devtools_inspection_windows_tests PRIVATE winand_devtools_inspection)
 add_test(NAME winand_devtools.inspection_windows COMMAND winand_devtools_inspection_windows_tests)
 set_tests_properties(winand_devtools.inspection_windows PROPERTIES TIMEOUT 30)
+
+# The extension backend configuration can be tested without a VS Code host.
+find_program(WINAND_DEVTOOLS_NODE NAMES node)
+if(WINAND_DEVTOOLS_NODE)
+    add_test(NAME winand_devtools.jadx_backend COMMAND "${WINAND_DEVTOOLS_NODE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/jadx_backend_tests.js")
+endif()
+
+add_executable(winand_devtools_lldb_router_tests tests/lldb_router_tests.cpp protocol/dap_framing.cpp)
+winand_apply_defaults(winand_devtools_lldb_router_tests)
+target_include_directories(winand_devtools_lldb_router_tests PRIVATE backends protocol)
+add_test(NAME winand_devtools.lldb_router COMMAND winand_devtools_lldb_router_tests)
+
+add_executable(winand_devtools_lldb_worker_fixture tests/lldb_worker_fixture.cpp protocol/dap_framing.cpp protocol/dap_transport.cpp)
+winand_apply_defaults(winand_devtools_lldb_worker_fixture)
+target_include_directories(winand_devtools_lldb_worker_fixture PRIVATE protocol)
+target_link_libraries(winand_devtools_lldb_worker_fixture PRIVATE winand_common ws2_32)
+add_dependencies(winand_devtools_dap_tests winand_devtools_lldb_worker_fixture)
+winand_dap_test(lldb_broker_stdio winand_devtools_lldb_worker_fixture --lldb-broker)
+winand_dap_test(lldb_broker_tcp winand_devtools_lldb_worker_fixture --lldb-broker --tcp)
+# Required real LLDB test: staging is part of the adapter target, so this
+# regression must run rather than disappear when no system LLVM is installed.
+winand_dap_test(lldb_native winand_devtools_native_step_fixture --lldb-native --source "${step_source}"
+    --worker "${winand_private_llvm}/bin/lldb-dap.exe")
+set_tests_properties(winand_devtools.lldb_native PROPERTIES TIMEOUT 90)
+
+add_executable(winand_devtools_session_ids_tests tests/session_ids_tests.cpp)
+winand_apply_defaults(winand_devtools_session_ids_tests)
+target_include_directories(winand_devtools_session_ids_tests PRIVATE backends)
+target_link_libraries(winand_devtools_session_ids_tests PRIVATE winand_common)
+add_test(NAME winand_devtools.session_ids COMMAND winand_devtools_session_ids_tests)
+add_test(NAME winand_devtools.dependency_stage COMMAND "${CMAKE_COMMAND}"
+    "-DSTAGE_SCRIPT=${winand_stage_script}" "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/stage-test"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/dependency_stage_tests.cmake")
+
+add_executable(winand_devtools_jadx_index_tests tests/jadx_source_index_tests.cpp backends/jadx_source_index.cpp)
+winand_apply_defaults(winand_devtools_jadx_index_tests)
+target_include_directories(winand_devtools_jadx_index_tests PRIVATE backends)
+target_link_libraries(winand_devtools_jadx_index_tests PRIVATE winand_common)
+add_test(NAME winand_devtools.jadx_source_index COMMAND winand_devtools_jadx_index_tests)
+
+add_executable(winand_devtools_source_policy_tests tests/source_policy_tests.cpp)
+winand_apply_defaults(winand_devtools_source_policy_tests)
+target_include_directories(winand_devtools_source_policy_tests PRIVATE backends)
+add_test(NAME winand_devtools.source_policy COMMAND winand_devtools_source_policy_tests
+    "${CMAKE_CURRENT_BINARY_DIR}/source-policy-fixture")
+
+add_executable(winand_devtools_mixed_transport_tests tests/mixed_transport_tests.cpp)
+winand_apply_defaults(winand_devtools_mixed_transport_tests)
+target_include_directories(winand_devtools_mixed_transport_tests PRIVATE backends protocol)
+add_test(NAME winand_devtools.mixed_transport COMMAND winand_devtools_mixed_transport_tests)

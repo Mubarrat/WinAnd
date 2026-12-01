@@ -6,30 +6,8 @@ file(GLOB_RECURSE WINAND_STUB_HEADERS CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h"
 )
 
-add_executable(winand_stub WIN32
-    ${WINAND_STUB_SOURCES}
-    ${WINAND_STUB_HEADERS}
-    "${CMAKE_CURRENT_SOURCE_DIR}/winand_stub.manifest"
-)
-
-winand_apply_defaults(winand_stub)
-
-target_include_directories(winand_stub
-    PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src"
-)
-
-target_link_libraries(winand_stub
-    PRIVATE
-        winand_common
-        user32
-        shell32
-        advapi32
-        comctl32
-        version
-        ole32
-)
+# Isolate release-style host flags from the normal build and test targets.
+add_subdirectory(host)
 
 add_library(winand_stub_test_runtime SHARED tests/runtime_fixture.cpp)
 winand_apply_defaults(winand_stub_test_runtime)

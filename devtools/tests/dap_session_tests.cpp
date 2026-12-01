@@ -4,6 +4,7 @@
 #include "json.h"
 
 #include <algorithm>
+#include <set>
 #include <charconv>
 #include <chrono>
 #include <filesystem>
@@ -103,7 +104,7 @@ std::string ReceiveSocket(SOCKET socket, size_t size) {
 
 class DapSession {
 public:
-    DapSession(const std::filesystem::path& adapter, bool tcp, std::chrono::seconds timeout = 15s) : timeout_(timeout) {
+    DapSession(const std::filesystem::path& adapter, bool tcp, std::chrono::seconds timeout = 15s, const std::filesystem::path& worker = {}) : timeout_(timeout) {
         Handle input, output, errors;
         Pipe(input, writer_, true);
         Pipe(reader_, output, false);
@@ -122,6 +123,7 @@ public:
         startup.hStdError = errors.value;
         PROCESS_INFORMATION process{};
         auto command = L"\"" + adapter.wstring() + L"\"" + (tcp ? L" --tcp 0" : L"");
+        if (!worker.empty()) command += L" --lldb \"" + worker.wstring() + L"\"";
         Check(::CreateProcessW(adapter.c_str(), command.data(), nullptr, nullptr, TRUE,
             CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup, &process) != FALSE, "CreateProcess adapter");
         process_.Reset(process.hProcess);
@@ -159,16 +161,8 @@ public:
 
     Value Call(std::wstring_view command, Object arguments = {}) {
         const auto id = ++sequence_;
-        const auto json = winand::encode_text(winand::JsonSerializer::Serialize(Value{Object{
-            {L"seq", Value{id}}, {L"type", Text(L"request")}, {L"command", Text(command)},
-            {L"arguments", Value{std::move(arguments)}}}}, 0), winand::Encoding::Utf8);
-        const auto frame = "Content-Length: " + std::to_string(json.size()) + "\r\n\r\n" + json;
-        if (peer_.value != INVALID_SOCKET) SendSocket(peer_.value, frame);
-        else {
-            DWORD written = 0;
-            Check(::WriteFile(writer_.value, frame.data(), static_cast<DWORD>(frame.size()), &written, nullptr) &&
-                written == frame.size(), "Write DAP frame");
-        }
+        SendMessage(Object{{L"seq",Value{id}}, {L"type",Text(L"request")}, {L"command",Text(command)},
+            {L"arguments",Value{std::move(arguments)}}});
         auto response = Take([&](const Value& value) { return value.string({L"type"}) == L"response" &&
             value.number({L"request_seq"}) == id; });
         if (!Boolean(response, {L"success"})) throw std::runtime_error(winand::encode_text(
@@ -177,6 +171,8 @@ public:
         return Value{Object{}};
     }
 
+    void EnableReverseFixture() { reverse_fixture_ = true; }
+    double ReverseId() const noexcept { return reverse_id_; }
     Value Event(std::wstring_view name) {
         return Take([&](const Value& value) { return value.string({L"type"}) == L"event" &&
             value.string({L"event"}) == name; });
@@ -220,6 +216,15 @@ public:
     }
 
 private:
+    void SendMessage(Object fields) {
+        const auto json = winand::encode_text(winand::JsonSerializer::Serialize(Value{std::move(fields)},0),winand::Encoding::Utf8);
+        const auto frame = "Content-Length: " + std::to_string(json.size()) + "\r\n\r\n" + json;
+        if (peer_.value != INVALID_SOCKET) SendSocket(peer_.value,frame);
+        else {
+            DWORD written = 0;
+            Check(::WriteFile(writer_.value,frame.data(),static_cast<DWORD>(frame.size()),&written,nullptr) && written == frame.size(),"Write DAP frame");
+        }
+    }
     static std::string ReadPipe(HANDLE pipe) {
         DWORD available = 0;
         Check(::PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) != FALSE, "DAP pipe closed");
@@ -236,7 +241,14 @@ private:
             if (match != pending_.end()) { auto result = std::move(*match); pending_.erase(match); return result; }
             Check(std::chrono::steady_clock::now() < deadline, "DAP message timeout");
             Check(pending_.size() < 4096, "Too many queued DAP events");
-            if (auto message = ReadFrame()) pending_.push_back(std::move(*message));
+            if (auto message = ReadFrame()) {
+                if (reverse_fixture_ && message->string({L"type"}) == L"request") {
+                    Check(message->string({L"command"}) == L"runInTerminal", "Unexpected mock reverse request");
+                    reverse_id_ = Number(*message,{L"seq"});
+                    SendMessage(Object{{L"seq",Value{++sequence_}}, {L"type",Text(L"response")},
+                        {L"request_seq",Value{reverse_id_}}, {L"command",Text(L"runInTerminal")}, {L"success",Value{true}}});
+                } else pending_.push_back(std::move(*message));
+            }
             else ::Sleep(5);
         }
     }
@@ -269,7 +281,8 @@ private:
     Handle job_, process_, reader_, writer_, errors_;
     Socket peer_;
     std::chrono::seconds timeout_;
-    double sequence_ = 0;
+    double sequence_ = 0, reverse_id_ = 0;
+    bool reverse_fixture_ = false;
     std::string buffered_;
     Array pending_;
 };
@@ -531,6 +544,7 @@ void SourceStepping(const std::filesystem::path& adapter, const std::filesystem:
     session.Call(L"configurationDone");
     auto thread = session.Stop(L"breakpoint");
     const auto outer = session.Stack(thread).at(0);
+    Check(Number(session.Stack(thread).at(0),{L"id"}) == Number(outer,{L"id"}),"Stable native frame identity within a stop");
     Check(String(outer, {L"name"}).find(L"outer") != std::wstring::npos, "Outer source frame");
     Check(std::filesystem::equivalent(std::filesystem::path(String(outer,{L"source",L"path"})),source),"Stack frame uses actual source file");
     Check(Number(outer,{L"line"}) == SourceLine(source,"x = inner(x)"),"Stack frame uses actual source line");
@@ -618,8 +632,18 @@ void NativeInspection(const std::filesystem::path& adapter, const std::filesyste
         for (const auto& item : items) if (item.string({L"name"}) == name) return item;
         throw std::runtime_error("Native variable missing");
     };
-    const auto children = [&](const wchar_t* name) { return Items(session.Call(L"variables",{{L"variablesReference",Field(find(values,name),{L"variablesReference"})}}),{L"variables"}); };
+    std::set<std::wstring> local_names;
+    for (const auto& item : values) Check(local_names.insert(String(item,{L"name"})).second,"No duplicate local names");
+    const auto children = [&](const wchar_t* name) {
+        const auto& item = find(values,name);
+        if (!Number(item,{L"variablesReference"})) {
+            std::cerr << winand::encode_text(item.serialize(2),winand::Encoding::Utf8) << "\n";
+            throw std::runtime_error("Native aggregate/pointer did not expose children");
+        }
+        return Items(session.Call(L"variables",{{L"variablesReference",Field(item,{L"variablesReference"})}}),{L"variables"});
+    };
     Check(String(find(children(L"data"),L"first"),{L"value"}) == L"7","Native member expansion");
+    Check(String(session.Call(L"evaluate",{{L"frameId",Field(frame,{L"id"})},{L"expression",Text(L"data.first")},{L"context",Text(L"hover")}}),{L"result"}) == L"7","Member hover agrees with locals");
     Check(String(find(children(L"numbers"),L"[1]"),{L"value"}) == L"4","Native array expansion");
     Check(String(children(L"pointer").at(0),{L"value"}) == L"7","Native pointer expansion");
     Check(String(session.Call(L"evaluate",{{L"frameId",Field(frame,{L"id"})},{L"expression",Text(L"i == 2")}}),{L"result"}) == L"true","Native watch expression");
@@ -656,23 +680,71 @@ void UnhandledException(const std::filesystem::path& adapter, const std::filesys
 }
 
 
-void ArtStartup(const std::filesystem::path& adapter, const std::filesystem::path& program, bool tcp) {
-    DapSession session(adapter, tcp, 90s); session.Initialize();
-    session.Launch(program, true, true, true);
+// Exercise the public WinAnd endpoint, not a directly started LLDB adapter.
+void LldbBroker(const std::filesystem::path& adapter, const std::filesystem::path& worker, bool tcp) {
+    DapSession session(adapter,tcp,15s,worker);
+    session.EnableReverseFixture();
+    session.Initialize();
+    session.Call(L"launch", {{L"program",Text(worker.wstring())}, {L"mixedDebug",Value{false}},
+        {L"sourceFileMap",Value{Object{{L"F:/build",Text(L"C:/source")},{L"F:/build/project",Text(L"C:/source/project")}}}},
+        {L"env",Value{Object{{L"winand_art_jdwp_connect",Text(L"stale")},{L"OTHER",Text(L"yes")}}}}});
+    Check(session.ReverseId() > 0 && session.ReverseId() != 77, "Broker must own outgoing DAP sequence numbers");
+    const auto pid = Number(session.Event(L"process"),{L"body",L"systemProcessId"});
+    session.Stop(L"entry");
+    const auto info = session.Call(L"winand/backendInfo");
+    Check(String(info,{L"nativeBackend"}) == L"lldb" && Number(info,{L"pid"}) == pid && !Boolean(info,{L"managedDebugging"}),"Broker backend identity");
+    Check(String(Items(session.Call(L"threads"),{L"threads"}).at(0),{L"name"}) == L"LLDB fixture thread","Native request forwarded");
+    session.Call(L"winand/inspectProcess");
+    const auto profile = session.Call(L"winand/profileStart",{{L"intervalMs",Value{100.0}}});
+    Check(Boolean(profile,{L"active"}) && Number(profile,{L"pid"}) == pid,"WinAnd profile in LLDB session");
+    session.Call(L"winand/profileStop");
+    session.Finish();
+}
+
+void LldbNative(const std::filesystem::path& adapter, const std::filesystem::path& worker,
+                const std::filesystem::path& program, const std::filesystem::path& source) {
+    Check(std::filesystem::is_regular_file(worker), "Bundled LLDB is missing");
+    DapSession session(adapter,false,30s);
+    session.Call(L"initialize",{{L"adapterID",Text(L"winand")},{L"linesStartAt1",Value{true}},
+        {L"columnsStartAt1",Value{true}},{L"pathFormat",Text(L"path")}});
+    session.Call(L"launch",{{L"program",Text(program.wstring())},{L"stopOnEntry",Value{false}},{L"mixedDebug",Value{false}}});
+    session.Event(L"initialized");
+    const auto line = SourceLine(source,"x = inner(x)");
+    const auto breaks = session.Call(L"setBreakpoints",Breakpoint(source,line));
+    Check(Boolean(Items(breaks,{L"breakpoints"}).at(0),{L"verified"}),"LLDB source breakpoint verified");
     session.Call(L"configurationDone");
+    const auto thread = session.Stop(L"breakpoint");
+    const auto frame = session.Stack(thread).at(0);
+    Check(Number(frame,{L"line"}) == line,"LLDB exact PDB source line");
+    const auto scopes = Items(session.Call(L"scopes",{{L"frameId",Field(frame,{L"id"})}}),{L"scopes"});
+    bool x = false;
+    for (const auto& scope : scopes) {
+        if (scope.string({L"name"}) != L"Locals") continue;
+        const auto values = Items(session.Call(L"variables",{{L"variablesReference",Field(scope,{L"variablesReference"})}}),{L"variables"});
+        for (const auto& value : values)
+            if (value.string({L"name"}) == L"x" && value.string({L"value"}) == L"1") x = true;
+    }
+    Check(x,"LLDB reads native local x");
+    session.Call(L"winand/inspectProcess");
+    session.Finish();
+}
+
+void ArtStartup(const std::filesystem::path& adapter, const std::filesystem::path& program, bool tcp) {
+    DapSession session(adapter, tcp, 90s);
+    session.Call(L"initialize",{{L"adapterID",Text(L"winand")},{L"linesStartAt1",Value{true}},{L"columnsStartAt1",Value{true}}});
+    session.Call(L"launch",{{L"program",Text(program.wstring())},{L"stopOnEntry",Value{true}}});
+    session.Event(L"initialized"); session.Call(L"configurationDone");
     const auto native = session.Stop(L"entry");
     session.Call(L"continue", Thread(native));
     const auto java = session.Stop(L"entry");
-    Check(java != native, "Expected Java VMStart after native loader stop");
+    Check(java != native, "Expected Java VMStart after LLDB native entry");
     const auto sizes = session.Call(L"winand/jdwpIdSizes");
     for (const auto* key : {L"field", L"method", L"object", L"referenceType", L"frame"}) {
-        const auto size = Number(sizes, {key}); Check(size >= 1 && size <= 8, "ART JDWP ID size");
+        const auto size = Number(sizes,{key}); Check(size >= 1 && size <= 8,"ART JDWP ID size");
     }
-    const auto threads = Items(session.Call(L"threads"), {L"threads"});
-    Check(std::any_of(threads.begin(), threads.end(), [&](const auto& thread) { return thread.number({L"id"}) == java && String(thread, {L"name"}).starts_with(L"Java: "); }), "ART thread identity");
-    session.Call(L"stackTrace", Thread(java));
-    session.Call(L"continue", Thread(java));
-    session.Finish();
+    const auto threads = Items(session.Call(L"threads"),{L"threads"});
+    Check(std::any_of(threads.begin(),threads.end(),[&](const auto& item) { return item.number({L"id"}) == java && item.string({L"name"}).value_or(L"").starts_with(L"Java: "); }),"Managed thread in same DAP endpoint");
+    session.Call(L"stackTrace",Thread(java)); session.Call(L"continue",Thread(java)); session.Finish();
 }
 
 } // namespace
@@ -685,15 +757,19 @@ int wmain(int argc, wchar_t** argv) {
         const auto program = std::filesystem::absolute(argv[2]);
         auto source = std::filesystem::path(__FILE__).parent_path() / L"diagnostic_fixture.cpp";
         bool tcp = false; std::wstring mode, expected;
+        std::filesystem::path worker;
         for (int i = 3; i < argc; ++i) {
             const std::wstring_view arg(argv[i]);
             if (arg == L"--tcp") tcp = true;
+            else if (arg == L"--worker") { Check(i + 1 < argc, "Missing --worker value"); worker = std::filesystem::absolute(argv[++i]); }
             else if (arg == L"--source") { Check(i + 1 < argc, "Missing --source value"); source = argv[++i]; }
             else if (arg.starts_with(L"--")) { Check(mode.empty(), "Multiple test modes"); mode = arg; }
             else expected = arg;
         }
-        if (mode == L"--jdwp") JavaProtocol(adapter, tcp);
-        else if (mode == L"--art") ArtStartup(adapter, program, tcp);
+        if (mode == L"--lldb-broker") LldbBroker(adapter,program,tcp);
+        else if (mode == L"--lldb-native") { Check(!worker.empty(),"Missing LLDB worker"); LldbNative(adapter,worker,program,source); }
+        else if (mode == L"--jdwp") JavaProtocol(adapter, tcp);
+        else if (mode == L"--mixed-art") ArtStartup(adapter, program, tcp);
         else if (mode == L"--stop") StopLaunch(adapter, program, tcp);
         else if (mode == L"--restart") RestartLaunch(adapter,program,tcp);
         else if (mode == L"--attach") NativeAttach(adapter,program,tcp);

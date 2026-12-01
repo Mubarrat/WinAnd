@@ -9,7 +9,7 @@ constexpr size_t max_header = 4096;
 }
 
 bool DapFraming::Append(std::string_view bytes) {
-    if (invalid_ || bytes.size() > max_payload + max_header + 4096 - pending_.size()) {
+    if (invalid_ || bytes.size() > limit_ + max_header + 4096 - pending_.size()) {
         invalid_ = true;
         return false;
     }
@@ -37,7 +37,7 @@ InputState DapFraming::Next(std::string& payload) {
         while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
         while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
         const auto parsed = std::from_chars(line.data(), line.data() + line.size(), length);
-        if (parsed.ec != std::errc{} || parsed.ptr != line.data() + line.size() || !length || length > max_payload) return fail();
+        if (parsed.ec != std::errc{} || parsed.ptr != line.data() + line.size() || !length || length > limit_) return fail();
     }
     if (!length) return fail();
     const auto body = split + 4;

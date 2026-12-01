@@ -110,6 +110,33 @@ private:
     }
 };
 
+// PDB's named-stream map follows the 28-byte identity header. Read only
+// the /names stream; C13 checksum records refer to offsets in this table.
+std::string SourceNames(Msf& msf, Bytes info) {
+    const auto length = Number(info,28);
+    if (length > info.size()-32) throw std::runtime_error("Invalid PDB named streams");
+    const auto keys = info.substr(32,length);
+    size_t cursor = 32+length;
+    const auto count = Number(info,cursor), capacity = Number(info,cursor+4); cursor += 8;
+    if (count > capacity || capacity > 1000000) throw std::runtime_error("Invalid PDB name map");
+    const auto skip_bits = [&]() {
+        const auto words = Number(info,cursor); cursor += 4;
+        if (words > (capacity+31)/32 || words > (info.size()-cursor)/4) throw std::runtime_error("Invalid PDB name bitmap");
+        cursor += size_t(words)*4;
+    };
+    skip_bits(); skip_bits();
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto key = Number(info,cursor), stream = Number(info,cursor+4); cursor += 8;
+        if (Name(keys,key) != "/names") continue;
+        const auto data = msf.Get(stream,64*1024*1024);
+        if (Number(data,0) != 0xeffeeffe || (Number(data,4) != 1 && Number(data,4) != 2)) throw std::runtime_error("Unsupported PDB source names");
+        const auto bytes = Number(data,8);
+        if (bytes > data.size()-12) throw std::runtime_error("Truncated PDB source names");
+        return data.substr(12,bytes);
+    }
+    return {};
+}
+
 uint16_t FrameRegister(uint32_t frame_flags, bool parameter) {
     switch ((frame_flags >> (parameter ? 16 : 14)) & 3) {
     case 1: return 335; // CV_AMD64_RSP
@@ -151,18 +178,33 @@ PdbLocations PdbLocations::Read(const std::filesystem::path& path,
     if (length > dbi.size()-64) throw std::runtime_error("Truncated DBI module list");
     const auto modules = Bytes(dbi).substr(64,length);
     PdbLocations result;
-    size_t total = 0;
+    std::string names;
+    try { names = SourceNames(msf,info); } catch (const std::exception&) {}
+    size_t total = 0, line_bytes = 0;
     for (size_t pos = 0; pos < modules.size();) {
         if (modules.size()-pos < 64) throw std::runtime_error("Truncated DBI module header");
         const auto stream = Number(modules,pos+34,2);
         const auto symbols = Number(modules,pos+36);
+        const auto c11 = Number(modules,pos+40), c13 = Number(modules,pos+44);
         const auto end = EndString(modules,EndString(modules,pos+64)+1)+1;
         pos = (end+3)&~size_t(3);
         if (pos > modules.size()) throw std::runtime_error("Invalid DBI module padding");
         if (stream == UINT16_MAX || !symbols) continue;
         if (symbols > 128*1024*1024-total) throw std::runtime_error("PDB local symbol budget exceeded");
         total += symbols;
-        result.ReadModule(msf.Get(stream,128*1024*1024,symbols));
+        const auto old_functions = result.functions_.size();
+        try { result.ReadModule(msf.Get(stream,128*1024*1024,symbols)); }
+        catch (const std::exception&) { result.functions_.resize(old_functions); }
+        if (c13 && c13 <= 128*1024*1024-line_bytes && uint64_t(symbols)+c11+c13 <= 128*1024*1024) {
+            line_bytes += c13;
+            const auto old_lines = result.lines_.size(), old_sources = result.sources_.size();
+            try {
+                const auto data = msf.Get(stream,128*1024*1024,size_t(symbols)+c11+c13);
+                result.ReadLines(Bytes(data).substr(size_t(symbols)+c11,c13),names);
+            } catch (const std::exception&) {
+                result.lines_.resize(old_lines); result.sources_.resize(old_sources);
+            }
+        }
     }
     std::sort(result.functions_.begin(),result.functions_.end(),[](const auto& a,const auto& b) {
         return std::pair{a.range.section,a.range.start} < std::pair{b.range.section,b.range.start};
@@ -174,6 +216,19 @@ PdbLocations PdbLocations::Read(const std::filesystem::path& path,
         maximum = (std::max)(maximum,uint64_t(fn.range.start)+fn.range.length);
         result.maximum_ends_.push_back(maximum);
     }
+    std::sort(result.lines_.begin(),result.lines_.end(),[](const auto& a,const auto& b) {
+        return std::pair{a.section,a.start} < std::pair{b.section,b.start};
+    });
+    maximum = 0; section = 0;
+    for (const auto& line : result.lines_) {
+        if (section != line.section) { section = line.section; maximum = 0; }
+        maximum = (std::max)(maximum,uint64_t(line.start)+line.length);
+        result.maximum_line_ends_.push_back(maximum);
+    }
+    // Type information is optional (e.g. FASTLINK or unsupported streams).
+    // A type parse failure must not discard the verified location provider.
+    try { result.ReadTypes(msf.Get(2,128*1024*1024)); }
+    catch (const std::exception&) { result.types_.clear(); result.definitions_.clear(); result.first_type_ = 0; }
     return result;
 }
 
@@ -292,6 +347,248 @@ std::vector<PdbLocalLocation> PdbLocations::At(uint16_t section, uint32_t pc) co
     std::vector<PdbLocalLocation> result;
     for (auto& [name, candidate] : active) if (candidate.location) result.push_back(std::move(*candidate.location));
     return result;
+}
+
+void PdbLocations::ReadLines(Bytes bytes, Bytes names) {
+    Bytes checksums, local_names;
+    std::vector<Bytes> contributions;
+    for (size_t cursor = 0; cursor < bytes.size();) {
+        const auto kind = Number(bytes,cursor), length = Number(bytes,cursor+4); cursor += 8;
+        if (length > bytes.size()-cursor) throw std::runtime_error("Truncated C13 subsection");
+        const auto data = bytes.substr(cursor,length);
+        if (kind == 0xf2) contributions.push_back(data);
+        else if (kind == 0xf3) local_names = data;
+        else if (kind == 0xf4) checksums = data;
+        cursor += (size_t(length)+3)&~size_t(3);
+        if (cursor > bytes.size()) throw std::runtime_error("Truncated C13 padding");
+    }
+    if (!local_names.empty()) names = local_names;
+    if (names.empty() || checksums.empty()) return;
+    std::map<uint32_t,uint32_t> files;
+    for (size_t cursor = 0; cursor < checksums.size();) {
+        const auto offset = Number(checksums,cursor);
+        const auto size = Number(checksums,cursor+4,1), kind = Number(checksums,cursor+5,1);
+        if (size > checksums.size()-cursor-6 || size > 64 || sources_.size() >= 250000) throw std::runtime_error("Invalid C13 checksum");
+        PdbSourceLine source{Name(names,offset),0,static_cast<uint8_t>(kind),{}};
+        for (unsigned i = 0; i < size; ++i) source.checksum.push_back(static_cast<uint8_t>(checksums[cursor+6+i]));
+        files.emplace(static_cast<uint32_t>(cursor),static_cast<uint32_t>(sources_.size()));
+        sources_.push_back(std::move(source));
+        cursor += (size_t(6)+size+3)&~size_t(3);
+        if (cursor > checksums.size()) throw std::runtime_error("Truncated C13 checksum padding");
+    }
+    for (const auto contribution : contributions) {
+        const auto start = Number(contribution,0), section = Number(contribution,4,2), flags = Number(contribution,6,2), length = Number(contribution,8);
+        if (!section || uint64_t(start)+length > UINT32_MAX+uint64_t{1}) continue;
+        struct Entry { uint32_t offset, source, line; };
+        std::vector<Entry> entries;
+        for (size_t cursor = 12; cursor < contribution.size();) {
+            const auto file = Number(contribution,cursor), count = Number(contribution,cursor+4), block = Number(contribution,cursor+8);
+            if (block < 12 || block > contribution.size()-cursor || count > (block-12)/((flags&1)?12:8) || count > 1000000-entries.size())
+                throw std::runtime_error("Invalid C13 line block");
+            const auto source = files.find(file);
+            if (source == files.end()) throw std::runtime_error("Invalid C13 file index");
+            for (size_t i = 0; i < count; ++i) {
+                const auto offset = Number(contribution,cursor+12+i*8), line = Number(contribution,cursor+16+i*8)&0xffffff;
+                if (offset < length) entries.push_back({offset,source->second,line});
+            }
+            cursor += block;
+        }
+        std::sort(entries.begin(),entries.end(),[](const auto& a,const auto& b){ return a.offset < b.offset; });
+        for (size_t i = 0; i < entries.size();) {
+            size_t next = i+1;
+            while (next < entries.size() && entries[next].offset == entries[i].offset) ++next;
+            const auto end = next < entries.size() ? entries[next].offset : length;
+            const auto& entry = entries[i];
+            const bool same = std::all_of(entries.begin()+i,entries.begin()+next,[&](const auto& candidate) { return candidate.source==entry.source && candidate.line==entry.line; });
+            // Hidden/step-control entries still end the previous range but are not source lines.
+            if (same && entry.line && entry.line != 0xfeefee && entry.line != 0xf00f00 && end > entry.offset) {
+                if (lines_.size() >= 2000000) throw std::runtime_error("C13 line budget exceeded");
+                lines_.push_back({static_cast<uint16_t>(section),start+entry.offset,end-entry.offset,entry.source,entry.line});
+            }
+            i = next;
+        }
+    }
+}
+
+std::optional<PdbSourceLine> PdbLocations::LineAt(uint16_t section,uint32_t pc) const {
+    std::optional<PdbSourceLine> result;
+    auto end = std::upper_bound(lines_.begin(),lines_.end(),std::pair{section,pc},[](const auto& key,const auto& line) { return key < std::pair{line.section,line.start}; });
+    while (end != lines_.begin()) {
+        const auto index = static_cast<size_t>(--end-lines_.begin());
+        if (end->section != section || maximum_line_ends_[index] <= pc) break;
+        if (pc < end->start || pc-end->start >= end->length) continue;
+        auto source = sources_[end->source]; source.line = end->line;
+        if (result && (result->file != source.file || result->line != source.line || result->checksum_kind != source.checksum_kind || result->checksum != source.checksum)) return {};
+        result = std::move(source);
+    }
+    return result;
+}
+
+std::vector<PdbLocations::LineAddress> PdbLocations::Addresses(std::string_view filename, uint32_t line) const {
+    const auto basename = [](std::string_view path) { const auto slash = path.find_last_of("/\\"); return slash == path.npos ? path : path.substr(slash+1); };
+    const auto fold = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c+('a'-'A') : c; };
+    std::vector<LineAddress> result;
+    for (const auto& entry : lines_) {
+        if (entry.line != line) continue;
+        auto source = sources_[entry.source];
+        const auto name = basename(source.file);
+        if (name.size() != filename.size() || !std::equal(name.begin(),name.end(),filename.begin(),[&](auto a,auto b){return fold(a)==fold(b);})) continue;
+        if (result.size() >= 4096) return {};
+        source.line = line;
+        result.push_back({entry.section,entry.start,std::move(source)});
+    }
+    return result;
+}
+
+namespace {
+// CodeView numeric leaves use an inline unsigned value below LF_NUMERIC.
+// Type sizes and member offsets must be nonnegative and fit uint64_t.
+uint64_t Numeric(Bytes record, size_t& cursor) {
+    const auto leaf = Number(record,cursor,2); cursor += 2;
+    if (leaf < 0x8000) return leaf;
+    unsigned width = 0; bool signed_value = false;
+    switch (leaf) {
+    case 0x8000: width = 1; signed_value = true; break;
+    case 0x8001: width = 2; signed_value = true; break;
+    case 0x8002: width = 2; break;
+    case 0x8003: width = 4; signed_value = true; break;
+    case 0x8004: width = 4; break;
+    case 0x8009: width = 8; signed_value = true; break;
+    case 0x800a: width = 8; break;
+    default: throw std::runtime_error("Unsupported CodeView numeric leaf");
+    }
+    uint64_t value = 0;
+    for (unsigned i = 0; i < width; ++i) value |= uint64_t(Number(record,cursor+i,1)) << (8*i);
+    cursor += width;
+    if (signed_value && (value & (uint64_t{1} << (width*8-1)))) throw std::runtime_error("Negative CodeView size or offset");
+    return value;
+}
+struct AggregateHeader { uint32_t fields; uint16_t properties; uint64_t size; std::string name, key; };
+AggregateHeader Aggregate(Bytes record, unsigned leaf) {
+    const auto properties = static_cast<uint16_t>(Number(record,2,2));
+    const auto fields = Number(record,4);
+    size_t cursor = leaf == 0x1506 ? 8 : 16;
+    const auto size = Numeric(record,cursor);
+    const auto name = Name(record,cursor);
+    cursor = EndString(record,cursor)+1;
+    const auto key = properties & 0x200 ? Name(record,cursor) : name;
+    return {fields,properties,size,name,key};
+}
+}
+
+void PdbLocations::ReadTypes(const std::string& bytes) {
+    if (Number(bytes,0) != 20040203) throw std::runtime_error("Unsupported TPI version");
+    const auto header = Number(bytes,4), first = Number(bytes,8), end = Number(bytes,12), length = Number(bytes,16);
+    if (header < 56 || header > bytes.size() || length > bytes.size()-header || first < 0x1000 || end < first || end-first > 2000000)
+        throw std::runtime_error("Invalid TPI header");
+    first_type_ = first;
+    types_.reserve(end-first);
+    const auto records = Bytes(bytes).substr(header,length);
+    for (size_t cursor = 0; cursor < records.size();) {
+        const auto size = Number(records,cursor,2);
+        if (size < 2 || size > records.size()-cursor-2 || types_.size() >= end-first) throw std::runtime_error("Invalid TPI record");
+        types_.emplace_back(records.substr(cursor+2,size)); cursor += size+2;
+    }
+    if (types_.size() != end-first) throw std::runtime_error("Truncated TPI records");
+    for (size_t i = 0; i < types_.size(); ++i) {
+        const auto leaf = Number(types_[i],0,2);
+        if (leaf != 0x1504 && leaf != 0x1505 && leaf != 0x1506) continue;
+        try {
+            const auto aggregate = Aggregate(Bytes(types_[i]).substr(2),leaf);
+            if (!(aggregate.properties & 0x80) && !aggregate.key.empty()) {
+                const auto [entry,inserted] = definitions_.try_emplace(aggregate.key,first_type_+static_cast<uint32_t>(i));
+                if (!inserted) entry->second = 0; // do not resolve ambiguous forward references
+            }
+        } catch (const std::exception&) {}
+    }
+}
+
+std::optional<PdbType> PdbLocations::Type(uint32_t index) const {
+    try { return Type(index,0); } catch (const std::exception&) { return {}; }
+}
+
+std::optional<PdbType> PdbLocations::Type(uint32_t index, unsigned depth) const {
+    if (depth >= 32 || !index) return {};
+    if (index < 0x1000) {
+        // AMD64 near64 pointer to a simple type. Other pointer modes are not x64 addresses.
+        if ((index & 0xf00) == 0x600) return PdbType{PdbTypeKind::Pointer,8,index&0xff,{}, {}};
+        if (index & 0xf00) return {};
+        unsigned size = 0;
+        switch (index) {
+        case 0x10: case 0x20: case 0x30: case 0x68: case 0x69: case 0x70: case 0x7c: size=1; break;
+        case 0x11: case 0x21: case 0x31: case 0x71: case 0x72: case 0x73: case 0x7a: size=2; break;
+        case 0x12: case 0x22: case 0x32: case 0x40: case 0x74: case 0x75: case 0x7b: size=4; break;
+        case 0x13: case 0x23: case 0x33: case 0x41: case 0x76: case 0x77: size=8; break;
+        default: return {};
+        }
+        return PdbType{PdbTypeKind::Scalar,size,index,{}, {}};
+    }
+    if (index < first_type_ || index-first_type_ >= types_.size()) return {};
+    const Bytes bytes = types_[index-first_type_];
+    const auto leaf = Number(bytes,0,2);
+    const auto record = bytes.substr(2);
+    if (leaf == 0x1001) return Type(Number(record,0),depth+1); // LF_MODIFIER
+    if (leaf == 0x1002) { // LF_POINTER: no member pointers or far pointers
+        const auto attr = Number(record,4), mode = (attr>>5)&7, size = (attr>>13)&63;
+        if (size != 8 || (mode != 0 && mode != 1 && mode != 4) || (attr&31) != 12) return {};
+        return PdbType{PdbTypeKind::Pointer,size,Number(record,0),{}, {}};
+    }
+    if (leaf == 0x1503) { // LF_ARRAY
+        size_t cursor = 8;
+        const auto size = Numeric(record,cursor);
+        return PdbType{PdbTypeKind::Array,size,Number(record,0),Name(record,cursor), {}};
+    }
+    if (leaf == 0x1504 || leaf == 0x1505 || leaf == 0x1506) {
+        const auto aggregate = Aggregate(record,leaf);
+        if (aggregate.properties & 0x80) {
+            const auto full = definitions_.find(aggregate.key);
+            if (full == definitions_.end() || !full->second || full->second == index) return {};
+            return Type(full->second,depth+1);
+        }
+        PdbType result{PdbTypeKind::Aggregate,aggregate.size,0,aggregate.name,{}};
+        if (aggregate.fields && !ReadFields(aggregate.fields,result.fields,0)) result.fields.clear();
+        return result;
+    }
+    return {};
+}
+
+bool PdbLocations::ReadFields(uint32_t index, std::vector<PdbField>& fields, unsigned depth) const {
+    if (depth >= 32 || index < first_type_ || index-first_type_ >= types_.size()) return false;
+    const Bytes bytes = types_[index-first_type_];
+    if (Number(bytes,0,2) != 0x1203) return false; // LF_FIELDLIST
+    for (size_t cursor = 2; cursor < bytes.size();) {
+        const auto first = Number(bytes,cursor,1);
+        if (first >= 0xf1) {
+            const auto padding = first&15;
+            if (padding > bytes.size()-cursor) return false;
+            cursor += padding; continue;
+        }
+        const auto kind = Number(bytes,cursor,2); cursor += 2;
+        if (kind == 0x150d || kind == 0x1400) { // LF_MEMBER, LF_BCLASS
+            const auto type = Number(bytes,cursor+2); cursor += 6;
+            const auto offset = Numeric(bytes,cursor);
+            std::string name = "<base>";
+            if (kind == 0x150d) { name = Name(bytes,cursor); cursor = EndString(bytes,cursor)+1; }
+            if (fields.size() >= 4096) return false;
+            fields.push_back({std::move(name),type,offset});
+        } else if (kind == 0x1404) { // LF_INDEX continuation
+            const auto next = Number(bytes,cursor+2); cursor += 6;
+            if (!ReadFields(next,fields,depth+1)) return false;
+        } else if (kind == 0x150e || kind == 0x150f || kind == 0x1510) { // static member, method group, nested type
+            cursor += 6; cursor = EndString(bytes,cursor)+1;
+        } else if (kind == 0x1511) { // LF_ONEMETHOD
+            const auto attr = Number(bytes,cursor,2); cursor += 6;
+            const auto property = (attr>>2)&7;
+            if (property == 4 || property == 6) cursor += 4;
+            cursor = EndString(bytes,cursor)+1;
+        } else if (kind == 0x1401 || kind == 0x1402) { // virtual base: skip (requires vbase evaluation)
+            cursor += 10; (void)Numeric(bytes,cursor); (void)Numeric(bytes,cursor);
+        } else if (kind == 0x1409) { // LF_VFUNCTAB (padding + type)
+            cursor += 6;
+        } else return false; // no guessing record lengths
+        if (cursor > bytes.size()) return false;
+    }
+    return true;
 }
 
 } // namespace winand::devtools

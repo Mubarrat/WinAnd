@@ -18,6 +18,7 @@ using Handle = std::unique_ptr<void, HandleCloser>;
 void LiveCapture::CleanupSymbols() noexcept {
     source_validation_.clear();
     pdb_locations_.clear();
+    pdb_sections_.clear();
     if (symbols_) ::SymCleanup(process_);
     symbols_ = false;
 }
@@ -25,6 +26,7 @@ void LiveCapture::CleanupSymbols() noexcept {
 void LiveCapture::LoadSymbols(HANDLE file, DWORD64 base) {
     source_validation_.clear();
     pdb_locations_.erase(base);
+    pdb_sections_.erase(base);
     wchar_t path[32768]{};
     const DWORD length = file && file != INVALID_HANDLE_VALUE ? ::GetFinalPathNameByHandleW(file, path, static_cast<DWORD>(std::size(path)), FILE_NAME_NORMALIZED) : 0;
     std::wstring image = length && length < std::size(path) ? std::wstring(path, length) : L"";
@@ -46,23 +48,26 @@ void LiveCapture::LoadSymbols(HANDLE file, DWORD64 base) {
 
 // PDB matching the PE does not imply that an on-disk source file matches the PDB.
 // Old system DbgHelp versions may not expose the optional checksum API.
-bool LiveCapture::MatchesSource(DWORD64 module, const std::wstring& recorded, const std::wstring& mapped, bool require_checksum) const {
+bool LiveCapture::MatchesSource(DWORD64 module, const std::wstring& recorded, const std::wstring& mapped, bool require_checksum, const PdbSourceLine* raw) const {
     std::error_code ec;
     const auto modified = std::filesystem::last_write_time(mapped, ec);
     if (ec) return false;
     const auto size = std::filesystem::file_size(mapped, ec);
     if (ec) return false;
-    const auto key = std::make_tuple(module, recorded, mapped, require_checksum);
+    const auto key = std::make_tuple(module, recorded, mapped, require_checksum,
+        raw ? static_cast<unsigned>(raw->checksum_kind) : 0u, raw ? raw->checksum : std::vector<uint8_t>{});
     if (const auto found = source_validation_.find(key); found != source_validation_.end() &&
         found->second.modified == modified && found->second.size == size) return found->second.matches;
     const auto verify = [&]() {
         using Checksum = BOOL (WINAPI*)(HANDLE, ULONG64, PCWSTR, DWORD*, BYTE*, DWORD, DWORD*);
         const auto library = ::GetModuleHandleW(L"dbghelp.dll");
         const auto checksum = library ? reinterpret_cast<Checksum>(::GetProcAddress(library, "SymGetSourceFileChecksumW")) : nullptr;
-        if (!checksum) return !require_checksum; // Legacy API: path validation only, no claim of checksum verification.
         DWORD kind = 0, length = 0;
         std::array<BYTE, 64> expected{}, actual{};
-        if (!checksum(process_, module, recorded.c_str(), &kind, expected.data(),
+        if (raw && !raw->checksum.empty() && raw->checksum.size() <= expected.size()) {
+            kind = raw->checksum_kind; length = static_cast<DWORD>(raw->checksum.size());
+            std::copy(raw->checksum.begin(),raw->checksum.end(),expected.begin());
+        } else if (!checksum || !checksum(process_, module, recorded.c_str(), &kind, expected.data(),
                       static_cast<DWORD>(expected.size()), &length) || !length) return !require_checksum;
         // CodeView checksum types: MD5, SHA-1, SHA-256. Also accept CryptoAPI IDs.
         const wchar_t* name = nullptr;
@@ -88,15 +93,15 @@ bool LiveCapture::MatchesSource(DWORD64 module, const std::wstring& recorded, co
     return matches;
 }
 
-std::optional<std::wstring> LiveCapture::ResolveRecordedSource(DWORD64 module, const std::wstring& recorded) const {
+std::optional<std::wstring> LiveCapture::ResolveRecordedSource(DWORD64 module, const std::wstring& recorded, const PdbSourceLine* raw) const {
     if (const auto mapped = source_paths_.Existing(recorded)) {
-        if (MatchesSource(module, recorded, *mapped)) return mapped;
+        if (MatchesSource(module, recorded, *mapped, false, raw)) return mapped;
         return {}; // An explicit or existing source with a wrong checksum is not silently substituted.
     }
     if (source_paths_.Map(recorded).empty()) return {};
     std::optional<std::wstring> match;
     for (const auto& candidate : source_paths_.Candidates(recorded)) {
-        if (!MatchesSource(module, recorded, candidate, true)) continue;
+        if (!MatchesSource(module, recorded, candidate, true, raw)) continue;
         if (match && !SourcePaths::Equal(*match, candidate)) return {};
         match = candidate;
     }
@@ -125,10 +130,6 @@ std::vector<DWORD64> LiveCapture::ResolveSourceLines(const std::wstring& path, D
     const auto expected = source_paths_.Existing(path);
     if (!expected) return {};
     const auto filename = std::filesystem::path(*expected).filename().wstring();
-    const auto same = [&](const std::wstring& recorded, DWORD64 module) {
-        const auto actual = ResolveRecordedSource(module, recorded);
-        return actual && SourcePaths::Equal(SourcePaths::Normalize(*actual), SourcePaths::Normalize(*expected));
-    };
     std::set<DWORD64> results;
     for (const auto& [module, image] : modules_) {
         // First collect full recorded paths from the PDB. Never accept a basename match alone.
@@ -141,12 +142,12 @@ std::vector<DWORD64> LiveCapture::ResolveSourceLines(const std::wstring& path, D
             const auto alternate = L"*" + recorded_name;
             ::SymEnumLinesW(process_, module, nullptr, alternate.c_str(), CollectLine, &query);
         }
-        if (query.failed) continue;
+        if (query.failed) query.records.clear();
         std::map<DWORD64, DWORD64> by_function;
-        for (const auto& [address, recorded] : query.records) {
-            if (!same(recorded, module) || ::SymGetModuleBase64(process_, address) != module) continue;
+        const auto bind = [&](DWORD64 address) {
+            if (::SymGetModuleBase64(process_, address) != module) return;
             const auto location = NativeSource(address);
-            if (!location || location->second != line || !SourcePaths::Equal(SourcePaths::Normalize(location->first), SourcePaths::Normalize(*expected))) continue;
+            if (!location || location->second != line || !SourcePaths::Equal(SourcePaths::Normalize(location->first), SourcePaths::Normalize(*expected))) return;
             alignas(SYMBOL_INFOW) unsigned char storage[sizeof(SYMBOL_INFOW) + 1024 * sizeof(wchar_t)]{};
             auto* sym = reinterpret_cast<PSYMBOL_INFOW>(storage);
             sym->SizeOfStruct = sizeof(SYMBOL_INFOW); sym->MaxNameLen = 1024;
@@ -154,6 +155,21 @@ std::vector<DWORD64> LiveCapture::ResolveSourceLines(const std::wstring& path, D
             const auto function = ::SymFromAddrW(process_, address, &displacement, sym) && (sym->Flags & SYMFLAG_FUNCTION) ? sym->Address : address;
             auto [entry, inserted] = by_function.try_emplace(function, address);
             if (!inserted) entry->second = (std::min)(entry->second, address);
+        };
+        for (const auto& [address, recorded] : query.records) bind(address);
+        // DbgHelp's filename search may omit compilands or relocated sources.
+        // Fall back to the PDB's own C13 statement addresses.
+        if (by_function.empty()) if (const auto* pdb = NativePdb(module)) {
+            const auto& sections = NativePeSections(module);
+            for (const auto& name : {filename,recorded_name}) {
+                if (name.empty()) continue;
+                for (const auto& entry : pdb->Addresses(winand::encode_text(name,winand::Encoding::Utf8),line)) {
+                    if (!entry.section || entry.section > sections.size()) continue;
+                    const auto [rva,size] = sections[entry.section-1];
+                    if (entry.offset >= size || uint64_t(rva)+entry.offset > UINT64_MAX-module) continue;
+                    bind(module+rva+entry.offset);
+                }
+            }
         }
         for (const auto& [function, address] : by_function) results.insert(address);
         if (!by_function.empty()) continue;
@@ -171,8 +187,7 @@ std::vector<DWORD64> LiveCapture::ResolveSourceLines(const std::wstring& path, D
             }
             if (!info.FileName || info.LineNumber != line || !info.Address) continue;
             const auto address = info.Address;
-            const std::wstring recorded(info.FileName);
-            if (::SymGetModuleBase64(process_, address) != module || !same(recorded, module)) continue;
+            if (::SymGetModuleBase64(process_, address) != module) continue;
             const auto location = NativeSource(address);
             if (location && location->second == line && SourcePaths::Equal(SourcePaths::Normalize(location->first), SourcePaths::Normalize(*expected))) results.insert(address);
         }
@@ -190,13 +205,22 @@ std::optional<std::pair<std::wstring, DWORD>> LiveCapture::NativeSource(DWORD64 
     if (!symbols_ || !address) return {};
     IMAGEHLP_LINEW64 location{}; location.SizeOfStruct = sizeof(location);
     DWORD displacement = 0;
-    if (!::SymGetLineFromAddrW64(process_, address, &displacement, &location) ||
-        !location.FileName || !location.LineNumber || location.Address > address) return {};
+    const bool found = ::SymGetLineFromAddrW64(process_, address, &displacement, &location) &&
+        location.FileName && location.LineNumber && location.Address <= address;
     // Copy immediately: DbgHelp owns the filename buffer and subsequent calls may overwrite it.
-    const std::wstring recorded(location.FileName);
+    const std::wstring recorded = found ? location.FileName : L"";
     const auto line = location.LineNumber;
     const auto line_address = location.Address;
     const auto module = ::SymGetModuleBase64(process_, address);
+    if (!module) return {};
+    // A C13 record has an explicit contribution boundary, unlike the nearest
+    // line returned by DbgHelp. Prefer it for the physical frame when present.
+    if (const auto raw = NativePdbLine(address)) {
+        const auto file = winand::decode_text(raw->file);
+        if (const auto mapped = ResolveRecordedSource(module,file,&*raw)) return std::make_pair(*mapped,raw->line);
+        return {}; // Known line, but the local source is missing or does not match.
+    }
+    if (!found) return {};
     if (!module || module != ::SymGetModuleBase64(process_, line_address)) return {};
     // Reject nearest-line results belonging to a different function.
     alignas(SYMBOL_INFOW) unsigned char storage[sizeof(SYMBOL_INFOW) + 1024 * sizeof(wchar_t)]{};

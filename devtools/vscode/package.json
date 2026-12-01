@@ -2,19 +2,23 @@
   "name": "winand-debug",
   "displayName": "WinAnd DevTools",
   "publisher": "winand-local",
-  "version": "0.0.6",
+  "version": "0.0.12",
   "engines": {
     "vscode": "^1.85.0"
   },
   "main": "./extension.js",
   "files": [
-    "extension.js"
+    "extension.js",
+    "jadx_backend.js",
+    "JadxSourceIndex.java"
   ],
   "activationEvents": [
     "onDebugResolve:winand",
     "onCommand:winand.pickExecutable",
     "onCommand:winand.inspectSession",
-    "workspaceContains:devtools/vscode/package.json"
+    "workspaceContains:devtools/vscode/package.json",
+    "onCommand:winand.decompilePackage",
+    "onCommand:winand.buildJadxIndex"
   ],
   "contributes": {
     "configuration": {
@@ -25,13 +29,25 @@
           "scope": "resource",
           "default": "build/winand/devtools/bin/winand_devtools_adapter.exe",
           "description": "Path to the headless adapter. Relative paths are resolved from the workspace."
+        },
+        "winand.jadxPath": {
+          "type": "string",
+          "scope": "resource",
+          "default": "",
+          "description": "Optional analysis override; CMake stages the pinned JADX distribution beside the adapter by default."
+        },
+        "winand.javaPath": {
+          "type": "string",
+          "scope": "resource",
+          "default": "",
+          "description": "Java executable for JADX. Defaults to JAVA_HOME or PATH."
         }
       }
     },
     "debuggers": [
       {
         "type": "winand",
-        "label": "WinAnd Debugger",
+        "label": "WinAnd DevTools",
         "configurationAttributes": {
           "launch": {
             "required": [
@@ -42,20 +58,10 @@
                 "type": "string",
                 "description": "Path to the packaged WinAnd executable."
               },
-              "debugNative": {
-                "type": "boolean",
-                "default": true,
-                "description": "Enable native debugging. Set false for diagnostics only."
-              },
               "stopOnEntry": {
                 "type": "boolean",
                 "default": false,
                 "description": "Stop at the Windows loader and Java VM start."
-              },
-              "mixedDebug": {
-                "type": "boolean",
-                "default": true,
-                "description": "Automatically attach to embedded ART using a debugger-owned private loopback listener."
               },
               "javaSourcePaths": {
                 "type": "array",
@@ -65,23 +71,77 @@
                 "default": [],
                 "description": "Java source roots used to resolve JDWP source paths."
               },
-              "symbolPath": {
-                "type": "string",
-                "description": "Optional DbgHelp symbol search path. Matching PDBs are also discovered automatically."
+              "justMyCode": {
+                "type": "boolean",
+                "default": true,
+                "description": "Prefer WinAnd/user code when source stepping. False enables native library and no-debug-info stepping. Explicit breakpoints work in either mode."
               },
-              "sourcePaths": {
+              "externalSourceRoots": {
                 "type": "array",
-                "items": {
-                  "type": "string"
-                },
-                "description": "Local source roots for checksum-verified relocated PDB paths. Defaults to the workspace."
+                "items": { "type": "string" },
+                "default": [],
+                "description": "Additional absolute MSVC toolset or Windows SDK Include/Source version roots."
+              },
+              "allowUnverifiedExternalSources": {
+                "type": "boolean",
+                "default": false,
+                "description": "Browse a unique installed external source candidate without a PDB checksum. The displayed revision and line may not match."
+              },
+              "preRunCommands": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Additional LLDB commands after the stepping defaults and before execution."
               },
               "sourceFileMap": {
                 "type": "object",
                 "additionalProperties": {
                   "type": "string"
                 },
-                "description": "Explicit build-machine source prefixes mapped to local paths."
+                "description": "Explicit build-machine source prefixes mapped to local paths (converted to LLDB sourceMap by the adapter)."
+              },
+              "sourceMap": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              },
+              "initCommands": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "enableAutoVariableSummaries": {
+                "type": "boolean",
+                "default": true
+              },
+              "debuggerRoot": {
+                "type": "string",
+                "description": "Root directory for relative source paths in LLDB."
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "javaDecompiledIndex": {
+                "type": "string",
+                "description": "Optional JADX source index for read-only reconstructed Java frames. Use only an index produced from the APK/DEX being debugged."
               }
             }
           },
@@ -98,34 +158,88 @@
                 "type": "boolean",
                 "default": true
               },
-              "symbolPath": {
-                "type": "string",
-                "description": "Optional DbgHelp symbol search path. Matching PDBs are also discovered automatically."
+              "justMyCode": {
+                "type": "boolean",
+                "default": true,
+                "description": "Prefer WinAnd/user code when source stepping. False enables native library and no-debug-info stepping. Explicit breakpoints work in either mode."
               },
-              "sourcePaths": {
+              "externalSourceRoots": {
                 "type": "array",
-                "items": {
-                  "type": "string"
-                },
-                "description": "Local source roots for checksum-verified relocated PDB paths. Defaults to the workspace."
+                "items": { "type": "string" },
+                "default": [],
+                "description": "Additional absolute MSVC toolset or Windows SDK Include/Source version roots."
+              },
+              "allowUnverifiedExternalSources": {
+                "type": "boolean",
+                "default": false,
+                "description": "Browse a unique installed external source candidate without a PDB checksum. The displayed revision and line may not match."
+              },
+              "preRunCommands": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Additional LLDB commands after the stepping defaults and before execution."
               },
               "sourceFileMap": {
                 "type": "object",
                 "additionalProperties": {
                   "type": "string"
                 },
-                "description": "Explicit build-machine source prefixes mapped to local paths."
+                "description": "Explicit build-machine source prefixes mapped to local paths (converted to LLDB sourceMap by the adapter)."
+              },
+              "sourceMap": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              },
+              "initCommands": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "enableAutoVariableSummaries": {
+                "type": "boolean",
+                "default": true
+              },
+              "debuggerRoot": {
+                "type": "string",
+                "description": "Root directory for relative source paths in LLDB."
+              },
+              "program": {
+                "type": "string"
               }
             }
           }
         },
         "initialConfigurations": [
           {
-            "name": "WinAnd: Launch diagnostics",
+            "name": "WinAnd: Debug",
             "type": "winand",
             "request": "launch",
-            "program": "${command:winand.pickExecutable}"
+            "program": "${command:winand.pickExecutable}",
+            "stopOnEntry": false,
+            "justMyCode": true
+          },
+          {
+            "name": "WinAnd: Debug (All Code)",
+            "type": "winand",
+            "request": "launch",
+            "program": "${command:winand.pickExecutable}",
+            "stopOnEntry": false,
+            "justMyCode": false
           }
+        ],
+        "languages": [
+          "c",
+          "cpp",
+          "asm",
+          "java"
         ]
       }
     ],
@@ -133,6 +247,14 @@
       {
         "command": "winand.inspectSession",
         "title": "WinAnd: Open DevTools Inspector"
+      },
+      {
+        "command": "winand.decompilePackage",
+        "title": "WinAnd: Decompile Android Package (JADX)"
+      },
+      {
+        "command": "winand.buildJadxIndex",
+        "title": "WinAnd: Build JADX Debug Source Index"
       }
     ]
   }

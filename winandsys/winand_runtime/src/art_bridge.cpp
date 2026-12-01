@@ -402,20 +402,6 @@ int Fail(wchar_t* error, std::uint32_t capacity, std::wstring_view message, int 
     return code;
 }
 
-std::wstring SaveImportAudit(const std::string& message) {
-    wchar_t directory[MAX_PATH];
-    const DWORD length = GetTempPathW(MAX_PATH, directory);
-    if (!length || length >= MAX_PATH) return {};
-    wchar_t filename[MAX_PATH];
-    if (!GetTempFileNameW(directory, L"WAN", 0, filename)) return {};
-    std::ofstream report(std::filesystem::path(filename), std::ios::binary | std::ios::trunc);
-    report.write(message.data(), static_cast<std::streamsize>(message.size()));
-    report.close();
-    if (report) return filename;
-    DeleteFileW(filename);
-    return {};
-}
-
 int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std::uint32_t capacity) {
     if (!guest || !guest->runtime_folder || !session)
         return Fail(error, capacity, L"Invalid ART bridge launch request.", ERROR_INVALID_PARAMETER);
@@ -443,54 +429,6 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 }
             }
             std::sort(library_dirs.begin() + 3, library_dirs.end());
-            ArtLibraries::MissingImports imports;
-            {
-                ArtLibraries audit(system, library_dirs, &imports);
-                const winand::PackageFile library(selected);
-                audit.LoadGuestUnwinder();
-                std::wstring missing;
-                for (const auto& name : winand::elf::Image::NeededLibraries(library.bytes())) {
-                    if (!ProvidedByBionic(name) && audit.Find(name).empty()) {
-                        const auto dependency = winand::decode_text(name);
-                        RecordDiagnostic(L"elf.dependency.missing", stage, L"error",
-                                         L"Missing staged dependency: " + dependency, selected.filename().wstring());
-                        missing += L"\n" + dependency;
-                    }
-                }
-                if (!missing.empty())
-                    return Fail(error, capacity, L"The staged Android image is missing library dependencies:\n" +
-                        selected.wstring() + missing, ERROR_MOD_NOT_FOUND);
-                RecordDiagnostic(L"elf.imports.started", L"elf.loading", L"information",
-                                 L"Resolving staged ELF dependencies", selected.filename().wstring());
-                const auto art_audit_start = ::GetTickCount64();
-                audit.Load(selected);
-                std::fprintf(stderr, "[WinAnd ART] ART import audit: %llu ms\n",
-                    static_cast<unsigned long long>(::GetTickCount64() - art_audit_start));
-            }
-            if (!imports.empty()) {
-                std::string message = "Unresolved ELF symbols (" + std::to_string(imports.size()) + "):\n";
-                for (const auto& [name, modules] : imports) {
-                    message += "  " + name + " [";
-                    const char* separator = "";
-                    for (const auto& module : modules) {
-                        RecordDiagnostic(L"elf.import.unresolved", L"elf.loading", L"error",
-                                         L"Unresolved ELF import", winand::decode_text(module), winand::decode_text(name));
-                        message += separator + module;
-                        separator = ", ";
-                    }
-                    message += "]\n";
-                }
-                std::fputs(message.c_str(), stderr);
-                OutputDebugStringA(message.c_str());
-                auto dialog = winand::decode_text(message);
-                if (const auto report = SaveImportAudit(message); !report.empty()) {
-                    const auto newline = dialog.find(L'\n');
-                    dialog.insert(newline + 1, L"Full report: " + report + L"\n\n");
-                }
-                return Fail(error, capacity, dialog, ERROR_PROC_NOT_FOUND);
-            }
-            RecordDiagnostic(L"elf.imports.completed", L"elf.loading", L"information",
-                             L"ART dependencies resolved", art.filename().wstring());
             auto art_plan = art;
             art_plan += L".winand-gs.json";
             const auto sanitizer = system / L"lib64/libclang_rt.ubsan_standalone-x86_64-android.so";
@@ -522,44 +460,16 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             if (!create)
                 return Fail(error, capacity, L"The staged ART library has no JNI_CreateJavaVM export.",
                             ERROR_PROC_NOT_FOUND);
-            stage = L"framework.imports";
             selected = system / L"lib64/libandroid_runtime.so";
             const auto module = selected.filename().wstring();
-            RecordDiagnostic(L"framework.imports.started", stage, L"information",
-                             L"Resolving framework ELF dependencies", module);
-            ArtLibraries::MissingImports framework_imports;
-            {
-                ArtLibraries framework(system, library_dirs, &framework_imports);
-                framework.LoadGuestUnwinder();
-                const auto framework_audit_start = ::GetTickCount64();
-                framework.Load(selected);
-                std::fprintf(stderr, "[WinAnd ART] Framework import audit: %llu ms\n",
-                    static_cast<unsigned long long>(::GetTickCount64() - framework_audit_start));
-                if (::GetEnvironmentVariableA("WINAND_ART_JDWP_CONNECT", nullptr, 0)) {
-                    stage = L"jdwp.imports";
-                    for (const auto* agent : {"libopenjdkjvmti.so", "libjdwp.so", "libdt_socket.so", "libnpt.so"}) {
-                        const auto path = framework.Find(agent);
-                        if (path.empty())
-                            throw std::runtime_error("Missing staged ART debug library: " + std::string(agent));
-                        framework.Load(path);
-                    }
+            // Actual relocation is the import check. Do not map all of ART
+            // and the framework a second time just to audit imports.
+            if (::GetEnvironmentVariableA("WINAND_ART_JDWP_CONNECT", nullptr, 0)) {
+                for (const auto* agent : {"libopenjdkjvmti.so", "libjdwp.so", "libdt_socket.so", "libnpt.so"}) {
+                    if (libraries.Find(agent).empty())
+                        throw std::runtime_error("Missing staged ART debug library: " + std::string(agent));
                 }
             }
-            for (const auto& [symbol, requesters] : framework_imports) {
-                for (const auto& requester : requesters)
-                    RecordDiagnostic(L"elf.import.unresolved", stage, L"error",
-                                     L"Unresolved ELF import", winand::decode_text(requester),
-                                     winand::decode_text(symbol));
-            }
-            if (!framework_imports.empty()) {
-                const auto message = L"Unresolved framework or JDWP ELF symbols: " +
-                    std::to_wstring(framework_imports.size());
-                RecordDiagnostic(L"framework.imports.failed", stage, L"error", message, module);
-                return Fail(error, capacity, message, ERROR_PROC_NOT_FOUND);
-            }
-            stage = L"framework.imports";
-            RecordDiagnostic(L"framework.imports.completed", stage, L"information",
-                             L"Framework ELF dependencies resolved", module);
             stage = L"framework.initialization";
             RecordDiagnostic(L"framework.initializers.started", stage, L"information",
                              L"Loading Android framework runtime", module);

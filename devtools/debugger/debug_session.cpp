@@ -93,6 +93,21 @@ int RunDebugSession(SOCKET socket) {
     std::map<double, std::pair<DWORD, unsigned>> native_local_frames;
     std::map<double, double> native_local_refs;
     std::map<double, NativeLocal> native_children;
+    std::map<std::pair<DWORD,unsigned>, double> native_frame_ids;
+    std::map<std::pair<DWORD,unsigned>, std::vector<NativeLocal>> native_locals_cache;
+    const auto clear_native_values = [&] {
+        native_children.clear(); native_locals_cache.clear();
+    };
+    const auto clear_native_frames = [&] {
+        native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear(); native_frame_ids.clear();
+        clear_native_values();
+    };
+    const auto native_locals = [&](DWORD thread, unsigned depth) -> const std::vector<NativeLocal>& {
+        const auto key = std::pair{thread,depth};
+        auto found = native_locals_cache.find(key);
+        if (found == native_locals_cache.end()) found = native_locals_cache.emplace(key,live.NativeLocals(thread,depth)).first;
+        return found->second;
+    };
     std::map<std::wstring, NativeLocal> native_data_ids;
 
 
@@ -433,7 +448,7 @@ int RunDebugSession(SOCKET socket) {
         if (report_exit) {
             try {
             if (const auto stopped = live.PollDebugStop(!native_sources.empty() || !native_functions.empty() || !native_bound.empty())) {
-                native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear(); native_children.clear();
+                clear_native_frames();
                 const auto software_hit = live.IsSoftwareBreakpointStop();
                 const auto hit_address = software_hit ? live.NativeRegisters().Rip : 0;
                 bind_source(true, stopped->dwDebugEventCode == LOAD_DLL_DEBUG_EVENT);
@@ -442,7 +457,7 @@ int RunDebugSession(SOCKET socket) {
                     bool known = false, stop = false;
                     std::optional<std::vector<NativeLocal>> locals;
                     const auto lookup = [&](std::wstring_view name) -> std::optional<std::wstring> {
-                        if (!locals) { try { locals = live.NativeLocals(live.StoppedThread(), 0); } catch (const std::exception&) { locals = std::vector<NativeLocal>{}; } }
+                        if (!locals) { try { locals = native_locals(live.StoppedThread(), 0); } catch (const std::exception&) { locals = std::vector<NativeLocal>{}; } }
                         return native_lookup(*locals, name);
                     };
                     const auto hit = [&](auto& point) {
@@ -674,7 +689,7 @@ int RunDebugSession(SOCKET socket) {
                     const auto bytes = data ? DecodeBase64(*data,65536) : std::nullopt;
                     if (!bytes) throw std::runtime_error("Invalid Base64 memory data or size.");
                     const auto written = live.WriteMemory(*address,*bytes,request.boolean({L"arguments", L"allowPartial"}).value_or(false));
-                    native_children.clear();
+                    clear_native_values();
                     response.emplace(L"body", Value{Object{{L"bytesWritten", Value{double(written)}}, {L"offset", Value{0.0}}}});
                 }
             } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
@@ -778,7 +793,7 @@ int RunDebugSession(SOCKET socket) {
                     if (!reference && native_local_refs.count(java_frame_id)) reference = native_local_refs.at(java_frame_id);
                     std::vector<NativeLocal> locals;
                     if (native_local_frames.count(reference)) {
-                        const auto [thread,depth] = native_local_frames.at(reference); locals = live.NativeLocals(thread,depth);
+                        const auto [thread,depth] = native_local_frames.at(reference); locals = native_locals(thread,depth);
                     } else if (native_children.count(reference)) locals = live.NativeChildren(native_children.at(reference),0,1000);
                     const NativeLocal* selected = nullptr;
                     for (const auto& local : locals) if (local.name == name) { if (selected) { selected = nullptr; break; } selected = &local; }
@@ -1000,7 +1015,7 @@ int RunDebugSession(SOCKET socket) {
         } else if (initialized && live.StoppedThread() && *command == L"variables" && native_local_frames.count(request.number({L"arguments", L"variablesReference"}).value_or(0))) {
             try {
                 const auto [thread, depth] = native_local_frames.at(request.number({L"arguments", L"variablesReference"}).value());
-                auto variables = native_variables(live.NativeLocals(thread, depth), true);
+                auto variables = native_variables(native_locals(thread, depth), true);
                 response.emplace(L"body", Value{Object{{L"variables", Value{std::move(variables)}}}});
             } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
         } else if (initialized && live.StoppedThread() && *command == L"variables" && native_children.count(request.number({L"arguments", L"variablesReference"}).value_or(0))) {
@@ -1029,7 +1044,7 @@ int RunDebugSession(SOCKET socket) {
                     const auto locals_ref = *command == L"setExpression" && native_local_refs.count(reference) ? native_local_refs.at(reference) : reference;
                     std::vector<NativeLocal> locals;
                     if (native_local_frames.count(locals_ref)) {
-                        const auto [thread,depth] = native_local_frames.at(locals_ref); locals = live.NativeLocals(thread,depth);
+                        const auto [thread,depth] = native_local_frames.at(locals_ref); locals = native_locals(thread,depth);
                     } else if (*command == L"setVariable" && native_children.count(reference)) {
                         locals = live.NativeChildren(native_children.at(reference),0,1000);
                     } else throw std::runtime_error("Select a current native local or member scope.");
@@ -1040,7 +1055,7 @@ int RunDebugSession(SOCKET socket) {
                     }
                     if (!target) throw std::runtime_error("Native variable is not in scope.");
                     const auto changed = live.SetNativeValue(*target,*value);
-                    native_children.clear();
+                    clear_native_values();
                     result = std::get<Object>(native_variables({changed}).front().data);
                 }
                 result.erase(L"name");
@@ -1068,7 +1083,7 @@ int RunDebugSession(SOCKET socket) {
                    !request.string({L"arguments", L"expression"}).value_or(L"").starts_with(L"$")) {
             try {
                 const auto [thread, depth] = java_frame_id ? native_local_frames.at(native_local_refs.at(java_frame_id)) : std::pair{live.StoppedThread(), 0u};
-                const auto locals = live.NativeLocals(thread, depth);
+                const auto locals = native_locals(thread, depth);
                 const auto expression = request.string({L"arguments", L"expression"}).value_or(L"");
                 const auto lookup = [&](auto name) { return native_lookup(locals,name); };
                 if (const auto local = native_expression(locals, expression)) {
@@ -1088,7 +1103,10 @@ int RunDebugSession(SOCKET socket) {
             try {
                 const auto reference = *command == L"variables" ? request.number({L"arguments", L"variablesReference"}).value_or(0) : java_frame_id;
                 const auto target = native_register_frames.find(reference);
-                if (target == native_register_frames.end()) throw std::runtime_error("Select a current native top frame.");
+                if (target == native_register_frames.end()) {
+                    if (*command == L"variables") throw std::runtime_error(reference == 0 ? "This variable has no children (variablesReference is zero)." : "Variable reference has expired or is unknown.");
+                    throw std::runtime_error("Register evaluation requires a current native top frame.");
+                }
                 const auto registers = live.NativeRegisters(target->second);
                 const std::pair<const wchar_t*, DWORD64> values[] = {
                     {L"rax", registers.Rax}, {L"rbx", registers.Rbx}, {L"rcx", registers.Rcx}, {L"rdx", registers.Rdx},
@@ -1134,10 +1152,16 @@ int RunDebugSession(SOCKET socket) {
                     const auto source_address = index && address ? address - 1 : address;
                     wchar_t hex[20]{};
                     swprintf_s(hex, L"0x%llx", static_cast<unsigned long long>(address));
-                    const auto frame_id = references.Allocate();
-                    if (!index) native_register_frames[frame_id] = id;
-                    const auto local_ref = references.Allocate();
-                    native_local_refs[frame_id] = local_ref; native_local_frames[local_ref] = {id, static_cast<unsigned>(index)};
+                    const auto key = std::pair{id,static_cast<unsigned>(index)};
+                    auto frame_it = native_frame_ids.find(key);
+                    if (frame_it == native_frame_ids.end()) {
+                        const auto frame_id = references.Allocate();
+                        if (!index) native_register_frames[frame_id] = id;
+                        const auto local_ref = references.Allocate();
+                        native_local_refs[frame_id] = local_ref; native_local_frames[local_ref] = key;
+                        frame_it = native_frame_ids.emplace(key,frame_id).first;
+                    }
+                    const auto frame_id = frame_it->second;
                     const auto function = live.NativeFunction(source_address);
                     Object frame{{L"id", Value{frame_id}}, {L"name", Value{function.empty() ? std::wstring(hex) : function}}, {L"instructionPointerReference", Value{std::wstring(hex)}}, {L"line", Value{0.0}}, {L"column", Value{0.0}}};
                     if (const auto source = live.NativeSource(source_address)) {
@@ -1158,12 +1182,12 @@ int RunDebugSession(SOCKET socket) {
                 if (requested_thread && requested_thread != live.StoppedThread()) throw std::runtime_error("Select the stopped native thread.");
                 const auto mode = *command == L"stepIn" ? NativeStep::Into : *command == L"next" ? NativeStep::Over : NativeStep::Out;
                 if (!live.Step(mode, request.string({L"arguments", L"granularity"}) == L"instruction")) error = L"Could not start native step (step-out requires an unwindable caller).";
-                else { native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear(); native_children.clear(); }
+                else { clear_native_frames(); }
             } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
         } else if (initialized && *command == L"continue" && live.StoppedThread()) {
             if (requested_thread && requested_thread != live.StoppedThread()) error = L"Select the stopped native thread.";
             else if (!live.ContinueDebugStop()) error = L"Could not resume the native target.";
-            else { native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear(); native_children.clear(); response.emplace(L"body", Value{Object{{L"allThreadsContinued", Value{!java_suspended}}}}); }
+            else { clear_native_frames(); response.emplace(L"body", Value{Object{{L"allThreadsContinued", Value{!java_suspended}}}}); }
         } else if (initialized && *command == L"attach") {
             try {
                 const auto pid = request.number({L"arguments", L"processId"}).value_or(0);
@@ -1173,7 +1197,7 @@ int RunDebugSession(SOCKET socket) {
                 live.Attach(static_cast<DWORD>(pid), request.string({L"arguments", L"symbolPath"}).value_or(L""));
                 stop_on_entry = request.boolean({L"arguments", L"stopOnEntry"}).value_or(true);
                 waiting_at_loader = false; report_exit = true; sent_output = 0;
-                native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear(); native_children.clear(); native_bound.clear(); native_data_ids.clear();
+                clear_native_frames(); native_bound.clear(); native_data_ids.clear();
                 thread_registry.Clear(DebugBackend::Native);
                 for (auto& [path, points] : native_sources) for (auto& point : points) { point.addresses.clear(); point.policy.hits = 0; }
                 for (auto& point : native_functions) { point.address = 0; point.policy.hits = 0; }
@@ -1222,7 +1246,7 @@ int RunDebugSession(SOCKET socket) {
                     }
                     if (live.Running()) throw std::runtime_error("A launch is already running.");
                     if (java) throw std::runtime_error("A Java session is already attached.");
-                    native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear(); native_children.clear(); native_bound.clear();
+                    clear_native_frames(); native_bound.clear();
                     thread_registry.Clear(DebugBackend::Native); native_data_ids.clear();
                     for (auto& [path, points] : native_sources) for (auto& point : points) { point.addresses.clear(); point.policy.hits = 0; }
                     for (auto& point : native_functions) { point.address = 0; point.policy.hits = 0; }

@@ -13,11 +13,12 @@ enable_testing()
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 include(WinAndDefaults)
 
+option(WINAND_BUILD_DEVTOOLS "Build the optional Developer Tools executable" ON)
+
 add_subdirectory(common)
 add_subdirectory(winand)
 add_subdirectory(winandsys)
 
-option(WINAND_BUILD_DEVTOOLS "Build the optional Developer Tools executable" ON)
 if(WINAND_BUILD_DEVTOOLS)
     add_subdirectory(devtools)
 endif()

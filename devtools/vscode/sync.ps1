@@ -7,13 +7,11 @@ try {
 
     while ($true) {
         $hash = (
-            Get-FileHash package.json, extension.js |
+            Get-FileHash package.json, extension.js, jadx_backend.js, JadxSourceIndex.java |
                 ForEach-Object { $_.Hash }
         ) -join ":"
 
         if ($hash -ne $previous) {
-            $previous = $hash
-
             $vsix = Join-Path $env:TEMP `
                 "winand-devtools-$([guid]::NewGuid()).vsix"
 
@@ -35,7 +33,8 @@ try {
                     throw "Extension installation failed."
                 }
 
-                Write-Host "[WinAnd] Extension updated."
+                $previous = $hash
+                Write-Host "[WinAnd] Extension updated. Reload VS Code if prompted."
             }
             catch {
                 Write-Warning $_

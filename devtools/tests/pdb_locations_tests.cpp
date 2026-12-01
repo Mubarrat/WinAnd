@@ -16,7 +16,7 @@ uint32_t Number(std::string_view bytes, size_t offset, unsigned width = 4) {
     return value;
 }
 
-bool ReadFixture(const std::filesystem::path& image, const std::filesystem::path& symbols) {
+bool ReadFixture(const std::filesystem::path& image, const std::filesystem::path& symbols, bool aggregates) {
     std::ifstream file(image,std::ios::binary | std::ios::ate);
     if (!file || file.tellg() <= 0 || file.tellg() > 32*1024*1024) return false;
     std::string bytes(static_cast<size_t>(file.tellg()),'\0');
@@ -57,25 +57,56 @@ bool ReadFixture(const std::filesystem::path& image, const std::filesystem::path
     try { (void)PdbLocations::Read(symbols,guid,age+1); } catch (const std::runtime_error&) { rejected=true; }
     if (!rejected) return false;
     // The fixture's x must have a real, live, non-register stack location.
+    bool live_x = false, valid_line = false, data = false, numbers = false, pointer = false, watched = false;
     for (unsigned i=0;i<count;++i) {
         const auto row=table+i*40;
         if (!(Number(bytes,row+36)&0x20000000)) continue;
         const auto size=(std::min)(Number(bytes,row+8),uint32_t{1024*1024});
         for (uint32_t pc=0;pc<size;++pc) {
-            for (const auto& loc:pdb.At(static_cast<uint16_t>(i+1),pc)) {
-                if (loc.name=="x" && !loc.in_register && (loc.reg==334 || loc.reg==335 || loc.reg==341) &&
-                    (loc.type==0x74 || loc.type==0x12)) return true;
+            const auto section = static_cast<uint16_t>(i+1);
+            if (const auto line = pdb.LineAt(section,pc); line && line->line && !line->file.empty() &&
+                ((line->checksum_kind == 1 && line->checksum.size() == 16) ||
+                 (line->checksum_kind == 2 && line->checksum.size() == 20) ||
+                 (line->checksum_kind == 3 && line->checksum.size() == 32))) {
+                const auto slash = line->file.find_last_of("/\\");
+                const auto filename = line->file.substr(slash == line->file.npos ? 0 : slash+1);
+                const auto addresses = pdb.Addresses(filename,line->line);
+                valid_line |= std::any_of(addresses.begin(),addresses.end(),[&](const auto& entry) {
+                    return entry.section == section && entry.offset <= pc && entry.source.file == line->file;
+                });
             }
+            for (const auto& loc:pdb.At(section,pc)) {
+                if (loc.name=="x" && !loc.in_register && (loc.reg==334 || loc.reg==335 || loc.reg==341) &&
+                    (loc.type==0x74 || loc.type==0x12)) live_x = true;
+                if (!aggregates) continue;
+                const auto type = pdb.Type(loc.type);
+                if (!type) continue;
+                if (loc.name == "data" && type->kind == PdbTypeKind::Aggregate && type->size == 8) {
+                    const auto member = [&](const char* name,uint64_t offset) {
+                        return std::any_of(type->fields.begin(),type->fields.end(),[&](const auto& f){return f.name==name && f.offset==offset;});
+                    };
+                    data |= member("first",0) && member("second",4);
+                }
+                if (loc.name == "numbers" && type->kind == PdbTypeKind::Array && type->size == 12) {
+                    const auto element = pdb.Type(type->element); numbers |= element && element->size == 4;
+                }
+                if (loc.name == "pointer" && type->kind == PdbTypeKind::Pointer && type->size == 8) {
+                    const auto element = pdb.Type(type->element); pointer |= element && element->size == 4;
+                }
+                if (loc.name == "watched" && type->kind == PdbTypeKind::Scalar && type->size == 4) watched = true;
+            }
+            if (live_x && valid_line && (!aggregates || (data && numbers && pointer && watched))) return true;
         }
     }
+    std::cerr << "PDB checks: x=" << live_x << " line=" << valid_line << " data=" << data << " array=" << numbers << " pointer=" << pointer << " volatile=" << watched << '\n';
     return false;
 }
 } // namespace
 
 int main(int argc,char** argv) {
     try {
-        if (argc==3 && ReadFixture(argv[1],argv[2])) return 0;
-        std::cerr << "Expected a live x location and rejected mismatched PDB identity\n";
+        if ((argc==3 || (argc==4 && std::string_view(argv[3])=="--aggregate")) && ReadFixture(argv[1],argv[2],argc==4)) return 0;
+        std::cerr << "Expected verified PDB locations, source lines and requested type metadata\n";
     } catch (const std::exception& failure) { std::cerr << failure.what() << '\n'; }
     return 1;
 }

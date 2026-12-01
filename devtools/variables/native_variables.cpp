@@ -186,16 +186,58 @@ NativeLocal DescribeSimple(HANDLE process, std::wstring name, DWORD64 module, UL
     local.expandable = false; local.unavailable_reason.clear();
     return local;
 }
+// A raw CodeView type index is never passed to DbgHelp. Both providers use
+// distinct ID spaces. Use the PDB type graph for live locations when possible.
+NativeLocal DescribePdb(HANDLE process, const PdbLocations& pdb, std::wstring name,
+        DWORD64 module, uint32_t cvtype, DWORD64 address, std::optional<DWORD64> immediate = {}) {
+    NativeLocal local{std::move(name),L"<unavailable>",address,module,0,false};
+    const auto type = pdb.Type(cvtype);
+    if (!type || !type->size) { local.unavailable_reason = L"Unsupported CodeView type"; return local; }
+    local.codeview_type = cvtype;
+    local.byte_size = type->size;
+    if (type->kind == PdbTypeKind::Scalar) {
+        auto result = DescribeSimple(process,local.name,module,0,type->element,address,immediate);
+        result.codeview_type = cvtype;
+        return result;
+    }
+    if (type->kind == PdbTypeKind::Pointer) {
+        DWORD64 value = 0;
+        if (immediate) value = *immediate;
+        else if (!ReadScalar(process,address,type->size,value)) {
+            local.unavailable_reason = L"Cannot read pointer storage"; return local;
+        }
+        local.value = HexAddress(value);
+        local.type_name = L"pointer";
+        if (const auto target = pdb.Type(type->element)) {
+            if (!target->name.empty()) local.type_name = winand::decode_text(target->name) + L"*";
+            else if (const auto scalar = CvSimpleType(target->element); target->kind == PdbTypeKind::Scalar && scalar)
+                local.type_name = std::wstring(scalar->name) + L"*";
+            local.expandable = value && target->size;
+        }
+        local.pointee = value;
+        return local;
+    }
+    local.type_name = type->name.empty() ? (type->kind == PdbTypeKind::Array ? L"array" : L"aggregate") : winand::decode_text(type->name);
+    // Do not claim register-resident aggregates are readable from memory.
+    MEMORY_BASIC_INFORMATION region{};
+    if (!address || !::VirtualQueryEx(process,reinterpret_cast<void*>(address),&region,sizeof(region)) ||
+        region.State != MEM_COMMIT || (region.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+        local.unavailable_reason = L"Aggregate has no readable storage"; return local;
+    }
+    local.value = local.type_name;
+    local.expandable = type->kind == PdbTypeKind::Array ? pdb.Type(type->element).has_value() : !type->fields.empty();
+    return local;
+}
 } // namespace
 
-std::vector<PdbLocalLocation> LiveCapture::NativePdbLocations(DWORD64 pc) const {
-    const auto module = ::SymGetModuleBase64(process_,pc);
-    if (!module || pc < module || pc-module > UINT32_MAX) return {};
-    auto [entry,inserted] = pdb_locations_.try_emplace(module);
-    if (inserted) {
+const PdbLocations* LiveCapture::NativePdb(DWORD64 module) const {
+    if (!module) return nullptr;
+    auto entry = pdb_locations_.find(module);
+    if (entry == pdb_locations_.end()) {
         IMAGEHLP_MODULEW64 info{}; info.SizeOfStruct = sizeof(info);
-        if (::SymGetModuleInfoW64(process_,module,&info) && !info.PdbUnmatched && !info.DbgUnmatched &&
-            info.LoadedPdbName[0] && info.PdbAge) {
+        if (!::SymGetModuleInfoW64(process_,module,&info) || info.SymType == SymDeferred) return nullptr;
+        entry = pdb_locations_.try_emplace(module).first;
+        if (!info.PdbUnmatched && !info.DbgUnmatched && info.LoadedPdbName[0] && info.PdbAge) {
             std::array<uint8_t,16> guid{};
             static_assert(sizeof(info.PdbSig70) == 16);
             std::memcpy(guid.data(),&info.PdbSig70,guid.size());
@@ -203,28 +245,58 @@ std::vector<PdbLocalLocation> LiveCapture::NativePdbLocations(DWORD64 pc) const 
             catch (const std::exception&) {} // DbgHelp remains the fallback for unsupported PDBs.
         }
     }
-    if (!entry->second) return {};
+    return entry->second ? &*entry->second : nullptr;
+}
+
+const std::vector<std::pair<uint32_t,uint32_t>>& LiveCapture::NativePeSections(DWORD64 module) const {
+    static const std::vector<std::pair<uint32_t,uint32_t>> empty;
+    if (!module) return empty;
+    if (const auto found = pdb_sections_.find(module); found != pdb_sections_.end()) return found->second;
     const auto read = [&](DWORD64 address, void* dest, SIZE_T length) {
         SIZE_T got = 0;
         return address <= UINT64_MAX-length && ::ReadProcessMemory(process_,reinterpret_cast<void*>(address),dest,length,&got) && got == length;
     };
     IMAGE_DOS_HEADER dos{};
-    if (!read(module,&dos,sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 1024*1024) return {};
+    if (!read(module,&dos,sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 1024*1024) return empty;
     IMAGE_NT_HEADERS64 nt{};
     const auto nt_address = module+static_cast<DWORD64>(dos.e_lfanew);
     if (!read(nt_address,&nt,sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
         nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt.FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64) ||
-        !nt.FileHeader.NumberOfSections || nt.FileHeader.NumberOfSections > 96) return {};
+        !nt.FileHeader.NumberOfSections || nt.FileHeader.NumberOfSections > 96) return empty;
     const auto table = nt_address+offsetof(IMAGE_NT_HEADERS64,OptionalHeader)+nt.FileHeader.SizeOfOptionalHeader;
-    const auto rva = pc-module;
+    std::vector<std::pair<uint32_t,uint32_t>> sections;
     for (unsigned i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
         IMAGE_SECTION_HEADER section{};
-        if (!read(table+i*sizeof(section),&section,sizeof(section))) return {};
+        if (!read(table+i*sizeof(section),&section,sizeof(section))) return empty;
         const auto size = (std::max)(section.Misc.VirtualSize,section.SizeOfRawData);
-        if (rva >= section.VirtualAddress && rva-section.VirtualAddress < size)
-            return entry->second->At(static_cast<uint16_t>(i+1),static_cast<uint32_t>(rva-section.VirtualAddress));
+        sections.emplace_back(section.VirtualAddress,size);
+    }
+    return pdb_sections_.emplace(module,std::move(sections)).first->second;
+}
+
+std::optional<std::pair<uint16_t,uint32_t>> LiveCapture::NativePdbSection(DWORD64 module, DWORD64 pc) const {
+    if (!module || pc < module || pc-module > UINT32_MAX) return {};
+    const auto rva = pc-module;
+    const auto& sections = NativePeSections(module);
+    for (size_t i = 0; i < sections.size(); ++i) {
+        const auto [start,size] = sections[i];
+        if (rva >= start && rva-start < size) return std::pair{static_cast<uint16_t>(i+1),static_cast<uint32_t>(rva-start)};
     }
     return {};
+}
+
+std::vector<PdbLocalLocation> LiveCapture::NativePdbLocations(DWORD64 pc) const {
+    const auto module = ::SymGetModuleBase64(process_,pc);
+    const auto* pdb = NativePdb(module);
+    const auto section = pdb ? NativePdbSection(module,pc) : std::nullopt;
+    return section ? pdb->At(section->first,section->second) : std::vector<PdbLocalLocation>{};
+}
+
+std::optional<PdbSourceLine> LiveCapture::NativePdbLine(DWORD64 pc) const {
+    const auto module = ::SymGetModuleBase64(process_,pc);
+    const auto* pdb = NativePdb(module);
+    const auto section = pdb ? NativePdbSection(module,pc) : std::nullopt;
+    return section ? pdb->LineAt(section->first,section->second) : std::nullopt;
 }
 
 std::vector<NativeLocal> LiveCapture::NativeLocals(DWORD id, unsigned depth) const {
@@ -266,6 +338,14 @@ std::vector<NativeLocal> LiveCapture::NativeLocals(DWORD id, unsigned depth) con
         const auto address = base && !loc.in_register ? RelativeAddress(*base,static_cast<uint32_t>(loc.offset)).value_or(0) : 0;
         const auto immediate = loc.in_register ? base : std::nullopt;
         auto value = DescribeSimple(process_,name,module,type,loc.type,address,immediate);
+        if (const auto* pdb = NativePdb(module)) {
+            auto direct = DescribePdb(process_,*pdb,name,module,loc.type,address,immediate);
+            // Preserve DbgHelp's richer metadata where the raw type graph is
+            // incomplete; otherwise prefer the verified CodeView type/location.
+            if (direct.unavailable_reason.empty() &&
+                (direct.expandable || !value.expandable || !value.unavailable_reason.empty()))
+                value = std::move(direct);
+        }
         value.thread = id ? id : StoppedThread();
         if (!address && !immediate) {
             value.value = L"<unavailable>";
@@ -313,12 +393,40 @@ std::vector<NativeLocal> LiveCapture::NativeLocals(DWORD id, unsigned depth) con
 
 
 std::vector<NativeLocal> LiveCapture::NativeChildren(const NativeLocal& variable, size_t start, size_t count) const {
-    if (!StoppedThread() || !symbols_ || !variable.expandable || !variable.type || count > 1000 || start > 0x7fffffff)
+    if (!StoppedThread() || !symbols_ || !variable.expandable || (!variable.type && !variable.codeview_type) || count > 1000 || start > 0x7fffffff)
         throw std::runtime_error("Invalid native variable expansion.");
     std::vector<NativeLocal> result;
     if (!count) return result;
     const auto add = [&](NativeLocal local) { local.thread = variable.thread; result.push_back(std::move(local)); };
     const auto module = variable.module;
+    if (!variable.type && variable.codeview_type) {
+        const auto* pdb = NativePdb(module);
+        const auto type = pdb ? pdb->Type(variable.codeview_type) : std::nullopt;
+        if (!type) return result;
+        const auto child = [&](std::wstring name, uint32_t cvtype, DWORD64 address) {
+            add(DescribePdb(process_,*pdb,std::move(name),module,cvtype,address));
+        };
+        if (type->kind == PdbTypeKind::Pointer) {
+            if (!start && variable.pointee) child(L"*",type->element,variable.pointee);
+        } else if (type->kind == PdbTypeKind::Array) {
+            const auto element = pdb->Type(type->element);
+            if (!element || !element->size || !variable.address || type->size % element->size) return result;
+            for (uint64_t i = start; i < type->size/element->size && result.size() < count; ++i) {
+                if (i > (UINT64_MAX-variable.address)/element->size) break;
+                child(L"[" + std::to_wstring(i) + L"]",type->element,variable.address+i*element->size);
+            }
+        } else if (type->kind == PdbTypeKind::Aggregate && variable.address) {
+            size_t i = 0;
+            for (const auto& field : type->fields) {
+                const auto member = pdb->Type(field.type);
+                if (!member || field.offset > type->size || member->size > type->size-field.offset || field.offset > UINT64_MAX-variable.address) continue;
+                if (i++ < start) continue;
+                child(winand::decode_text(field.name),field.type,variable.address+field.offset);
+                if (result.size() >= count) break;
+            }
+        }
+        return result;
+    }
     const auto type = variable.type;
     const auto tag = TypeInfo<DWORD>(process_,module,type,TI_GET_SYMTAG);
     const auto element = TypeInfo<ULONG>(process_,module,type,TI_GET_TYPEID);
@@ -371,13 +479,18 @@ std::vector<NativeLocal> LiveCapture::NativeChildren(const NativeLocal& variable
 NativeLocal LiveCapture::SetNativeValue(const NativeLocal& variable, std::wstring_view value) {
     if (!StoppedThread() || !symbols_ || !variable.address || (!variable.type && !variable.codeview_type))
         throw std::runtime_error("Only memory-backed native scalar variables are editable.");
-    if (const auto raw = CvSimpleType(variable.codeview_type)) {
+    auto cvtype = variable.codeview_type;
+    if (const auto* pdb = cvtype ? NativePdb(variable.module) : nullptr) {
+        if (const auto type = pdb->Type(cvtype); type && type->kind == PdbTypeKind::Scalar) cvtype = type->element;
+    }
+    if (const auto raw = CvSimpleType(cvtype)) {
         const auto bits = ParseScalarBits(value,raw->kind,raw->size*8);
         if (!bits) throw std::runtime_error("Value does not fit the native variable type.");
         std::string bytes(raw->size,'\0');
         for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<char>(*bits >> (i*8));
         if (WriteMemory(variable.address,bytes,false) != bytes.size()) throw std::runtime_error("Could not set native variable.");
-        auto result = DescribeSimple(process_,variable.name,variable.module,variable.type,variable.codeview_type,variable.address,{});
+        auto result = DescribeSimple(process_,variable.name,variable.module,variable.type,cvtype,variable.address,{});
+        result.codeview_type = variable.codeview_type;
         result.thread = variable.thread;
         return result;
     }

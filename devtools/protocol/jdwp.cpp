@@ -1,6 +1,7 @@
 #include <winsock2.h>
 
 #include "jdwp.h"
+#include "jdwp_run_state.h"
 #include "encoding.h"
 
 #include <array>
@@ -37,16 +38,25 @@ struct SocketHandle {
 
 void Send(SOCKET socket, std::string_view bytes) {
     while (!bytes.empty()) {
+        WaitForJdwpRunnable();
         const int count = send(socket, bytes.data(), static_cast<int>(bytes.size()), 0);
-        if (count <= 0) throw std::runtime_error("JDWP send failed");
+        if (count <= 0) throw JdwpTransportError("JDWP send failed");
         bytes.remove_prefix(count);
     }
 }
 
 void Receive(SOCKET socket, char* bytes, int size) {
+    JdwpDeadline deadline(std::chrono::seconds(10));
     while (size) {
+        deadline.Check();
+        fd_set readers{};
+        FD_SET(socket, &readers);
+        timeval timeout{0, 100000};
+        const int ready = select(0, &readers, nullptr, nullptr, &timeout);
+        if (ready < 0) throw JdwpTransportError("JDWP handshake select failed");
+        if (!ready) continue;
         const int count = recv(socket, bytes, size, 0);
-        if (count <= 0) throw std::runtime_error("JDWP receive failed or timed out");
+        if (count <= 0) throw JdwpTransportError("JDWP handshake failed or connection closed");
         bytes += count;
         size -= count;
     }
@@ -102,6 +112,7 @@ struct JdwpSession::Connection {
     Winsock winsock;
     SocketHandle handle;
     uint32_t next_id = 0;
+    bool transport_failed = false;
     unsigned field_size = 0, method_size = 0, object_size = 0, type_size = 0, frame_size = 0;
     std::string buffered;
     std::deque<std::string> events;
@@ -149,13 +160,15 @@ void JdwpSession::Connection::Handshake() {
 }
 
 std::optional<JdwpSession::Connection::Packet> JdwpSession::Connection::ReadPacket(bool blocking) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    JdwpDeadline deadline(std::chrono::seconds(5));
     for (;;) {
+        if (blocking) deadline.Check();
+        else CheckJdwpCancelled();
         if (buffered.size() >= 11) {
             std::string_view fields(buffered);
             const auto length = ReadInt(fields);
             const auto id = ReadInt(fields);
-            if (length < 11 || length > 32 * 1024 * 1024) throw std::runtime_error("Invalid JDWP packet length");
+            if (length < 11 || length > 32 * 1024 * 1024) throw JdwpTransportError("Invalid JDWP packet length");
             if (buffered.size() >= length) {
                 Packet packet{id, static_cast<unsigned char>(fields[0]), static_cast<unsigned char>(fields[1]),
                     static_cast<unsigned char>(fields[2]), buffered.substr(11, length - 11)};
@@ -167,28 +180,28 @@ std::optional<JdwpSession::Connection::Packet> JdwpSession::Connection::ReadPack
         FD_SET(handle.socket, &readers);
         timeval timeout{0, blocking ? 100000 : 0};
         const int ready = select(0, &readers, nullptr, nullptr, &timeout);
-        if (ready < 0) throw std::runtime_error("JDWP select failed");
+        if (ready < 0) throw JdwpTransportError("JDWP select failed");
         if (!ready) {
             if (!blocking) return std::nullopt;
-            if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("JDWP reply timed out");
             continue;
         }
         char bytes[16384];
         const int count = recv(handle.socket, bytes, sizeof(bytes), 0);
-        if (count <= 0) throw std::runtime_error("JDWP connection closed");
+        if (count <= 0) throw JdwpTransportError("JDWP connection closed");
         buffered.append(bytes, count);
-        if (blocking && std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("JDWP reply timed out");
     }
 }
 
 void JdwpSession::Connection::Queue(Packet packet) {
     if (packet.flags != 0 || packet.a != 64 || packet.b != 100)
-        throw std::runtime_error("Unexpected JDWP VM packet");
-    if (events.size() >= 4096) throw std::runtime_error("JDWP event queue overflow");
+        throw JdwpTransportError("Unexpected JDWP VM packet");
+    if (events.size() >= 4096) throw JdwpTransportError("JDWP event queue overflow");
     events.push_back(std::move(packet.payload));
 }
 
 std::string JdwpSession::Connection::Request(unsigned char operation, unsigned char set, std::string_view arguments) {
+    if (transport_failed) throw JdwpTransportError("JDWP transport is no longer synchronized");
+    WaitForJdwpRunnable();
     const auto request_id = ++next_id;
     std::string packet;
     AppendId(packet, 11 + arguments.size(), 4);
@@ -197,14 +210,19 @@ std::string JdwpSession::Connection::Request(unsigned char operation, unsigned c
     packet.push_back(static_cast<char>(set));
     packet.push_back(static_cast<char>(operation));
     packet += arguments;
-    Send(handle.socket, packet);
-    for (;;) {
-        auto reply = ReadPacket(true);
-        if (reply->flags == 0) { Queue(std::move(*reply)); continue; }
-        if (reply->flags != 0x80 || reply->id != request_id) throw std::runtime_error("Unexpected JDWP reply ID");
-        const auto error = (reply->a << 8) | reply->b;
-        if (error) throw std::runtime_error("JDWP error " + std::to_string(error) + " (" + std::to_string(set) + ":" + std::to_string(operation) + ")");
-        return std::move(reply->payload);
+    try {
+        Send(handle.socket, packet);
+        for (;;) {
+            auto reply = ReadPacket(true);
+            if (reply->flags == 0) { Queue(std::move(*reply)); continue; }
+            if (reply->flags != 0x80 || reply->id != request_id) throw JdwpTransportError("Unexpected JDWP reply ID");
+            const auto error = (reply->a << 8) | reply->b;
+            if (error) throw std::runtime_error("JDWP error " + std::to_string(error) + " (" + std::to_string(set) + ":" + std::to_string(operation) + ")");
+            return std::move(reply->payload);
+        }
+    } catch (const JdwpTransportError&) {
+        transport_failed = true;
+        throw;
     }
 }
 
@@ -597,6 +615,7 @@ std::vector<JdwpLocation> JdwpSession::ResolveLine(std::wstring_view signature, 
 }
 std::optional<std::string> JdwpSession::TakeCompositePayload() {
     auto& c = *connection_;
+    if (c.transport_failed) throw JdwpTransportError("JDWP transport is no longer synchronized");
     if (c.events.empty()) {
         auto packet = c.ReadPacket(false);
         if (packet) c.Queue(std::move(*packet));
