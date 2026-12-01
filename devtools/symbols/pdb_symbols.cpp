@@ -17,12 +17,14 @@ using Handle = std::unique_ptr<void, HandleCloser>;
 }
 void LiveCapture::CleanupSymbols() noexcept {
     source_validation_.clear();
+    pdb_locations_.clear();
     if (symbols_) ::SymCleanup(process_);
     symbols_ = false;
 }
 
 void LiveCapture::LoadSymbols(HANDLE file, DWORD64 base) {
     source_validation_.clear();
+    pdb_locations_.erase(base);
     wchar_t path[32768]{};
     const DWORD length = file && file != INVALID_HANDLE_VALUE ? ::GetFinalPathNameByHandleW(file, path, static_cast<DWORD>(std::size(path)), FILE_NAME_NORMALIZED) : 0;
     std::wstring image = length && length < std::size(path) ? std::wstring(path, length) : L"";
@@ -44,30 +46,30 @@ void LiveCapture::LoadSymbols(HANDLE file, DWORD64 base) {
 
 // PDB matching the PE does not imply that an on-disk source file matches the PDB.
 // Old system DbgHelp versions may not expose the optional checksum API.
-bool LiveCapture::MatchesSource(DWORD64 module, const std::wstring& recorded, const std::wstring& mapped) const {
+bool LiveCapture::MatchesSource(DWORD64 module, const std::wstring& recorded, const std::wstring& mapped, bool require_checksum) const {
     std::error_code ec;
     const auto modified = std::filesystem::last_write_time(mapped, ec);
     if (ec) return false;
     const auto size = std::filesystem::file_size(mapped, ec);
     if (ec) return false;
-    const auto key = std::make_tuple(module, recorded, mapped);
+    const auto key = std::make_tuple(module, recorded, mapped, require_checksum);
     if (const auto found = source_validation_.find(key); found != source_validation_.end() &&
         found->second.modified == modified && found->second.size == size) return found->second.matches;
     const auto verify = [&]() {
         using Checksum = BOOL (WINAPI*)(HANDLE, ULONG64, PCWSTR, DWORD*, BYTE*, DWORD, DWORD*);
         const auto library = ::GetModuleHandleW(L"dbghelp.dll");
         const auto checksum = library ? reinterpret_cast<Checksum>(::GetProcAddress(library, "SymGetSourceFileChecksumW")) : nullptr;
-        if (!checksum) return true; // Legacy API: path validation only, no claim of checksum verification.
+        if (!checksum) return !require_checksum; // Legacy API: path validation only, no claim of checksum verification.
         DWORD kind = 0, length = 0;
         std::array<BYTE, 64> expected{}, actual{};
         if (!checksum(process_, module, recorded.c_str(), &kind, expected.data(),
-                      static_cast<DWORD>(expected.size()), &length) || !length) return true;
+                      static_cast<DWORD>(expected.size()), &length) || !length) return !require_checksum;
         // CodeView checksum types: MD5, SHA-1, SHA-256. Also accept CryptoAPI IDs.
         const wchar_t* name = nullptr;
         if (kind == 1 || kind == 0x8003) name = BCRYPT_MD5_ALGORITHM;
         else if (kind == 2 || kind == 0x8004) name = BCRYPT_SHA1_ALGORITHM;
         else if (kind == 3 || kind == 0x800c) name = BCRYPT_SHA256_ALGORITHM;
-        if (!name) return true;
+        if (!name) return !require_checksum;
         if (length > actual.size() || size > 64 * 1024 * 1024ULL) return false;
         std::ifstream source(std::filesystem::path(mapped), std::ios::binary);
         if (!source) return false;
@@ -86,31 +88,101 @@ bool LiveCapture::MatchesSource(DWORD64 module, const std::wstring& recorded, co
     return matches;
 }
 
-std::optional<DWORD64> LiveCapture::ResolveSourceLine(const std::wstring& path, DWORD line) const {
-    if (!StoppedThread()) return std::nullopt;
-    if (!symbols_) return {};
-    const auto build_path = source_paths_.Map(path, true);
-    std::optional<DWORD64> result;
-    auto native_build = build_path; std::replace(native_build.begin(),native_build.end(),L'/',L'\\');
-    for (const auto& candidate : {path, build_path, native_build}) {
-        if (candidate.empty()) continue;
-        IMAGEHLP_LINEW64 location{}; location.SizeOfStruct = sizeof(location);
-        LONG displacement = 0;
-        if (!::SymGetLineFromNameW64(process_, nullptr, candidate.c_str(), line, &displacement, &location) ||
-            location.LineNumber != line || !location.Address || !location.FileName) continue;
-        const auto actual = source_paths_.Existing(location.FileName);
-        const auto expected = source_paths_.Existing(path);
-        if (!actual || !expected || !SourcePaths::Equal(SourcePaths::Normalize(*actual), SourcePaths::Normalize(*expected))) continue;
-        // Round-trip through the address lookup: a breakpoint must not be reported
-        // verified when the address actually maps to a different file or line.
-        const auto address = location.Address;
-        const auto resolved = NativeSource(address);
-        if (!resolved || resolved->second != line || !SourcePaths::Equal(
-            SourcePaths::Normalize(resolved->first), SourcePaths::Normalize(*expected))) continue;
-        if (result && *result != address) return {};
-        result = address;
+std::optional<std::wstring> LiveCapture::ResolveRecordedSource(DWORD64 module, const std::wstring& recorded) const {
+    if (const auto mapped = source_paths_.Existing(recorded)) {
+        if (MatchesSource(module, recorded, *mapped)) return mapped;
+        return {}; // An explicit or existing source with a wrong checksum is not silently substituted.
     }
-    return result;
+    if (source_paths_.Map(recorded).empty()) return {};
+    std::optional<std::wstring> match;
+    for (const auto& candidate : source_paths_.Candidates(recorded)) {
+        if (!MatchesSource(module, recorded, candidate, true)) continue;
+        if (match && !SourcePaths::Equal(*match, candidate)) return {};
+        match = candidate;
+    }
+    return match;
+}
+
+namespace {
+struct LineQuery {
+    DWORD line;
+    std::vector<std::pair<DWORD64, std::wstring>> records;
+    bool failed = false;
+};
+BOOL CALLBACK CollectLine(PSRCCODEINFOW line, PVOID data) {
+    auto& query = *static_cast<LineQuery*>(data);
+    if (!line || line->LineNumber != query.line || !line->Address) return TRUE;
+    try {
+        if (query.records.size() >= 4096) { query.failed = true; return FALSE; }
+        query.records.emplace_back(line->Address, line->FileName);
+    } catch (...) { query.failed = true; return FALSE; }
+    return TRUE;
+}
+}
+
+std::vector<DWORD64> LiveCapture::ResolveSourceLines(const std::wstring& path, DWORD line) const {
+    if (!StoppedThread() || !symbols_ || !line) return {};
+    const auto expected = source_paths_.Existing(path);
+    if (!expected) return {};
+    const auto filename = std::filesystem::path(*expected).filename().wstring();
+    const auto same = [&](const std::wstring& recorded, DWORD64 module) {
+        const auto actual = ResolveRecordedSource(module, recorded);
+        return actual && SourcePaths::Equal(SourcePaths::Normalize(*actual), SourcePaths::Normalize(*expected));
+    };
+    std::set<DWORD64> results;
+    for (const auto& [module, image] : modules_) {
+        // First collect full recorded paths from the PDB. Never accept a basename match alone.
+        LineQuery query{line};
+        const auto pattern = L"*" + filename;
+        ::SymEnumLinesW(process_, module, nullptr, pattern.c_str(), CollectLine, &query);
+        const auto reversed = source_paths_.Map(path, true);
+        const auto recorded_name = std::filesystem::path(reversed).filename().wstring();
+        if (!recorded_name.empty() && !SourcePaths::Equal(filename, recorded_name)) {
+            const auto alternate = L"*" + recorded_name;
+            ::SymEnumLinesW(process_, module, nullptr, alternate.c_str(), CollectLine, &query);
+        }
+        if (query.failed) continue;
+        std::map<DWORD64, DWORD64> by_function;
+        for (const auto& [address, recorded] : query.records) {
+            if (!same(recorded, module) || ::SymGetModuleBase64(process_, address) != module) continue;
+            const auto location = NativeSource(address);
+            if (!location || location->second != line || !SourcePaths::Equal(SourcePaths::Normalize(location->first), SourcePaths::Normalize(*expected))) continue;
+            alignas(SYMBOL_INFOW) unsigned char storage[sizeof(SYMBOL_INFOW) + 1024 * sizeof(wchar_t)]{};
+            auto* sym = reinterpret_cast<PSYMBOL_INFOW>(storage);
+            sym->SizeOfStruct = sizeof(SYMBOL_INFOW); sym->MaxNameLen = 1024;
+            DWORD64 displacement = 0;
+            const auto function = ::SymFromAddrW(process_, address, &displacement, sym) && (sym->Flags & SYMFLAG_FUNCTION) ? sym->Address : address;
+            auto [entry, inserted] = by_function.try_emplace(function, address);
+            if (!inserted) entry->second = (std::min)(entry->second, address);
+        }
+        for (const auto& [function, address] : by_function) results.insert(address);
+        if (!by_function.empty()) continue;
+        // Older DbgHelp builds may not enumerate lines for some PDBs. Retain a
+        // module-scoped lookup, with the same address-to-line verification.
+        const auto name = std::filesystem::path(image).stem().wstring();
+        auto mapped = source_paths_.Map(path, true);
+        auto native = mapped; std::replace(native.begin(), native.end(), L'/', L'\\');
+        for (const auto& candidate : {path, mapped, native}) {
+            if (candidate.empty()) continue;
+            IMAGEHLP_LINEW64 info{}; info.SizeOfStruct = sizeof(info); LONG displacement = 0;
+            if (!::SymGetLineFromNameW64(process_, name.empty() ? nullptr : name.c_str(), candidate.c_str(), line, &displacement, &info)) {
+                info = {}; info.SizeOfStruct = sizeof(info);
+                if (!::SymGetLineFromNameW64(process_, nullptr, candidate.c_str(), line, &displacement, &info)) continue;
+            }
+            if (!info.FileName || info.LineNumber != line || !info.Address) continue;
+            const auto address = info.Address;
+            const std::wstring recorded(info.FileName);
+            if (::SymGetModuleBase64(process_, address) != module || !same(recorded, module)) continue;
+            const auto location = NativeSource(address);
+            if (location && location->second == line && SourcePaths::Equal(SourcePaths::Normalize(location->first), SourcePaths::Normalize(*expected))) results.insert(address);
+        }
+    }
+    return {results.begin(), results.end()};
+}
+
+std::optional<DWORD64> LiveCapture::ResolveSourceLine(const std::wstring& path, DWORD line) const {
+    const auto locations = ResolveSourceLines(path, line);
+    return locations.empty() ? std::nullopt : std::optional<DWORD64>{locations.front()};
 }
 
 
@@ -135,7 +207,7 @@ std::optional<std::pair<std::wstring, DWORD>> LiveCapture::NativeSource(DWORD64 
         (line_address < symbol->Address || (symbol->Size && distance >= symbol->Size))) return {};
     IMAGEHLP_MODULEW64 info{}; info.SizeOfStruct = sizeof(info);
     if (!::SymGetModuleInfoW64(process_, module, &info) || info.PdbUnmatched || info.DbgUnmatched) return {};
-    if (const auto mapped = source_paths_.Existing(recorded); mapped && MatchesSource(module, recorded, *mapped))
+    if (const auto mapped = ResolveRecordedSource(module, recorded))
         return std::make_pair(*mapped, line);
     return {};
 }
@@ -248,6 +320,54 @@ std::vector<NativeModule> LiveCapture::NativeModules() const {
 }
 
 namespace {
+struct SymbolQuery {
+    const std::wstring& filter;
+    size_t offset, count, matched = 0;
+    NativeSymbolPage page;
+    bool failed = false;
+};
+BOOL CALLBACK CollectSymbol(PSYMBOL_INFOW symbol, ULONG, PVOID data) {
+    auto& query = *static_cast<SymbolQuery*>(data);
+    if (!symbol || !symbol->NameLen || symbol->NameLen > 1024 || !symbol->Address) return TRUE;
+    try {
+        const std::wstring_view name(symbol->Name, symbol->NameLen);
+        if (!query.filter.empty() && name.find(query.filter) == name.npos) return TRUE;
+        if (query.matched++ < query.offset) return TRUE;
+        if (query.page.symbols.size() >= query.count) { query.page.more = true; return FALSE; }
+        query.page.symbols.push_back({std::wstring(name), symbol->Address, symbol->Size, symbol->Flags});
+        return TRUE;
+    } catch (...) { query.failed = true; return FALSE; }
+}
+}
+NativeSymbolPage LiveCapture::NativeSymbols(DWORD64 module, const std::wstring& filter, size_t offset, size_t count) const {
+    if (!StoppedThread() || filter.size() > 256 || offset > 1000000 || !count || count > 128)
+        throw std::runtime_error("Symbol enumeration requires a native stop and a bounded page.");
+    if (const auto guest = guest_modules_.find(module); guest != guest_modules_.end()) {
+        NativeSymbolPage result;
+        const auto* symbols = GuestSymbols(guest->second);
+        if (!symbols) return result;
+        size_t matched = 0;
+        for (const auto& symbol : symbols->Entries()) {
+            if (symbol.address >= guest->second.size || symbol.address > UINT64_MAX - module) continue;
+            if (symbol.name.size() > 1024) continue;
+            const auto name = winand::decode_text(symbol.name);
+            if (!filter.empty() && name.find(filter) == name.npos) continue;
+            if (matched++ < offset) continue;
+            if (result.symbols.size() >= count) { result.more = true; break; }
+            result.symbols.push_back({name, module + symbol.address, symbol.size, 0});
+        }
+        return result;
+    }
+    if (!symbols_ || !modules_.count(module)) throw std::runtime_error("Unknown symbol module.");
+    SymbolQuery query{filter, offset, count};
+    ::SetLastError(ERROR_SUCCESS);
+    const auto success = ::SymEnumSymbolsW(process_, module, nullptr, CollectSymbol, &query);
+    if (query.failed || (!success && !query.page.more && ::GetLastError() != ERROR_SUCCESS))
+        throw std::runtime_error("Could not enumerate module symbols.");
+    return std::move(query.page);
+}
+
+namespace {
 BOOL CALLBACK CollectSource(PSOURCEFILEW file,PVOID context) {
     auto& paths = *static_cast<std::set<std::wstring>*>(context);
     if (file && file->FileName && paths.size() < 4096) paths.emplace(file->FileName);
@@ -255,13 +375,16 @@ BOOL CALLBACK CollectSource(PSOURCEFILEW file,PVOID context) {
 }
 }
 std::vector<std::wstring> LiveCapture::NativeLoadedSources() const {
-    std::set<std::wstring> paths;
-    if (symbols_) for (const auto& [base,path] : modules_) {
-        if (paths.size() >= 4096) break;
-        ::SymEnumSourceFilesW(process_,base,nullptr,CollectSource,&paths);
-    }
     std::set<std::wstring> existing;
-    for (const auto& path : paths) if (auto mapped = source_paths_.Existing(path)) existing.insert(*mapped);
+    if (symbols_) for (const auto& [base, path] : modules_) {
+        std::set<std::wstring> paths;
+        ::SymEnumSourceFilesW(process_, base, nullptr, CollectSource, &paths);
+        for (const auto& recorded : paths) {
+            if (auto mapped = ResolveRecordedSource(base, recorded)) existing.insert(*mapped);
+            if (existing.size() >= 4096) break;
+        }
+        if (existing.size() >= 4096) break;
+    }
     return {existing.begin(),existing.end()};
 }
 

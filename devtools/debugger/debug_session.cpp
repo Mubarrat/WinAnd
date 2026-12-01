@@ -9,6 +9,9 @@
 #include "jdwp.h"
 #include "debug_values.h"
 #include "thread_registry.h"
+#include "value_path.h"
+#include "process_inspector.h"
+#include "process_profiler.h"
 #include <limits>
 
 #include <algorithm>
@@ -29,6 +32,7 @@ using Object = Value::Object;
 int RunDebugSession(SOCKET socket) {
     winand::devtools::LiveCapture live;
     DiagnosticSession session;
+    ProcessProfiler profiler;
     std::unique_ptr<JdwpSession> java;
     bool java_suspended = false;
     bool java_initial_stop = false;
@@ -80,7 +84,7 @@ int RunDebugSession(SOCKET socket) {
     bool stop_on_entry = true;
     bool configuration_done = false;
     bool waiting_at_loader = false;
-    struct SourceBreakpoint { double id; DWORD line; DWORD64 address = 0; BreakpointPolicy policy; };
+    struct SourceBreakpoint { double id; DWORD line; std::set<DWORD64> addresses; BreakpointPolicy policy; };
     struct FunctionBreakpoint { double id; std::wstring name; DWORD64 address = 0; BreakpointPolicy policy; };
     std::vector<FunctionBreakpoint> native_functions;
     std::map<std::wstring, std::vector<SourceBreakpoint>> native_sources;
@@ -104,6 +108,16 @@ int RunDebugSession(SOCKET socket) {
                 mappings.Add(from, *to);
             }
         }
+        if (const auto* value = request.lookup({L"arguments", L"sourcePaths"})) {
+            const auto* roots = std::get_if<Value::Array>(&value->data);
+            if (!roots || roots->size() > 64) throw std::runtime_error("sourcePaths must be an array of up to 64 directories.");
+            for (const auto& root : *roots) {
+                const auto* path = std::get_if<std::wstring>(&root.data);
+                if (!path || path->find(L'\0') != path->npos || !std::filesystem::path(*path).is_absolute())
+                    throw std::runtime_error("Invalid source root.");
+                mappings.AddRoot(*path);
+            }
+        }
         return mappings;
     };
     const auto event = [&](std::wstring name, Object body = {}) {
@@ -122,19 +136,20 @@ int RunDebugSession(SOCKET socket) {
         if (decision.output) event(L"output", {{L"category", Value{std::wstring(decision.stop ? L"stderr" : L"console")}},
             {L"output", Value{*decision.output + L"\n"}}});
     };
-    const auto bind_source = [&](bool notify = true) {
+    const auto bind_source = [&](bool notify = true, bool refresh = false) {
         if (!live.StoppedThread()) return;
         std::set<DWORD64> wanted;
         for (auto& [path, points] : native_sources) for (auto& point : points) {
-            const auto previous = point.address;
-            if (point.address && !live.HasSourceBreakpoint(point.address)) point.address = 0;
-            if (!point.address) {
-                const auto address = live.ResolveSourceLine(path, point.line);
-                if (address && live.SetSourceBreakpoint(*address, true)) point.address = *address;
+            const bool previous = !point.addresses.empty();
+            std::erase_if(point.addresses, [&](auto address) { return !live.HasSourceBreakpoint(address); });
+            if (point.addresses.empty() || refresh) {
+                for (auto address : live.ResolveSourceLines(path, point.line)) {
+                    if (live.HasSourceBreakpoint(address) || live.SetSourceBreakpoint(address, true)) point.addresses.insert(address);
+                }
             }
-            if (point.address) wanted.insert(point.address);
-            if (notify && previous != point.address) event(L"breakpoint", {{L"reason", Value{std::wstring(L"changed")}},
-                {L"breakpoint", Value{Object{{L"id", Value{point.id}}, {L"verified", Value{point.address != 0}}, {L"line", Value{double(point.line)}}}}}});
+            wanted.insert(point.addresses.begin(), point.addresses.end());
+            if (notify && previous != !point.addresses.empty()) event(L"breakpoint", {{L"reason", Value{std::wstring(L"changed")}},
+                {L"breakpoint", Value{Object{{L"id", Value{point.id}}, {L"verified", Value{!point.addresses.empty()}}, {L"line", Value{double(point.line)}}}}}});
         }
         for (auto& point : native_functions) {
             const auto previous = point.address;
@@ -193,7 +208,7 @@ int RunDebugSession(SOCKET socket) {
         }
         return values;
     };
-    const auto native_variables = [&](const std::vector<NativeLocal>& values) {
+    const auto native_variables = [&](const std::vector<NativeLocal>& values, bool root = false) {
         Value::Array variables;
         for (const auto& local : values) {
             double reference = 0;
@@ -201,6 +216,7 @@ int RunDebugSession(SOCKET socket) {
                 reference = references.Allocate(); native_children.emplace(reference, local);
             }
             Object value{{L"name", Value{local.name}}, {L"value", Value{local.value}}, {L"variablesReference", Value{reference}}};
+            if (root && ParseValuePath(local.name) && !local.name.empty()) value.emplace(L"evaluateName", Value{local.name});
             if (local.address) value.emplace(L"memoryReference", Value{HexAddress(local.address)});
             if (!local.type_name.empty()) value.emplace(L"type", Value{local.type_name});
             if (!local.unavailable_reason.empty()) value[L"value"] = Value{L"<unavailable: " + local.unavailable_reason + L">"};
@@ -216,9 +232,34 @@ int RunDebugSession(SOCKET socket) {
         for (const auto& local : locals) if (local.string({L"name"}).value_or(L"") == name) return local.string({L"value"});
         return {};
     };
-    const auto native_lookup = [](const std::vector<NativeLocal>& locals, std::wstring_view name) -> std::optional<std::wstring> {
-        for (const auto& local : locals) if (local.name == name) return local.value;
-        return {};
+    const auto native_expression = [&](const std::vector<NativeLocal>& locals, std::wstring_view expression) -> std::optional<NativeLocal> {
+        const auto path = ParseValuePath(expression);
+        if (!path) return {};
+        const auto root = std::find_if(locals.begin(), locals.end(), [&](const auto& local) { return local.name == path->root; });
+        if (root == locals.end()) return {};
+        auto current = *root;
+        for (const auto& step : path->steps) {
+            if (!current.expandable || !current.unavailable_reason.empty()) return {};
+            using Kind = ValuePathStep::Kind;
+            if (step.kind == Kind::Index) {
+                const auto children = live.NativeChildren(current, step.index, 1);
+                const auto name = L"[" + std::to_wstring(step.index) + L"]";
+                if (children.size() != 1 || children.front().name != name) return {};
+                current = children.front();
+            } else {
+                const auto children = live.NativeChildren(current, 0, 1000);
+                const auto name = step.kind == Kind::Dereference ? L"*" : step.name;
+                const auto found = std::find_if(children.begin(), children.end(), [&](const auto& item) { return item.name == name; });
+                if (found == children.end() || std::count_if(children.begin(), children.end(), [&](const auto& item) { return item.name == name; }) != 1) return {};
+                current = *found;
+            }
+        }
+        return current;
+    };
+    const auto native_lookup = [&](const std::vector<NativeLocal>& locals, std::wstring_view name) -> std::optional<std::wstring> {
+        const auto local = native_expression(locals, name);
+        if (!local || local->value == L"<unavailable>" || !local->unavailable_reason.empty()) return {};
+        return local->value;
     };
     const auto configure_java_exception = [&] {
         if (!java) return;
@@ -395,7 +436,7 @@ int RunDebugSession(SOCKET socket) {
                 native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear(); native_children.clear();
                 const auto software_hit = live.IsSoftwareBreakpointStop();
                 const auto hit_address = software_hit ? live.NativeRegisters().Rip : 0;
-                bind_source();
+                bind_source(true, stopped->dwDebugEventCode == LOAD_DLL_DEBUG_EVENT);
                 bool skip_breakpoint = false;
                 if (software_hit) {
                     bool known = false, stop = false;
@@ -405,7 +446,8 @@ int RunDebugSession(SOCKET socket) {
                         return native_lookup(*locals, name);
                     };
                     const auto hit = [&](auto& point) {
-                        if (point.address != hit_address) return;
+                        if constexpr (requires { point.addresses; }) { if (!point.addresses.count(hit_address)) return; }
+                        else if (point.address != hit_address) return;
                         known = true; const auto decision = point.policy.Hit(lookup); emit_decision(decision); stop |= decision.stop;
                     };
                     for (auto& [path, points] : native_sources) for (auto& point : points) hit(point);
@@ -459,6 +501,7 @@ int RunDebugSession(SOCKET socket) {
             }
         }
 
+        profiler.Tick(live.StoppedThread() != 0);
         thread_registry.Refresh(DebugBackend::Native,live.NativeThreads());
         poll_java();
         if (write_failed) return 1;
@@ -531,7 +574,8 @@ int RunDebugSession(SOCKET socket) {
             if (live.Running() && !live.OwnsLaunch()) {
                 if (!disconnect) error = L"Cannot terminate an attached process; disconnect to detach.";
                 else if (!live.Detach()) error = L"Could not safely detach; process remains under debugger control.";
-            } else if (!live.StopOwnedLaunch()) error = L"Could not stop the executable launched by WinAnd.";
+            } else if (!(disconnect && live.OwnsLaunch() ? live.EndForRestart() : live.StopOwnedLaunch()))
+                error = L"Could not stop the executable launched by WinAnd.";
             java_listener.reset();
             if (java && !live.StoppedThread()) {
                 try { java->Dispose(); } catch (const std::exception&) {}
@@ -633,6 +677,56 @@ int RunDebugSession(SOCKET socket) {
                     native_children.clear();
                     response.emplace(L"body", Value{Object{{L"bytesWritten", Value{double(written)}}, {L"offset", Value{0.0}}}});
                 }
+            } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
+        } else if (initialized && (*command == L"winand/profileStart" || *command == L"winand/profileRead" || *command == L"winand/profileStop")) {
+            try {
+                if (*command == L"winand/profileStart") {
+                    const auto interval = request.number({L"arguments", L"intervalMs"}).value_or(500);
+                    if (!live.Running() || !(interval >= 100 && interval <= 60000 && std::floor(interval) == interval))
+                        throw std::runtime_error("Start a process and choose a 100 to 60000 ms interval.");
+                    profiler.Start(live.Pid(), static_cast<unsigned>(interval), request.boolean({L"arguments", L"sampleInstructionPointers"}).value_or(false));
+                    profiler.Tick(live.StoppedThread() != 0);
+                } else if (*command == L"winand/profileStop") profiler.Stop();
+                const auto offset = request.number({L"arguments", L"offset"}).value_or(0), count = request.number({L"arguments", L"count"}).value_or(16);
+                if (!(offset >= 0 && offset <= 100000000 && std::floor(offset) == offset && count >= 1 && count <= 16 && std::floor(count) == count))
+                    throw std::runtime_error("Invalid profile sample page.");
+                response.emplace(L"body", Value{profiler.Read(static_cast<size_t>(offset), static_cast<size_t>(count))});
+            } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
+        } else if (initialized && (*command == L"winand/inspectProcess" || *command == L"winand/inspectWindows" || *command == L"winand/inspectVfs" || *command == L"winand/inspectApp" || *command == L"winand/inspectVfsDirectory")) {
+            try {
+                if (!live.Running()) throw std::runtime_error("No running inspection target.");
+                ProcessInspector inspector(live.Pid());
+                if (*command == L"winand/inspectVfs") response.emplace(L"body", Value{inspector.Vfs()});
+                else if (*command == L"winand/inspectVfsDirectory") {
+                    const auto offset = request.number({L"arguments", L"offset"}).value_or(0), count = request.number({L"arguments", L"count"}).value_or(100);
+                    if (!(offset >= 0 && offset <= 1000000 && std::floor(offset) == offset && count >= 1 && count <= 256 && std::floor(count) == count))
+                        throw std::runtime_error("Invalid directory page.");
+                    response.emplace(L"body", Value{inspector.VfsDirectory(request.string({L"arguments", L"guest"}).value_or(L""), static_cast<size_t>(offset), static_cast<size_t>(count))});
+                }
+                else if (*command == L"winand/inspectProcess") response.emplace(L"body", Value{inspector.Metrics()});
+                else if (*command == L"winand/inspectWindows") response.emplace(L"body", Value{Object{{L"windows", Value{inspector.Windows()}}}});
+                else {
+                    auto app = inspector.Application();
+                    // A running process may not be a packaged app. Report this separately.
+                    const Value metadata{app};
+                    if (const auto path = metadata.string({L"executable"}); path && !path->empty()) {
+                        try { app.emplace(L"package", Value{InspectPackage(*path)}); }
+                        catch (const std::exception& failure) { app.emplace(L"packageError", Value{winand::decode_text(failure.what())}); }
+                    }
+                    response.emplace(L"body", Value{std::move(app)});
+                }
+            } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
+        } else if (initialized && *command == L"winand/symbols") {
+            try {
+                const auto base = ParseAddress(request.string({L"arguments", L"module"}).value_or(L""));
+                const auto offset = request.number({L"arguments", L"offset"}).value_or(0), count = request.number({L"arguments", L"count"}).value_or(64);
+                if (!base || !(offset >= 0 && offset <= 1000000 && std::floor(offset) == offset && count >= 1 && count <= 128 && std::floor(count) == count))
+                    throw std::runtime_error("Supply a loaded module base and a valid symbol page.");
+                const auto page = live.NativeSymbols(*base, request.string({L"arguments", L"filter"}).value_or(L""), static_cast<size_t>(offset), static_cast<size_t>(count));
+                Value::Array symbols;
+                for (const auto& symbol : page.symbols) symbols.emplace_back(Object{{L"name", Value{symbol.name}}, {L"address", Value{HexAddress(symbol.address)}},
+                    {L"size", Value{double(symbol.size)}}, {L"flags", Value{double(symbol.flags)}}});
+                response.emplace(L"body", Value{Object{{L"symbols", Value{std::move(symbols)}}, {L"hasMore", Value{page.more}}, {L"nextOffset", Value{offset+double(page.symbols.size())}}}});
             } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
         } else if (initialized && *command == L"modules") {
             const auto start = request.number({L"arguments", L"startModule"}).value_or(0), count = request.number({L"arguments", L"moduleCount"}).value_or(0);
@@ -852,7 +946,7 @@ int RunDebugSession(SOCKET socket) {
                         if (!(line >= 1 && line <= MAXDWORD && std::floor(line) == line) || !policy_for(point).Valid()) { order.push_back(0); continue; }
                         auto found = std::find_if(old.begin(), old.end(), [&](const auto& p) { return p.line == line; });
                         auto next = found == old.end() ? SourceBreakpoint{next_breakpoint_id++, static_cast<DWORD>(line)} : *found;
-                        next.address = 0; // Revalidate a previously bound line after an explicit source-breakpoint update.
+                        next.addresses.clear(); // Revalidate a previously bound line after an explicit source-breakpoint update.
                         next.policy = policy_for(point); target.push_back(next); order.push_back(next.id);
                     }
                     bind_source(false);
@@ -861,8 +955,8 @@ int RunDebugSession(SOCKET socket) {
                         if (!order[i]) breaks.emplace_back(Object{{L"verified", Value{false}}, {L"line", Value{(*points)[i].number({L"line"}).value_or(0)}}, {L"message", Value{std::wstring(L"Invalid source line or hit condition.")}}});
                         else {
                             const auto& point = target[valid++];
-                            Object result{{L"id", Value{point.id}}, {L"line", Value{double(point.line)}}, {L"verified", Value{point.address != 0}}};
-                            if (!point.address) result.emplace(L"message", Value{std::wstring(L"Requires a matching PDB, matching source contents and an executable line.")});
+                            Object result{{L"id", Value{point.id}}, {L"line", Value{double(point.line)}}, {L"verified", Value{!point.addresses.empty()}}};
+                            if (point.addresses.empty()) result.emplace(L"message", Value{std::wstring(L"Requires a matching PDB, matching source contents and an executable line.")});
                             breaks.emplace_back(std::move(result));
                         }
                     }
@@ -906,7 +1000,7 @@ int RunDebugSession(SOCKET socket) {
         } else if (initialized && live.StoppedThread() && *command == L"variables" && native_local_frames.count(request.number({L"arguments", L"variablesReference"}).value_or(0))) {
             try {
                 const auto [thread, depth] = native_local_frames.at(request.number({L"arguments", L"variablesReference"}).value());
-                auto variables = native_variables(live.NativeLocals(thread, depth));
+                auto variables = native_variables(live.NativeLocals(thread, depth), true);
                 response.emplace(L"body", Value{Object{{L"variables", Value{std::move(variables)}}}});
             } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
         } else if (initialized && live.StoppedThread() && *command == L"variables" && native_children.count(request.number({L"arguments", L"variablesReference"}).value_or(0))) {
@@ -969,24 +1063,25 @@ int RunDebugSession(SOCKET socket) {
                     response.emplace(L"body", Value{Object{{L"result", Value{std::wstring(*condition ? L"true" : L"false")}}, {L"variablesReference", Value{0.0}}}});
                 else throw std::runtime_error("Java watch supports local names and integer/boolean comparisons.");
             } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
-        } else if (initialized && live.StoppedThread() && *command == L"evaluate" && native_local_refs.count(java_frame_id) && !request.string({L"arguments", L"expression"}).value_or(L"").starts_with(L"$")) {
+        } else if (initialized && live.StoppedThread() && *command == L"evaluate" &&
+                   (native_local_refs.count(java_frame_id) || !java_frame_id) &&
+                   !request.string({L"arguments", L"expression"}).value_or(L"").starts_with(L"$")) {
             try {
-                const auto [thread, depth] = native_local_frames.at(native_local_refs.at(java_frame_id));
+                const auto [thread, depth] = java_frame_id ? native_local_frames.at(native_local_refs.at(java_frame_id)) : std::pair{live.StoppedThread(), 0u};
                 const auto locals = live.NativeLocals(thread, depth);
                 const auto expression = request.string({L"arguments", L"expression"}).value_or(L"");
                 const auto lookup = [&](auto name) { return native_lookup(locals,name); };
-                if (auto result = EvaluateValue(expression,lookup)) {
-                    Object body{{L"result", Value{*result}}, {L"variablesReference", Value{0.0}}};
-                    for (const auto& local : locals) if (local.name == expression) {
-                        const auto variable = native_variables({local}).front();
-                        if (auto ref = variable.number({L"variablesReference"})) body[L"variablesReference"] = Value{*ref};
-                        if (local.address) body[L"memoryReference"] = Value{HexAddress(local.address)};
-                        break;
-                    }
+                if (const auto local = native_expression(locals, expression)) {
+                    auto variable = native_variables({*local}).front();
+                    Object body{{L"result", Value{variable.string({L"value"}).value_or(L"<unavailable>")}}, {L"variablesReference", Value{variable.number({L"variablesReference"}).value_or(0)}}};
+                    if (local->address) body[L"memoryReference"] = Value{HexAddress(local->address)};
+                    if (!local->type_name.empty()) body[L"type"] = Value{local->type_name};
                     response.emplace(L"body", Value{std::move(body)});
+                } else if (auto result = EvaluateValue(expression, lookup)) {
+                    response.emplace(L"body", Value{Object{{L"result", Value{*result}}, {L"variablesReference", Value{0.0}}}});
                 } else if (const auto condition = EvaluateCondition(expression,lookup); condition && !expression.empty())
                     response.emplace(L"body", Value{Object{{L"result", Value{std::wstring(*condition ? L"true" : L"false")}}, {L"variablesReference", Value{0.0}}}});
-                else throw std::runtime_error("Native watch supports local names and integer/boolean comparisons.");
+                else throw std::runtime_error("Expression is outside the read-only native evaluator or has no live location.");
             } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
         } else if (initialized && live.StoppedThread() &&
                    (*command == L"variables" || *command == L"evaluate")) {
@@ -1080,7 +1175,7 @@ int RunDebugSession(SOCKET socket) {
                 waiting_at_loader = false; report_exit = true; sent_output = 0;
                 native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear(); native_children.clear(); native_bound.clear(); native_data_ids.clear();
                 thread_registry.Clear(DebugBackend::Native);
-                for (auto& [path, points] : native_sources) for (auto& point : points) { point.address = 0; point.policy.hits = 0; }
+                for (auto& [path, points] : native_sources) for (auto& point : points) { point.addresses.clear(); point.policy.hits = 0; }
                 for (auto& point : native_functions) { point.address = 0; point.policy.hits = 0; }
                 session.Start(live.Pid()); last_launch.reset(); notify_process = notify_attach = true;
                 process_name = L"Process " + std::to_wstring(live.Pid());
@@ -1129,7 +1224,7 @@ int RunDebugSession(SOCKET socket) {
                     if (java) throw std::runtime_error("A Java session is already attached.");
                     native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear(); native_children.clear(); native_bound.clear();
                     thread_registry.Clear(DebugBackend::Native); native_data_ids.clear();
-                    for (auto& [path, points] : native_sources) for (auto& point : points) { point.address = 0; point.policy.hits = 0; }
+                    for (auto& [path, points] : native_sources) for (auto& point : points) { point.addresses.clear(); point.policy.hits = 0; }
                     for (auto& point : native_functions) { point.address = 0; point.policy.hits = 0; }
                     for (auto& [path, source] : java_sources) { source.prepare = source.inner_prepare = 0; for (auto& point : source.points) { point.requests.clear(); point.bound.clear(); point.policy.hits = 0; } }
                     const bool debugging = !(diagnostic && *diagnostic);
@@ -1318,11 +1413,13 @@ int RunDebugSession(SOCKET socket) {
         if (!WriteFrame(socket, std::move(response))) return 1;
         if (notify_initialized) event(L"initialized");
         if (notify_java_pause) java_stop(paused_java_thread, L"pause", true);
-        if (notify_process)
+        if (notify_process) {
+            profiler.Reset();
             event(L"process", {{L"name", Value{std::move(process_name)}},
                                {L"systemProcessId", Value{static_cast<double>(live.Pid())}},
                                {L"isLocalProcess", Value{true}},
                                {L"startMethod", Value{std::wstring(notify_attach ? L"attach" : L"launch")}}});
+        }
         if (disconnect && success) return 0;
     }
 }

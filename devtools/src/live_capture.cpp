@@ -37,7 +37,7 @@ struct AttributeList {
 
 LiveCapture::~LiveCapture() {
     if (native_debug_ && running_) {
-        if (owns_launch_) StopOwnedLaunch();
+        if (owns_launch_) EndForRestart();
         else Detach();
         CancelStep();
         ReleaseRearmThreads();
@@ -96,20 +96,23 @@ void LiveCapture::Launch(const std::filesystem::path& path, bool native_debug, u
         if (!inherited_environment.entries) throw std::runtime_error("Could not read launch environment.");
         constexpr auto key = L"WINAND_ART_JDWP_CONNECT=";
         const auto setting = std::wstring(key) + L"127.0.0.1:" + std::to_wstring(java_port);
-        bool inserted = false;
+        wchar_t inspect_setting[2]{};
+        const auto disable_inspection = ::GetEnvironmentVariableW(L"WINAND_DEVTOOLS_INSPECT", inspect_setting, 2) == 1 && inspect_setting[0] == L'0';
+        const std::wstring inspect = disable_inspection ? L"WINAND_DEVTOOLS_INSPECT=0" : L"WINAND_DEVTOOLS_INSPECT=1";
+        std::vector<std::wstring> settings{inspect};
+        if (java_port) settings.insert(settings.begin(), setting);
+        size_t inserted = 0;
         const auto append = [&](const wchar_t* value) {
             environment.append(value);
             environment.push_back(L'\0');
         };
         for (auto entry = inherited_environment.entries; *entry; entry += std::wcslen(entry) + 1) {
-            if (_wcsnicmp(entry, key, std::wcslen(key)) == 0 || _wcsnicmp(entry, L"WINAND_ART_JDWP_PORT=", std::wcslen(L"WINAND_ART_JDWP_PORT=")) == 0) continue;
-            if (java_port && !inserted && _wcsicmp(entry, setting.c_str()) > 0) {
-                append(setting.c_str());
-                inserted = true;
-            }
+            if (_wcsnicmp(entry, key, std::wcslen(key)) == 0 || _wcsnicmp(entry, L"WINAND_ART_JDWP_PORT=", std::wcslen(L"WINAND_ART_JDWP_PORT=")) == 0 ||
+                _wcsnicmp(entry, L"WINAND_DEVTOOLS_INSPECT=", std::wcslen(L"WINAND_DEVTOOLS_INSPECT=")) == 0) continue;
+            while (inserted < settings.size() && _wcsicmp(entry, settings[inserted].c_str()) > 0) append(settings[inserted++].c_str());
             append(entry);
         }
-        if (java_port && !inserted) append(setting.c_str());
+        while (inserted < settings.size()) append(settings[inserted++].c_str());
         if (environment.empty()) environment.push_back(L'\0');
         environment.push_back(L'\0');
     }
@@ -240,6 +243,7 @@ std::optional<DEBUG_EVENT> LiveCapture::PollDebugStop(bool watch_modules) {
         if (event.dwDebugEventCode == UNLOAD_DLL_DEBUG_EVENT) {
             const auto base = reinterpret_cast<DWORD64>(event.u.UnloadDll.lpBaseOfDll);
             modules_.erase(base);
+            pdb_locations_.erase(base);
             if (symbols_) ::SymUnloadModule64(process_, base);
             for (auto it = source_breakpoints_.begin(); it != source_breakpoints_.end();) {
                 if (it->second.module == base) it = source_breakpoints_.erase(it); else ++it;
@@ -348,8 +352,13 @@ std::optional<DEBUG_EVENT> LiveCapture::PollDebugStop(bool watch_modules) {
                 return debug_stop_;
             }
         }
-        ::ContinueDebugEvent(event.dwProcessId, event.dwThreadId, disposition);
-        if (event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) break;
+        if (!::ContinueDebugEvent(event.dwProcessId, event.dwThreadId, disposition))
+            throw std::runtime_error("ContinueDebugEvent failed: " + std::to_string(::GetLastError()));
+        if (event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) {
+            native_debug_ = false;
+            threads_.clear();
+            break;
+        }
     }
     return std::nullopt;
 }
@@ -447,9 +456,12 @@ bool LiveCapture::Step(NativeStep mode, bool instruction) {
     if (!StoppedThread()) return false;
     CancelStep();
     const auto registers = NativeRegisters();
-    auto stack = NativeStack();
-    if (mode == NativeStep::Out && stack.size() < 2) return false;
-    step_plan_ = StepPlan{mode, StoppedThread(), instruction, NativeSource(registers.Rip), std::move(stack), registers.Rsp};
+    const auto frames = NativeFrames();
+    if (mode == NativeStep::Out && frames.size() < 2) return false;
+    std::vector<DWORD64> stack;
+    for (const auto& frame : frames) stack.push_back(frame.pc);
+    step_plan_ = StepPlan{mode, StoppedThread(), instruction, NativeSource(registers.Rip), std::move(stack), registers.Rsp,
+        frames.size() > 1 ? frames[1].stack : 0};
     if (mode == NativeStep::Out) SetStepReturn(step_plan_->stack[1]);
     if (mode == NativeStep::Over && instruction) {
         try {
@@ -469,11 +481,21 @@ bool LiveCapture::Step(NativeStep mode, bool instruction) {
 bool LiveCapture::FinishStep() {
     auto& plan = *step_plan_;
     const auto registers = NativeRegisters();
-    const auto stack = NativeStack();
+    const auto frames = NativeFrames();
     const auto source = NativeSource(registers.Rip);
-    const bool deeper = stack.size() > plan.stack.size() || (stack.size() == 1 && plan.stack.size() == 1 && registers.Rsp < plan.rsp);
-    const bool returned = stack.size() < plan.stack.size() ||
-        (plan.stack.size() > 1 && registers.Rip == plan.stack[1] && registers.Rsp > plan.rsp);
+    // A frame's caller return address AND caller SP identify the activation.
+    // Stack depth alone changes when an unwind is partial or recursion occurs.
+    size_t activation = SIZE_MAX;
+    if (plan.caller_sp && plan.stack.size() > 1) {
+        for (size_t i = 0; i + 1 < frames.size(); ++i) {
+            if (frames[i+1].pc == plan.stack[1] && frames[i+1].stack == plan.caller_sp) {
+                activation = i; break;
+            }
+        }
+    }
+    const bool deeper = activation != SIZE_MAX ? activation > 0 : registers.Rsp < plan.rsp;
+    const bool returned = activation == SIZE_MAX &&
+        (plan.caller_sp ? registers.Rsp >= plan.caller_sp : registers.Rsp > plan.rsp && frames.size() < plan.stack.size());
     if (!--plan.budget) return true;
     if (plan.mode == NativeStep::Out) {
         if (returned && (plan.instruction || source)) return true;
@@ -481,7 +503,9 @@ bool LiveCapture::FinishStep() {
         return false;
     }
     if (plan.mode == NativeStep::Over && deeper) {
-        if (stack.size() > 1) SetStepReturn(stack[1]);
+        // When the original activation is still present, return directly to it.
+        // Otherwise single-step rather than placing a trap in an unrelated frame.
+        if (activation != SIZE_MAX && activation < frames.size()) SetStepReturn(frames[activation].pc);
         return false;
     }
     if (plan.instruction) return true;
@@ -570,9 +594,10 @@ DWORD LiveCapture::StoppedThread() const noexcept {
 }
 
 bool LiveCapture::StopOwnedLaunch() noexcept {
-    if (!owns_launch_ || !running_ || ::WaitForSingleObject(process_, 0) == WAIT_OBJECT_0) return true;
-    if (!::TerminateProcess(process_, ERROR_CANCELLED))
-        return ::WaitForSingleObject(process_, 0) == WAIT_OBJECT_0;
+    if (!owns_launch_ || !running_) return true;
+    if (::WaitForSingleObject(process_, 0) != WAIT_OBJECT_0 &&
+        !::TerminateProcess(process_, ERROR_CANCELLED) &&
+        ::WaitForSingleObject(process_, 0) != WAIT_OBJECT_0) return false;
     // The process is terminating: do not try to set trace/resume flags on
     // a dying thread, which can fail and strand the exit debug event.
     if (debug_stop_) {
@@ -605,7 +630,9 @@ bool LiveCapture::Poll() {
         changed |= accepted != 0 || (!truncated_ && accepted != copied);
         truncated_ |= accepted != copied;
     }
-    if (remaining && ::WaitForSingleObject(process_, 0) == WAIT_OBJECT_0) {
+    // Windows debug sessions must acknowledge EXIT_PROCESS before freeing
+    // DbgHelp state or returning a DAP terminated event.
+    if (remaining && !native_debug_ && ::WaitForSingleObject(process_, 0) == WAIT_OBJECT_0) {
         DWORD pending = 0;
         if (!pipe_ || !::PeekNamedPipe(pipe_, nullptr, 0, nullptr, &pending, nullptr) || !pending) {
             ::GetExitCodeProcess(process_, &exit_code_);

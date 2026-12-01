@@ -1,4 +1,5 @@
 #include "debug_values.h"
+#include "../variables/value_path.h"
 
 #include <algorithm>
 #include <charconv>
@@ -62,11 +63,7 @@ bool TestCompare(int order, std::wstring_view op) {
     if (op == L">") return order > 0;
     return order < 0;
 }
-bool IsName(std::wstring_view text) {
-    if (text.empty()) return false;
-    const auto alpha = [](wchar_t ch) { return (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || ch == L'_' || ch == L'$'; };
-    return alpha(text.front()) && std::all_of(text.begin(), text.end(), [&](wchar_t ch) { return alpha(ch) || (ch >= L'0' && ch <= L'9'); });
-}
+
 }
 
 std::wstring HexAddress(uint64_t address) {
@@ -146,13 +143,17 @@ std::optional<uint64_t> ParseScalarBits(std::wstring_view text, ScalarKind kind,
 std::optional<std::wstring> EvaluateValue(std::wstring_view expression, const ValueLookup& lookup) {
     expression = Trim(expression);
     if (auto number = Integer(expression)) return std::wstring(expression);
-    if (!IsName(expression)) return {};
+    if (!ParseValuePath(expression)) return {};
     return lookup(expression);
 }
 std::optional<bool> EvaluateCondition(std::wstring_view expression, const ValueLookup& lookup) {
     expression = Trim(expression);
     if (expression.empty()) return true;
-    const auto pos = expression.find_first_of(L"=!<>");
+    size_t pos = expression.npos;
+    for (size_t i = 0; i < expression.size(); ++i) {
+        if (expression[i] == L'>' && i && expression[i-1] == L'-') continue;
+        if (std::wstring_view(L"=!<>").find(expression[i]) != expression.npos) { pos = i; break; }
+    }
     if (pos == expression.npos) {
         if (auto value = EvaluateValue(expression, lookup)) if (auto number = Integer(*value)) return number->magnitude != 0;
         return {};

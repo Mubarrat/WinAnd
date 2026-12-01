@@ -4,14 +4,24 @@ target_include_directories(winand_devtools_tests PRIVATE include)
 target_link_libraries(winand_devtools_tests PRIVATE winand_common)
 add_test(NAME winand_devtools.launch_log COMMAND winand_devtools_tests)
 
+add_library(winand_devtools_inspection STATIC inspection/process_inspector.cpp profiler/process_profiler.cpp debugger/debug_values.cpp)
+winand_apply_defaults(winand_devtools_inspection)
+target_include_directories(winand_devtools_inspection PUBLIC inspection profiler debugger)
+target_link_libraries(winand_devtools_inspection PUBLIC winand_common psapi user32)
+
+add_executable(winand_devtools_inspect inspection/main.cpp)
+winand_apply_defaults(winand_devtools_inspect)
+target_link_libraries(winand_devtools_inspect PRIVATE winand_devtools_inspection)
+set_target_properties(winand_devtools_inspect PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+
 add_executable(winand_devtools_adapter
     protocol/main.cpp protocol/dap_adapter.cpp protocol/dap_framing.cpp protocol/dap_transport.cpp protocol/jdwp.cpp
-    debugger/debug_session.cpp debugger/diagnostic_session.cpp debugger/debug_values.cpp
+    debugger/debug_session.cpp debugger/diagnostic_session.cpp
     debugger/native_memory.cpp debugger/native_disassembly.cpp
-    symbols/pdb_symbols.cpp symbols/elf_symbols.cpp symbols/guest_modules.cpp variables/native_variables.cpp variables/java_variables.cpp src/launch_log.cpp src/live_capture.cpp)
+    symbols/pdb_symbols.cpp symbols/pdb_locations.cpp symbols/elf_symbols.cpp symbols/guest_modules.cpp variables/native_variables.cpp variables/java_variables.cpp src/launch_log.cpp src/live_capture.cpp)
 winand_apply_defaults(winand_devtools_adapter)
 target_include_directories(winand_devtools_adapter PRIVATE include protocol debugger symbols variables)
-target_link_libraries(winand_devtools_adapter PRIVATE winand_common ws2_32 iphlpapi dbghelp bcrypt)
+target_link_libraries(winand_devtools_adapter PRIVATE winand_common winand_devtools_inspection ws2_32 iphlpapi dbghelp bcrypt)
 set_target_properties(winand_devtools_adapter PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
 
 find_program(WINAND_CLANG_CL NAMES clang-cl HINTS "$ENV{VCINSTALLDIR}/Tools/Llvm/x64/bin")
@@ -108,3 +118,22 @@ winand_apply_defaults(winand_devtools_core_tests)
 target_include_directories(winand_devtools_core_tests PRIVATE protocol debugger symbols)
 target_link_libraries(winand_devtools_core_tests PRIVATE winand_common)
 add_test(NAME winand_devtools.debugger_core COMMAND winand_devtools_core_tests)
+
+add_executable(winand_devtools_pdb_locations_tests tests/pdb_locations_tests.cpp symbols/pdb_locations.cpp)
+winand_apply_defaults(winand_devtools_pdb_locations_tests)
+target_include_directories(winand_devtools_pdb_locations_tests PRIVATE symbols)
+add_dependencies(winand_devtools_pdb_locations_tests winand_devtools_native_step_fixture)
+add_test(NAME winand_devtools.pdb_locations COMMAND winand_devtools_pdb_locations_tests
+    "$<TARGET_FILE:winand_devtools_native_step_fixture>" "$<TARGET_PDB_FILE:winand_devtools_native_step_fixture>")
+set_tests_properties(winand_devtools.pdb_locations PROPERTIES TIMEOUT 30)
+
+add_executable(winand_devtools_inspection_core_tests tests/inspection_core_tests.cpp debugger/debug_values.cpp)
+winand_apply_defaults(winand_devtools_inspection_core_tests)
+target_include_directories(winand_devtools_inspection_core_tests PRIVATE symbols variables debugger)
+add_test(NAME winand_devtools.inspection_core COMMAND winand_devtools_inspection_core_tests)
+
+add_executable(winand_devtools_inspection_windows_tests tests/inspection_windows_tests.cpp)
+winand_apply_defaults(winand_devtools_inspection_windows_tests)
+target_link_libraries(winand_devtools_inspection_windows_tests PRIVATE winand_devtools_inspection)
+add_test(NAME winand_devtools.inspection_windows COMMAND winand_devtools_inspection_windows_tests)
+set_tests_properties(winand_devtools.inspection_windows PROPERTIES TIMEOUT 30)

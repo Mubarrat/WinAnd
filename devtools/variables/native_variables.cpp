@@ -1,5 +1,7 @@
 #include "live_capture.h"
 #include "debug_values.h"
+#include "local_selection.h"
+#include "encoding.h"
 #include <dbghelp.h>
 #include <algorithm>
 #include <stdexcept>
@@ -13,7 +15,7 @@ struct HandleCloser { void operator()(HANDLE handle) const noexcept { ::CloseHan
 using Handle = std::unique_ptr<void, HandleCloser>;
 }
 namespace {
-struct LocalSymbol { std::wstring name; DWORD64 module, offset, value; ULONG type, size, flags, reg; };
+struct LocalSymbol { std::wstring name; DWORD64 module, offset, value; ULONG type, size, flags, reg, index; };
 struct LocalReadContext { std::vector<LocalSymbol> symbols; bool failed = false; };
 std::optional<DWORD64> ReadCvRegister(const CONTEXT& c, ULONG reg) {
     switch (reg) {
@@ -27,7 +29,13 @@ std::optional<DWORD64> ReadCvRegister(const CONTEXT& c, ULONG reg) {
     case 9: return c.Rax & 0xffff; case 10: return c.Rcx & 0xffff; case 11: return c.Rdx & 0xffff; case 12: return c.Rbx & 0xffff;
     case 13: return c.Rsp & 0xffff; case 14: return c.Rbp & 0xffff; case 15: return c.Rsi & 0xffff; case 16: return c.Rdi & 0xffff; case 17: return DWORD(c.Rax); case 18: return DWORD(c.Rcx); case 19: return DWORD(c.Rdx);
     case 20: return DWORD(c.Rbx); case 21: return DWORD(c.Rsp); case 22: return DWORD(c.Rbp); case 23: return DWORD(c.Rsi); case 24: return DWORD(c.Rdi);
+    case 324: return c.Rsi & 0xff; case 325: return c.Rdi & 0xff;
+    case 326: return c.Rbp & 0xff; case 327: return c.Rsp & 0xff;
     default:
+        if (reg >= 344 && reg <= 367) {
+            const auto full = ReadCvRegister(c, 336 + (reg-344)%8);
+            if (full) return *full & (reg < 352 ? 0xffULL : reg < 360 ? 0xffffULL : 0xffffffffULL);
+        }
         if (reg >= 154 && reg <= 161) return c.FltSave.XmmRegisters[reg - 154].Low;
         if (reg >= 252 && reg <= 259) return c.FltSave.XmmRegisters[reg - 252 + 8].Low;
         return {};
@@ -82,6 +90,7 @@ NativeLocal Describe(HANDLE process, std::wstring name, DWORD64 module, ULONG ty
     if (!type) { local.unavailable_reason = L"No PDB type information"; return local; }
     local.type_name = TypeName(process,module,type);
     const auto tag = TypeInfo<DWORD>(process,module,type,TI_GET_SYMTAG);
+    if (!tag) { local.unavailable_reason = L"PDB type record unavailable"; return local; }
     const auto type_length = TypeInfo<DWORD64>(process,module,type,TI_GET_LENGTH);
     const auto length = type_length ? type_length : size;
     local.byte_size = length;
@@ -110,7 +119,7 @@ BOOL CALLBACK EnumNativeLocal(PSYMBOL_INFOW sym, ULONG, PVOID context) {
     // exception to escape into the DLL. Copy the transient SYMBOL_INFO first.
     try {
         c.symbols.push_back({std::wstring(sym->Name,sym->NameLen),sym->ModBase,sym->Address,sym->Value,
-            sym->TypeIndex,sym->Size,sym->Flags,sym->Register});
+            sym->TypeIndex,sym->Size,sym->Flags,sym->Register,sym->Index});
     } catch (...) { c.failed = true; return FALSE; }
     return TRUE;
 }
@@ -128,7 +137,95 @@ std::optional<DWORD64> RelativeAddress(DWORD64 base, DWORD64 offset) {
     if (base > UINT64_MAX - static_cast<DWORD64>(signed_offset)) return {};
     return base + static_cast<DWORD64>(signed_offset);
 }
+struct SimpleType { ScalarKind kind; unsigned size; const wchar_t* name; };
+std::optional<SimpleType> CvSimpleType(uint32_t type) {
+    switch (type) {
+    case 0x10: case 0x68: case 0x70: return SimpleType{ScalarKind::Signed,1,L"char"};
+    case 0x20: case 0x69: case 0x7c: return SimpleType{ScalarKind::Unsigned,1,L"unsigned char"};
+    case 0x11: case 0x72: return SimpleType{ScalarKind::Signed,2,L"short"};
+    case 0x21: case 0x71: case 0x73: case 0x7a: return SimpleType{ScalarKind::Unsigned,2,L"unsigned short"};
+    case 0x12: case 0x74: return SimpleType{ScalarKind::Signed,4,L"int"};
+    case 0x22: case 0x75: case 0x7b: return SimpleType{ScalarKind::Unsigned,4,L"unsigned int"};
+    case 0x13: case 0x76: return SimpleType{ScalarKind::Signed,8,L"long long"};
+    case 0x23: case 0x77: return SimpleType{ScalarKind::Unsigned,8,L"unsigned long long"};
+    case 0x30: return SimpleType{ScalarKind::Boolean,1,L"bool"};
+    case 0x31: return SimpleType{ScalarKind::Boolean,2,L"bool"};
+    case 0x32: return SimpleType{ScalarKind::Boolean,4,L"bool"};
+    case 0x33: return SimpleType{ScalarKind::Boolean,8,L"bool"};
+    case 0x40: return SimpleType{ScalarKind::Float,4,L"float"};
+    case 0x41: return SimpleType{ScalarKind::Float,8,L"double"};
+    default: return {};
+    }
+}
+NativeLocal DescribeSimple(HANDLE process, std::wstring name, DWORD64 module, ULONG dbgtype,
+        uint32_t cvtype, DWORD64 address, std::optional<DWORD64> immediate) {
+    auto local = Describe(process,name,module,dbgtype,address,immediate);
+    const auto type = CvSimpleType(cvtype);
+    if (!type) return local;
+    local.codeview_type = cvtype;
+    local.byte_size = type->size;
+    local.expandable = false; local.pointee = 0;
+    if (local.type_name.empty()) local.type_name = type->name;
+    DWORD64 bits = 0;
+    if (immediate) bits = *immediate;
+    else if (!ReadScalar(process,address,type->size,bits)) {
+        local.value = L"<unavailable>"; local.unavailable_reason = L"Cannot read CodeView live location"; return local;
+    }
+    if (type->size < 8) bits &= (1ULL << (type->size*8))-1;
+    switch (type->kind) {
+    case ScalarKind::Signed:
+        if (type->size < 8 && (bits & (1ULL << (type->size*8-1)))) bits |= ~((1ULL << (type->size*8))-1);
+        local.value = std::to_wstring(static_cast<int64_t>(bits)); break;
+    case ScalarKind::Unsigned: local.value = std::to_wstring(bits); break;
+    case ScalarKind::Boolean: local.value = bits ? L"true" : L"false"; break;
+    case ScalarKind::Float:
+        if (type->size == 4) { float value; const auto word = static_cast<uint32_t>(bits); std::memcpy(&value,&word,4); local.value = std::to_wstring(value); }
+        else { double value; std::memcpy(&value,&bits,8); local.value = std::to_wstring(value); }
+        break;
+    }
+    local.expandable = false; local.unavailable_reason.clear();
+    return local;
+}
 } // namespace
+
+std::vector<PdbLocalLocation> LiveCapture::NativePdbLocations(DWORD64 pc) const {
+    const auto module = ::SymGetModuleBase64(process_,pc);
+    if (!module || pc < module || pc-module > UINT32_MAX) return {};
+    auto [entry,inserted] = pdb_locations_.try_emplace(module);
+    if (inserted) {
+        IMAGEHLP_MODULEW64 info{}; info.SizeOfStruct = sizeof(info);
+        if (::SymGetModuleInfoW64(process_,module,&info) && !info.PdbUnmatched && !info.DbgUnmatched &&
+            info.LoadedPdbName[0] && info.PdbAge) {
+            std::array<uint8_t,16> guid{};
+            static_assert(sizeof(info.PdbSig70) == 16);
+            std::memcpy(guid.data(),&info.PdbSig70,guid.size());
+            try { entry->second = PdbLocations::Read(info.LoadedPdbName,guid,info.PdbAge); }
+            catch (const std::exception&) {} // DbgHelp remains the fallback for unsupported PDBs.
+        }
+    }
+    if (!entry->second) return {};
+    const auto read = [&](DWORD64 address, void* dest, SIZE_T length) {
+        SIZE_T got = 0;
+        return address <= UINT64_MAX-length && ::ReadProcessMemory(process_,reinterpret_cast<void*>(address),dest,length,&got) && got == length;
+    };
+    IMAGE_DOS_HEADER dos{};
+    if (!read(module,&dos,sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 1024*1024) return {};
+    IMAGE_NT_HEADERS64 nt{};
+    const auto nt_address = module+static_cast<DWORD64>(dos.e_lfanew);
+    if (!read(nt_address,&nt,sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt.FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64) ||
+        !nt.FileHeader.NumberOfSections || nt.FileHeader.NumberOfSections > 96) return {};
+    const auto table = nt_address+offsetof(IMAGE_NT_HEADERS64,OptionalHeader)+nt.FileHeader.SizeOfOptionalHeader;
+    const auto rva = pc-module;
+    for (unsigned i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
+        IMAGE_SECTION_HEADER section{};
+        if (!read(table+i*sizeof(section),&section,sizeof(section))) return {};
+        const auto size = (std::max)(section.Misc.VirtualSize,section.SizeOfRawData);
+        if (rva >= section.VirtualAddress && rva-section.VirtualAddress < size)
+            return entry->second->At(static_cast<uint16_t>(i+1),static_cast<uint32_t>(rva-section.VirtualAddress));
+    }
+    return {};
+}
 
 std::vector<NativeLocal> LiveCapture::NativeLocals(DWORD id, unsigned depth) const {
     if (!symbols_ || depth >= 64) return {};
@@ -144,33 +241,74 @@ std::vector<NativeLocal> LiveCapture::NativeLocals(DWORD id, unsigned depth) con
     LocalReadContext state;
     ::SetLastError(ERROR_SUCCESS);
     const auto enumerated = ::SymEnumSymbolsW(process_, 0, nullptr, EnumNativeLocal, &state);
-    if (state.failed || (!enumerated && ::GetLastError() != ERROR_SUCCESS))
+    const auto enumeration_error = ::GetLastError();
+    const auto pc = scope.InstructionOffset;
+    const auto module = ::SymGetModuleBase64(process_,pc);
+    const auto raw = NativePdbLocations(pc);
+    if (state.failed || (!enumerated && enumeration_error != ERROR_SUCCESS && raw.empty()))
         throw std::runtime_error("Could not enumerate PDB locals for this frame.");
+    std::map<std::wstring,PdbLocalLocation> locations;
+    for (const auto& location : raw) {
+        try { locations.emplace(winand::decode_text(location.name),location); } catch (const std::exception&) {}
+    }
     std::vector<NativeLocal> result;
+    const auto reg = [&](ULONG number) -> std::optional<DWORD64> {
+        if (number == 335) return frame.stack;
+        // VFRAME is the canonical caller stack address, not the arbitrary RBP register.
+        if (number == 30006) return depth+1 < frames.size() ? std::optional<DWORD64>{frames[depth+1].stack} : std::nullopt;
+        if (depth && number != 329 && number != 332 && number != 333 && number != 334 &&
+            !(number >= 340 && number <= 343)) return {};
+        if (frame.registers_valid) return ReadCvRegister(frame.registers,number);
+        return {};
+    };
+    const auto raw_local = [&](const std::wstring& name, const PdbLocalLocation& loc, ULONG type) {
+        const auto base = reg(loc.reg);
+        const auto address = base && !loc.in_register ? RelativeAddress(*base,static_cast<uint32_t>(loc.offset)).value_or(0) : 0;
+        const auto immediate = loc.in_register ? base : std::nullopt;
+        auto value = DescribeSimple(process_,name,module,type,loc.type,address,immediate);
+        value.thread = id ? id : StoppedThread();
+        if (!address && !immediate) {
+            value.value = L"<unavailable>";
+            value.unavailable_reason = L"CodeView register is not recoverable for this frame";
+        }
+        return value;
+    };
+    std::map<std::wstring, unsigned> raw_counts;
+    for (const auto& location : raw) {
+        try { ++raw_counts[winand::decode_text(location.name)]; } catch (const std::exception&) {}
+    }
+    std::set<std::wstring> emitted_raw;
     for (const auto& sym : state.symbols) {
+        const auto owner = sym.module ? sym.module : module;
+        auto type = sym.type;
+        if ((!type || !TypeInfo<DWORD>(process_,owner,type,TI_GET_SYMTAG)) && sym.index)
+            type = TypeInfo<ULONG>(process_,owner,sym.index,TI_GET_TYPEID);
+        if (const auto found = locations.find(sym.name); found != locations.end() && raw_counts[sym.name] == 1 && owner == module) {
+            // All provider records for this unique live location use the same
+            // CodeView address; selection below retains the best type metadata.
+            result.push_back(raw_local(sym.name, found->second, type));
+            emitted_raw.insert(sym.name);
+            continue;
+        }
         DWORD64 address = 0;
         std::optional<DWORD64> immediate;
-        const auto reg = [&]() -> std::optional<DWORD64> {
-            if (sym.reg == 335) return frame.stack;
-            if (sym.reg == 30006) return frame.frame ? std::optional<DWORD64>{frame.frame} : std::nullopt;
-            // Volatile caller registers cannot reliably be reconstructed.
-            if (depth && sym.reg != 329 && sym.reg != 332 && sym.reg != 333 && sym.reg != 334 &&
-                !(sym.reg >= 340 && sym.reg <= 343)) return {};
-            if (frame.registers_valid) return ReadCvRegister(frame.registers, sym.reg);
-            return {};
-        };
         if (sym.flags & (SYMFLAG_VALUEPRESENT | SYMFLAG_CONSTANT)) immediate = sym.value;
-        else if (sym.flags & SYMFLAG_REGISTER) immediate = reg();
-        else if (sym.flags & SYMFLAG_REGREL) { if (auto base = reg()) address = RelativeAddress(*base, sym.offset).value_or(0); }
-        else if (sym.flags & SYMFLAG_FRAMEREL) address = RelativeAddress(frame.frame, sym.offset).value_or(0);
-        else if (!(sym.flags & (SYMFLAG_TLSREL | SYMFLAG_ILREL))) address = sym.offset;
-        auto local = Describe(process_,sym.name,sym.module ? sym.module : ::SymGetModuleBase64(process_,frame.pc),sym.type,address,immediate,sym.size);
+        else if (sym.flags & SYMFLAG_REGREL) { if (auto base = reg(sym.reg)) address = RelativeAddress(*base,sym.offset).value_or(0); }
+        else if (sym.flags & SYMFLAG_REGISTER) immediate = reg(sym.reg);
+        else if (sym.flags & SYMFLAG_FRAMEREL) {
+            const auto base = sym.reg ? reg(sym.reg) : (frame.frame ? std::optional<DWORD64>{frame.frame} : std::nullopt);
+            if (base) address = RelativeAddress(*base,sym.offset).value_or(0);
+        } else if (!(sym.flags & (SYMFLAG_TLSREL | SYMFLAG_ILREL | SYMFLAG_LOCAL | SYMFLAG_PARAMETER))) address = sym.offset;
+        auto local = Describe(process_,sym.name,owner,type,address,immediate,sym.size);
         local.thread = id ? id : StoppedThread();
-        if (!address && !immediate && local.value == L"<unavailable>")
-            local.unavailable_reason = L"Location is not live or its register cannot be recovered for this frame";
+        if (!local.unavailable_reason.empty())
+            local.unavailable_reason += L" [flags=" + HexAddress(sym.flags) + L", reg=" + std::to_wstring(sym.reg) +
+                L", offset=" + HexAddress(sym.offset) + L", type=" + std::to_wstring(type) + L"]";
         result.push_back(std::move(local));
     }
-    return result;
+    for (const auto& [name,location] : locations)
+        if (!emitted_raw.count(name) && raw_counts[name] == 1) result.push_back(raw_local(name,location,0));
+    return SelectLocals(std::move(result));
 }
 
 
@@ -231,8 +369,18 @@ std::vector<NativeLocal> LiveCapture::NativeChildren(const NativeLocal& variable
 }
 
 NativeLocal LiveCapture::SetNativeValue(const NativeLocal& variable, std::wstring_view value) {
-    if (!StoppedThread() || !symbols_ || !variable.address || !variable.type)
+    if (!StoppedThread() || !symbols_ || !variable.address || (!variable.type && !variable.codeview_type))
         throw std::runtime_error("Only memory-backed native scalar variables are editable.");
+    if (const auto raw = CvSimpleType(variable.codeview_type)) {
+        const auto bits = ParseScalarBits(value,raw->kind,raw->size*8);
+        if (!bits) throw std::runtime_error("Value does not fit the native variable type.");
+        std::string bytes(raw->size,'\0');
+        for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<char>(*bits >> (i*8));
+        if (WriteMemory(variable.address,bytes,false) != bytes.size()) throw std::runtime_error("Could not set native variable.");
+        auto result = DescribeSimple(process_,variable.name,variable.module,variable.type,variable.codeview_type,variable.address,{});
+        result.thread = variable.thread;
+        return result;
+    }
     const auto tag = TypeInfo<DWORD>(process_,variable.module,variable.type,TI_GET_SYMTAG);
     const auto basic = TypeInfo<DWORD>(process_,variable.module,variable.type,TI_GET_BASETYPE);
     const auto length = TypeInfo<DWORD64>(process_,variable.module,variable.type,TI_GET_LENGTH);

@@ -1,8 +1,8 @@
 {
   "name": "winand-debug",
-  "displayName": "WinAnd Diagnostics",
+  "displayName": "WinAnd DevTools",
   "publisher": "winand-local",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -12,7 +12,9 @@
   ],
   "activationEvents": [
     "onDebugResolve:winand",
-    "onCommand:winand.pickExecutable"
+    "onCommand:winand.pickExecutable",
+    "onCommand:winand.inspectSession",
+    "workspaceContains:devtools/vscode/package.json"
   ],
   "contributes": {
     "configuration": {
@@ -29,7 +31,7 @@
     "debuggers": [
       {
         "type": "winand",
-        "label": "WinAnd Launch Diagnostics",
+        "label": "WinAnd Debugger",
         "configurationAttributes": {
           "launch": {
             "required": [
@@ -57,13 +59,62 @@
               },
               "javaSourcePaths": {
                 "type": "array",
-                "items": { "type": "string" },
+                "items": {
+                  "type": "string"
+                },
                 "default": [],
                 "description": "Java source roots used to resolve JDWP source paths."
               },
               "symbolPath": {
                 "type": "string",
                 "description": "Optional DbgHelp symbol search path. Matching PDBs are also discovered automatically."
+              },
+              "sourcePaths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Local source roots for checksum-verified relocated PDB paths. Defaults to the workspace."
+              },
+              "sourceFileMap": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Explicit build-machine source prefixes mapped to local paths."
+              }
+            }
+          },
+          "attach": {
+            "required": [
+              "processId"
+            ],
+            "properties": {
+              "processId": {
+                "type": "number",
+                "description": "Windows process ID."
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": true
+              },
+              "symbolPath": {
+                "type": "string",
+                "description": "Optional DbgHelp symbol search path. Matching PDBs are also discovered automatically."
+              },
+              "sourcePaths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Local source roots for checksum-verified relocated PDB paths. Defaults to the workspace."
+              },
+              "sourceFileMap": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Explicit build-machine source prefixes mapped to local paths."
               }
             }
           }
@@ -76,6 +127,12 @@
             "program": "${command:winand.pickExecutable}"
           }
         ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "winand.inspectSession",
+        "title": "WinAnd: Open DevTools Inspector"
       }
     ]
   }

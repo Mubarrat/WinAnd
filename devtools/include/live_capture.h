@@ -12,6 +12,7 @@
 #include <tuple>
 #include "elf_symbols.h"
 #include "source_paths.h"
+#include "pdb_locations.h"
 
 namespace winand::devtools {
 
@@ -19,8 +20,11 @@ enum class NativeStep { Into, Over, Out };
 
 struct NativeFrame { DWORD64 pc, stack, frame; CONTEXT registers; bool registers_valid; };
 
-struct NativeLocal { std::wstring name, value; DWORD64 address = 0, module = 0; ULONG type = 0; bool expandable = false; std::wstring type_name; DWORD64 pointee = 0, byte_size = 0; DWORD thread = 0; std::wstring unavailable_reason; };
+struct NativeLocal { std::wstring name, value; DWORD64 address = 0, module = 0; ULONG type = 0; bool expandable = false; std::wstring type_name; DWORD64 pointee = 0, byte_size = 0; DWORD thread = 0; std::wstring unavailable_reason; uint32_t codeview_type = 0; };
 struct NativeModule { DWORD64 base; std::wstring path; DWORD64 size = 0; std::wstring symbols, pdb; bool guest = false; };
+
+struct NativeSymbol { std::wstring name; DWORD64 address, size; ULONG flags; };
+struct NativeSymbolPage { std::vector<NativeSymbol> symbols; bool more = false; };
 
 struct NativeDataBreakpoint { DWORD64 address; unsigned size; bool read_write; };
 
@@ -54,6 +58,7 @@ public:
     std::string ReadMemory(DWORD64 address, size_t count) const;
     size_t WriteMemory(DWORD64 address, std::string_view bytes, bool allow_partial);
     std::vector<NativeModule> NativeModules() const;
+    NativeSymbolPage NativeSymbols(DWORD64 module, const std::wstring& filter, size_t offset, size_t count) const;
     std::vector<std::wstring> NativeLoadedSources() const;
     std::optional<DWORD64> ResolveFunction(const std::wstring& name) const;
     NativeLocal SetNativeValue(const NativeLocal& variable, std::wstring_view value);
@@ -74,6 +79,7 @@ public:
     std::optional<std::pair<std::wstring, DWORD>> NativeSource(DWORD64 address) const;
     CONTEXT NativeRegisters(DWORD thread = 0) const;
     std::vector<NativeInstruction> Disassemble(DWORD64 address, unsigned count) const;
+    std::vector<DWORD64> ResolveSourceLines(const std::wstring& path, DWORD line) const;
     std::optional<DWORD64> ResolveSourceLine(const std::wstring& path, DWORD line) const;
     bool SetInstructionBreakpoint(DWORD64 address, bool source = false) noexcept;
     bool IsBreakpointStop() const noexcept { return breakpoint_stop_; }
@@ -126,8 +132,11 @@ private:
         std::uintmax_t size;
         bool matches;
     };
-    mutable std::map<std::tuple<DWORD64, std::wstring, std::wstring>, SourceValidation> source_validation_;
-    bool MatchesSource(DWORD64 module, const std::wstring& recorded, const std::wstring& mapped) const;
+    mutable std::map<std::tuple<DWORD64, std::wstring, std::wstring, bool>, SourceValidation> source_validation_;
+    mutable std::map<DWORD64, std::optional<PdbLocations>> pdb_locations_;
+    std::vector<PdbLocalLocation> NativePdbLocations(DWORD64 pc) const;
+    bool MatchesSource(DWORD64 module, const std::wstring& recorded, const std::wstring& mapped, bool require_checksum = false) const;
+    std::optional<std::wstring> ResolveRecordedSource(DWORD64 module, const std::wstring& recorded) const;
     DWORD64 rearm_address_ = 0;
     DWORD rearm_thread_ = 0;
     bool step_stop_ = false;
@@ -140,6 +149,7 @@ private:
         std::optional<std::pair<std::wstring, DWORD>> source;
         std::vector<DWORD64> stack;
         DWORD64 rsp;
+        DWORD64 caller_sp;
         unsigned budget = 100000;
     };
     std::optional<StepPlan> step_plan_;

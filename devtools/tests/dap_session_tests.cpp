@@ -204,7 +204,14 @@ public:
         Call(L"disconnect");
         Check(::WaitForSingleObject(process_.value, 5000) == WAIT_OBJECT_0, "Adapter exit timeout");
         DWORD code = 0;
-        Check(::GetExitCodeProcess(process_.value, &code) && code == 0, "Adapter exit status");
+        Check(::GetExitCodeProcess(process_.value, &code) != FALSE, "Read adapter exit status");
+        if (code) {
+            std::cerr << "Adapter exit code: 0x" << std::hex << code << std::dec << "\n";
+            DWORD available = 0;
+            while (::PeekNamedPipe(errors_.value, nullptr, 0, nullptr, &available, nullptr) && available)
+                std::cerr << ReadPipe(errors_.value);
+            throw std::runtime_error("Adapter exit status");
+        }
         if (peer_.value != INVALID_SOCKET) {
             DWORD available = 0;
             Check(!::PeekNamedPipe(reader_.value, nullptr, 0, nullptr, &available, nullptr) || !available,
@@ -504,6 +511,14 @@ void NativeAttach(const std::filesystem::path& adapter, const std::filesystem::p
     Check(String(session.Event(L"process"),{L"body",L"startMethod"}) == L"attach","Attach process event");
     session.Call(L"configurationDone"); const auto thread = session.Stop(L"entry");
     Check(!session.Stack(thread).empty(),"Attached native stack");
+    const auto process = session.Call(L"winand/inspectProcess");
+    Check(Number(process, {L"pid"}) == double(child.dwProcessId), "Inspector targets attached process");
+    Check(Number(process, {L"monotonicMs"}) >= 0, "Inspector monotonic timestamp");
+    (void)session.Call(L"winand/inspectWindows");
+    Check(!Boolean(session.Call(L"winand/inspectVfs"), {L"available"}), "Uninstrumented process has no VFS snapshot");
+    const auto profile = session.Call(L"winand/profileStart", {{L"intervalMs", Value{100.0}}});
+    Check(Number(profile, {L"totalSamples"}) >= 1, "Initial profile sample");
+    Check(!Boolean(session.Call(L"winand/profileStop"), {L"active"}), "Profiler stops");
     session.Finish();
     Check(::WaitForSingleObject(target.value,0) == WAIT_TIMEOUT,"Detach does not terminate external process");
 }
@@ -523,7 +538,14 @@ void SourceStepping(const std::filesystem::path& adapter, const std::filesystem:
     const auto locals = std::find_if(scopes.begin(), scopes.end(), [](const auto& scope) { return scope.string({L"name"}) == L"Locals"; });
     Check(locals != scopes.end(), "Native locals scope");
     const auto variables = Items(session.Call(L"variables", {{L"variablesReference", Field(*locals, {L"variablesReference"})}}), {L"variables"});
-    Check(std::any_of(variables.begin(), variables.end(), [](const auto& v) { return v.string({L"name"}) == L"x" && v.string({L"value"}) == L"1"; }), "Native local x");
+    if (!std::any_of(variables.begin(), variables.end(), [](const auto& v) { return v.string({L"name"}) == L"x" && v.string({L"value"}) == L"1"; })) {
+        std::cerr << winand::encode_text(Value{variables}.serialize(2), winand::Encoding::Utf8) << "\n";
+        throw std::runtime_error("Native local x must equal 1 at the selected source line");
+    }
+    Check(std::count_if(variables.begin(), variables.end(), [](const auto& v) { return v.string({L"name"}) == L"x"; }) == 1,
+        "Exactly one visible x across symbol providers");
+    Check(String(session.Call(L"evaluate", {{L"frameId", Field(outer, {L"id"})}, {L"expression", Text(L"x")}, {L"context", Text(L"hover")}}), {L"result"}) == L"1", "Hover uses the same native local");
+    Check(String(session.Call(L"evaluate", {{L"expression", Text(L" x ")}, {L"context", Text(L"hover")}}), {L"result"}) == L"1", "Hover without frame uses stopped top frame");
     session.Call(L"setBreakpoints", Breakpoint(source));
     for (const auto& [command, function] : {std::pair{L"stepIn", L"inner"}, {L"stepOut", L"outer"}, {L"next", L"outer"}}) {
         session.Call(command, {{L"threadId", Value{thread}}, {L"granularity", Text(L"line")}});
@@ -580,7 +602,11 @@ void NativeInspection(const std::filesystem::path& adapter, const std::filesyste
     session.Call(L"continue",Thread(thread));
     const auto hit = session.Stop(L"breakpoint");
     Check(hit == thread,"Native thread identity");
-    const auto output = session.Event(L"output"); Check(String(output,{L"body",L"output"}) == L"i=1\n","Hit-count logpoint");
+    const auto output = session.Event(L"output");
+    if (String(output,{L"body",L"output"}) != L"i=1\n") {
+        std::cerr << winand::encode_text(output.serialize(2),winand::Encoding::Utf8) << "\n";
+        throw std::runtime_error("Hit-count logpoint did not produce i=1");
+    }
     const auto frame = session.Stack(thread).at(0);
     Check(Number(frame,{L"line"}) == stopline,"Conditional source breakpoint");
     const auto scopes = Items(session.Call(L"scopes",{{L"frameId",Field(frame,{L"id"})}}),{L"scopes"});

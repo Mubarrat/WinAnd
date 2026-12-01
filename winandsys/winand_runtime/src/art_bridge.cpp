@@ -20,6 +20,7 @@
 #include <optional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -168,9 +169,16 @@ public:
         if (filename != filename.filename() || filename.empty() ||
             filename == L"." || filename == L"..")
             throw std::runtime_error("Invalid ELF dependency name");
+        // Dependencies repeatedly refer to the same installed libraries.
+        // Cache successful lookups per loader; never cache a missing file.
+        const std::lock_guard lock(paths_mutex_);
+        if (const auto cached = paths_.find(filename); cached != paths_.end()) return cached->second;
         for (const auto& dir : dirs_) {
-            if (std::filesystem::is_regular_file(dir / filename))
-                return dir / filename;
+            const auto candidate = dir / filename;
+            if (std::filesystem::is_regular_file(candidate)) {
+                paths_.emplace(filename,candidate);
+                return candidate;
+            }
         }
         return {};
     }
@@ -184,11 +192,23 @@ public:
             return *entry->second;
         }
         try {
+            wchar_t profile_value[2]{};
+            const bool profile = !missing_ && ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", profile_value, 2) == 1 && profile_value[0] == L'1';
+            const auto file_start = profile ? ::GetTickCount64() : 0;
             const winand::PackageFile file(path);
+            const auto file_done = profile ? ::GetTickCount64() : 0;
             const auto& plan = gs_plan.empty() &&
                 path.filename() == L"libclang_rt.ubsan_standalone-x86_64-android.so" ?
                 sanitizer_plan_ : gs_plan;
             const auto sites = plan.empty() ? TranslationSites{} : ReadTranslationSites(plan, file.bytes());
+            if (profile) {
+                const auto plan_done = ::GetTickCount64();
+                const auto name = winand::encode_text(path.filename().wstring(), winand::Encoding::Utf8);
+                std::fprintf(stderr, "[WinAnd ELF] %s: open=%llu ms, read+verify translation plan=%llu ms\n",
+                    name.c_str(), static_cast<unsigned long long>(file_done - file_start),
+                    static_cast<unsigned long long>(plan_done - file_done));
+                std::fflush(stderr);
+            }
             const auto relative = path.lexically_relative(system_).generic_u8string();
             std::string guest_path;
             if (!relative.empty() && !relative.starts_with(u8"../")) {
@@ -362,6 +382,8 @@ private:
     const std::filesystem::path& system_;
     const std::vector<std::filesystem::path>& dirs_;
     MissingImports* missing_;
+    mutable std::mutex paths_mutex_;
+    mutable std::map<std::filesystem::path,std::filesystem::path> paths_;
     std::filesystem::path sanitizer_plan_;
     HMODULE bionic_ = GetModuleHandleW(L"libbionic-win.dll");
     std::map<std::filesystem::path, std::unique_ptr<winand::elf::Image>> images_;
@@ -440,7 +462,10 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                         selected.wstring() + missing, ERROR_MOD_NOT_FOUND);
                 RecordDiagnostic(L"elf.imports.started", L"elf.loading", L"information",
                                  L"Resolving staged ELF dependencies", selected.filename().wstring());
+                const auto art_audit_start = ::GetTickCount64();
                 audit.Load(selected);
+                std::fprintf(stderr, "[WinAnd ART] ART import audit: %llu ms\n",
+                    static_cast<unsigned long long>(::GetTickCount64() - art_audit_start));
             }
             if (!imports.empty()) {
                 std::string message = "Unresolved ELF symbols (" + std::to_string(imports.size()) + "):\n";
@@ -487,7 +512,10 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             stage = L"art.initialization";
             RecordDiagnostic(L"art.initializers.started", stage, L"information",
                              L"Mapping ART and running ELF initializers", art.filename().wstring());
+            const auto art_load_start = ::GetTickCount64();
             const auto& image = libraries.Load(art, false, art_plan);
+            std::fprintf(stderr, "[WinAnd ART] ART ELF load: %llu ms\n",
+                static_cast<unsigned long long>(::GetTickCount64() - art_load_start));
             RecordDiagnostic(L"art.initializers.completed", L"art.initialization", L"information",
                              L"ART ELF initializers returned", art.filename().wstring());
             auto* create = image.FindFunction("JNI_CreateJavaVM");
@@ -503,7 +531,10 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             {
                 ArtLibraries framework(system, library_dirs, &framework_imports);
                 framework.LoadGuestUnwinder();
+                const auto framework_audit_start = ::GetTickCount64();
                 framework.Load(selected);
+                std::fprintf(stderr, "[WinAnd ART] Framework import audit: %llu ms\n",
+                    static_cast<unsigned long long>(::GetTickCount64() - framework_audit_start));
                 if (::GetEnvironmentVariableA("WINAND_ART_JDWP_CONNECT", nullptr, 0)) {
                     stage = L"jdwp.imports";
                     for (const auto* agent : {"libopenjdkjvmti.so", "libjdwp.so", "libdt_socket.so", "libnpt.so"}) {
@@ -532,7 +563,10 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             stage = L"framework.initialization";
             RecordDiagnostic(L"framework.initializers.started", stage, L"information",
                              L"Loading Android framework runtime", module);
+            const auto framework_load_start = ::GetTickCount64();
             const auto& framework = libraries.Load(selected);
+            std::fprintf(stderr, "[WinAnd ART] Framework ELF load: %llu ms\n",
+                static_cast<unsigned long long>(::GetTickCount64() - framework_load_start));
             auto* register_framework = framework.FindFunction("registerFrameworkNatives");
             if (!register_framework)
                 throw std::runtime_error("Missing registerFrameworkNatives export");

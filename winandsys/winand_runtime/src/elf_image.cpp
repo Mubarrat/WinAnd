@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <format>
 #include <optional>
@@ -21,6 +22,11 @@ namespace {
 
 using Bytes = std::span<const char>;
 using Init = void (BIONIC_CALL *)();
+
+bool ProfileElf() noexcept {
+    wchar_t value[2]{};
+    return ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", value, 2) == 1 && value[0] == L'1';
+}
 
 std::mutex syscall_traps_mutex;
 std::set<uintptr_t> syscall_traps;
@@ -309,6 +315,8 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
              std::span<const CodePatch> code_patches,
              std::span<const uint64_t> gs_sites, std::span<const uint64_t> syscall_sites) :
     path_(guest_path) {
+    const bool profile = !report_missing && ProfileElf();
+    const auto start_time = profile ? ::GetTickCount64() : 0;
     File file(bytes);
     const auto strings = file.At(file.Tag(5), file.Tag(10));
     for (const auto& dependency : ReadNeededLibraries(file)) {
@@ -317,6 +325,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
         }
         load_dependency(dependency);
     }
+    const auto dependencies_done = profile ? ::GetTickCount64() : 0;
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     const std::uint64_t page = system.dwPageSize;
@@ -543,6 +552,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
 
         // The import audit exposes symbol addresses for dependency lookup only.
         if (report_missing) return;
+        const auto relocations_done = profile ? ::GetTickCount64() : 0;
 
         std::vector<std::uintptr_t> initializers;
         const auto collect_initializer = [&](std::uintptr_t pointer) {
@@ -758,6 +768,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 syscall_traps_.push_back(pc);
             }
         }
+        const auto translation_done = profile ? ::GetTickCount64() : 0;
 
         DWORD previous = 0;
         if (allocation_size != end &&
@@ -796,6 +807,17 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 static_cast<uint16_t>(file.headers.size() / 56), tls_module_, FindFunction("__cfi_check")) != 0)
             throw std::runtime_error("Cannot register ELF program headers");
         phdrs_registered_ = true;
+        if (profile) {
+            const auto done = ::GetTickCount64();
+            std::fprintf(stderr, "[WinAnd ELF] %s: deps(inclusive)=%llu ms, map+reloc=%llu ms, "
+                "translate=%llu ms, protect+register=%llu ms, GS=%zu, syscalls=%zu, initializers=%zu\n",
+                path_.c_str(), static_cast<unsigned long long>(dependencies_done - start_time),
+                static_cast<unsigned long long>(relocations_done - dependencies_done),
+                static_cast<unsigned long long>(translation_done - relocations_done),
+                static_cast<unsigned long long>(done - translation_done),
+                gs_sites.size(), syscall_sites.size(), initializers.size());
+            std::fflush(stderr);
+        }
         initializers_ = std::move(initializers);
         if (initialization == Initialization::immediate) Initialize();
     } catch (...) {
@@ -808,11 +830,28 @@ void Image::Initialize() {
     if (initializers_.empty()) return;
     std::vector<std::uintptr_t> entries;
     entries.swap(initializers_);
+    const bool profile = ProfileElf();
+    const auto init_start = profile ? ::GetTickCount64() : 0;
+    if (profile) {
+        std::fprintf(stderr, "[WinAnd ELF] %s: entering %zu initializers\n", path_.c_str(), entries.size());
+        std::fflush(stderr);
+    }
     const winand::GuestFsScope tls;
     const auto base = reinterpret_cast<uintptr_t>(memory_);
     for (const auto entry : entries) {
         InitializerFault fault{};
-        if (run_initializer(reinterpret_cast<Init>(entry), &fault)) continue;
+        const auto started = profile ? ::GetTickCount64() : 0;
+        const bool success = run_initializer(reinterpret_cast<Init>(entry), &fault);
+        if (profile) {
+            const auto elapsed = ::GetTickCount64() - started;
+            if (!success || elapsed >= 50) {
+                std::fprintf(stderr, "[WinAnd ELF] %s initializer +0x%llx: %llu ms%s\n",
+                    path_.c_str(), static_cast<unsigned long long>(entry - base),
+                    static_cast<unsigned long long>(elapsed), success ? "" : " (fault)");
+                std::fflush(stderr);
+            }
+        }
+        if (success) continue;
         AddressInfo location{};
         const auto pc = DescribeAddress(reinterpret_cast<void*>(fault.instruction), location)
             ? std::format("image+{:#x}", fault.instruction - base)
@@ -820,6 +859,11 @@ void Image::Initialize() {
         throw std::runtime_error(std::format(
             "ELF initializer in {} at image+{:#x} faulted ({:#010x}, PC {}, accessed {:#x})",
             path_, entry - base, fault.code, pc, fault.accessed));
+    }
+    if (profile) {
+        std::fprintf(stderr, "[WinAnd ELF] %s: initializers(total)=%llu ms\n", path_.c_str(),
+            static_cast<unsigned long long>(::GetTickCount64() - init_start));
+        std::fflush(stderr);
     }
 }
 

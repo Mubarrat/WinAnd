@@ -45,6 +45,7 @@
 #include "libc/termios.h"
 #include "libc/vfs/path.h"
 #include "libc/vfs/mapping.h"
+#include "libc/vfs/devtools_snapshot.h"
 #include "libc/vfs/proc.h"
 #include "libc/vfs/socket.h"
 #include "libc/vfs/volume.h"
@@ -403,7 +404,11 @@ Descriptors& descriptors() {
 }
 
 const bionic::vfs::Mounts& mounts() {
-    static const auto configured = bionic::vfs::load_mounts();
+    static const auto configured = [] {
+        auto result = bionic::vfs::load_mounts();
+        bionic::vfs::publish_mount_snapshot(result, {});
+        return result;
+    }();
     return configured;
 }
 
@@ -1837,6 +1842,7 @@ int mount(const char* source, const char* target, const char*, uint64_t flags, c
         if (!S_ISDIR(metadata.st_mode)) return fail(20);
         std::lock_guard lock(bind_mount_mutex);
         if (!bind_mounts.try_emplace(to->guest, from->host).second) return fail(16);
+        bionic::vfs::publish_mount_snapshot(mounts(), bind_mounts);
         return 0;
     } catch (const std::bad_alloc&) {
         return fail(12);
@@ -1850,7 +1856,9 @@ int umount2(const char* target, int flags) {
         const auto path = resolve_disk_mutation(AT_FDCWD, target);
         if (!path) return -1;
         std::lock_guard lock(bind_mount_mutex);
-        return bind_mounts.erase(path->guest) ? 0 : fail(22);
+        if (!bind_mounts.erase(path->guest)) return fail(22);
+        bionic::vfs::publish_mount_snapshot(mounts(), bind_mounts);
+        return 0;
     } catch (const std::bad_alloc&) {
         return fail(12);
     }
