@@ -4,7 +4,7 @@ namespace winand::devtools {
 
 class DapAdapter {
 public:
-    int Run();
+    int Run(bool tcp = false, unsigned short port = 0);
 };
 
 } // namespace winand::devtools

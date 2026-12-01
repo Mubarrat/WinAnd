@@ -4,9 +4,11 @@
 #include "libc/tls.h"
 
 #include <cstdio>
+#include <charconv>
 #include <fstream>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace winand::runtime {
 namespace {
@@ -375,9 +377,27 @@ std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry, const
         ? package.Stage(guest) : std::wstring(dex_path);
     std::string class_path = "-Djava.class.path=";
     if (dex_length) class_path += winand::encode_text(probe_path, winand::Encoding::Utf8);
-    JavaVmOption options[] = {{boot.data(), nullptr}, {interpreted, nullptr},
-                              {no_image_compilation, nullptr}, {class_path.data(), nullptr}};
-    JavaVmArguments args{0x00010006, dex_length ? 4 : 3, options, 0};
+    std::vector<JavaVmOption> options{{boot.data(), nullptr}, {interpreted, nullptr},
+                                      {no_image_compilation, nullptr}};
+    if (dex_length) options.push_back({class_path.data(), nullptr});
+    char jdwp_port[6]{};
+    const DWORD port_size = ::GetEnvironmentVariableA("WINAND_ART_JDWP_PORT", jdwp_port, std::size(jdwp_port));
+    unsigned port = 0;
+    if (port_size) {
+        if (port_size >= std::size(jdwp_port)) return L"Invalid ART JDWP port.";
+        const auto parsed = std::from_chars(jdwp_port, jdwp_port + port_size, port);
+        if (parsed.ec != std::errc{} || parsed.ptr != jdwp_port + port_size || port == 0 || port > 65535)
+            return L"Invalid ART JDWP port.";
+    }
+    std::string jvmti = "-Xplugin:libopenjdkjvmti.so";
+    std::string agent;
+    if (port) {
+        agent = "-agentpath:libjdwp.so=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:" +
+            std::to_string(port);
+        options.push_back({jvmti.data(), nullptr});
+        options.push_back({agent.data(), nullptr});
+    }
+    JavaVmArguments args{0x00010006, static_cast<int>(options.size()), options.data(), 0};
     using Create = int (BIONIC_CALL *)(void**, void**, JavaVmArguments*);
     const winand::GuestFsScope tls;
     if (!tls.active()) return L"ART VM probe could not install guest FS TLS.";

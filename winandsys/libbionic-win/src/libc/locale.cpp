@@ -1,4 +1,4 @@
-#include "libc/locale.h"
+#include "libc/langinfo.h"
 #include "libc/malloc.h"
 
 #include <atomic>
@@ -94,4 +94,11 @@ bionic_locale_t uselocale(bionic_locale_t locale) {
 
 size_t __ctype_get_mb_cur_max() {
     return locale_width(thread_locale);
+}
+
+char* nl_langinfo(int item) {
+    static char utf8[] = "UTF-8";
+    static char ascii[] = "ANSI_X3.4-1968";
+    if (item != BIONIC_CODESET) return empty;
+    return __ctype_get_mb_cur_max() == 1 ? ascii : utf8;
 }

@@ -87,7 +87,7 @@ See the [roadmap](docs/ROADMAP.md) for proposed desktop integration, diagnostics
 
 ## Repository layout
 
-Developer Tools builds a headless DAP adapter with live launch diagnostics and a local VS Code extension. The WinUI workbench sources are archived. [Developer Tools setup and protocol](devtools/README.md).
+Developer Tools provides live diagnostics over DAP via stdin/stdout or loopback TCP, native debugging, and opt-in embedded ART JDWP. A packaged Breezy Weather launch returned JDWP 1.8 from Dalvik. The local VS Code extension uses the same adapter. The WinUI workbench sources are archived. [Developer Tools setup and protocol](devtools/README.md).
 
 | Directory | Contents |
 | --- | --- |

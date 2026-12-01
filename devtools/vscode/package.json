@@ -2,12 +2,14 @@
   "name": "winand-debug",
   "displayName": "WinAnd Diagnostics",
   "publisher": "winand-local",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "engines": {
     "vscode": "^1.85.0"
   },
   "main": "./extension.js",
-  "files": ["extension.js"],
+  "files": [
+    "extension.js"
+  ],
   "activationEvents": [
     "onDebugResolve:winand",
     "onCommand:winand.pickExecutable"
@@ -37,6 +39,18 @@
               "program": {
                 "type": "string",
                 "description": "Path to the packaged WinAnd executable."
+              },
+              "debugNative": {
+                "type": "boolean",
+                "default": false,
+                "description": "Stop at the native Windows loader breakpoint."
+              },
+              "javaPort": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65535,
+                "default": 0,
+                "description": "Request embedded ART JDWP on this IPv4 loopback port. Zero disables it."
               }
             }
           }

@@ -152,7 +152,7 @@ The filesystem abstraction should make Windows storage available through Android
 
 ## Android application diagnostics and Developer Tools
 
-The headless adapter captures packaged launches over DAP and exposes structured startup events to clients. VS Code can start diagnostic launches through the local extension. The adapter can query the version of an existing local JDWP endpoint. ART-hosted JDWP, interactive debugging, a loopback HTTP API, and a future GUI remain planned. The previous workbench is archived. [Developer Tools setup and protocol](../devtools/README.md).
+The headless adapter captures packaged launches over DAP and exposes structured startup events to clients. VS Code can start diagnostic launches through the local extension. The adapter supports native instruction stepping, disassembly, and one-shot source breakpoints. An opt-in ART socket agent returned a JDWP 1.8 version reply in a Breezy Weather launch. Java breakpoints and stepping, DEX decompilation, mixed Java/native debugging, a loopback HTTP API, and a future GUI remain planned. The previous workbench is archived. [Developer Tools setup and protocol](../devtools/README.md).
 
 WinAnd Developer Tools is intended to expose the internal behavior of applications running through WinAnd.
 

@@ -15,6 +15,19 @@
 #define BIONIC_NI_NUMERICSERV 0x08
 #define BIONIC_NI_DGRAM 0x10
 
+struct bionic_hostent {
+    char* h_name;
+    char** h_aliases;
+    int h_addrtype, h_length;
+    char** h_addr_list;
+};
+
+struct bionic_protoent {
+    char* p_name;
+    char** p_aliases;
+    int p_proto;
+};
+
 struct bionic_addrinfo {
     int ai_flags, ai_family, ai_socktype, ai_protocol;
     bionic_socklen_t ai_addrlen;
@@ -27,6 +40,8 @@ struct bionic_addrinfo {
 extern "C" {
 #endif
 
+BIONIC_API struct bionic_hostent* bionic_gethostbyname(const char* name);
+BIONIC_API struct bionic_protoent* bionic_getprotobyname(const char* name);
 BIONIC_API int bionic_getaddrinfo(const char* node, const char* service,
     const struct bionic_addrinfo* hints, struct bionic_addrinfo** result);
 BIONIC_API int android_getaddrinfofornet(const char* node, const char* service,

@@ -328,7 +328,9 @@ private:
                             filename == L"libicuuc.so";
                         if (public_icu && !std::filesystem::is_regular_file(path))
                             path = libraries.system_ / L"apex/com.android.i18n/lib64" / filename;
-                        if (filename == L"libnativehelper.so" && !std::filesystem::is_regular_file(path))
+                        const bool art_system_library = filename == L"libnativehelper.so" ||
+                            filename == L"libjdwp.so" || filename == L"libdt_socket.so";
+                        if (art_system_library && !std::filesystem::is_regular_file(path))
                             path = libraries.system_ / L"apex/com.android.art/lib64" / filename;
                     }
                     if (!std::filesystem::is_regular_file(path)) return nullptr;
@@ -588,6 +590,15 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     ArtLibraries framework(system, library_dirs, &framework_imports);
                     framework.LoadGuestUnwinder();
                     framework.Load(selected);
+                    if (::GetEnvironmentVariableA("WINAND_ART_JDWP_PORT", nullptr, 0)) {
+                        stage = L"jdwp.imports";
+                        for (const auto* agent : {"libopenjdkjvmti.so", "libjdwp.so", "libdt_socket.so", "libnpt.so"}) {
+                            const auto path = framework.Find(agent);
+                            if (path.empty())
+                                throw std::runtime_error("Missing staged ART debug library: " + std::string(agent));
+                            framework.Load(path);
+                        }
+                    }
                 }
                 for (const auto& [symbol, requesters] : framework_imports) {
                     for (const auto& requester : requesters)
@@ -596,11 +607,12 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                                          winand::decode_text(symbol));
                 }
                 if (!framework_imports.empty()) {
-                    const auto message = L"Unresolved framework ELF symbols: " +
+                    const auto message = L"Unresolved framework or JDWP ELF symbols: " +
                         std::to_wstring(framework_imports.size());
                     RecordDiagnostic(L"framework.imports.failed", stage, L"error", message, module);
                     return Fail(error, capacity, message, ERROR_PROC_NOT_FOUND);
                 }
+                stage = L"framework.imports";
                 RecordDiagnostic(L"framework.imports.completed", stage, L"information",
                                  L"Framework ELF dependencies resolved", module);
                 stage = L"framework.initialization";

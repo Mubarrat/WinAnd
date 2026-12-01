@@ -31,7 +31,7 @@ function activate(context) {
         }),
         vscode.debug.registerDebugConfigurationProvider("winand", {
             resolveDebugConfiguration(_folder, config) {
-                config.noDebug = true;
+                if (config.noDebug === undefined) config.noDebug = config.debugNative !== true;
                 return config;
             },
         }),

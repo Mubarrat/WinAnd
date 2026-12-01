@@ -1,3 +1,5 @@
+#include "libc/iconv.h"
+#include "libc/langinfo.h"
 #include "libc/fcntl.h"
 #include "libc/dirent.h"
 #include "libc/ifaddrs.h"
@@ -1923,6 +1925,68 @@ void guest_credentials_match_file_ownership_and_local_process_group() {
     require(close(fd) == 0 && unlink(child.c_str()) == 0 && rmdir(directory.c_str()) == 0);
 }
 
+void guest_iconv_retries_a_multibyte_character_after_insufficient_output() {
+    // Arrange
+    auto converter = iconv_open("UTF-8", "UTF-8");
+    require(converter != reinterpret_cast<bionic_iconv_t>(-1));
+    char input[]{static_cast<char>(0xc3), static_cast<char>(0xa9)};
+    char output[2]{};
+    char* read = input;
+    char* write = output;
+    size_t left = sizeof(input), capacity = 1;
+
+    // Act
+    const auto short_result = iconv(converter, &read, &left, &write, &capacity);
+    const auto short_error = errno;
+    const bool unchanged = read == input && left == sizeof(input) && write == output;
+    capacity = sizeof(output);
+    const auto complete = iconv(converter, &read, &left, &write, &capacity);
+
+    // Assert
+    require(short_result == static_cast<size_t>(-1) && short_error == 7 && unchanged);
+    require(complete == 0 && left == 0 && capacity == 0);
+    require(std::memcmp(input, output, sizeof(input)) == 0);
+    require(iconv_close(converter) == 0 && *nl_langinfo(BIONIC_CODESET));
+}
+
+void guest_jdwp_resolver_functions_return_android_records() {
+    // Arrange
+    bionic_in_addr expected{};
+    require(bionic_inet_aton("127.0.0.1", &expected) == 1);
+
+    // Act
+    const auto* host = bionic_gethostbyname("127.0.0.1");
+    const auto address = bionic_inet_addr("127.0.0.1");
+
+    // Assert
+    require(host && host->h_addrtype == 2 && host->h_length == 4);
+    require(host->h_addr_list && host->h_addr_list[0]);
+    require(std::memcmp(host->h_addr_list[0], &expected.s_addr, 4) == 0);
+    require(address == expected.s_addr && bionic_inet_addr("invalid") == UINT32_MAX);
+    const auto* protocol = bionic_getprotobyname("tcp");
+    require(protocol && protocol->p_proto == 6);
+}
+
+void guest_setvbuf_flushes_a_line_and_preserves_a_partial_line() {
+    // Arrange
+    auto* stream = bionic_tmpfile();
+    require(stream);
+    char storage[8]{};
+    require(bionic_setvbuf(stream, storage, 1, sizeof(storage)) == 0);
+    char result[4]{};
+    const int fd = bionic_fileno(stream);
+
+    // Act
+    const auto written = bionic_fwrite("a\nb", 1, 3, stream);
+    const auto visible = pread(fd, result, sizeof(result), 0);
+
+    // Assert
+    require(written == 3 && visible == 2 && std::string_view(result, 2) == "a\n");
+    require(bionic_fflush(stream) == 0);
+    require(pread(fd, result, sizeof(result), 0) == 3 && std::string_view(result, 3) == "a\nb");
+    require(bionic_fclose(stream) == 0);
+}
+
 void guest_setbuf_delays_output_until_flush_and_close() {
     // Arrange
     auto* stream = bionic_tmpfile();
@@ -2693,6 +2757,9 @@ void run_vfs_io_tests() {
     guest_fnmatch_applies_character_classes_and_path_rules();
     guest_select_reports_pipe_readiness();
     guest_pidfd_becomes_readable_when_its_process_exits();
+    guest_iconv_retries_a_multibyte_character_after_insufficient_output();
+    guest_jdwp_resolver_functions_return_android_records();
+    guest_setvbuf_flushes_a_line_and_preserves_a_partial_line();
     guest_setbuf_delays_output_until_flush_and_close();
     nftw_visits_children_before_directories_and_propagates_stop();
     guest_credentials_match_file_ownership_and_local_process_group();

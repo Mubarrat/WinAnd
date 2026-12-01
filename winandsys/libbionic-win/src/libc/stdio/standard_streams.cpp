@@ -34,7 +34,10 @@ struct StreamState {
     std::atomic<bool> eof{false};
     unsigned char pushback[4]{};
     size_t pushed = 0;
+    std::unique_ptr<char[]> owned_buffer;
     char* buffer = nullptr;
+    size_t buffer_capacity = 0;
+    bool line_buffered = false;
     size_t buffered = 0;
     bionic_stream* next_buffered = nullptr;
     std::recursive_mutex io;
@@ -619,16 +622,41 @@ int bionic_fflush(bionic_stream* stream) {
     return result;
 }
 
-void bionic_setbuf(bionic_stream* stream, char* buffer) {
+int bionic_setvbuf(bionic_stream* stream, char* buffer, int mode, size_t size) {
+    if (!stream || mode < 0 || mode > 2 || (buffer && size == 0 && mode != 2)) {
+        errno = 22;
+        return -1;
+    }
+    std::unique_ptr<char[]> storage;
+    if (mode == 2) {
+        buffer = nullptr;
+        size = 0;
+    } else if (!buffer) {
+        if (!size) size = guest_bufsiz;
+        storage.reset(new (std::nothrow) char[size]);
+        if (!storage) {
+            errno = 12;
+            return -1;
+        }
+        buffer = storage.get();
+    }
     std::lock_guard registry(buffered_mutex);
     auto lock = stream->state->lock_io();
-    if (flush_output(*stream) != 0) return;
+    if (flush_output(*stream) != 0) return -1;
     remove_buffered(stream);
+    stream->state->owned_buffer = std::move(storage);
     stream->state->buffer = buffer;
+    stream->state->buffer_capacity = size;
+    stream->state->line_buffered = mode == 1;
     if (buffer) {
         stream->state->next_buffered = buffered_streams;
         buffered_streams = stream;
     }
+    return 0;
+}
+
+void bionic_setbuf(bionic_stream* stream, char* buffer) {
+    bionic_setvbuf(stream, buffer, buffer ? 0 : 2, guest_bufsiz);
 }
 
 size_t bionic_fwrite(const void* data, size_t size, size_t count, bionic_stream* stream) {
@@ -649,11 +677,15 @@ size_t bionic_fwrite(const void* data, size_t size, size_t count, bionic_stream*
     size_t written = 0;
     while (written < total) {
         if (stream->state->buffer) {
-            if (stream->state->buffered == guest_bufsiz && flush_output(*stream) != 0) break;
-            const size_t chunk = (std::min)(total - written, guest_bufsiz - stream->state->buffered);
+            const auto capacity = stream->state->buffer_capacity;
+            if (stream->state->buffered == capacity && flush_output(*stream) != 0) break;
+            size_t chunk = (std::min)(total - written, capacity - stream->state->buffered);
+            const void* newline = stream->state->line_buffered ? std::memchr(bytes + written, '\n', chunk) : nullptr;
+            if (newline) chunk = static_cast<const char*>(newline) - (bytes + written) + 1;
             std::memcpy(stream->state->buffer + stream->state->buffered, bytes + written, chunk);
             stream->state->buffered += chunk;
             written += chunk;
+            if (newline && flush_output(*stream) != 0) break;
             continue;
         }
         const auto result = write_stream(*stream, bytes + written, total - written);

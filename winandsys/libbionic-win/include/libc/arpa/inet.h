@@ -14,6 +14,7 @@ struct bionic_in_addr {
 extern "C" {
 #endif
 
+BIONIC_API uint32_t bionic_inet_addr(const char* text);
 BIONIC_API int bionic_inet_aton(const char* text, struct bionic_in_addr* address);
 BIONIC_API char* bionic_inet_ntoa(struct bionic_in_addr address);
 BIONIC_API int bionic_inet_pton(int family, const char* text, void* address);

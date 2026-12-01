@@ -202,6 +202,14 @@ the plan for libart.so goes in bin/android/libart.so.winand-gs.json when
 that is the selected ELF. The sanitizer plan belongs beside the sanitizer
 ELF in system/lib64. The bridge validates both plans against the ELF bytes.
 
+### Embedded ART JDWP
+
+Set javaPort to an available loopback port in the DAP launch request.
+Use winand/jdwpVersion to verify the endpoint, then use winand/attachJava
+to inspect Java threads and suspended stacks. A Breezy Weather launch
+returned JDWP 1.8 from Dalvik. This verified debugger connectivity.
+Activity startup remains open.
+
 ### ART VM startup probe
 
 With the guest unwinder configured, generate plans using Python and

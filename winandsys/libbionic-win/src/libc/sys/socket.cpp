@@ -471,6 +471,29 @@ char* bionic_inet_ntoa(bionic_in_addr address) {
     return bionic_inet_ntop(BIONIC_AF_INET, &address, text, sizeof(text)) ? text : nullptr;
 }
 
+uint32_t bionic_inet_addr(const char* text) {
+    bionic_in_addr address{};
+    return bionic_inet_aton(text, &address) ? address.s_addr : UINT32_MAX;
+}
+
+bionic_hostent* bionic_gethostbyname(const char* name) {
+    if (!name || winsock_startup()) return nullptr;
+    auto* host = ::gethostbyname(name);
+    if (!host) return nullptr;
+    thread_local bionic_hostent result;
+    result = {host->h_name, host->h_aliases, host->h_addrtype, host->h_length, host->h_addr_list};
+    return &result;
+}
+
+bionic_protoent* bionic_getprotobyname(const char* name) {
+    if (!name || winsock_startup()) return nullptr;
+    auto* protocol = ::getprotobyname(name);
+    if (!protocol) return nullptr;
+    thread_local bionic_protoent result;
+    result = {protocol->p_name, protocol->p_aliases, protocol->p_proto};
+    return &result;
+}
+
 int bionic_inet_aton(const char* text, bionic_in_addr* address) {
     if (!text) return 0;
     uint32_t prefix = 0;

@@ -13,6 +13,7 @@ EXPORTS
     ptrace=bionic_ptrace_unsupported
     swprintf=bionic_swprintf PRIVATE
     vswprintf=bionic_vswprintf PRIVATE
+    setvbuf=bionic_setvbuf PRIVATE
     setbuf=bionic_setbuf PRIVATE
     prctl=bionic_prctl
     wcsnlen=bionic_wcsnlen PRIVATE
@@ -51,6 +52,9 @@ EXPORTS
     socketpair=bionic_socketpair PRIVATE
     gethostname=bionic_gethostname PRIVATE
     gai_strerror=bionic_gai_strerror PRIVATE
+    inet_addr=bionic_inet_addr PRIVATE
+    gethostbyname=bionic_gethostbyname PRIVATE
+    getprotobyname=bionic_getprotobyname PRIVATE
     inet_aton=bionic_inet_aton PRIVATE
     inet_ntoa=bionic_inet_ntoa PRIVATE
     inet_pton=bionic_inet_pton PRIVATE
