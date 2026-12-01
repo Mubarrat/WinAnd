@@ -305,24 +305,39 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
     if (!tls.active()) return L"ART VM startup could not install guest FS TLS.";
     void* vm = nullptr;
     void* env = nullptr;
+    const auto start = ::GetTickCount64();
     const int result = reinterpret_cast<Create>(entry)(&vm, &env, &args);
+    std::fprintf(stderr, "[WinAnd ART] JNI_CreateJavaVM: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - start));
+    std::fflush(stderr);
     if (result != 0 || !vm || !env)
         return L"ART JNI_CreateJavaVM returned " + std::to_wstring(result) + L".";
     vm_created = true;
     std::wstring registration_result;
     if (register_framework) {
         using Register = int (BIONIC_CALL *)(void*);
-            const int registered = reinterpret_cast<Register>(register_framework)(env);
+        const auto registration_start = ::GetTickCount64();
+        const int registered = reinterpret_cast<Register>(register_framework)(env);
+        std::fprintf(stderr, "[WinAnd ART] registerFrameworkNatives: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - registration_start));
+        std::fflush(stderr);
         registration_result = L" registerFrameworkNatives returned " + std::to_wstring(registered) + L".";
         if (registered == 0) {
+            const auto main_start = ::GetTickCount64();
             registration_result += InitializeMainThread(env);
+            std::fprintf(stderr, "[WinAnd ART] InitializeMainThread: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - main_start));
+            std::fflush(stderr);
+            const auto resources_start = ::GetTickCount64();
             registration_result += CheckFrameworkResources(env);
+            std::fprintf(stderr, "[WinAnd ART] CheckFrameworkResources: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - resources_start));
+            std::fflush(stderr);
         }
     }
     // The first three invocation slots are reserved by JNI.
     using Destroy = int (BIONIC_CALL *)(void*);
     const auto* functions = *static_cast<void***>(vm);
+    const auto destroy_start = ::GetTickCount64();
     const int destroyed = reinterpret_cast<Destroy>(functions[3])(vm);
+    std::fprintf(stderr, "[WinAnd ART] DestroyJavaVM: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - destroy_start));
+    std::fflush(stderr);
     return L"ART JNI_CreateJavaVM succeeded. DestroyJavaVM returned " +
         std::to_wstring(destroyed) + L"." + registration_result + L" Android Activity startup is unavailable.";
 }

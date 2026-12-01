@@ -536,6 +536,37 @@ void SourceStepping(const std::filesystem::path& adapter, const std::filesystem:
     session.Call(L"continue", Thread(thread)); session.Event(L"terminated"); session.Finish();
 }
 
+// A valid PE/PDB pair must not verify a breakpoint against an edited source copy.
+void SourceChecksum(const std::filesystem::path& adapter, const std::filesystem::path& program,
+                    const std::filesystem::path& source, bool tcp) {
+    wchar_t directory[MAX_PATH]{}, filename[MAX_PATH]{};
+    const auto length = ::GetTempPathW(MAX_PATH, directory);
+    Check(length && length < MAX_PATH && ::GetTempFileNameW(directory, L"WSC", 0, filename), "Temporary source file");
+    const std::filesystem::path mapped(filename);
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{mapped};
+    std::filesystem::copy_file(source, mapped, std::filesystem::copy_options::overwrite_existing);
+    {
+        std::ofstream edited(mapped, std::ios::binary | std::ios::app);
+        Check(static_cast<bool>(edited << "\n// intentionally changed after compilation\n"), "Edit mapped source");
+    }
+    DapSession session(adapter, tcp); session.Initialize();
+    const auto launch = session.Call(L"launch", {{L"program", Text(std::filesystem::absolute(program).wstring())},
+        {L"noDebug", Value{false}}, {L"stopOnEntry", Value{true}}, {L"mixedDebug", Value{false}},
+        {L"sourceFileMap", Value{Object{{std::filesystem::absolute(source).wstring(), Text(mapped.wstring())}}}}});
+    Check(Number(session.Event(L"process"), {L"body", L"systemProcessId"}) == Number(launch, {L"pid"}), "Source checksum process");
+    session.Call(L"configurationDone"); const auto thread = session.Stop(L"entry");
+    const auto line = SourceLine(source, "x = inner(x)");
+    const auto set = [&] { return Boolean(Items(session.Call(L"setBreakpoints", Breakpoint(mapped, line)), {L"breakpoints"}).at(0), {L"verified"}); };
+    Check(!set(), "Edited source must not verify (requires checksum-capable DbgHelp)");
+    std::filesystem::copy_file(source, mapped, std::filesystem::copy_options::overwrite_existing);
+    Check(set(), "Original source checksum should verify");
+    session.Call(L"continue", Thread(thread)); const auto hit = session.Stop(L"breakpoint");
+    const auto frame = session.Stack(hit).at(0);
+    Check(Number(frame, {L"line"}) == line && std::filesystem::equivalent(String(frame, {L"source", L"path"}), mapped),
+        "Breakpoint address round-trips to mapped source and requested line");
+    session.Finish();
+}
+
 void NativeInspection(const std::filesystem::path& adapter, const std::filesystem::path& program,
                       const std::filesystem::path& source, bool tcp) {
     DapSession session(adapter,tcp); session.Initialize();
@@ -641,6 +672,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (mode == L"--restart") RestartLaunch(adapter,program,tcp);
         else if (mode == L"--attach") NativeAttach(adapter,program,tcp);
         else if (mode == L"--source-step") SourceStepping(adapter, program, source, tcp);
+        else if (mode == L"--source-checksum") SourceChecksum(adapter, program, source, tcp);
         else if (mode == L"--inspection") NativeInspection(adapter, program, source, tcp);
         else if (mode == L"--exception") UnhandledException(adapter, program, tcp);
         else { Check(mode.empty() || mode == L"--native", "Unknown test mode"); Diagnostic(adapter, program, source, mode == L"--native", tcp, expected); }

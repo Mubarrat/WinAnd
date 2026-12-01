@@ -1,6 +1,9 @@
 #include "live_capture.h"
 #include "encoding.h"
 #include <dbghelp.h>
+#include <bcrypt.h>
+#include <array>
+#include <fstream>
 #include <algorithm>
 #include <stdexcept>
 #include <memory>
@@ -13,11 +16,13 @@ struct HandleCloser { void operator()(HANDLE handle) const noexcept { ::CloseHan
 using Handle = std::unique_ptr<void, HandleCloser>;
 }
 void LiveCapture::CleanupSymbols() noexcept {
+    source_validation_.clear();
     if (symbols_) ::SymCleanup(process_);
     symbols_ = false;
 }
 
 void LiveCapture::LoadSymbols(HANDLE file, DWORD64 base) {
+    source_validation_.clear();
     wchar_t path[32768]{};
     const DWORD length = file && file != INVALID_HANDLE_VALUE ? ::GetFinalPathNameByHandleW(file, path, static_cast<DWORD>(std::size(path)), FILE_NAME_NORMALIZED) : 0;
     std::wstring image = length && length < std::size(path) ? std::wstring(path, length) : L"";
@@ -37,6 +42,50 @@ void LiveCapture::LoadSymbols(HANDLE file, DWORD64 base) {
 }
 
 
+// PDB matching the PE does not imply that an on-disk source file matches the PDB.
+// Old system DbgHelp versions may not expose the optional checksum API.
+bool LiveCapture::MatchesSource(DWORD64 module, const std::wstring& recorded, const std::wstring& mapped) const {
+    std::error_code ec;
+    const auto modified = std::filesystem::last_write_time(mapped, ec);
+    if (ec) return false;
+    const auto size = std::filesystem::file_size(mapped, ec);
+    if (ec) return false;
+    const auto key = std::make_tuple(module, recorded, mapped);
+    if (const auto found = source_validation_.find(key); found != source_validation_.end() &&
+        found->second.modified == modified && found->second.size == size) return found->second.matches;
+    const auto verify = [&]() {
+        using Checksum = BOOL (WINAPI*)(HANDLE, ULONG64, PCWSTR, DWORD*, BYTE*, DWORD, DWORD*);
+        const auto library = ::GetModuleHandleW(L"dbghelp.dll");
+        const auto checksum = library ? reinterpret_cast<Checksum>(::GetProcAddress(library, "SymGetSourceFileChecksumW")) : nullptr;
+        if (!checksum) return true; // Legacy API: path validation only, no claim of checksum verification.
+        DWORD kind = 0, length = 0;
+        std::array<BYTE, 64> expected{}, actual{};
+        if (!checksum(process_, module, recorded.c_str(), &kind, expected.data(),
+                      static_cast<DWORD>(expected.size()), &length) || !length) return true;
+        // CodeView checksum types: MD5, SHA-1, SHA-256. Also accept CryptoAPI IDs.
+        const wchar_t* name = nullptr;
+        if (kind == 1 || kind == 0x8003) name = BCRYPT_MD5_ALGORITHM;
+        else if (kind == 2 || kind == 0x8004) name = BCRYPT_SHA1_ALGORITHM;
+        else if (kind == 3 || kind == 0x800c) name = BCRYPT_SHA256_ALGORITHM;
+        if (!name) return true;
+        if (length > actual.size() || size > 64 * 1024 * 1024ULL) return false;
+        std::ifstream source(std::filesystem::path(mapped), std::ios::binary);
+        if (!source) return false;
+        std::vector<unsigned char> bytes(static_cast<size_t>(size));
+        if (size && !source.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) return false;
+        if (source.peek() != std::char_traits<char>::eof()) return false;
+        BCRYPT_ALG_HANDLE algorithm{};
+        if (::BCryptOpenAlgorithmProvider(&algorithm, name, nullptr, 0) < 0) return false;
+        const auto status = ::BCryptHash(algorithm, nullptr, 0, bytes.data(), static_cast<ULONG>(bytes.size()), actual.data(), length);
+        ::BCryptCloseAlgorithmProvider(algorithm, 0);
+        return status >= 0 && std::equal(expected.begin(), expected.begin() + length, actual.begin());
+    };
+    const bool matches = verify();
+    if (source_validation_.size() >= 8192) source_validation_.clear();
+    source_validation_.insert_or_assign(key, SourceValidation{modified, size, matches});
+    return matches;
+}
+
 std::optional<DWORD64> LiveCapture::ResolveSourceLine(const std::wstring& path, DWORD line) const {
     if (!StoppedThread()) return std::nullopt;
     if (!symbols_) return {};
@@ -52,8 +101,14 @@ std::optional<DWORD64> LiveCapture::ResolveSourceLine(const std::wstring& path, 
         const auto actual = source_paths_.Existing(location.FileName);
         const auto expected = source_paths_.Existing(path);
         if (!actual || !expected || !SourcePaths::Equal(SourcePaths::Normalize(*actual), SourcePaths::Normalize(*expected))) continue;
-        if (result && *result != location.Address) return {};
-        result = location.Address;
+        // Round-trip through the address lookup: a breakpoint must not be reported
+        // verified when the address actually maps to a different file or line.
+        const auto address = location.Address;
+        const auto resolved = NativeSource(address);
+        if (!resolved || resolved->second != line || !SourcePaths::Equal(
+            SourcePaths::Normalize(resolved->first), SourcePaths::Normalize(*expected))) continue;
+        if (result && *result != address) return {};
+        result = address;
     }
     return result;
 }
@@ -78,7 +133,10 @@ std::optional<std::pair<std::wstring, DWORD>> LiveCapture::NativeSource(DWORD64 
     DWORD64 distance = 0;
     if (::SymFromAddrW(process_, address, &distance, symbol) && (symbol->Flags & SYMFLAG_FUNCTION) &&
         (line_address < symbol->Address || (symbol->Size && distance >= symbol->Size))) return {};
-    if (const auto mapped = source_paths_.Existing(recorded)) return std::make_pair(*mapped, line);
+    IMAGEHLP_MODULEW64 info{}; info.SizeOfStruct = sizeof(info);
+    if (!::SymGetModuleInfoW64(process_, module, &info) || info.PdbUnmatched || info.DbgUnmatched) return {};
+    if (const auto mapped = source_paths_.Existing(recorded); mapped && MatchesSource(module, recorded, *mapped))
+        return std::make_pair(*mapped, line);
     return {};
 }
 

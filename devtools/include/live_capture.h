@@ -9,6 +9,7 @@
 #include <set>
 #include <string_view>
 #include <cstdint>
+#include <tuple>
 #include "elf_symbols.h"
 #include "source_paths.h"
 
@@ -68,7 +69,7 @@ public:
     bool IsStepStop() const noexcept { return step_stop_; }
     std::vector<DWORD64> NativeStack(DWORD thread = 0) const;
     std::vector<NativeFrame> NativeFrames(DWORD thread = 0) const;
-    void SetSourcePaths(SourcePaths paths) { source_paths_ = std::move(paths); }
+    void SetSourcePaths(SourcePaths paths) { source_paths_ = std::move(paths); source_validation_.clear(); }
     std::wstring NativeFunction(DWORD64 address) const;
     std::optional<std::pair<std::wstring, DWORD>> NativeSource(DWORD64 address) const;
     CONTEXT NativeRegisters(DWORD thread = 0) const;
@@ -120,6 +121,13 @@ private:
     bool symbols_ = false;
     std::wstring symbol_path_;
     SourcePaths source_paths_;
+    struct SourceValidation {
+        std::filesystem::file_time_type modified;
+        std::uintmax_t size;
+        bool matches;
+    };
+    mutable std::map<std::tuple<DWORD64, std::wstring, std::wstring>, SourceValidation> source_validation_;
+    bool MatchesSource(DWORD64 module, const std::wstring& recorded, const std::wstring& mapped) const;
     DWORD64 rearm_address_ = 0;
     DWORD rearm_thread_ = 0;
     bool step_stop_ = false;

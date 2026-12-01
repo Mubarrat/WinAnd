@@ -29,6 +29,11 @@ target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
 target_link_libraries(winand_elf PRIVATE libbionic-win)
 
+add_executable(winand_elf_export_index_tests tests/elf_export_index_tests.cpp)
+winand_apply_defaults(winand_elf_export_index_tests)
+target_include_directories(winand_elf_export_index_tests PRIVATE include)
+add_test(NAME winand_runtime.elf_export_index COMMAND winand_elf_export_index_tests)
+
 add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_vm_startup.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win bcrypt)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "elf_export_index.h"
+
 #include <span>
 #include <optional>
 #include <cstdint>
@@ -72,6 +74,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> load_ranges_;
     std::vector<Symbol> functions_;
     std::vector<Symbol> objects_;
+    ExportIndex function_index_, object_index_, tls_index_;
     std::vector<std::uintptr_t> initializers_;
     std::vector<std::uintptr_t> syscall_traps_;
 };

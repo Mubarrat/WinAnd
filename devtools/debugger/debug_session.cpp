@@ -852,6 +852,7 @@ int RunDebugSession(SOCKET socket) {
                         if (!(line >= 1 && line <= MAXDWORD && std::floor(line) == line) || !policy_for(point).Valid()) { order.push_back(0); continue; }
                         auto found = std::find_if(old.begin(), old.end(), [&](const auto& p) { return p.line == line; });
                         auto next = found == old.end() ? SourceBreakpoint{next_breakpoint_id++, static_cast<DWORD>(line)} : *found;
+                        next.address = 0; // Revalidate a previously bound line after an explicit source-breakpoint update.
                         next.policy = policy_for(point); target.push_back(next); order.push_back(next.id);
                     }
                     bind_source(false);
@@ -861,7 +862,7 @@ int RunDebugSession(SOCKET socket) {
                         else {
                             const auto& point = target[valid++];
                             Object result{{L"id", Value{point.id}}, {L"line", Value{double(point.line)}}, {L"verified", Value{point.address != 0}}};
-                            if (!point.address) result.emplace(L"message", Value{std::wstring(L"Waiting for a native stop and matching loaded PDB.")});
+                            if (!point.address) result.emplace(L"message", Value{std::wstring(L"Requires a matching PDB, matching source contents and an executable line.")});
                             breaks.emplace_back(std::move(result));
                         }
                     }

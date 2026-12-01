@@ -537,6 +537,10 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 base + address, Number(symbols, offset + 16, 8)});
         }
 
+        function_index_.Build(functions_, [](const Symbol& symbol) -> const std::string& { return symbol.name; });
+        object_index_.Build(objects_, [](const Symbol& symbol) -> const std::string& { return symbol.name; });
+        tls_index_.Build(tls_symbols_, [](const auto& symbol) -> const std::string& { return symbol.first; });
+
         // The import audit exposes symbol addresses for dependency lookup only.
         if (report_missing) return;
 
@@ -853,25 +857,20 @@ void Image::Release() noexcept {
 }
 
 void* Image::FindFunction(std::string_view name) const {
-    for (const auto& symbol : functions_)
-        if (symbol.name == name)
-            return symbol.address;
-    return nullptr;
+    const auto index = function_index_.Find(name);
+    return index ? functions_[*index].address : nullptr;
 }
 
 void* Image::FindSymbol(std::string_view name) const {
     if (auto* function = FindFunction(name)) return function;
-    for (const auto& symbol : objects_) {
-        if (symbol.name == name) return symbol.address;
-    }
-    return nullptr;
+    const auto index = object_index_.Find(name);
+    return index ? objects_[*index].address : nullptr;
 }
 
 std::optional<Image::TlsSymbol> Image::FindTlsSymbol(std::string_view name) const {
-    for (const auto& [symbol, offset] : tls_symbols_) {
-        if (symbol == name) return TlsSymbol{tls_module_, offset, tls_size_};
-    }
-    return std::nullopt;
+    const auto index = tls_index_.Find(name);
+    if (!index) return std::nullopt;
+    return TlsSymbol{tls_module_, tls_symbols_[*index].second, tls_size_};
 }
 
 bool Image::DescribeAddress(const void* address, AddressInfo& result) const noexcept {

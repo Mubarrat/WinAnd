@@ -1,0 +1,51 @@
+name: DevTools Windows regression
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'devtools/**'
+      - 'common/**'
+      - 'winandsys/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - '.github/workflows/devtools-windows.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'devtools/**'
+      - 'common/**'
+      - 'winandsys/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - '.github/workflows/devtools-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Configure
+        run: cmake --preset ninja-clang-cl-debug
+      - name: Build
+        run: cmake --build --preset build-ninja-clang-debug
+      - name: Test
+        run: ctest --test-dir build/winand -R 'winand_devtools|winand_runtime.elf_export_index' --output-on-failure
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-ctest-log
+          path: build/winand/Testing/Temporary/LastTest.log
