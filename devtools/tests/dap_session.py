@@ -58,14 +58,11 @@ def run(adapter, program, expected_event=None, transport=None):
     native = stop or expected_event == "--native"
     if native:
         expected_event = None
-    env = {key: value for key, value in os.environ.items() if "_PROBE" not in key.upper()
-           or not key.upper().startswith("WINAND_")}
-    env = {key: value for key, value in env.items() if key.upper() != "WINAND_ANDROID_SO_AUDIT"}
     tcp = transport == "--tcp"
     command_line = [adapter, "--tcp", "0"] if tcp else [adapter]
     with ExitStack() as resources:
         process = resources.enter_context(subprocess.Popen(command_line, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE if tcp else None, env=env))
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE if tcp else None, env=os.environ))
         try:
             reader, writer = process.stdout, process.stdin
             if tcp:
@@ -112,6 +109,12 @@ def run(adapter, program, expected_event=None, transport=None):
                     assert frames == [dict(id="0x42", typeTag=1, typeId="0x11", methodId="0x22", codeIndex="0x33")]
                     assert send("winand/resumeJava")["body"]["suspended"] is False
                     serving.result(timeout=5)
+            if native and not stop:
+                source = Path(__file__).resolve().with_name("diagnostic_fixture.cpp")
+                line = next(number for number, text in enumerate(source.read_text().splitlines(), 1)
+                            if 'std::fputs("Launching diagnostic fixture' in text)
+                initial_bp = send("setBreakpoints", source={"path": str(source)}, breakpoints=[{"line": line}])
+                assert initial_bp["body"]["breakpoints"][0]["verified"] is False
             launch = send("launch", program=program, noDebug=not native)
             started = receive(reader)
             assert started["event"] == "process"
@@ -119,6 +122,9 @@ def run(adapter, program, expected_event=None, transport=None):
 
             output = []
             if native:
+                if not stop:
+                    resolved = receive(reader)
+                    assert resolved["event"] == "breakpoint" and resolved["body"]["breakpoint"]["verified"], resolved
                 stopped = receive(reader)
                 assert stopped["event"] == "stopped" and stopped["body"]["reason"] == "entry"
                 thread = stopped["body"]["threadId"]
@@ -151,7 +157,7 @@ def run(adapter, program, expected_event=None, transport=None):
                 rip = next(item["value"] for item in registers if item["name"] == "rip")
                 assert rip == first[0]["instructionPointerReference"]
                 assert send("evaluate", frameId=first[0]["id"], expression="$rip")["body"]["result"] == rip
-                if "WINAND_LLVM_DISASSEMBLER" in env or Path(adapter).with_name("LLVM-C.dll").is_file():
+                if "WINAND_LLVM_DISASSEMBLER" in os.environ or Path(adapter).with_name("LLVM-C.dll").is_file():
                     reference = first[0]["instructionPointerReference"]
                     decoded = send("disassemble", memoryReference=reference, instructionCount=3)["body"]["instructions"]
                     assert len(decoded) == 3 and decoded[0]["address"] == reference

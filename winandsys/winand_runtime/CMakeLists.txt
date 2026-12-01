@@ -28,7 +28,7 @@ winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(winand_elf PRIVATE libbionic-win)
 
-add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_vm_probe.cpp)
+add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_vm_startup.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win bcrypt)
 add_dependencies(winand_runtime winand_art_bridge)

@@ -3,7 +3,7 @@
 The protocol adapter is the active DevTools build. Start it as a child
 process from a DAP client or test harness, with stdin and stdout connected
 to pipes. It uses the packaged EXE's normal launch path and consumes its
-stdout and stderr. Tests do not need to set ART probe flags.
+stdout and stderr. Runtime investigation uses the packaged EXE?s normal launch path.
 
 The main CMake build places winand_devtools_adapter.exe in
 build/winand/devtools/bin. The WinUI workbench sources are archived in
@@ -22,7 +22,7 @@ Extension Manager CLI (`vsce`).
     code .
 
 If the workspace was already open, run **Developer: Reload Window**.
-Use extension version 0.0.2 or newer so VS Code activates the adapter
+Use extension version 0.0.5 or newer so VS Code activates the adapter
 when it resolves a WinAnd launch. Select **WinAnd: Launch diagnostics**
 in Run and Debug and press F5. Pick the packaged WinAnd EXE. The Debug Console shows the
 live launch output, including the structured startup diagnostics. To pin a
@@ -32,9 +32,10 @@ Set winand.adapterPath in VS Code settings if you use a different build
 directory. Relative paths are evaluated from the workspace root.
 This configuration uses DAP diagnostic launch mode.
 
-The workspace uses one WinAnd DAP configuration. To request the adapter's
-native startup stop, set debugNative to true on that configuration and
-launch with F5. For a direct DAP client, send launch with noDebug set to
+The workspace uses one WinAnd DAP configuration. F5 enables native
+debugging by default and skips the Windows loader stop after configuration.
+Set stopOnEntry to true to inspect the loader. Set debugNative to false for a diagnostics-only
+launch. For a direct DAP client, send launch with noDebug set to
 false. The adapter stops at the Windows loader breakpoint and supports
 continuing the target. While stopped, request a native stack trace or set
 the stepping granularity to instruction to single-step. Stack frames are
@@ -44,7 +45,9 @@ native thread. Send setInstructionBreakpoints with an absolute hexadecimal
 instructionReference. An empty list clears it. While stopped, the adapter
 also accepts one native source breakpoint through setBreakpoints. It
 resolves an exact executable source line through a loaded PDB and removes
-the source breakpoint after the first hit.
+the source breakpoint after the first hit. Breakpoints sent during startup
+remain pending until the loader stop or a subsequent DLL load supplies
+the matching PDB.
 
 The main CMake build stages x64 LLVM-C.dll beside the adapter when the
 LLVM toolchain supplies it. Set WINAND_LLVM_DECODER at configure time to

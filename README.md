@@ -13,7 +13,7 @@ WinAnd packages Android apps as Windows executables and provides a Windows-nativ
 | Stock ART | The packaged Breezy Weather launch resolved all strong imports in the staged ART and framework ELF dependency graphs and started and shut down the interpreted Android 17 x86-64 VM. |
 | VM and app launch | Breezy Weather reached framework JNI registration and main Looper setup. System context creation failed with a boot-class-loader NoClassDefFoundError. The Activity has yet to start. |
 
-See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import audit, and probe setup.
+See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import checks, and DevTools launch setup.
 
 
 ## Build and test on Windows

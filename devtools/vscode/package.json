@@ -2,7 +2,7 @@
   "name": "winand-debug",
   "displayName": "WinAnd Diagnostics",
   "publisher": "winand-local",
-  "version": "0.0.3",
+  "version": "0.0.5",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -42,7 +42,7 @@
               },
               "debugNative": {
                 "type": "boolean",
-                "default": false,
+                "default": true,
                 "description": "Stop at the native Windows loader breakpoint."
               },
               "javaPort": {

@@ -12,6 +12,13 @@
 #include <fcntl.h>
 #include <io.h>
 #include <iostream>
+#include <map>
+#include <set>
+#include <chrono>
+#include <fstream>
+#include <regex>
+#include <cwctype>
+#include <tuple>
 
 namespace {
 
@@ -258,6 +265,31 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
     DiagnosticSession session;
     std::unique_ptr<JdwpSession> java;
     bool java_suspended = false;
+    bool java_initial_stop = false;
+    std::unique_ptr<JdwpListener> java_listener;
+    bool break_unhandled = true;
+    uint32_t java_exception_request = 0;
+    std::optional<JdwpEvent> java_exception;
+    std::map<double, std::pair<uint64_t, unsigned>> java_objects;
+    double next_object = 2000000000;
+    std::map<uint64_t, double> java_thread_ids;
+    std::map<double, uint64_t> java_threads;
+    std::map<double, std::wstring> java_names;
+    std::map<double, Value::Object> java_frames;
+    double next_java_thread = 1000000000, next_java_frame = 1000000000;
+    uint32_t java_step = 0;
+    std::vector<std::pair<unsigned, uint64_t>> java_holds;
+    std::vector<std::filesystem::path> java_roots;
+    struct JavaBreakpoint {
+        double id;
+        unsigned line;
+        std::wstring signature;
+        std::vector<uint32_t> requests;
+        std::set<std::tuple<uint64_t, uint64_t, uint64_t>> bound;
+    };
+    struct JavaSource { uint32_t prepare = 0, inner_prepare = 0; std::vector<JavaBreakpoint> points; };
+    std::map<std::wstring, JavaSource> java_sources;
+    double next_breakpoint_id = 2;
     bool initialized = false;
     double sequence = 0;
     std::string payload;
@@ -265,18 +297,225 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
     bool write_failed = false;
     std::size_t sent_output = 0;
     bool report_exit = false;
+    bool stop_on_entry = true;
+    bool configuration_done = false;
+    bool waiting_at_loader = false;
+    struct SourceBreakpoint { double id; DWORD line; DWORD64 address = 0; };
+    std::map<std::wstring, std::vector<SourceBreakpoint>> native_sources;
+    std::set<DWORD64> native_bound;
+    std::map<double, DWORD> native_register_frames;
+    std::map<double, std::pair<DWORD, unsigned>> native_local_frames;
+    std::map<double, double> native_local_refs;
+    double next_native_local = 500000000;
+    double next_native_frame = 1;
     const auto event = [&](std::wstring name, Object body = {}) {
         write_failed |= !WriteFrame(transport.peer, {{L"seq", Value{++sequence}}, {L"type", Value{std::wstring(L"event")}},
                     {L"event", Value{std::move(name)}}, {L"body", Value{std::move(body)}}});
     };
+    const auto bind_source = [&](bool notify = true) {
+        if (!live.StoppedThread()) return;
+        std::set<DWORD64> wanted;
+        for (auto& [path, points] : native_sources) for (auto& point : points) {
+            const auto previous = point.address;
+            if (point.address && !live.HasSourceBreakpoint(point.address)) point.address = 0;
+            if (!point.address) {
+                const auto address = live.ResolveSourceLine(path, point.line);
+                if (address && live.SetSourceBreakpoint(*address, true)) point.address = *address;
+            }
+            if (point.address) wanted.insert(point.address);
+            if (notify && previous != point.address) event(L"breakpoint", {{L"reason", Value{std::wstring(L"changed")}},
+                {L"breakpoint", Value{Object{{L"id", Value{point.id}}, {L"verified", Value{point.address != 0}}, {L"line", Value{double(point.line)}}}}}});
+        }
+        for (auto address : native_bound) if (!wanted.count(address) && !live.SetSourceBreakpoint(address, false)) wanted.insert(address);
+        native_bound = std::move(wanted);
+    };
+    const auto java_id = [&](uint64_t raw) {
+        const auto old = java_thread_ids.find(raw);
+        if (old != java_thread_ids.end()) return old->second;
+        const auto id = next_java_thread++;
+        java_thread_ids.emplace(raw, id);
+        java_threads.emplace(id, raw);
+        java_names.emplace(id, L"Java " + JdwpSession::FormatId(raw));
+        return id;
+    };
+    const auto refresh_java_threads = [&] {
+        if (!java || live.StoppedThread()) return;
+        std::set<double> active;
+        for (const auto& thread : java->Threads()) {
+            const auto raw = JdwpSession::ParseId(thread.string({L"id"}).value_or(L""));
+            const auto id = java_id(raw);
+            java_names[id] = L"Java: " + thread.string({L"name"}).value_or(JdwpSession::FormatId(raw));
+            active.insert(id);
+        }
+        for (auto it = java_names.begin(); it != java_names.end();) {
+            if (active.count(it->first)) { ++it; continue; }
+            java_thread_ids.erase(java_threads.at(it->first)); java_threads.erase(it->first);
+            it = java_names.erase(it);
+        }
+    };
+    const auto expand_references = [&](Value::Array values) {
+        for (auto& value : values) {
+            auto* fields = std::get_if<Object>(&value.data);
+            if (!fields) continue;
+            auto id = value.string({L"objectId"}); auto tag = value.number({L"objectTag"});
+            if (id && tag && java_objects.size() < 100000) {
+                auto reference = next_object++;
+                java_objects.emplace(reference, std::make_pair(JdwpSession::ParseId(*id), static_cast<unsigned>(*tag)));
+                (*fields)[L"variablesReference"] = Value{reference};
+                try {
+                    auto count = java->ChildCount(JdwpSession::ParseId(*id), static_cast<unsigned>(*tag));
+                    (*fields)[*tag == '[' ? L"indexedVariables" : L"namedVariables"] = Value{double(count)};
+                } catch (const std::exception&) {}
+            }
+            fields->erase(L"objectId"); fields->erase(L"objectTag");
+        }
+        return values;
+    };
+    const auto configure_java_exception = [&] {
+        if (!java) return;
+        if (java_exception_request) { java->Clear(4, java_exception_request); java_exception_request = 0; }
+        if (break_unhandled) java_exception_request = java->Exceptions(false, true);
+    };
+    const auto resume_java = [&] {
+        if (!java || live.StoppedThread()) throw std::runtime_error("Resume the native Windows stop before issuing a JDWP command.");
+        while (!java_holds.empty()) {
+            const auto [policy, thread] = java_holds.back();
+            if (policy == 2) java->Resume(); else if (policy == 1) java->ResumeThread(thread);
+            java_holds.pop_back();
+        }
+        java_suspended = false; java_initial_stop = false; java_frames.clear(); java_objects.clear(); java_exception.reset();
+    };
+    const auto java_signature = [&](const std::wstring& file) {
+        const auto path = std::filesystem::path(file);
+        std::wstring package;
+        std::ifstream source(path, std::ios::binary);
+        if (source) {
+            std::string text(65536, '\0'); source.read(text.data(), static_cast<std::streamsize>(text.size())); text.resize(static_cast<size_t>(source.gcount()));
+            std::smatch match;
+            if (std::regex_search(text, match, std::regex(R"(\bpackage\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*;)"))) {
+                package = winand::decode_text(match[1].str());
+                std::replace(package.begin(), package.end(), L'.', L'/'); package += L"/";
+            }
+        } else {
+            auto relative = path;
+            for (const auto& root : java_roots) {
+                auto candidate = path.lexically_relative(root);
+                if (!candidate.empty() && *candidate.begin() != L"..") { relative = candidate; break; }
+            }
+            if (!relative.is_absolute()) {
+                package = relative.parent_path().generic_wstring(); if (!package.empty()) package += L"/";
+            }
+        }
+        return L"L" + package + path.stem().wstring() + L";";
+    };
+    const auto bind_java = [&](JavaSource& source, const std::wstring& prepared = L"") {
+        if (!java || live.StoppedThread() || source.points.empty()) return;
+        auto outer = source.points.front().signature;
+        auto pattern = outer.substr(1, outer.size() - 2);
+        std::replace(pattern.begin(), pattern.end(), L'/', L'.');
+        if (!source.prepare) source.prepare = java->ClassPrepare(pattern);
+        if (!source.inner_prepare) source.inner_prepare = java->ClassPrepare(pattern + L"$*");
+        std::vector<std::wstring> signatures;
+        if (prepared.empty()) {
+            signatures.push_back(outer);
+            auto nested = java->LoadedNestedClasses(outer);
+            signatures.insert(signatures.end(), nested.begin(), nested.end());
+        } else if (prepared == outer || prepared.starts_with(outer.substr(0, outer.size()-1) + L"$")) signatures.push_back(prepared);
+        for (auto& point : source.points) for (const auto& signature : signatures) {
+            for (const auto& location : java->ResolveLine(signature, point.line)) {
+                const auto key = std::make_tuple(location.type, location.method, location.index);
+                if (point.bound.count(key)) continue;
+                point.requests.push_back(java->Breakpoint(location)); point.bound.insert(key);
+            }
+        }
+    };
+    const auto bind_all_java = [&] {
+        for (auto& [path, source] : java_sources) {
+            bind_java(source);
+            for (const auto& point : source.points) if (!point.requests.empty())
+                event(L"breakpoint", {{L"reason", Value{std::wstring(L"changed")}}, {L"breakpoint", Value{Object{{L"id", Value{point.id}}, {L"verified", Value{true}}, {L"line", Value{double(point.line)}}}}}});
+        }
+    };
+    const auto java_stop = [&](uint64_t thread, const std::wstring& reason, bool all) {
+        event(L"stopped", {{L"reason", Value{reason}}, {L"threadId", Value{java_id(thread)}}, {L"allThreadsStopped", Value{false}}, {L"description", Value{std::wstring(all ? L"Java VM suspended" : L"Java thread suspended")}}});
+    };
+    const auto report_java_error = [&](const std::exception& failure) {
+        event(L"output", {{L"category", Value{std::wstring(L"stderr")}}, {L"output", Value{L"JDWP: " + winand::decode_text(failure.what()) + L"\n"}}});
+    };
+    const auto poll_java = [&] {
+        if (live.StoppedThread()) return;
+        if (!java && java_listener && live.Running() && configuration_done) {
+            try {
+                java = java_listener->Poll(live.Pid());
+                if (java) { java_listener.reset(); configure_java_exception(); bind_all_java(); refresh_java_threads(); }
+            } catch (const std::exception& failure) { report_java_error(failure); }
+        }
+        if (!java) return;
+        try {
+            const auto events = java->PollEvents();
+            if (events.empty()) return;
+            const auto policy = events.front().policy;
+            uint64_t thread = 0; std::wstring reason; bool entry = false, death = false;
+            std::optional<JdwpEvent> exception;
+            for (const auto& e : events) {
+                if (e.thread && !thread) thread = e.thread;
+                if (e.kind == 90) { entry = true; if (stop_on_entry) { reason = L"entry"; thread = e.thread; } }
+                if (e.kind == 99) death = true;
+                if (e.kind == 1 && e.request == java_step) { if (reason != L"breakpoint") { reason = L"step"; thread = e.thread; } }
+                if (e.kind == 2) { reason = L"breakpoint"; thread = e.thread; }
+                if (e.kind == 4 && e.request == java_exception_request && !e.catch_location.type) { exception = e; }
+                if (e.kind == 8) {
+                    for (auto& [path, source] : java_sources) {
+                        try { bind_java(source, e.signature); } catch (const std::exception& failure) { report_java_error(failure); }
+                        for (const auto& point : source.points) if (!point.requests.empty())
+                            event(L"breakpoint", {{L"reason", Value{std::wstring(L"changed")}}, {L"breakpoint", Value{Object{{L"id", Value{point.id}}, {L"verified", Value{true}}, {L"line", Value{double(point.line)}}}}}});
+                    }
+                }
+            }
+            if (exception) { reason = L"exception"; thread = exception->thread; }
+            if (death) { java.reset(); java_holds.clear(); java_suspended = false; java_initial_stop = false; java_names.clear(); java_threads.clear(); java_thread_ids.clear(); java_frames.clear(); java_objects.clear(); java_exception.reset(); java_step = java_exception_request = 0; return; }
+            if (policy) {
+                java_holds.emplace_back(policy, thread); java_suspended = true;
+                if (!reason.empty() && thread) {
+                    if (java_step) { java->Clear(1, java_step); java_step = 0; }
+                    java_frames.clear(); java_objects.clear(); java_exception = exception; java_stop(thread, reason, policy == 2);
+                } else if (entry && !configuration_done) java_initial_stop = true;
+                else {
+                    if (policy == 2) java->Resume(); else if (thread) java->ResumeThread(thread);
+                    java_holds.pop_back(); java_suspended = !java_holds.empty();
+                }
+            }
+        } catch (const std::exception& failure) {
+            report_java_error(failure);
+            try { java->Dispose(); } catch (const std::exception&) {}
+            java.reset(); java_holds.clear(); java_suspended = false; java_initial_stop = false; java_names.clear(); java_threads.clear(); java_thread_ids.clear(); java_frames.clear(); java_objects.clear(); java_exception.reset(); java_step = java_exception_request = 0;
+        }
+    };
     for (;;) {
         if (report_exit) {
-            if (const auto stopped = live.PollDebugStop()) {
-                event(L"stopped", {{L"reason", Value{std::wstring(stopped->u.Exception.ExceptionRecord.ExceptionCode ==
-                                       EXCEPTION_SINGLE_STEP ? (live.IsBreakpointStop() ? L"instruction breakpoint" : L"step") :
-                                       (live.IsBreakpointStop() ? L"breakpoint" : L"entry"))}},
+            try {
+            if (const auto stopped = live.PollDebugStop(!native_sources.empty() || !native_bound.empty())) {
+                native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear();
+                bind_source();
+                if (stopped->dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) {
+                    if (!live.ContinueDebugStop()) return 1;
+                } else if (!stop_on_entry && !live.IsBreakpointStop() && !live.IsExceptionStop() &&
+                           stopped->u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT) {
+                    if (configuration_done) {
+                        if (!live.ContinueDebugStop()) return 1;
+                    } else {
+                        waiting_at_loader = true;
+                    }
+                } else {
+                event(L"stopped", {{L"reason", Value{std::wstring(live.IsExceptionStop() ? L"exception" : live.IsBreakpointStop() ? L"breakpoint" : live.IsStepStop() ? L"step" : L"entry")}},
                                    {L"threadId", Value{static_cast<double>(stopped->dwThreadId)}},
                                    {L"allThreadsStopped", Value{true}}});
+                }
+            }
+            } catch (const std::exception& failure) {
+                event(L"output", {{L"category", Value{std::wstring(L"stderr")}}, {L"output", Value{L"Native debugger: " + winand::decode_text(failure.what()) + L"\n"}}});
+                if (live.StoppedThread()) event(L"stopped", {{L"reason", Value{std::wstring(L"exception")}}, {L"threadId", Value{double(live.StoppedThread())}}, {L"allThreadsStopped", Value{true}}});
+                else { live.StopOwnedLaunch(); }
             }
             live.Poll();
             const auto output = std::string_view(live.Output());
@@ -298,9 +537,11 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
                 event(L"exited", {{L"exitCode", Value{static_cast<double>(live.ExitCode())}}});
                 event(L"terminated");
                 report_exit = false;
+                java_listener.reset(); java.reset(); java_holds.clear(); java_suspended = false; java_initial_stop = false; java_names.clear(); java_threads.clear(); java_thread_ids.clear(); java_frames.clear(); java_objects.clear(); java_exception.reset(); java_step = java_exception_request = 0;
             }
         }
 
+        poll_java();
         if (write_failed) return 1;
         switch (input.Next(payload)) {
         case InputState::End: return 0;
@@ -325,26 +566,115 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
         bool notify_process = false;
         std::wstring process_name;
         const bool disconnect = *command == L"disconnect";
+        const auto requested_thread = request.number({L"arguments", L"threadId"}).value_or(0);
+        const auto java_thread = java_threads.find(requested_thread);
+        const auto java_frame_id = request.number({L"arguments", L"frameId"}).value_or(0);
+        bool notify_java_pause = false;
+        uint64_t paused_java_thread = 0;
         if (*command == L"initialize" && !initialized) {
             initialized = true;
             notify_initialized = true;
-            response.emplace(L"body", Value{Object{{L"supportsConfigurationDoneRequest", Value{true}}, {L"supportsSteppingGranularity", Value{true}}, {L"supportsInstructionBreakpoints", Value{true}}, {L"supportsDisassembleRequest", Value{true}}, {L"supportsTerminateRequest", Value{true}}}});
+            response.emplace(L"body", Value{Object{{L"supportsConfigurationDoneRequest", Value{true}}, {L"supportsSteppingGranularity", Value{true}}, {L"supportsInstructionBreakpoints", Value{true}}, {L"supportsDisassembleRequest", Value{true}}, {L"supportsTerminateRequest", Value{true}}, {L"supportsExceptionInfoRequest", Value{true}}, {L"exceptionBreakpointFilters", Value{Value::Array{Value{Object{{L"filter", Value{std::wstring(L"uncaught")}}, {L"label", Value{std::wstring(L"Uncaught Exceptions (Native and Java)")}}, {L"default", Value{true}}}}}}}}});
+        } else if (initialized && *command == L"setExceptionBreakpoints") {
+            const auto* value = request.lookup({L"arguments", L"filters"});
+            const auto* filters = value ? std::get_if<Value::Array>(&value->data) : nullptr;
+            if (!filters) error = L"Supply exception breakpoint filters.";
+            else if (java && live.StoppedThread()) error = L"Resume the native stop before updating Java exception filters.";
+            else {
+                break_unhandled = false;
+                for (const auto& filter : *filters) if (const auto* name = std::get_if<std::wstring>(&filter.data)) if (*name == L"uncaught") break_unhandled = true;
+                live.BreakOnUnhandledException(break_unhandled);
+                try { configure_java_exception(); } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
+            }
+        } else if (initialized && *command == L"exceptionInfo") {
+            try {
+                if (java && java_exception && java_thread != java_threads.end() && java_exception->thread == java_thread->second && !live.StoppedThread()) {
+                    auto signature = java->ObjectSignature(java_exception->exception);
+                    response.emplace(L"body", Value{Object{{L"exceptionId", Value{signature}}, {L"description", Value{L"Uncaught Java exception: " + signature}}, {L"breakMode", Value{std::wstring(L"unhandled")}}}});
+                } else if (auto info = live.ExceptionInfo(); info && (!requested_thread || requested_thread == live.StoppedThread())) {
+                    wchar_t hex[20]{}; swprintf_s(hex, L"0x%llx", static_cast<unsigned long long>(info->ExceptionRecord.ExceptionCode));
+                    response.emplace(L"body", Value{Object{{L"exceptionId", Value{std::wstring(hex)}}, {L"description", Value{L"Unhandled Windows exception " + std::wstring(hex)}}, {L"breakMode", Value{std::wstring(L"unhandled")}}}});
+                } else error = L"No current unhandled exception.";
+            } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
         } else if (initialized && *command == L"configurationDone") {
-            // Diagnostic launches have no debugger configuration to apply.
+            configuration_done = true;
+            if (java_initial_stop && !live.StoppedThread()) { try { resume_java(); } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); } }
+            if (waiting_at_loader) {
+                waiting_at_loader = false;
+                if (!live.ContinueDebugStop()) error = L"Could not resume from the Windows loader.";
+            }
         } else if (disconnect || (initialized && *command == L"terminate")) {
             if (!live.StopOwnedLaunch()) error = L"Could not stop the executable launched by WinAnd.";
-            if (disconnect && java && java_suspended) {
-                try {
-                    java->Resume();
-                } catch (const std::exception& failure) {
-                    error = winand::decode_text(failure.what());
-                }
+            java_listener.reset();
+            if (java && !live.StoppedThread()) {
+                try { java->Dispose(); } catch (const std::exception&) {}
             }
-        } else if (initialized && *command == L"threads" && live.StoppedThread()) {
-            Object thread{{L"id", Value{static_cast<double>(live.StoppedThread())}},
-                          {L"name", Value{std::wstring(L"Native entry thread")}}};
-            response.emplace(L"body", Value{Object{{L"threads", Value{Value::Array{
-                Value{std::move(thread)}}}}}});
+            java.reset(); java_suspended = false; java_holds.clear(); java_exception_request = 0; java_exception.reset(); java_objects.clear();
+        } else if (initialized && *command == L"threads") {
+            Value::Array threads;
+            for (auto id : live.NativeThreads()) threads.emplace_back(Object{{L"id", Value{double(id)}}, {L"name", Value{L"Native thread " + std::to_wstring(id)}}});
+            if (java && !live.StoppedThread()) { try { refresh_java_threads(); } catch (const std::exception& failure) { report_java_error(failure); } }
+            for (const auto& [id, name] : java_names) threads.emplace_back(Object{{L"id", Value{id}}, {L"name", Value{name}}});
+            response.emplace(L"body", Value{Object{{L"threads", Value{std::move(threads)}}}});
+        } else if (initialized && java && java_thread != java_threads.end() && (*command == L"next" || *command == L"stepIn" || *command == L"stepOut" || *command == L"continue" || *command == L"pause" || *command == L"stackTrace")) {
+            try {
+                if (live.StoppedThread()) throw std::runtime_error("The Windows debug event freezes the JDWP transport. Resume the native thread first.");
+                const auto raw = java_thread->second;
+                if (*command == L"stackTrace") {
+                    if (!java_suspended) throw std::runtime_error("Suspend Java before reading its stack.");
+                    Value::Array frames;
+                    auto stack = java->Stack(JdwpSession::FormatId(raw));
+                    const auto start = request.number({L"arguments", L"startFrame"}).value_or(0);
+                    const auto levels = request.number({L"arguments", L"levels"}).value_or(0);
+                    if (!(start >= 0 && start <= 4096 && std::floor(start) == start && levels >= 0 && levels <= 4096 && std::floor(levels) == levels)) throw std::runtime_error("Invalid stack range");
+                    for (size_t i = static_cast<size_t>(start); i < stack.size() && (!levels || frames.size() < levels); ++i) {
+                        auto frame = std::get<Object>(stack[i].data);
+                        const auto id = next_java_frame++;
+                        java_frames.emplace(id, frame);
+                        frame[L"id"] = Value{id}; frame[L"column"] = Value{1.0};
+                        if (const auto path = stack[i].string({L"source", L"path"})) {
+                            for (const auto& root : java_roots) {
+                                std::error_code ec; const auto candidate = root / *path;
+                                if (std::filesystem::is_regular_file(candidate, ec)) {
+                                    frame[L"source"] = Value{Object{{L"name", Value{candidate.filename().wstring()}}, {L"path", Value{candidate.wstring()}}}}; break;
+                                }
+                            }
+                        }
+                        frames.emplace_back(std::move(frame));
+                    }
+                    response.emplace(L"body", Value{Object{{L"stackFrames", Value{std::move(frames)}}, {L"totalFrames", Value{double(stack.size())}}}});
+                } else if (*command == L"pause") {
+                    if (!java_suspended) { java->Suspend(); java_holds.emplace_back(2, raw); java_suspended = true; notify_java_pause = true; paused_java_thread = raw; }
+                } else {
+                    if (!java_suspended) throw std::runtime_error("Java is not suspended.");
+                    if (java_step) { java->Clear(1, java_step); java_step = 0; }
+                    if (*command != L"continue") {
+                        const unsigned depth = *command == L"stepIn" ? 0 : *command == L"next" ? 1 : 2;
+                        java_step = java->Step(raw, depth, request.string({L"arguments", L"granularity"}) == L"instruction");
+                    }
+                    resume_java();
+                    if (*command == L"continue") response.emplace(L"body", Value{Object{{L"allThreadsContinued", Value{false}}}});
+                }
+            } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
+        } else if (initialized && *command == L"scopes" && java_frames.count(java_frame_id)) {
+            response.emplace(L"body", Value{Object{{L"scopes", Value{Value::Array{Value{Object{{L"name", Value{std::wstring(L"Locals")}}, {L"variablesReference", Value{java_frame_id}}, {L"expensive", Value{false}}}}}}}}});
+        } else if (initialized && java && *command == L"variables" && java_frames.count(request.number({L"arguments", L"variablesReference"}).value_or(0))) {
+            try {
+                if (live.StoppedThread()) throw std::runtime_error("Resume the native Windows stop before reading Java locals.");
+                const auto& frame = java_frames.at(request.number({L"arguments", L"variablesReference"}).value());
+                const Value value{frame};
+                const auto id = [&](const wchar_t* key) { return JdwpSession::ParseId(value.string({key}).value_or(L"")); };
+                response.emplace(L"body", Value{Object{{L"variables", Value{expand_references(java->Locals(id(L"threadId"), id(L"id"), id(L"typeId"), id(L"methodId"), id(L"codeIndex")))}}}});
+            } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
+
+        } else if (initialized && java && *command == L"variables" && java_objects.count(request.number({L"arguments", L"variablesReference"}).value_or(0))) {
+            try {
+                if (!java_suspended || live.StoppedThread()) throw std::runtime_error("Java is not available for inspection.");
+                const auto [object, tag] = java_objects.at(request.number({L"arguments", L"variablesReference"}).value());
+                auto start = request.number({L"arguments", L"start"}).value_or(0), count = request.number({L"arguments", L"count"}).value_or(100);
+                if (!(start >= 0 && start <= 2147483647 && std::floor(start) == start && count >= 0 && count <= 1000 && std::floor(count) == count)) throw std::runtime_error("Invalid variable range");
+                response.emplace(L"body", Value{Object{{L"variables", Value{expand_references(java->ExpandObject(object, tag, static_cast<unsigned>(start), count ? static_cast<unsigned>(count) : 100))}}}});
+            } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
         } else if (initialized && *command == L"disassemble" && live.StoppedThread()) {
             const auto reference = request.string({L"arguments", L"memoryReference"}).value_or(L"");
             const auto bytes = winand::encode_text(reference, winand::Encoding::Utf8);
@@ -375,27 +705,63 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
                     error = winand::decode_text(failure.what());
                 }
             }
-        } else if (initialized && *command == L"setBreakpoints" && live.StoppedThread()) {
+        } else if (initialized && *command == L"setBreakpoints") {
             const auto source = request.string({L"arguments", L"source", L"path"});
             const auto* argument = request.lookup({L"arguments", L"breakpoints"});
             const auto* points = argument ? std::get_if<Value::Array>(&argument->data) : nullptr;
-            if (!source || source->empty() || source->find(L'\0') != source->npos || !points || points->size() > 1) {
-                error = L"Supply a source path and at most one breakpoint for the stopped native thread.";
+            if (source && !source->empty() && source->find(L'\0') == source->npos && std::filesystem::path(*source).extension() == L".java" && points && points->size() <= 1024) {
+                try {
+                    auto& target = java_sources[*source];
+                    if (java && live.StoppedThread()) throw std::runtime_error("Resume the native stop before changing Java breakpoints.");
+                    if (java) {
+                        for (const auto& point : target.points) for (auto id : point.requests) java->Clear(2, id);
+                        if (target.prepare) java->Clear(8, target.prepare);
+                        if (target.inner_prepare) java->Clear(8, target.inner_prepare);
+                    }
+                    target = JavaSource{};
+                    Value::Array breaks;
+                    std::vector<double> order;
+                    for (const auto& point : *points) {
+                        const auto line = point.number({L"line"}).value_or(0);
+                        if (!(line >= 1 && line <= MAXDWORD && std::floor(line) == line) || point.string({L"condition"}) || point.string({L"hitCondition"}) || point.string({L"logMessage"})) { order.push_back(0); continue; }
+                        const auto id = next_breakpoint_id++;
+                        target.points.push_back(JavaBreakpoint{id, static_cast<unsigned>(line), java_signature(*source), {}, {}});
+                        order.push_back(id);
+                    }
+                    if (java) bind_java(target);
+                    for (size_t i = 0, valid = 0; i < order.size(); ++i) {
+                        if (!order[i]) breaks.emplace_back(Object{{L"verified", Value{false}}, {L"line", Value{(*points)[i].number({L"line"}).value_or(0)}}, {L"message", Value{std::wstring(L"Invalid line or unsupported breakpoint condition.")}}});
+                        else { const auto& point = target.points[valid++]; breaks.emplace_back(Object{{L"id", Value{point.id}}, {L"line", Value{double(point.line)}}, {L"verified", Value{!point.requests.empty()}}}); }
+                    }
+                    response.emplace(L"body", Value{Object{{L"breakpoints", Value{std::move(breaks)}}}});
+                } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
+            } else if (!source || source->empty() || source->find(L'\0') != source->npos || !points || points->size() > 1024) {
+                error = L"Supply a source path and up to 1024 breakpoints.";
             } else {
-                Value::Array breaks;
-                if (points->empty()) {
-                    if (!live.SetInstructionBreakpoint(0)) error = L"Could not clear the native breakpoint.";
-                } else {
-                    const auto line = points->front().number({L"line"}).value_or(0);
-                    const bool valid = line >= 1 && line <= MAXDWORD && std::floor(line) == line;
-                    const auto address = valid ? live.ResolveSourceLine(*source, static_cast<DWORD>(line)) : std::nullopt;
-                    const bool verified = live.SetInstructionBreakpoint(address.value_or(0), true) && address.has_value();
-                    Object breakpoint{{L"verified", Value{verified}}, {L"line", Value{line}}};
-                    if (verified) breakpoint.emplace(L"id", Value{1.0});
-                    else breakpoint.emplace(L"message", Value{std::wstring(L"No bindable instruction at this source line.")});
-                    breaks.emplace_back(std::move(breakpoint));
-                }
-                response.emplace(L"body", Value{Object{{L"breakpoints", Value{std::move(breaks)}}}});
+                try {
+                    auto& target = native_sources[*source];
+                    auto old = std::move(target); target.clear();
+                    std::vector<double> order;
+                    for (const auto& point : *points) {
+                        const auto line = point.number({L"line"}).value_or(0);
+                        if (!(line >= 1 && line <= MAXDWORD && std::floor(line) == line) || point.string({L"condition"}) || point.string({L"hitCondition"}) || point.string({L"logMessage"})) { order.push_back(0); continue; }
+                        auto found = std::find_if(old.begin(), old.end(), [&](const auto& p) { return p.line == line; });
+                        auto next = found == old.end() ? SourceBreakpoint{next_breakpoint_id++, static_cast<DWORD>(line)} : *found;
+                        target.push_back(next); order.push_back(next.id);
+                    }
+                    bind_source(false);
+                    Value::Array breaks;
+                    for (size_t i = 0, valid = 0; i < order.size(); ++i) {
+                        if (!order[i]) breaks.emplace_back(Object{{L"verified", Value{false}}, {L"line", Value{(*points)[i].number({L"line"}).value_or(0)}}, {L"message", Value{std::wstring(L"Invalid line or unsupported breakpoint condition.")}}});
+                        else {
+                            const auto& point = target[valid++];
+                            Object result{{L"id", Value{point.id}}, {L"line", Value{double(point.line)}}, {L"verified", Value{point.address != 0}}};
+                            if (!point.address) result.emplace(L"message", Value{std::wstring(L"Waiting for a native stop and matching loaded PDB.")});
+                            breaks.emplace_back(std::move(result));
+                        }
+                    }
+                    response.emplace(L"body", Value{Object{{L"breakpoints", Value{std::move(breaks)}}}});
+                } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
             }
         } else if (initialized && *command == L"setInstructionBreakpoints" && live.StoppedThread()) {
             const auto* argument = request.lookup({L"arguments", L"breakpoints"});
@@ -426,14 +792,25 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
             }
         } else if (initialized && *command == L"scopes" && live.StoppedThread()) {
             Value::Array scopes;
-            if (request.number({L"arguments", L"frameId"}) == 1)
+            if (native_local_refs.count(java_frame_id)) scopes.emplace_back(Object{{L"name", Value{std::wstring(L"Locals")}}, {L"variablesReference", Value{native_local_refs.at(java_frame_id)}}, {L"expensive", Value{false}}});
+            if (native_register_frames.count(java_frame_id))
                 scopes.emplace_back(Object{{L"name", Value{std::wstring(L"Registers")}},
-                    {L"variablesReference", Value{1.0}}, {L"expensive", Value{false}}});
+                    {L"variablesReference", Value{java_frame_id}}, {L"expensive", Value{false}}});
             response.emplace(L"body", Value{Object{{L"scopes", Value{std::move(scopes)}}}});
+        } else if (initialized && live.StoppedThread() && *command == L"variables" && native_local_frames.count(request.number({L"arguments", L"variablesReference"}).value_or(0))) {
+            try {
+                const auto [thread, depth] = native_local_frames.at(request.number({L"arguments", L"variablesReference"}).value());
+                Value::Array variables;
+                for (auto& local : live.NativeLocals(thread, depth)) variables.emplace_back(Object{{L"name", Value{local.name}}, {L"value", Value{local.value}}, {L"variablesReference", Value{0.0}}});
+                response.emplace(L"body", Value{Object{{L"variables", Value{std::move(variables)}}}});
+            } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
         } else if (initialized && live.StoppedThread() &&
                    (*command == L"variables" || *command == L"evaluate")) {
             try {
-                const auto registers = live.NativeRegisters();
+                const auto reference = *command == L"variables" ? request.number({L"arguments", L"variablesReference"}).value_or(0) : java_frame_id;
+                const auto target = native_register_frames.find(reference);
+                if (target == native_register_frames.end()) throw std::runtime_error("Select a current native top frame.");
+                const auto registers = live.NativeRegisters(target->second);
                 const std::pair<const wchar_t*, DWORD64> values[] = {
                     {L"rax", registers.Rax}, {L"rbx", registers.Rbx}, {L"rcx", registers.Rcx}, {L"rdx", registers.Rdx},
                     {L"rsi", registers.Rsi}, {L"rdi", registers.Rdi}, {L"rbp", registers.Rbp}, {L"rsp", registers.Rsp},
@@ -444,15 +821,15 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
                 Value::Array variables;
                 if (*command == L"evaluate") error = L"Watch expressions support current-frame registers such as $rip.";
                 const auto expression = request.string({L"arguments", L"expression"});
-                const auto frame = request.number({L"arguments", L"frameId"}).value_or(1);
+                const auto frame = java_frame_id;
                 for (const auto& [name, value] : values) {
                     wchar_t hex[20]{};
                     swprintf_s(hex, L"0x%llx", static_cast<unsigned long long>(value));
                     const auto watch = L"$" + std::wstring(name);
-                    if (*command == L"variables" && request.number({L"arguments", L"variablesReference"}) == 1) {
+                    if (*command == L"variables") {
                         variables.emplace_back(Object{{L"name", Value{std::wstring(name)}}, {L"value", Value{std::wstring(hex)}},
                             {L"evaluateName", Value{watch}}, {L"variablesReference", Value{0.0}}});
-                    } else if (*command == L"evaluate" && frame == 1 && expression == watch) {
+                    } else if (*command == L"evaluate" && native_register_frames.count(frame) && expression == watch) {
                         response.emplace(L"body", Value{Object{{L"result", Value{std::wstring(hex)}},
                             {L"variablesReference", Value{0.0}}}});
                         error.clear();
@@ -467,35 +844,54 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
         } else if (initialized && *command == L"stackTrace" && live.StoppedThread()) {
             try {
                 Value::Array frames;
-                for (const auto address : live.NativeStack()) {
+                if (!(requested_thread >= 0 && requested_thread <= MAXDWORD && std::floor(requested_thread) == requested_thread)) throw std::runtime_error("Invalid native thread ID.");
+                const auto id = requested_thread ? static_cast<DWORD>(requested_thread) : live.StoppedThread();
+                const auto stack = live.NativeStack(id);
+                const auto start = request.number({L"arguments", L"startFrame"}).value_or(0);
+                const auto levels = request.number({L"arguments", L"levels"}).value_or(0);
+                if (!(start >= 0 && start <= 4096 && std::floor(start) == start && levels >= 0 && levels <= 4096 && std::floor(levels) == levels)) throw std::runtime_error("Invalid stack range");
+                for (size_t index = static_cast<size_t>(start); index < stack.size() && (!levels || frames.size() < levels); ++index) {
+                    const auto address = stack[index];
+                    const auto source_address = index && address ? address - 1 : address;
                     wchar_t hex[20]{};
                     swprintf_s(hex, L"0x%llx", static_cast<unsigned long long>(address));
-                    frames.emplace_back(Object{{L"id", Value{static_cast<double>(frames.size() + 1)}},
-                        {L"name", Value{std::wstring(hex)}}, {L"instructionPointerReference", Value{std::wstring(hex)}},
-                        {L"line", Value{0.0}}, {L"column", Value{0.0}}});
+                    const auto frame_id = next_native_frame++;
+                    if (!index) native_register_frames[frame_id] = id;
+                    const auto local_ref = next_native_local++;
+                    native_local_refs[frame_id] = local_ref; native_local_frames[local_ref] = {id, static_cast<unsigned>(index)};
+                    const auto function = live.NativeFunction(source_address);
+                    Object frame{{L"id", Value{frame_id}}, {L"name", Value{function.empty() ? std::wstring(hex) : function}}, {L"instructionPointerReference", Value{std::wstring(hex)}}, {L"line", Value{0.0}}, {L"column", Value{0.0}}};
+                    if (const auto source = live.NativeSource(source_address)) {
+                        const auto filename = std::filesystem::path(source->first).filename().wstring();
+                        if (function.empty()) frame[L"name"] = Value{filename};
+                        frame[L"line"] = Value{static_cast<double>(source->second)};
+                        frame[L"column"] = Value{1.0};
+                        frame.emplace(L"source", Value{Object{{L"name", Value{filename}}, {L"path", Value{source->first}}}});
+                    }
+                    frames.emplace_back(std::move(frame));
                 }
-                response.emplace(L"body", Value{Object{{L"stackFrames", Value{std::move(frames)}}}});
+                response.emplace(L"body", Value{Object{{L"stackFrames", Value{std::move(frames)}}, {L"totalFrames", Value{double(stack.size())}}}});
             } catch (const std::exception& failure) {
                 error = winand::decode_text(failure.what());
             }
-        } else if (initialized && *command == L"next" && live.StoppedThread()) {
-            if (request.string({L"arguments", L"granularity"}) != L"instruction")
-                error = L"Use instruction granularity for native stepping.";
-            else if (!live.ContinueDebugStop(true))
-                error = L"Could not single-step the native target.";
+        } else if (initialized && (*command == L"next" || *command == L"stepIn" || *command == L"stepOut") && live.StoppedThread()) {
+            try {
+                if (requested_thread && requested_thread != live.StoppedThread()) throw std::runtime_error("Select the stopped native thread.");
+                const auto mode = *command == L"stepIn" ? NativeStep::Into : *command == L"next" ? NativeStep::Over : NativeStep::Out;
+                if (!live.Step(mode, request.string({L"arguments", L"granularity"}) == L"instruction")) error = L"Could not start native step (step-out requires an unwindable caller).";
+                else { native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear(); }
+            } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
         } else if (initialized && *command == L"continue" && live.StoppedThread()) {
-            if (!live.ContinueDebugStop()) {
-                error = L"Could not resume the native target.";
-            } else {
-                response.emplace(L"body", Value{Object{{L"allThreadsContinued", Value{true}}}});
-            }
+            if (requested_thread && requested_thread != live.StoppedThread()) error = L"Select the stopped native thread.";
+            else if (!live.ContinueDebugStop()) error = L"Could not resume the native target.";
+            else { native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear(); response.emplace(L"body", Value{Object{{L"allThreadsContinued", Value{!java_suspended}}}}); }
         } else if (initialized && *command == L"launch") {
             const auto program = request.string({L"arguments", L"program"});
-            const auto java_port = request.number({L"arguments", L"javaPort"}).value_or(0);
+            const bool mixed = request.boolean({L"arguments", L"mixedDebug"}).value_or(true);
             const auto* no_debug = request.lookup({L"arguments", L"noDebug"});
             const auto* diagnostic = no_debug ? std::get_if<bool>(&no_debug->data) : nullptr;
-            if (!(java_port >= 0 && java_port <= 65535 && std::floor(java_port) == java_port)) {
-                error = L"arguments.javaPort must be an integer TCP port (0 disables JDWP).";
+            if (request.lookup({L"arguments", L"javaPort"})) {
+                error = L"Remove javaPort: mixed debugging uses a private debugger-owned listener automatically.";
             } else if (no_debug && !diagnostic) {
                 error = L"arguments.noDebug must be a boolean.";
             } else if (!program || program->empty() || program->find(L'\0') != program->npos) {
@@ -503,7 +899,25 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
             } else {
                 try {
                     process_name = std::filesystem::path(*program).filename().wstring();
-                    live.Launch(*program, diagnostic && !*diagnostic, static_cast<unsigned short>(java_port));
+                    stop_on_entry = request.boolean({L"arguments", L"stopOnEntry"}).value_or(true);
+                    waiting_at_loader = false;
+                    const auto* roots_value = request.lookup({L"arguments", L"javaSourcePaths"});
+                    java_roots.clear();
+                    if (roots_value) {
+                        const auto* roots = std::get_if<Value::Array>(&roots_value->data);
+                        if (!roots) throw std::runtime_error("javaSourcePaths must be an array of paths");
+                        for (const auto& root : *roots) { const auto* path = std::get_if<std::wstring>(&root.data); if (!path) throw std::runtime_error("Invalid Java source path"); java_roots.emplace_back(*path); }
+                    }
+                    if (live.Running()) throw std::runtime_error("A launch is already running.");
+                    if (java) throw std::runtime_error("A Java session is already attached.");
+                    native_register_frames.clear(); native_local_frames.clear(); native_local_refs.clear(); native_bound.clear();
+                    for (auto& [path, points] : native_sources) for (auto& point : points) point.address = 0;
+                    for (auto& [path, source] : java_sources) { source.prepare = source.inner_prepare = 0; for (auto& point : source.points) { point.requests.clear(); point.bound.clear(); } }
+                    const bool debugging = !(diagnostic && *diagnostic);
+                    std::unique_ptr<JdwpListener> listener;
+                    if (debugging && mixed) listener = std::make_unique<JdwpListener>();
+                    live.Launch(*program, debugging, listener ? listener->Port() : 0, request.string({L"arguments", L"symbolPath"}).value_or(L""));
+                    java_listener = std::move(listener); java_exception_request = 0;
                     session.Start(live.Pid());
                     sent_output = 0;
                     report_exit = true;
@@ -519,6 +933,7 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
                 error = L"arguments.port must be a TCP port from 1 to 65535.";
             } else {
                 try {
+                    if (live.StoppedThread()) throw std::runtime_error("Resume the native Windows stop before connecting to JDWP.");
                     if (*command == L"winand/jdwpVersion") {
                         response.emplace(L"body", Value{ReadJdwpVersion(static_cast<unsigned short>(port))});
                     } else if (java) {
@@ -527,6 +942,7 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
                         auto attached = std::make_unique<JdwpSession>(static_cast<unsigned short>(port));
                         response.emplace(L"body", Value{attached->Version()});
                         java = std::move(attached);
+                        java_listener.reset(); configure_java_exception(); bind_all_java(); refresh_java_threads();
                     }
                 } catch (const std::exception& failure) {
                     error = winand::decode_text(failure.what());
@@ -535,6 +951,7 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
         } else if (initialized && java &&
                    (*command == L"winand/javaThreads" || *command == L"winand/javaStack")) {
             try {
+                if (live.StoppedThread()) throw std::runtime_error("Resume the native Windows stop before issuing JDWP commands.");
                 if (*command == L"winand/javaThreads")
                     response.emplace(L"body", Value{Object{{L"threads", Value{java->Threads()}}}});
                 else
@@ -547,15 +964,38 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
                    (*command == L"winand/suspendJava" || *command == L"winand/resumeJava")) {
             const bool suspend = *command == L"winand/suspendJava";
             try {
+                if (live.StoppedThread()) throw std::runtime_error("Resume the native Windows stop before issuing JDWP commands.");
                 if (suspend != java_suspended) {
-                    if (suspend) java->Suspend();
-                    else java->Resume();
-                    java_suspended = suspend;
+                    if (suspend) { java->Suspend(); java_holds.emplace_back(2, 0); java_suspended = true; }
+                    else resume_java();
                 }
                 response.emplace(L"body", Value{Object{{L"suspended", Value{java_suspended}}}});
             } catch (const std::exception& failure) {
                 error = winand::decode_text(failure.what());
             }
+        } else if (initialized && java && (*command == L"winand/jdwpCommand" || *command == L"winand/jdwpIdSizes")) {
+            try {
+                if (live.StoppedThread()) throw std::runtime_error("Resume the native Windows stop before issuing JDWP commands.");
+                if (*command == L"winand/jdwpIdSizes") response.emplace(L"body", Value{java->IdSizes()});
+                else {
+                    const auto set = request.number({L"arguments", L"commandSet"}).value_or(0);
+                    const auto op = request.number({L"arguments", L"command"}).value_or(0);
+                    const auto hex = request.string({L"arguments", L"payloadHex"}).value_or(L"");
+                    if (!(set >= 1 && set <= 255 && op >= 1 && op <= 255 && std::floor(set) == set && std::floor(op) == op) || hex.size()%2 || hex.size()>1024*1024) throw std::runtime_error("Invalid raw JDWP command or payload");
+                    if ((set == 1 && (op == 6 || op == 8 || op == 9 || op == 10)) || (set == 11 && (op == 2 || op == 3)) || set == 15) throw std::runtime_error("Use managed DAP commands for VM suspension, disposal, and event requests.");
+                    std::string bytes; const auto encoded = winand::encode_text(hex, winand::Encoding::Utf8);
+                    if (encoded.size() != hex.size()) throw std::runtime_error("Invalid hexadecimal payload");
+                    for (size_t i = 0; i < encoded.size(); i += 2) {
+                        unsigned value = 0; const auto result = std::from_chars(encoded.data()+i, encoded.data()+i+2, value, 16);
+                        if (result.ec != std::errc{} || result.ptr != encoded.data()+i+2) throw std::runtime_error("Invalid hexadecimal payload");
+                        bytes.push_back(static_cast<char>(value));
+                    }
+                    const auto reply = java->Command(static_cast<unsigned>(set), static_cast<unsigned>(op), bytes);
+                    std::wstring output; const wchar_t* digits = L"0123456789abcdef";
+                    for (unsigned char byte : reply) { output += digits[byte >> 4]; output += digits[byte & 15]; }
+                    response.emplace(L"body", Value{Object{{L"payloadHex", Value{std::move(output)}}}});
+                }
+            } catch (const std::exception& failure) { error = winand::decode_text(failure.what()); }
         } else if (initialized && *command == L"winand/exportSession") {
             const auto path = request.string({L"arguments", L"path"});
             if (!live.Pid()) {
@@ -654,6 +1094,7 @@ int winand::devtools::DapAdapter::Run(bool tcp, unsigned short port) {
         if (!error.empty()) response.emplace(L"message", Value{std::move(error)});
         if (!WriteFrame(transport.peer, std::move(response))) return 1;
         if (notify_initialized) event(L"initialized");
+        if (notify_java_pause) java_stop(paused_java_thread, L"pause", true);
         if (notify_process)
             event(L"process", {{L"name", Value{std::move(process_name)}},
                                {L"systemProcessId", Value{static_cast<double>(live.Pid())}},

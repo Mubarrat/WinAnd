@@ -1,4 +1,5 @@
-#include "art_vm_probe.h"
+#include <windows.h>
+#include "art_vm_startup.h"
 
 #include "encoding.h"
 #include "libc/tls.h"
@@ -27,60 +28,6 @@ struct JavaVmArguments {
 
 static_assert(sizeof(JavaVmOption) == 16 && sizeof(JavaVmArguments) == 24);
 
-
-std::wstring ProbeDexMethod(void* env) {
-    const auto* table = *static_cast<void***>(env);
-    // These indexes are defined by the JNI native interface table.
-    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
-    using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
-    using CallInt = int32_t (BIONIC_CALL *)(void*, void*, void*, const void*);
-    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-    using ExceptionAction = void (BIONIC_CALL *)(void*);
-    auto* type = reinterpret_cast<FindClass>(table[6])(env, "winand/probe/DexProbe");
-    auto* method = type ? reinterpret_cast<GetMethod>(table[113])(env, type, "answer", "()I") : nullptr;
-    const int32_t result = method ? reinterpret_cast<CallInt>(table[131])(env, type, method, nullptr) : 0;
-    if (reinterpret_cast<ExceptionCheck>(table[228])(env)) {
-        reinterpret_cast<ExceptionAction>(table[16])(env);
-        reinterpret_cast<ExceptionAction>(table[17])(env);
-        return L" DEX probe raised a Java exception.";
-    }
-    if (!method) return L" DEX probe could not find DexProbe.answer.";
-    if (result != 42) return L" DEX probe expected 42 and received " + std::to_wstring(result) + L".";
-    return L" DexProbe.answer returned 42.";
-}
-
-std::wstring ProbeActivityClass(void* env, std::wstring_view class_name) {
-    auto name = winand::encode_text(class_name, winand::Encoding::Utf8);
-    for (auto& character : name)
-        if (character == '.') character = '/';
-
-    const auto* table = *static_cast<void***>(env);
-    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
-    using IsAssignableFrom = unsigned char (BIONIC_CALL *)(void*, void*, void*);
-    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-    using ExceptionAction = void (BIONIC_CALL *)(void*);
-    const auto find = reinterpret_cast<FindClass>(table[6]);
-    auto* type = find(env, name.c_str());
-    auto* activity = type ? find(env, "android/app/Activity") : nullptr;
-    if (reinterpret_cast<ExceptionCheck>(table[228])(env)) {
-        reinterpret_cast<ExceptionAction>(table[16])(env);
-        reinterpret_cast<ExceptionAction>(table[17])(env);
-        return L" Could not load Activity class " + std::wstring(class_name) + L".";
-    }
-    if (!activity || !reinterpret_cast<IsAssignableFrom>(table[11])(env, type, activity))
-        return L" Class " + std::wstring(class_name) + L" is not an Android Activity.";
-    std::wstring result = L" Loaded Android Activity class " + std::wstring(class_name) + L".";
-    using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
-    using NewObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
-    auto* constructor = reinterpret_cast<GetMethod>(table[33])(env, type, "<init>", "()V");
-    auto* instance = constructor ? reinterpret_cast<NewObject>(table[30])(env, type, constructor, nullptr) : nullptr;
-    if (reinterpret_cast<ExceptionCheck>(table[228])(env)) {
-        reinterpret_cast<ExceptionAction>(table[16])(env);
-        reinterpret_cast<ExceptionAction>(table[17])(env);
-        return result + L" Activity construction raised a Java exception.";
-    }
-    return result + (instance ? L" Activity instance constructed." : L" Activity construction failed.");
-}
 
 std::wstring TakeJavaException(void* env) {
     const auto* table = *static_cast<void***>(env);
@@ -143,7 +90,7 @@ std::wstring DiagnoseSystemContextDependencies(void* env) {
     return result;
 }
 
-std::wstring ProbeMainLooper(void* env) {
+std::wstring InitializeMainThread(void* env) {
     const auto* table = *static_cast<void***>(env);
     using FindClass = void* (BIONIC_CALL *)(void*, const char*);
     using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
@@ -168,7 +115,7 @@ std::wstring ProbeMainLooper(void* env) {
     if (has_exception(env)) {
         reinterpret_cast<ExceptionAction>(table[16])(env);
         reinterpret_cast<ExceptionAction>(table[17])(env);
-        return L" Android main Looper probe raised a Java exception.";
+        return L" Android main Looper initialization raised a Java exception.";
     }
     if (!current || !reinterpret_cast<IsSameObject>(table[24])(env, main, current))
         return L" Android main Looper is unavailable on the launch thread.";
@@ -221,7 +168,7 @@ std::wstring ProbeMainLooper(void* env) {
     return result + (context ? L" Android system ContextImpl created." : L" Android system context unavailable.");
 }
 
-std::wstring ProbeFrameworkResources(void* env) {
+std::wstring CheckFrameworkResources(void* env) {
     const auto* table = *static_cast<void***>(env);
     using FindClass = void* (BIONIC_CALL *)(void*, const char*);
     using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
@@ -250,43 +197,11 @@ std::wstring ProbeFrameworkResources(void* env) {
     return L" Framework resources resolved android.R.string.ok.";
 }
 
-struct ProbePackage {
-    std::filesystem::path path;
-
-    ~ProbePackage() {
-        if (path.empty()) return;
-        SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
-        DeleteFileW(path.c_str());
-    }
-
-    std::wstring Stage(const WinAndGuestV1& guest) {
-        if (guest.package_count != 1 || !guest.packages || !guest.packages[0].data ||
-            !guest.packages[0].size || guest.packages[0].size > INT64_MAX)
-            throw std::runtime_error("ART package probe requires one nonempty APK payload");
-        const auto& package = guest.packages[0];
-        const auto directory = std::filesystem::temp_directory_path();
-        wchar_t temporary[MAX_PATH]{};
-        if (!GetTempFileNameW(directory.c_str(), L"WAP", 0, temporary))
-            throw std::runtime_error("Cannot create ART probe APK");
-        path = temporary;
-        auto guest_path = path.generic_wstring();
-        if (guest_path.size() < 3 || guest_path[1] != L':' || guest_path[2] != L'/' ||
-            guest_path.find(L':', 2) != std::wstring::npos)
-            throw std::runtime_error("ART probe APK requires a drive-letter temporary directory");
-        std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-        stream.write(static_cast<const char*>(package.data), static_cast<std::streamsize>(package.size));
-        stream.close();
-        if (!stream || !SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_READONLY))
-            throw std::runtime_error("Cannot stage ART probe APK as read-only");
-        return L"/mnt/" + guest_path.substr(0, 1) + guest_path.substr(2);
-    }
-};
-
 } // namespace
 
-std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry, const WinAndGuestV1& guest,
-                          void* register_framework, bool* vm_created) {
-    if (vm_created) *vm_created = false;
+std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
+                         void* register_framework, bool& vm_created) {
+    vm_created = false;
     std::string boot = "-Xbootclasspath:";
     for (const wchar_t* jar : {L"apex/com.android.art/javalib/core-oj.jar",
                                L"apex/com.android.art/javalib/core-libart.jar",
@@ -296,7 +211,7 @@ std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry, const
                                L"apex/com.android.i18n/javalib/core-icu4j.jar"}) {
         const std::filesystem::path relative(jar);
         if (!std::filesystem::is_regular_file(system / relative))
-            return L"ART VM probe is missing " + relative.wstring();
+            return L"ART VM startup is missing " + relative.wstring();
         if (!boot.ends_with(':')) boot += ':';
         boot += "/" + winand::encode_text(relative.generic_wstring(), winand::Encoding::Utf8);
     }
@@ -309,7 +224,7 @@ std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry, const
                                    L"framework/framework-ondeviceintelligence-platform.jar"}) {
             const std::filesystem::path relative(jar);
             if (!std::filesystem::is_regular_file(system / relative))
-                return L"ART framework probe is missing " + relative.wstring() + L".";
+                return L"ART framework startup is missing " + relative.wstring() + L".";
             boot += relative.begin()->wstring() == L"apex" ? ":/" : ":/system/";
             boot += winand::encode_text(relative.generic_wstring(), winand::Encoding::Utf8);
         }
@@ -363,23 +278,8 @@ std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry, const
     }
     char interpreted[] = "-Xint";
     char no_image_compilation[] = "-Xnoimage-dex2oat";
-    wchar_t dex_path[32768]{};
-    const auto dex_length = vm_created ? 0 : GetEnvironmentVariableW(L"WINAND_ART_DEX_PROBE", dex_path, std::size(dex_path));
-    if (dex_length >= std::size(dex_path)) return L"ART DEX probe path is too long.";
-    wchar_t activity_name[1024]{};
-    const auto activity_length = vm_created ? 0 : GetEnvironmentVariableW(L"WINAND_ART_ACTIVITY_PROBE", activity_name,
-                                                         std::size(activity_name));
-    if (activity_length >= std::size(activity_name)) return L"ART Activity class name is too long.";
-    if (activity_length && (!dex_length || !register_framework))
-        return L"ART Activity class probe requires an APK classpath and framework JNI registration.";
-    ProbePackage package;
-    const std::wstring probe_path = std::wstring_view(dex_path) == L"package"
-        ? package.Stage(guest) : std::wstring(dex_path);
-    std::string class_path = "-Djava.class.path=";
-    if (dex_length) class_path += winand::encode_text(probe_path, winand::Encoding::Utf8);
     std::vector<JavaVmOption> options{{boot.data(), nullptr}, {interpreted, nullptr},
                                       {no_image_compilation, nullptr}};
-    if (dex_length) options.push_back({class_path.data(), nullptr});
     char jdwp_port[6]{};
     const DWORD port_size = ::GetEnvironmentVariableA("WINAND_ART_JDWP_PORT", jdwp_port, std::size(jdwp_port));
     unsigned port = 0;
@@ -400,33 +300,29 @@ std::wstring ProbeJavaVm(const std::filesystem::path& system, void* entry, const
     JavaVmArguments args{0x00010006, static_cast<int>(options.size()), options.data(), 0};
     using Create = int (BIONIC_CALL *)(void**, void**, JavaVmArguments*);
     const winand::GuestFsScope tls;
-    if (!tls.active()) return L"ART VM probe could not install guest FS TLS.";
-    if (!vm_created) std::fputs("ART probe: calling JNI_CreateJavaVM\n", stderr);
+    if (!tls.active()) return L"ART VM startup could not install guest FS TLS.";
     void* vm = nullptr;
     void* env = nullptr;
     const int result = reinterpret_cast<Create>(entry)(&vm, &env, &args);
     if (result != 0 || !vm || !env)
         return L"ART JNI_CreateJavaVM returned " + std::to_wstring(result) + L".";
-    if (vm_created) *vm_created = true;
+    vm_created = true;
     std::wstring registration_result;
     if (register_framework) {
         using Register = int (BIONIC_CALL *)(void*);
-        std::fputs("ART probe: calling registerFrameworkNatives\n", stderr);
-        const int registered = reinterpret_cast<Register>(register_framework)(env);
+            const int registered = reinterpret_cast<Register>(register_framework)(env);
         registration_result = L" registerFrameworkNatives returned " + std::to_wstring(registered) + L".";
         if (registered == 0) {
-            registration_result += ProbeMainLooper(env);
-            registration_result += ProbeFrameworkResources(env);
+            registration_result += InitializeMainThread(env);
+            registration_result += CheckFrameworkResources(env);
         }
     }
-    const auto dex_result = activity_length ? ProbeActivityClass(env, activity_name)
-        : dex_length ? ProbeDexMethod(env) : std::wstring{};
     // The first three invocation slots are reserved by JNI.
     using Destroy = int (BIONIC_CALL *)(void*);
     const auto* functions = *static_cast<void***>(vm);
     const int destroyed = reinterpret_cast<Destroy>(functions[3])(vm);
     return L"ART JNI_CreateJavaVM succeeded. DestroyJavaVM returned " +
-        std::to_wstring(destroyed) + L"." + registration_result + dex_result + L" Android Activity startup is unavailable.";
+        std::to_wstring(destroyed) + L"." + registration_result + L" Android Activity startup is unavailable.";
 }
 
 } // namespace winand::runtime

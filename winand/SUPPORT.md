@@ -168,24 +168,6 @@ startup stages, and failures through DAP. A loopback HTTP API is planned.
 The bridge prefers `android/libart.so` beside its DLL and falls back to
 `system/apex/com.android.art/lib64/libart.so` in the staged runtime.
 
-### Legacy ELF import audit
-
-Set `WINAND_ANDROID_SO_AUDIT` to a staged library filename before launching
-WinAnd. The audit checks strong imports across its dependency graph before
-running constructors. The dialog shows the **Full report** path. The
-complete symbol list also goes to stderr and Windows debug output.
-
-| Library audited | Unresolved strong imports |
-| --- | --- |
-| `libart.so` | 0 |
-| `libandroid.so` | 0 |
-| `libandroid_runtime.so` | 0 |
-
-The main-build audits used AOSP CI build 16968706 (Android 17, x86-64). The extracted tethering APEX supplies
-the connectivity library required by `libandroid.so`.
-`android_getaddrinfofornet` supports the default network. Explicit network
-IDs and socket marks return `EAI_SYSTEM` with `ENOTSUP`.
-
 ### ART VM startup through DevTools
 
 The packaged EXE attempts interpreted ART startup when validated guest GS
@@ -209,49 +191,6 @@ Use winand/jdwpVersion to verify the endpoint, then use winand/attachJava
 to inspect Java threads and suspended stacks. A Breezy Weather launch
 returned JDWP 1.8 from Dalvik. This verified debugger connectivity.
 Activity startup remains open.
-
-### ART VM startup probe
-
-With the guest unwinder configured, generate plans using Python and
-`llvm-objdump` and launch WinAnd from the same prompt.
-
-```powershell
-$runtime = 'build/winand/winandsys'
-$planner = 'winandsys/winand_runtime/tools/plan_guest_gs.py'
-$env:WINAND_ART_GS_PLAN = python $planner "$runtime/bin/android/libart.so" --cache "$runtime/translated"
-$env:WINAND_ART_UBSAN_PLAN = python $planner "$runtime/system/lib64/libclang_rt.ubsan_standalone-x86_64-android.so" --cache "$runtime/translated"
-$env:WINAND_ART_VM_PROBE = '1'
-```
-
-The bridge checks the ELF SHA-256 before applying each plan. On AOSP CI
-build 16968706, the interpreted probe returned successfully from
-JNI_CreateJavaVM and DestroyJavaVM returned 0. The main-build ELF audits
-passed for libart.so and libjavacore.so. The JNI probe returned 42 from DexProbe.answer in both a standalone DEX and an APK-format fixture containing classes.dex. The fixture exercises ART class loading through the probe classpath. The packaged EXE probe also returns 42 through the normal Windows launcher. JIT behavior and a visible Activity remain unverified.
-To run the optional DEX check, generate a fixture with
-winandsys/winand_runtime/tools/make_dex_probe.py and make the output file
-read-only in Windows. Use a .dex output for a standalone fixture or .apk for a ZIP containing classes.dex. Set WINAND_ART_DEX_PROBE to its guest path, such as
-/mnt/f/Projects/WinAnd/build/winand/dex-probe.dex, before launching the
-interpreted probe. The result should include DexProbe.answer returned 42.
-
-To exercise the packaged launcher, generate the .apk fixture, build it
-with winand app build, and set WINAND_ART_DEX_PROBE to package. Launch the
-resulting EXE with --winandsys pointing at the staged bin folder.
-The probe temporarily stages the embedded APK as read-only and reports
-DexProbe.answer returned 42 before exiting with status 50 because the
-Activity host remains unavailable. Redirect stderr to capture the result.
-
-Set WINAND_ART_FRAMEWORK_PROBE=1 alongside the interpreted VM settings to
-load libandroid_runtime.so and run its ELF initializers before creating the
-VM. On AOSP CI build 16968706, the initializers returned, JNI_CreateJavaVM
-succeeded, and DestroyJavaVM returned 0. This check covers native library
-initialization. Use WINAND_ART_FRAMEWORK_PROBE=2 to add framework.jar to the boot classpath and call registerFrameworkNatives after VM creation. On the same AOSP build, registration and shutdown both returned 0. The probe also prepared the main Looper and constructed ActivityThread on the launch thread. With the matching Conscrypt APEX staged, the framework resource probe also resolved android.R.string.ok from framework-res.apk. Application binding and Activity startup remain open.
-
-To check a real APK class, use the package probe with framework mode 2 and
-set WINAND_ART_ACTIVITY_PROBE to the launcher_activity reported by
-winand app inspect --json. This checks class loading and the Activity
-superclass and attempts to construct the Activity. The Breezy Weather 6.2.2
-probe constructed its MainActivity. System context creation still raises
-NoClassDefFoundError, and application binding and Activity rendering remain open.
 
 ### Runtime regression tests
 
