@@ -39,7 +39,7 @@ winand_apply_defaults(winand_guest_fs_patch_tests)
 target_include_directories(winand_guest_fs_patch_tests PRIVATE include)
 add_test(NAME winand_runtime.guest_fs_patch COMMAND winand_guest_fs_patch_tests)
 
-add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_vm_startup.cpp)
+add_library(winand_art_bridge SHARED src/art_bridge.cpp src/guest_fips.cpp src/art_vm_startup.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win bcrypt)
 add_dependencies(winand_runtime winand_art_bridge)
@@ -81,11 +81,21 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
                 -o "${elf_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/elf_fixture.c" "${elf_dependency}"
             DEPENDS tests/elf_fixture.c "${elf_dependency}" VERBATIM)
         add_custom_target(winand_elf_fixture DEPENDS "${elf_fixture}")
-        add_executable(winand_elf_tests tests/elf_tests.cpp)
+        add_executable(winand_elf_tests tests/elf_tests.cpp tests/guest_fips_patch_tests.cpp
+            tests/preparation_tests.cpp src/guest_fips.cpp)
         winand_apply_defaults(winand_elf_tests)
-        target_link_libraries(winand_elf_tests PRIVATE winand_elf winand_common libbionic-win)
+        target_link_libraries(winand_elf_tests PRIVATE winand_elf winand_common libbionic-win bcrypt)
         add_dependencies(winand_elf_tests winand_elf_fixture)
         add_test(NAME winand_runtime.elf_execution COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}")
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        find_program(WINAND_FS_OBJDUMP NAMES llvm-objdump HINTS "${compiler_dir}")
+        if(Python3_Interpreter_FOUND AND WINAND_FS_OBJDUMP)
+            add_dependencies(winand_elf_tests winand)
+            add_test(NAME winand_runtime.native_preparation
+                COMMAND winand_elf_tests --preparation "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools" "${WINAND_ELF_TEST_CLANG}"
+                    "${WINAND_ELF_TEST_LLD}" "${WINAND_FS_OBJDUMP}" "$<TARGET_FILE:winand>")
+        endif()
         set(WINAND_TEST_ANDROID_LIBCXX "" CACHE FILEPATH "Staged Android libc++.so for guest C++ unwind tests")
         if(WINAND_ANDROID_UNWIND_ARCHIVE AND WINAND_TEST_ANDROID_LIBCXX)
             set(unwind_fixture "${CMAKE_CURRENT_BINARY_DIR}/elf_unwind_fixture.so")

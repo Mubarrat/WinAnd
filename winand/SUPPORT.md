@@ -20,26 +20,31 @@ when you need a separate trust boundary.
 
 ## Offline native preparation
 
-After staging the AOSP image and building the guest unwinder, run:
+After staging AOSP and building the guest unwinder, run the preparation tool
+from the repository root with Python 3 and LLVM objdump.
 
-```powershell
-cmake --build build/winand --target winand_guest_syscall_images
-cmake --build build/winand --target winand_guest_tls_templates
-```
+~~~powershell
+python winandsys/winand_runtime/tools/prepare_guest_tls.py build/winand/winandsys/system build/winand/winandsys/bin/android --prepare-all --objdump llvm-objdump
+~~~
 
-The target requires Python and LLVM objdump, and uses the same staging roots
-as `winand_guest_fs_plans`. For another trusted ELF or directory, invoke
-`winandsys/winand_runtime/tools/prepare_guest_syscalls.py <path> --objdump <llvm-objdump>`
-with Python. Keep each `.winand-syscalls.json` and (when present)
-`.winand-syscalls.elf` alongside its original `.so`. Rerun preparation after
-replacing the library. The existing ART and sanitizer GS plans remain necessary.
-The TLS target runs the FS planner and compiles existing GS and FS plans into
-`.winand-tls.json` sidecars. Run it again whenever the original ELF or its
-plans change.
-The prepared artifact is optional for existing installations; absent artifacts
-retain the existing loader path, but invalid or incomplete pairs fail loading.
-Do not execute or modify the staged image while regenerating its artifacts.
+`winand app build` prepares syscall images for x86-64 APK libraries
+automatically. LLVM objdump must be on `PATH` when a library has candidate
+syscall bytes. Set `WINAND_LLVM_OBJDUMP` to use a specific executable.
+The build embeds the resulting artifacts in the EXE. Runtime consumption of
+these artifacts is pending.
+
+Keep the generated sidecars alongside their original libraries and regenerate
+them when the libraries change. For stripped BoringCrypto images, integrity
+preparation requires a source-hash-bound layout from the matching build.
 See the [design and limitations](../docs/design/1-AOT-Translation.md).
+
+CTest registers the C++ native preparation suite when Python 3, Clang,
+LLD, and LLVM objdump are available. The test executable builds an APK through the CLI and exercises the staged
+preparation scripts on temporary ELF and APK fixtures.
+
+~~~powershell
+ctest --test-dir build/winand --output-on-failure -R "native_preparation|elf_execution|guest_fs_patch"
+~~~
 
 ## Windows services
 
@@ -223,7 +228,7 @@ cmake --build build/winand --target libbionic-win_tests winand_elf_tests winand_
 ctest --test-dir build/winand --output-on-failure -R 'libbionic-win\.all|winand_runtime\.'
 ```
 
-The current main build passed all eight configured suites. For a translation planner test, configure `WINAND_GS_ELF`.
+The current main build passed all eight configured suites.
 That option adds the translation planner test. The ELF fixtures cover
 guest GS instructions, inline Linux syscalls, the system linker namespace,
 and mapped unwind metadata. The native-window fixture exercises the Windows host.

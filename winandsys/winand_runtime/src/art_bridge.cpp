@@ -2,6 +2,7 @@
 #include "art_vm_startup.h"
 
 #include "elf_image.h"
+#include "guest_fips.h"
 #include "encoding.h"
 #include "package_file.h"
 #include "json.h"
@@ -247,6 +248,73 @@ winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
     return Encoding::prepared;
 }
 
+std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
+    std::span<const char> original, std::span<const char> executable,
+    const TranslationSites& sites, const std::vector<winand::elf::Image::PreparedTlsPatch>& tls,
+    winand::elf::Image::SyscallEncoding encoding) {
+    auto manifest_path = path;
+    manifest_path += L".winand-fips.json";
+    if (!std::filesystem::exists(manifest_path)) return {};
+    const auto plan = winand::JsonDeserializer::Load(manifest_path);
+    const auto kind = plan.string({L"kind"}), algorithm = plan.string({L"algorithm"});
+    const auto source = plan.string({L"sha256"});
+    const auto gs_hash = plan.string({L"gs_sha256"}), fs_hash = plan.string({L"fs_sha256"});
+    const auto syscalls_hash = plan.string({L"syscalls_sha256"});
+    const auto tls_hash = plan.string({L"tls_sha256"});
+    if (plan.number({L"version"}) != 1 || !kind || *kind != L"guest-boringcrypto-integrity" ||
+        !algorithm || *algorithm != L"hmac-sha256" || !source || TranslationDigest(original) != *source ||
+        !gs_hash || !fs_hash || !syscalls_hash || !tls_hash || encoding != winand::elf::Image::SyscallEncoding::prepared ||
+        tls.size() != sites.gs.size() + sites.fs.size())
+        throw std::runtime_error("Invalid prepared BoringCrypto integrity manifest");
+    auto sidecar = [&](const wchar_t* suffix) {
+        auto file = path;
+        file += suffix;
+        return file;
+    };
+    const winand::PackageFile gs_plan(sidecar(L".winand-gs.json"));
+    const winand::PackageFile fs_plan(sidecar(L".winand-fs.json"));
+    const winand::PackageFile syscall_plan(sidecar(L".winand-syscalls.json"));
+    const winand::PackageFile tls_plan(sidecar(L".winand-tls.json"));
+    if (TranslationDigest(gs_plan.bytes()) != *gs_hash || TranslationDigest(fs_plan.bytes()) != *fs_hash ||
+        TranslationDigest(syscall_plan.bytes()) != *syscalls_hash || TranslationDigest(tls_plan.bytes()) != *tls_hash)
+        throw std::runtime_error("BoringCrypto translation plan hash mismatch");
+    const auto fs = winand::JsonDeserializer::Load(sidecar(L".winand-fs.json"));
+    if (fs.number({L"unsupported"}) != 0)
+        throw std::runtime_error("BoringCrypto has unsupported guest FS instructions");
+    const auto symbol = [&](const wchar_t* name) -> std::optional<uint64_t> {
+        const auto value = plan.number({L"symbols", name});
+        if (!value) return std::nullopt;
+        if (!std::isfinite(*value) || *value < 0 || *value >= 256 * 1024 * 1024 || std::floor(*value) != *value)
+            throw std::runtime_error("Invalid BoringCrypto symbol address");
+        return static_cast<uint64_t>(*value);
+    };
+    const auto text_start = symbol(L"BORINGSSL_bcm_text_start");
+    const auto text_end = symbol(L"BORINGSSL_bcm_text_end");
+    const auto expected = symbol(L"BORINGSSL_bcm_text_hash");
+    const auto rodata_start = symbol(L"BORINGSSL_bcm_rodata_start");
+    const auto rodata_end = symbol(L"BORINGSSL_bcm_rodata_end");
+    if (!text_start || !text_end || !expected || rodata_start.has_value() != rodata_end.has_value())
+        throw std::runtime_error("Incomplete BoringCrypto symbol layout");
+    winand::elf::FipsLayout layout{*text_start, *text_end, *expected, {}};
+    if (rodata_start) layout.rodata = std::pair{*rodata_start, *rodata_end};
+    const auto digest = [&](const wchar_t* name) {
+        const auto text = plan.string({name});
+        winand::elf::FipsDigest result{};
+        if (!text || text->size() != result.size() * 2)
+            throw std::runtime_error("Invalid BoringCrypto digest length");
+        const auto nibble = [](wchar_t ch) -> unsigned {
+            if (ch >= L'0' && ch <= L'9') return ch - L'0';
+            if (ch >= L'a' && ch <= L'f') return ch - L'a' + 10;
+            throw std::runtime_error("Invalid BoringCrypto digest encoding");
+        };
+        for (size_t i = 0; i < result.size(); ++i)
+            result[i] = static_cast<unsigned char>((nibble((*text)[2 * i]) << 4) | nibble((*text)[2 * i + 1]));
+        return result;
+    };
+    return winand::elf::RebaseFipsImage(original, executable, layout, tls,
+        digest(L"original_expected"), digest(L"translated_expected"), winand::elf::BoringCryptoHmac);
+}
+
 std::filesystem::path BridgeDirectory() {
     HMODULE module = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -338,9 +406,19 @@ public:
             const auto file_start = profile ? ::GetTickCount64() : 0;
             const winand::PackageFile file(path);
             const auto file_done = profile ? ::GetTickCount64() : 0;
-            const auto& plan = gs_plan.empty() &&
+            auto plan = gs_plan.empty() &&
                 path.filename() == L"libclang_rt.ubsan_standalone-x86_64-android.so" ?
                 sanitizer_plan_ : gs_plan;
+            auto fips_plan = path;
+            fips_plan += L".winand-fips.json";
+            if (std::filesystem::exists(fips_plan)) {
+                if (missing_) throw std::runtime_error("BoringCrypto preparation requires normal ELF loading");
+                auto adjacent = path;
+                adjacent += L".winand-gs.json";
+                if (!plan.empty() && plan != adjacent)
+                    throw std::runtime_error("BoringCrypto requires the adjacent guest GS plan");
+                plan = adjacent;
+            }
             auto sites = plan.empty() ? TranslationSites{} : ReadTranslationSites(plan, file.bytes());
             auto fs_plan = path;
             fs_plan += L".winand-fs.json";
@@ -352,6 +430,12 @@ public:
             auto executable = file.bytes();
             const auto syscall_encoding = ReadPreparedSyscalls(path, file.bytes(), prepared,
                                                                 executable, sites.syscalls);
+            const auto fips_image = ReadPreparedFips(path, file.bytes(), executable, sites, tls, syscall_encoding);
+            if (!fips_image.empty()) {
+                executable = fips_image;
+                RecordDiagnostic(L"guest.fips.expected.prepared", L"elf.loading", L"information",
+                    L"Verified translated BoringCrypto integrity reference (not FIPS validated)", path.filename().wstring());
+            }
             if (profile) {
                 const auto plan_done = ::GetTickCount64();
                 const auto name = winand::encode_text(path.filename().wstring(), winand::Encoding::Utf8);

@@ -212,8 +212,26 @@ def prepare(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", type=Path, nargs="+")
+    parser.add_argument("--prepare-all", action="store_true",
+                        help="decode and prepare GS, FS and syscall artifacts as well as TLS templates")
+    parser.add_argument("--objdump", default="llvm-objdump")
     args = parser.parse_args()
     try:
+        if args.prepare_all:
+            import subprocess
+            from prepare_apk_native import prepare_library, verify_library
+            decoder = subprocess.check_output([args.objdump, "--version"], text=True).strip()
+            for path in collect_paths(args.paths):
+                try:
+                    source = hashlib.sha256(path.read_bytes()).hexdigest()
+                    record = {"name": path.name, "sha256": source}
+                    prepare_library(path, args.objdump, decoder)
+                    if hashlib.sha256(path.read_bytes()).hexdigest() != source:
+                        raise ValueError("original ELF changed during preparation")
+                    verify_library(path.parent, record)
+                except (ValueError, OSError, struct.error, KeyError, subprocess.CalledProcessError) as error:
+                    raise ValueError(f"{path}: {error}") from error
+            return
         for path in collect_paths(args.paths):
             if any(path.with_name(path.name + suffix).is_file()
                    for suffix in (".winand-gs.json", ".winand-fs.json", SUFFIX)):

@@ -2,6 +2,38 @@
 
 WinAnd packages Android apps as Windows executables and provides a Windows-native compatibility runtime for Android x86-64 code.
 
+## Why WinAnd
+
+Microsoft removed Windows Subsystem for Android (WSA) and the Amazon Appstore
+from the Microsoft Store on March 5, 2025. WinAnd is building an independent,
+open-source way to bring Android apps to the Windows desktop.
+[Microsoft Support](https://support.microsoft.com/en-us/windows/apps/mobileapps/install-mobile-apps-and-the-amazon-appstore-on-windows)
+
+The goal is to package an APK as an EXE, open it from Explorer or the Start menu,
+and interact with the app in its own Windows window. WinAndSys runs guest code
+inside the Windows process without a separate Android virtual machine. The
+packager and launcher already work. Running and interacting with a real Android
+Activity is the next milestone.
+
+- **Run Android code in a Windows process.** WinAndSys maps x86-64 Android ELF
+  libraries from a staged AOSP build and supplies Windows-backed Bionic
+  interfaces, guest thread-local storage, and Linux syscall handling. This
+  design runs guest code in-process and uses stock AOSP binaries as inputs,
+  with targeted translation where the Android and Windows ABIs differ.
+- **Package once and select a shared runtime.** An EXE preserves its original
+  APKs and can carry the app's icon and version metadata. Build an EXE for
+  distribution, install it for Windows shell integration, or run an APK
+  directly for development. A packaged EXE uses a compatible WinAndSys
+  installation, which can serve multiple apps.
+- **See where startup fails.** The headless Developer Tools adapter follows the
+  normal launch path and exposes startup stages, thread context, and failures
+  to diagnostic clients. It supports the Debug Adapter Protocol for VS Code
+  and native debugging, with opt-in ART JDWP for Java debugging.
+  [Developer Tools setup](devtools/README.md)
+- **Build on open-source components.** Original WinAnd code is MIT-licensed.
+  The runtime uses staged, non-GMS x86-64 AOSP artifacts. Third-party components
+  retain their own licenses. [License and third-party notices](LICENSE.md)
+
 ## Project status
 
 **APK packaging and the Win32 host work. A real Android Activity has yet to open.**
@@ -15,7 +47,7 @@ WinAnd packages Android apps as Windows executables and provides a Windows-nativ
 
 See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import checks, and DevTools launch setup.
 
-Offline syscall preparation is available for staged x86-64 ELF libraries. Prepared libraries contain the syscall trap opcodes before launch; the loader verifies both original and translated hashes and registers the traps. Supported FS/GS thunks can be compiled offline from staged plans; the loader binds Windows TLS displacements at load time. See the [native translation design](docs/design/1-AOT-Translation.md) for the current boundary and remaining work.
+The offline preparation tool prepares syscall images and supported FS/GS templates for staged x86-64 ELF libraries in one pass. Prepared libraries contain the syscall trap opcodes before launch; the loader verifies both original and translated hashes and registers the traps. Supported FS/GS thunks can be compiled offline from staged plans; the loader binds Windows TLS displacements at load time. APK-to-EXE builds automatically embed syscall artifacts for x86-64 APK libraries. Runtime integration for those embedded artifacts is pending. See the [native translation design](docs/design/1-AOT-Translation.md) for the current boundary and remaining work.
 
 
 ## Build and test on Windows

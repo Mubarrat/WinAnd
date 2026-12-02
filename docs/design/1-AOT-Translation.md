@@ -12,19 +12,35 @@ emits thunks for supported guest FS and GS instructions.
 The first implementation increment moves syscall opcode rewriting to an
 explicit offline preparation step. The second increment compiles supported
 FS and GS plans into thunk templates.
-It does not implement APK native-library preparation or a strict prepared-only
-launch mode. The existing runtime translation path remains compatible.
+A third increment provides standalone preparation and verification for native
+libraries in explicit APK sets. CLI packaging embeds syscall artifacts for app libraries. Loading the resulting
+application libraries is not connected yet. A strict prepared-only launch
+mode is still planned. Explicit BoringCrypto integrity preparation additionally
+supports verified expected-hash adjustment before ELF initializers. The existing
+runtime translation path remains compatible.
+
+## Combined staged preparation
+
+Run the combined preparation command in the [support guide](../../winand/SUPPORT.md)
+with explicit staging roots. It verifies the sidecars against each unchanged
+source ELF and reports unsupported instruction forms.
+Run preparation before launching or distributing the runtime tree.
+APK EXE builds now embed syscall artifacts. Direct-run translation and runtime consumption of the embedded artifacts remain open.
 
 ## Prepared syscall images
 
-`winand_guest_syscall_images` prepares the staged `system` and `bin/android`
-roots when present in the configured staging target. The Python tool can
-also take an explicit trusted ELF or directory. The original file is never
+`winand app build` prepares syscall artifacts automatically for x86-64 APK
+libraries. It writes derived records under `.winand/prepared/` in the existing
+`WINANDEX` expansion section and binds each manifest to its source ELF, derived
+ELF, and outer package hashes. Build and EXE update both use the same writer.
+The CLI locates LLVM objdump through `PATH` or `WINAND_LLVM_OBJDUMP` when a
+library has candidate syscall bytes. Runtime consumption of these new records
+and automatic APK FS/GS preparation remain open. The original file is never
 rewritten. The decoder examines a snapshot of the hashed file. Only decoded
 `syscall` instructions in executable, file-backed ELF segments can become
 `ud2`; a raw byte search is used only to avoid unnecessary disassembly.
 
-For each eligible `library.so` the tool publishes:
+For staged runtime libraries, the preparation tools publish adjacent files:
 
 - `library.so.winand-syscalls.json`: format kind, version, decoder identity,
   original SHA-256, translated SHA-256, and decoded syscall records.
@@ -36,8 +52,8 @@ The manifest is published last. Each file is replaced atomically, but a
 pair is not a transactional update. A launch racing preparation can fail
 integrity verification. Do not prepare and launch the same staging tree
 concurrently. Preparation currently rechecks all inputs when invoked. If LLVM rejects stripped
-symbol section metadata, the syscall tool retries using the FS planner's
-conservative normalization in the decoder-only snapshot. The original file
+symbol section metadata, the syscall tool retries using conservative
+symbol-index normalization in the decoder-only snapshot. The original file
 and byte verification remain unchanged.
 
 The ART bridge verifies the manifest's original and translated hashes,
@@ -88,8 +104,8 @@ portable prepared artifact. Existing supported instruction forms must keep
 their semantics, flags, register preservation, stack behavior, and original
 continuation addresses.
 
-The `winand_guest_tls_templates` target runs the existing FS planner and
-compiles available GS and FS plans. The `.winand-tls.json` sidecar binds the
+The combined preparation tool runs the FS planner and compiles GS and FS
+plans into TLS templates. The `.winand-tls.json` sidecar binds the
 original ELF SHA-256 to a SHA-256 of the template record payload. Records
 contain exact instruction bytes, replacement branches, thunk bytes, virtual
 addresses, and two displacement fixup offsets. Templates use the loader's
@@ -108,6 +124,122 @@ path. An unsupported GS instruction in a supplied plan fails preparation.
 This is not yet a complete translation-free startup guarantee. The local
 hashes are corruption checks, not authentication of executable templates.
 
+## APK native-library preparation (standalone)
+
+`winandsys/winand_runtime/tools/prepare_apk_native.py` accepts a base APK and
+explicit split APKs in package order. It selects `lib/x86_64/*.so`, snapshots
+the original APKs, validates archive entry names, local member headers,
+compression and size budgets, and ELF type, machine and SONAME. Duplicate
+native filenames or SONAMEs (including case-insensitive collisions), nested
+packages, encrypted entries and ZIP symlinks are rejected. A set with no
+native libraries is valid; a set with only another native ABI is rejected.
+Selected members are read to completion and checked by the ZIP reader. The
+script does not authenticate Android signatures or validate split identity,
+APK manifest semantics, or CRCs of unselected member contents.
+
+```powershell
+python winandsys/winand_runtime/tools/prepare_apk_native.py base.apk split_config.x86_64.apk --out-dir prepared-native
+python winandsys/winand_runtime/tools/prepare_apk_native.py base.apk split_config.x86_64.apk --out-dir prepared-native --verify
+```
+
+The tool invokes LLVM objdump and reuses the existing GS/FS analyzers, syscall
+rewriter and TLS template compiler. Unlike the staged FS negative filter, it
+decodes executable libraries even if there are no fixed-load candidates.
+Unsupported decoded FS or GS forms fail the generation. This is static
+coverage only, not a proof of complete instruction discovery or runtime
+compatibility.
+
+`winand-native.json` identifies the ordered source APKs by name, size and
+SHA-256, the selected ABI, decoder and sidecar format versions, and each
+library by source package index, archive entry, filename, SONAME and original
+ELF SHA-256. The `lib` directory holds unchanged extracted ELF bytes and
+the existing syscall, FS, GS and TLS sidecar formats, with a hash for each
+derived artifact. The source APKs are never rewritten. The tool limits each
+APK to 2 GiB, total source bytes and expanded entry sizes to 4 GiB each,
+entries to 200,000, individual native libraries to 256 MiB, other entries
+to 512 MiB and expansion ratio to 200 for entries above 16 MiB.
+
+Preparation uses a private staging directory on the destination filesystem,
+verifies the resulting generation, and renames the complete directory into
+place. The destination must not already exist; prepare a new generation for
+an update. Verification snapshots and re-extracts the selected original APK
+entries, checks the manifest and artifact hashes, and checks the translated
+bytes and TLS templates against the recorded source sites without invoking
+the disassembler. The verifier is an offline tool, not a runtime trust
+boundary. Hashes and local plans are not publisher authentication, and guest
+self-integrity remains a separate concern. The BoringCrypto preparation below
+currently targets explicit staged ELFs, not automatic APK integration.
+
+The CTest ELF execution fixture uses Clang and LLD when available. APK preparation still needs a C++ integration test through the actual launch paths.
+
+## BoringCrypto expected integrity hash (explicit preparation)
+
+Android BoringCrypto uses its own HMAC-SHA256 over the module's linker-defined
+text range and, in shared-library builds, a separate read-only data range.
+The shared form includes the little-endian 64-bit length before each range.
+See the upstream [integrity check](https://boringssl.googlesource.com/boringssl/+/refs/heads/fips-20260604/crypto/fipsmodule/bcm.cc)
+and [build-time hash injector](https://boringssl.googlesource.com/boringssl/+/refs/heads/fips-20260604/util/fipstools/inject_hash/inject_hash.go).
+The normal whole-file SHA-256 manifest is not this guest self-integrity value.
+
+For each explicitly selected compatible x86-64 `libcrypto.so`, use:
+
+```powershell
+python winandsys/winand_runtime/tools/prepare_guest_fips.py <libcrypto.so> --prepare --objdump <llvm-objdump>
+python winandsys/winand_runtime/tools/prepare_guest_fips.py <libcrypto.so> --verify
+```
+
+The `--prepare` option runs full syscall/FS/GS analysis and TLS preparation
+for those files. Without that option, the tool consumes existing complete
+adjacent plans. Several ELF paths can be passed in one invocation. The
+original module must pass its own embedded expected digest before new
+artifacts are published. The tool projects only verified syscall opcode
+and TLS branch changes; thunks and host-specific TLS fixups lie outside the
+protected original ranges. It writes `.winand-fips.json` with the original
+file SHA-256, exact linker symbol addresses, old and new expected HMAC,
+and SHA-256 of each of the four translation manifests. No source file is
+modified. Unsupported or incomplete instruction forms are rejected rather
+than silently accepted.
+
+Unstripped ELF symbols can be read directly. For stripped libraries, pass
+`--layout <layout.json>` or `--layout-dir <directory>` (files named by the
+original ELF SHA-256 plus `.json`). Each layout is a JSON object with `sha256`
+and `symbols`, an object of integer ELF virtual addresses for
+`BORINGSSL_bcm_text_start`, `BORINGSSL_bcm_text_end`, and
+`BORINGSSL_bcm_text_hash`, plus `BORINGSSL_bcm_rodata_start` and
+`BORINGSSL_bcm_rodata_end` for the shared-library form. Obtain these from the
+matching unstripped build or linker map, not from an unrelated binary or a
+byte-pattern guess. Layout and original digest mismatches are fatal. Older
+or different integrity algorithms, mutable/relocated protected ranges and
+missing layouts are not supported.
+
+Run `prepare_guest_fips.py <ELF paths> --prepare --objdump <llvm-objdump>`
+after syscall and TLS preparation. Pass `--layout-dir <directory>` when
+matching source-bound layouts are needed. If any
+translation plan is regenerated, rerun the FIPS preparation. Do not prepare
+and launch the same staging tree concurrently; the manifest is published
+last, but the separate sidecars are not a single atomic generation.
+
+The ART bridge consumes the adjacent GS, FS, syscall and TLS manifests,
+checks the integrity sidecar's source and plan digests, independently
+verifies the original and projected BoringCrypto HMAC using Windows CNG,
+and places only the new expected digest into a private executable copy.
+The normal ELF loader maps and relocates that copy, applies the prepared TLS
+branches and binds thunk fixups, protects memory and runs the unmodified
+BoringCrypto self-test. There is no recomputation from arbitrary mapped
+memory, no self-test bypass and no alteration of the original APK or APEX.
+An absent FIPS sidecar retains the original behavior; a stale or invalid
+sidecar fails loading. Prepared FIPS libraries require complete TLS plans.
+
+**This is a WinAnd compatibility mechanism, not FIPS certification.** A
+translated module is not the original validated BoringCrypto build. The
+original and translated HMACs and local manifest do not establish publisher
+authentication. The Windows C++ CTest target winand_runtime.guest_fips_patch
+calls the same CNG HMAC implementation as the ART bridge. It checks the
+original and translated digests against fixed test vectors, verifies the
+expected-byte update, and rejects malformed or conflicting patch inputs.
+Constructor execution still requires an ART launch with a matching
+BoringCrypto layout.
+
 ## Package integration (planned)
 
 | Launch path | Intended preparation time |
@@ -118,10 +250,11 @@ hashes are corruption checks, not authentication of executable templates.
 | Normal prepared executable launch | Verify, map, relocate, bind fixups and register |
 | `winand app run` | Prepare application-native libraries on demand; reuse prepared system libraries |
 
-Package preparation needs native-library discovery for split APKs, the
-selected ABI, archive validation, storage/overlay versioning and a loader
-path for native libraries. The current patch does not change the package
-format or app launch/installation behavior.
+Remaining integration needs package-builder invocation, split identity and
+trust policy, storage/overlay versioning, runtime consumption and dependency
+resolution for application libraries, application class-loader integration,
+and prepared-only launch policy. The standalone tool does not change the
+package format or app launch/installation behavior.
 
 ## Debugging and verification
 
@@ -131,7 +264,7 @@ can see `ud2` in the loaded image where the original symbol file shows
 `syscall`. The runtime handles only registered guest trap addresses; other
 illegal instructions must retain their normal exception behavior.
 
-Run the Python preparation unit tests through CTest. The prepared TLS fixture
+The C++ prepared TLS fixture
 checks GS access and FS access after a simulated FS reset, and rejects an
 invalid fixup. The ELF execution
 fixture checks both the existing syscall rewriting path and prepared

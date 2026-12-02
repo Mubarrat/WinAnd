@@ -23,6 +23,7 @@ target_include_directories(winand PRIVATE
 target_link_libraries(winand PRIVATE
     winand_common
     advapi32
+    bcrypt
     shell32
     winhttp
     windowscodecs

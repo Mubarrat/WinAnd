@@ -6,6 +6,12 @@ and its current tests are the source of truth. Conversation summaries,
 assumptions, old patches, and generated examples are not substitutes for
 inspecting the current source.
 
+When an agent can edit the user's local checkout directly, make authorized
+edits there and report the files changed and checks run. Generate and
+validate a patch only if the user requests one or needs an artifact to
+transfer changes from a separate checkout. The repository, test, and
+documentation rules apply in either mode.
+
 ## 1. Non-negotiable source and Git rules
 
 1. **Work from the real repository.** Before changing code, establish the
@@ -75,7 +81,7 @@ For every non-trivial code task:
 7. Review the complete diff for correctness, accidental files, generated
    output, and consistency.
 8. Build and run the relevant tests. Run broader tests when practical.
-9. Generate and validate the patch using the Git procedure in section 8.
+9. For a patch delivery, generate and validate it using section 8.
 
 If a required tool, dependency, operating system, source file, or checkout is
 unavailable, stop at that boundary and report it. Do not replace a missing
@@ -235,8 +241,8 @@ Run focused tests first, then the broader relevant suite. If Windows execution
 is unavailable, report that Windows build/runtime tests were not run; do not
 substitute Linux results as proof of Windows correctness.
 
-After implementation and tests, create the patch from the actual Git working
-tree. Do not type or assemble patch text manually.
+If delivering a patch, create it from the actual Git working tree after
+implementation and tests. Do not type or assemble patch text manually.
 
 Example, when working in an isolated checkout at the intended base commit:
 
@@ -277,9 +283,9 @@ git diff --stat HEAD
 git status --short
 ```
 
-The final response must state:
-- the exact base commit SHA;
-- the patch filename and verified file path;
+For patch delivery, the final response must include the exact base commit
+SHA and the patch filename and verified file path. For both delivery modes,
+report:
 - which build and test commands actually ran and their results;
 - any tests or integration checks not run;
 - the documentation files updated.

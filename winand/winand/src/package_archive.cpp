@@ -1,4 +1,5 @@
 #include "package_archive.h"
+#include "native_preparation.h"
 
 #include "package_file.h"
 #include "encoding.h"
@@ -217,18 +218,41 @@ void AppendExpandedPackages(const std::filesystem::path& executable, std::span<c
     };
     // V1 records contain a zero-based package index, two name lengths and a
     // payload length, followed by the container name, member name and raw data.
+    constexpr std::string_view prepared_prefix = ".winand/prepared/";
+    const auto write_entry = [&](size_t index, std::string_view container, std::string_view name,
+                                 std::span<const char> data) {
+        write_integer(index, 4);
+        write_integer(container.size(), 4);
+        write_integer(name.size(), 4);
+        write_integer(data.size(), 8);
+        if (!container.empty()) output.write(container.data(), container.size());
+        output.write(name.data(), name.size());
+        if (!data.empty()) output.write(data.data(), data.size());
+    };
     for (size_t index = 0; index < archives.size(); ++index) {
         archives[index].VisitExpanded([&](std::string_view container, std::string_view name,
                                           std::span<const char> data) {
-            write_integer(index, 4);
-            write_integer(container.size(), 4);
-            write_integer(name.size(), 4);
-            write_integer(data.size(), 8);
-            if (!container.empty())
-                output.write(container.data(), container.size());
-            output.write(name.data(), name.size());
-            if (!data.empty())
-                output.write(data.data(), data.size());
+            if (name.starts_with(prepared_prefix))
+                throw std::runtime_error("APK uses a reserved WinAnd preparation path");
+            write_entry(index, container, name, data);
+            constexpr std::string_view abi = "lib/x86_64/";
+            if (!name.starts_with(abi) || !name.ends_with(".so")) return;
+            const auto library = name.substr(abi.size());
+            if (library.size() <= 3 || library.find_first_not_of(
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+.-") != library.npos ||
+                data.size() > 256ull * 1024 * 1024)
+                throw std::runtime_error("Invalid APK x86-64 native library entry");
+            const auto artifacts = PrepareApkSyscalls(data, packages[index].bytes);
+            if (artifacts.manifest.empty()) return;
+            const std::string key = std::string(prepared_prefix) + std::string(name);
+            const auto add = [&](std::string_view suffix, std::span<const char> bytes) {
+                const auto derived = key + std::string(suffix);
+                budget.RequireDisk(20 + container.size() + derived.size());
+                budget.RequireDisk(bytes.size());
+                write_entry(index, container, derived, bytes);
+            };
+            add(".winand-syscalls.elf", artifacts.executable);
+            add(".winand-syscalls.json", artifacts.manifest);
         });
     }
     // V1 readers begin at the original package offset and ignore the preceding

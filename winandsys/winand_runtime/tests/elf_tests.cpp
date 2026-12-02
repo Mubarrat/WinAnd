@@ -557,14 +557,31 @@ static void check_inline_syscall_execution(const winand::PackageFile& file) {
     const auto prepared_duplicate = reinterpret_cast<Dup>(ahead_of_time.FindFunction("elf_inline_dup_fixture"));
     if (!prepared_duplicate || prepared_duplicate(-1) != -9)
         throw std::runtime_error("Prepared syscall did not dispatch to the Linux syscall handler");
-    bool rejected = false;
-    try {
-        const Image invalid(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
-            {}, {}, {}, {&site, 1}, {}, Image::SyscallEncoding::prepared);
-    } catch (const std::runtime_error&) {
-        rejected = true;
-    }
-    if (!rejected) throw std::runtime_error("Prepared syscall mode accepted an original opcode");
+    const auto reject_sites = [&](std::span<const char> image, std::span<const uint64_t> sites) {
+        try {
+            const Image invalid(image, {}, {}, {}, {}, Image::Initialization::immediate,
+                {}, {}, {}, sites, {}, Image::SyscallEncoding::prepared);
+        } catch (const std::runtime_error& error) {
+            if (std::string_view(error.what()) == "Invalid inline guest syscall site") return;
+            throw;
+        }
+        throw std::runtime_error("Prepared syscall mode accepted invalid sites");
+    };
+    reject_sites(file.bytes(), {&site, 1});
+    const uint64_t duplicate_sites[] = {site, site};
+    reject_sites(prepared, duplicate_sites);
+    const uint64_t overlapping_sites[] = {site, site + 1};
+    reject_sites(prepared, overlapping_sites);
+    const uint64_t reversed_sites[] = {site, site - 1};
+    reject_sites(prepared, reversed_sites);
+    const uint64_t outside = UINT64_MAX;
+    reject_sites(prepared, {&outside, 1});
+    const uint64_t shifted = site + 1;
+    reject_sites(prepared, {&shifted, 1});
+
+    // A rejected plan must not leave stale trap registrations behind.
+    if (prepared_duplicate(-1) != -9)
+        throw std::runtime_error("Rejecting a prepared syscall plan broke an existing image");
 }
 
 static void check_prepared_tls_execution(const winand::PackageFile& file) {
@@ -690,7 +707,22 @@ static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
         throw std::runtime_error("Guest FS load was not rewritten");
 }
 
+void check_fips_integrity();
+int RunPreparationTests(wchar_t** argv);
+
 int wmain(int argc, wchar_t** argv) {
+    // This executable also serves as an intentionally failing objdump fixture
+    // when copied under the decoder fixture name by RunPreparationTests.
+    if (argc >= 2 && std::filesystem::path(argv[0]).filename() == L"failing-objdump.exe") {
+        if (std::wstring_view(argv[1]) == L"--version") {
+            std::cout << "WinAnd failing decoder fixture\n";
+            return 0;
+        }
+        std::cerr << "Intentional decoder failure\n";
+        return 1;
+    }
+    if (argc == 8 && std::wstring_view(argv[1]) == L"--preparation")
+        return RunPreparationTests(argv);
     if (argc != 3 && argc != 6)
         return 1;
     try {
@@ -734,6 +766,7 @@ int wmain(int argc, wchar_t** argv) {
         // Assert
         if (result != 42 || module.FindFunction("absent") || !truncated_rejected)
             throw std::runtime_error("ELF handoff, relocation, or rejection failed");
+        check_fips_integrity();
         check_dynamic_tls(module);
         check_imported_dynamic_tls(module);
         check_guest_exception_bridge(module);
