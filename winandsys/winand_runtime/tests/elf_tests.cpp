@@ -11,7 +11,10 @@
 #include <Windows.h>
 #include "winand/dl_backend.h"
 
+#include <algorithm>
+#include <cstring>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -539,9 +542,112 @@ static void check_inline_syscall_execution(const winand::PackageFile& file) {
     const auto close_guest = reinterpret_cast<Close>(GetProcAddress(bionic, "close"));
     if (!close_guest || close_guest(static_cast<int>(fd)) != 0)
         throw std::runtime_error("Inline syscall did not use the guest descriptor table");
+
+    // The test fixture's naked function contains this exact instruction
+    // sequence. Change only the syscall opcode in a separate file image.
+    constexpr char sequence[] = {static_cast<char>(0xb8), 32, 0, 0, 0, 0x0f, 0x05, static_cast<char>(0xc3)};
+    std::vector<char> prepared(file.bytes().begin(), file.bytes().end());
+    auto found = std::search(prepared.begin(), prepared.end(), std::begin(sequence), std::end(sequence));
+    if (found == prepared.end() ||
+        std::search(found + 1, prepared.end(), std::begin(sequence), std::end(sequence)) != prepared.end())
+        throw std::runtime_error("Could not identify unique prepared syscall fixture bytes");
+    found[6] = 0x0b;
+    const Image ahead_of_time(prepared, {}, {}, {}, {}, Image::Initialization::immediate,
+        {}, {}, {}, {&site, 1}, {}, Image::SyscallEncoding::prepared);
+    const auto prepared_duplicate = reinterpret_cast<Dup>(ahead_of_time.FindFunction("elf_inline_dup_fixture"));
+    if (!prepared_duplicate || prepared_duplicate(-1) != -9)
+        throw std::runtime_error("Prepared syscall did not dispatch to the Linux syscall handler");
+    bool rejected = false;
+    try {
+        const Image invalid(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+            {}, {}, {}, {&site, 1}, {}, Image::SyscallEncoding::prepared);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    if (!rejected) throw std::runtime_error("Prepared syscall mode accepted an original opcode");
+}
+
+static void check_prepared_tls_execution(const winand::PackageFile& file) {
+    using Image = winand::elf::Image;
+    using Load = uintptr_t (BIONIC_CALL *)();
+    const Image original(file.bytes());
+    const auto bytes = file.bytes();
+    uint64_t phoff;
+    uint16_t phnum;
+    std::memcpy(&phoff, bytes.data() + 32, sizeof(phoff));
+    std::memcpy(&phnum, bytes.data() + 56, sizeof(phnum));
+    uint64_t end = 0;
+    for (unsigned i = 0; i < phnum; ++i) {
+        Elf64_Phdr phdr;
+        std::memcpy(&phdr, bytes.data() + phoff + i * sizeof(phdr), sizeof(phdr));
+        if (phdr.p_type == 1 && phdr.p_memsz)
+            end = std::max(end, (phdr.p_vaddr + phdr.p_memsz + 4095) & ~uint64_t{4095});
+    }
+    const auto make_patch = [&](const char* name, bool fs, uint64_t target) {
+        const auto function = original.FindFunction(name);
+        Image::AddressInfo location{};
+        if (!function || !original.DescribeAddress(function, location))
+            throw std::runtime_error("Missing prepared TLS fixture");
+        Image::PreparedTlsPatch patch{};
+        patch.address = reinterpret_cast<uintptr_t>(function) - reinterpret_cast<uintptr_t>(location.base);
+        patch.thunk_address = target;
+        patch.fs = fs;
+        patch.index_offset = 12;
+        patch.slot_offset = 19;
+        // RAX fixed-slot templates from the offline compiler. Only the two
+        // Windows TLS displacement fields are resolved by the prepared loader.
+        const auto* instruction = static_cast<const unsigned char*>(function);
+        patch.expected.assign(instruction, instruction + 9);
+        patch.replacement = {0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90};
+        patch.thunk = {0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0,
+                       0x48, 0x8b, 0x80, 0, 0, 0, 0,
+                       0x48, 0x8b, 0x80, static_cast<unsigned char>(fs ? 0x28 : 0), 0, 0, 0};
+        if (!fs) patch.thunk.insert(patch.thunk.end(), {0x48, 0x8b, 0x80, 8, 0, 0, 0});
+        patch.thunk.insert(patch.thunk.end(), {0xe9, 0, 0, 0, 0});
+        const auto forward = static_cast<uint32_t>(target - (patch.address + 5));
+        const auto backward = static_cast<uint32_t>(patch.address + 9 - (target + patch.thunk.size()));
+        std::memcpy(patch.replacement.data() + 1, &forward, 4);
+        std::memcpy(patch.thunk.data() + patch.thunk.size() - 4, &backward, 4);
+        return patch;
+    };
+    Image::PreparedTlsPatch patches[]{make_patch("elf_gs_load_fixture", false, end),
+                                     make_patch("elf_fs_guard_fixture", true, end + 64)};
+    const uint64_t gs = patches[0].address, fs = patches[1].address;
+    const Image translated(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+        {}, {}, {&gs, 1}, {}, {&fs, 1}, Image::SyscallEncoding::original, patches);
+    const auto load = reinterpret_cast<Load>(translated.FindFunction("elf_gs_load_fixture"));
+    const auto guard = reinterpret_cast<Load>(translated.FindFunction("elf_fs_guard_fixture"));
+    const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
+    using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
+    const auto syscall = reinterpret_cast<Syscall>(GetProcAddress(bionic, "syscall"));
+    {
+        const winand::GuestGsTranslationScope scope;
+        uintptr_t values[] = {0x1234, 0xabcd};
+        if (!load || !syscall || syscall(158, 0x1001, values) != 0 || load() != values[1])
+            throw std::runtime_error("Prepared GS template did not read guest TLS");
+    }
+    {
+        const winand::GuestFsScope scope;
+        if (!guard || !scope.active() || !guard())
+            throw std::runtime_error("Prepared FS template did not read guest TLS");
+        const auto expected = guard();
+        clear_fs_base();
+        if (guard() != expected)
+            throw std::runtime_error("Prepared FS template lost guest TLS after FS reset");
+    }
+    patches[0].slot_offset = 64;
+    bool rejected = false;
+    try {
+        const Image invalid(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+            {}, {}, {&gs, 1}, {}, {&fs, 1}, Image::SyscallEncoding::original, patches);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    if (!rejected) throw std::runtime_error("Prepared TLS accepted an invalid fixup");
 }
 
 static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
+    check_prepared_tls_execution(file);
     using Image = winand::elf::Image;
     using Load = uintptr_t (BIONIC_CALL *)();
     const Image original(file.bytes());

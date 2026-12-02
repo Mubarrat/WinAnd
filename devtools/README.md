@@ -9,6 +9,11 @@ The main CMake build places winand_devtools_adapter.exe in
 build/winand/devtools/bin. The WinUI workbench sources are archived in
 archive/winui.
 
+Prepared syscall images retain original ELF addresses and debug mapping paths.
+Disassembly of a loaded prepared syscall shows `ud2` where the original ELF
+contains `syscall`. Only registered guest addresses are dispatched by the
+runtime. See the [native translation design](../docs/design/1-AOT-Translation.md).
+
 ## VS Code
 
 Build the headless adapter in the main CMake build. Package and install

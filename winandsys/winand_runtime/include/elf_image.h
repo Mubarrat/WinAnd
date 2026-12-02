@@ -31,6 +31,13 @@ public:
         std::span<const char> replacement;
     };
     enum class Initialization { immediate, deferred };
+    enum class SyscallEncoding { original, prepared };
+    struct PreparedTlsPatch {
+        uint64_t address, thunk_address;
+        bool fs;
+        unsigned index_offset, slot_offset;
+        std::vector<unsigned char> expected, replacement, thunk;
+    };
     static std::vector<std::string> NeededLibraries(std::span<const char> bytes);
     explicit Image(std::span<const char> file, ResolveFunction resolve = {},
                    LoadDependency load_dependency = {}, std::string_view guest_path = {},
@@ -39,7 +46,9 @@ public:
                    ResolveTls resolve_tls = {}, std::span<const CodePatch> code_patches = {},
                    std::span<const std::uint64_t> gs_sites = {},
                    std::span<const std::uint64_t> syscall_sites = {},
-                   std::span<const std::uint64_t> fs_sites = {});
+                   std::span<const std::uint64_t> fs_sites = {},
+                   SyscallEncoding syscall_encoding = SyscallEncoding::original,
+                   std::span<const PreparedTlsPatch> prepared_tls = {});
     ~Image();
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;

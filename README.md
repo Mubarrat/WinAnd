@@ -15,6 +15,8 @@ WinAnd packages Android apps as Windows executables and provides a Windows-nativ
 
 See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import checks, and DevTools launch setup.
 
+Offline syscall preparation is available for staged x86-64 ELF libraries. Prepared libraries contain the syscall trap opcodes before launch; the loader verifies both original and translated hashes and registers the traps. Supported FS/GS thunks can be compiled offline from staged plans; the loader binds Windows TLS displacements at load time. See the [native translation design](docs/design/1-AOT-Translation.md) for the current boundary and remaining work.
+
 
 ## Build and test on Windows
 
@@ -74,7 +76,7 @@ For a trusted package that exceeds the ZIP-bomb thresholds, pass `--no-scan` to 
 | winand_art_bridge.dll | ELF import resolution, interpreted ART startup, and framework JNI registration. |
 | libbionic-win.dll | Windows-backed Android libc, libm, and libdl interfaces. |
 
-The [staging guide](winand/SUPPORT.md#aosp-image-staging) covers non-GMS x86-64 images from AOSP CI or local AOSP builds.
+The [staging guide](winand/SUPPORT.md#aosp-image-staging) covers non-GMS x86-64 images from AOSP CI or local AOSP builds. See also the [design documentation](docs/design/README.md).
 
 ## Next milestones
 

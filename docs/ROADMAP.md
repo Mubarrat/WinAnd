@@ -2,6 +2,17 @@
 
 See the [README](../README.md#project-status) for current capabilities and app-launch milestones.
 
+## Ahead-of-time native translation
+
+The first increment prepares inline Linux syscall trap opcodes in separate ELF
+images and verifies the original and prepared bytes before loading. It does
+not remove the need for runtime syscall dispatch. The remaining work is to
+extend prepared TLS coverage, integrate preparation into app build
+and install, and keep on-demand translation for direct `winand app run`.
+
+See the [native translation design](design/1-AOT-Translation.md) for the current
+implementation, integrity model, and planned loader boundary.
+
 ## Future Windows desktop integration
 
 WinAnd is intended to provide more than a Windows window containing an Android application. Its long-term desktop integration goal is to make Android applications behave naturally within the Windows environment while retaining their Android application semantics.

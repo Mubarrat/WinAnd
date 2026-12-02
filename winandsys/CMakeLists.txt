@@ -36,6 +36,12 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME winand_runtime.guest_fs_plan
         COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/winand_runtime/tests/guest_fs_plan_tests.py")
+    add_test(NAME winand_runtime.guest_syscall_image
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/winand_runtime/tests/guest_syscall_image_tests.py")
+    add_test(NAME winand_runtime.guest_tls_templates
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/winand_runtime/tests/guest_tls_template_tests.py")
     get_filename_component(compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
     find_program(WINAND_FS_OBJDUMP NAMES llvm-objdump HINTS "${compiler_dir}"
         "${CMAKE_BINARY_DIR}/devtools/bin/llvm/bin")
@@ -51,11 +57,26 @@ if(Python3_Interpreter_FOUND)
                 ${fs_roots} --objdump "${WINAND_FS_OBJDUMP}"
             USES_TERMINAL
             VERBATIM)
+        add_custom_target(winand_guest_syscall_images
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/winand_runtime/tools/prepare_guest_syscalls.py"
+                ${fs_roots} --objdump "${WINAND_FS_OBJDUMP}"
+            USES_TERMINAL
+            VERBATIM)
+        add_custom_target(winand_guest_tls_templates
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/winand_runtime/tools/prepare_guest_tls.py"
+                ${fs_roots}
+            USES_TERMINAL
+            VERBATIM)
+        add_dependencies(winand_guest_tls_templates winand_guest_fs_plans)
         if(TARGET aosp_prebuilts)
             add_dependencies(winand_guest_fs_plans aosp_prebuilts)
+            add_dependencies(winand_guest_syscall_images aosp_prebuilts)
         endif()
         if(TARGET winand_guest_unwinder)
             add_dependencies(winand_guest_fs_plans winand_guest_unwinder)
+            add_dependencies(winand_guest_syscall_images winand_guest_unwinder)
         endif()
     endif()
 endif()

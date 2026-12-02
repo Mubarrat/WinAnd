@@ -315,7 +315,8 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
              Initialization initialization, ResolveTls resolve_tls,
              std::span<const CodePatch> code_patches,
              std::span<const uint64_t> gs_sites, std::span<const uint64_t> syscall_sites,
-             std::span<const uint64_t> fs_sites) :
+             std::span<const uint64_t> fs_sites, SyscallEncoding syscall_encoding,
+             std::span<const PreparedTlsPatch> prepared_tls) :
     path_(guest_path) {
     const bool profile = !report_missing && ProfileElf();
     const auto start_time = profile ? ::GetTickCount64() : 0;
@@ -594,7 +595,59 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             previous_patch_end = patch.address + length;
         }
 
-        if (!gs_sites.empty()) {
+        if (!prepared_tls.empty()) {
+            if (page != 4096 || prepared_tls.size() != gs_sites.size() + fs_sites.size())
+                throw std::runtime_error("Prepared TLS layout does not match ELF allocation");
+            const auto gs_layout = winand_guest_gs_static_tls_layout();
+            const auto fs_layout = winand_guest_fs_static_tls_layout();
+            std::vector<std::pair<uint64_t, uint64_t>> ranges;
+            ranges.reserve(prepared_tls.size());
+            for (size_t i = 0; i < prepared_tls.size(); ++i) {
+                const auto& patch = prepared_tls[i];
+                const bool fs = i >= gs_sites.size();
+                const auto address = fs ? fs_sites[i - gs_sites.size()] : gs_sites[i];
+                const auto length = patch.expected.size();
+                const auto target = end + i * thunk_stride;
+                if (patch.fs != fs || patch.address != address || patch.thunk_address != target ||
+                    length < 5 || length > 15 || (fs && length != 9) ||
+                    patch.expected[0] != (fs ? 0x64 : 0x65) ||
+                    patch.replacement.size() != length || patch.thunk.size() < 8 ||
+                    patch.thunk.size() > thunk_stride ||
+                    patch.index_offset > patch.thunk.size() - 4 ||
+                    patch.slot_offset > patch.thunk.size() - 4 ||
+                    patch.index_offset + 4 > patch.slot_offset ||
+                    !segment_at(address, length, 1) ||
+                    std::memcmp(base + address, patch.expected.data(), length) != 0 ||
+                    std::memcmp(file.At(address, length).data(), patch.expected.data(), length) != 0)
+                    throw std::runtime_error("Invalid prepared guest TLS patch");
+                const auto layout = fs ? fs_layout : gs_layout;
+                const auto index = static_cast<uint32_t>(layout >> 32);
+                const auto slot = static_cast<uint32_t>(layout);
+                const uint32_t extra = fs ? patch.expected[5] : 0;
+                uint32_t index_value, slot_value;
+                std::memcpy(&index_value, patch.thunk.data() + patch.index_offset, 4);
+                std::memcpy(&slot_value, patch.thunk.data() + patch.slot_offset, 4);
+                if (index > INT32_MAX / 8 || slot > INT32_MAX - extra ||
+                    index_value != 0 || slot_value != extra)
+                    throw std::runtime_error("Invalid prepared TLS displacement");
+                // AOT has already selected the instructions, emitted the code,
+                // and resolved internal rel32 branches. Bind host TLS only.
+                auto* destination = base + target;
+                std::memcpy(destination, patch.thunk.data(), patch.thunk.size());
+                const uint32_t index_displacement = index * 8;
+                const uint32_t slot_displacement = slot + extra;
+                std::memcpy(destination + patch.index_offset, &index_displacement, 4);
+                std::memcpy(destination + patch.slot_offset, &slot_displacement, 4);
+                std::memcpy(base + address, patch.replacement.data(), length);
+                ranges.emplace_back(address, address + length);
+            }
+            std::ranges::sort(ranges);
+            for (size_t i = 1; i < ranges.size(); ++i)
+                if (ranges[i].first < ranges[i - 1].second)
+                    throw std::runtime_error("Overlapping prepared TLS patches");
+        }
+
+        if (prepared_tls.empty() && !gs_sites.empty()) {
             const auto layout = winand_guest_gs_static_tls_layout();
             const auto index = static_cast<uint32_t>(layout >> 32);
             const auto slot = static_cast<uint32_t>(layout);
@@ -754,7 +807,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             }
         }
 
-        if (!fs_sites.empty()) {
+        if (prepared_tls.empty() && !fs_sites.empty()) {
             const auto layout = winand_guest_fs_static_tls_layout();
             uint64_t thunk_address = end + gs_sites.size() * thunk_stride;
             uint64_t previous_site_end = 0;
@@ -781,17 +834,23 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             static const GuestSyscallHandler handler;
             if (!handler.registration) throw std::runtime_error("Cannot install guest syscall handler");
             syscall_traps_.reserve(syscall_sites.size());
+            const bool prepared = syscall_encoding == SyscallEncoding::prepared;
+            const unsigned char instruction[] = {0x0f, static_cast<unsigned char>(prepared ? 0x0b : 0x05)};
+            uint64_t previous_site_end = 0;
             for (const auto address : syscall_sites) {
-                constexpr unsigned char instruction[] = {0x0f, 0x05};
-                if (!segment_at(address, sizeof(instruction), 1) ||
+                if (address < previous_site_end || !segment_at(address, sizeof(instruction), 1) ||
                     std::memcmp(base + address, instruction, sizeof(instruction)) != 0)
                     throw std::runtime_error("Invalid inline guest syscall site");
                 auto* site = reinterpret_cast<unsigned char*>(base + address);
-                site[1] = 0x0b; // UD2, dispatched only for registered ELF instruction addresses.
+                // Prepared images already contain UD2. Register the trap without
+                // modifying their instruction bytes. The original path remains
+                // available for callers that have only a decoded plan.
+                if (!prepared) site[1] = 0x0b;
                 const auto pc = reinterpret_cast<uintptr_t>(site);
                 const std::lock_guard lock(syscall_traps_mutex);
                 syscall_traps.insert(pc);
                 syscall_traps_.push_back(pc);
+                previous_site_end = address + sizeof(instruction);
             }
         }
         const auto translation_done = profile ? ::GetTickCount64() : 0;

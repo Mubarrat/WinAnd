@@ -16,6 +16,30 @@ when you need a separate trust boundary.
 | Services | Windows SCM registration, startup, recovery, status, start, stop, restart, and removal. The elevated lifecycle test below is opt-in |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
 | Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. The main build loads staged AOSP CI `libart.so` with the guest unwinder. Interpreted ART VM startup and shutdown pass. Android Activity rendering remains open |
+| Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. APK native-library integration remains incomplete |
+
+## Offline native preparation
+
+After staging the AOSP image and building the guest unwinder, run:
+
+```powershell
+cmake --build build/winand --target winand_guest_syscall_images
+cmake --build build/winand --target winand_guest_tls_templates
+```
+
+The target requires Python and LLVM objdump, and uses the same staging roots
+as `winand_guest_fs_plans`. For another trusted ELF or directory, invoke
+`winandsys/winand_runtime/tools/prepare_guest_syscalls.py <path> --objdump <llvm-objdump>`
+with Python. Keep each `.winand-syscalls.json` and (when present)
+`.winand-syscalls.elf` alongside its original `.so`. Rerun preparation after
+replacing the library. The existing ART and sanitizer GS plans remain necessary.
+The TLS target runs the FS planner and compiles existing GS and FS plans into
+`.winand-tls.json` sidecars. Run it again whenever the original ELF or its
+plans change.
+The prepared artifact is optional for existing installations; absent artifacts
+retain the existing loader path, but invalid or incomplete pairs fail loading.
+Do not execute or modify the staged image while regenerating its artifacts.
+See the [design and limitations](../docs/design/1-AOT-Translation.md).
 
 ## Windows services
 
