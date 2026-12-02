@@ -541,6 +541,49 @@ static void check_inline_syscall_execution(const winand::PackageFile& file) {
         throw std::runtime_error("Inline syscall did not use the guest descriptor table");
 }
 
+static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
+    using Image = winand::elf::Image;
+    using Load = uintptr_t (BIONIC_CALL *)();
+    const Image original(file.bytes());
+    const auto address = [&](const char* name) {
+        const auto function = original.FindFunction(name);
+        Image::AddressInfo location{};
+        if (!function || !original.DescribeAddress(function, location))
+            throw std::runtime_error("Could not locate guest FS fixture");
+        return reinterpret_cast<uintptr_t>(function) - reinterpret_cast<uintptr_t>(location.base);
+    };
+    uint64_t sites[] = {address("elf_fs_guard_fixture"), address("elf_fs_self_fixture"),
+        address("elf_fs_extended_fixture") + 3};
+    std::ranges::sort(sites);
+    const Image translated(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+        {}, {}, {}, {}, sites);
+    const auto guard = reinterpret_cast<Load>(translated.FindFunction("elf_fs_guard_fixture"));
+    const auto self = reinterpret_cast<Load>(translated.FindFunction("elf_fs_self_fixture"));
+    const auto extended = reinterpret_cast<Load>(translated.FindFunction("elf_fs_extended_fixture"));
+    if (!guard || !self || !extended) throw std::runtime_error("Missing guest FS fixture");
+    const auto check = [&]() -> uintptr_t {
+        const winand::GuestFsScope scope;
+        if (!scope.active()) return 0;
+        const auto expected = self();
+        const auto canary = guard();
+        if (!expected || !canary || reinterpret_cast<const uintptr_t*>(expected)[5] != canary)
+            return 0;
+        // Force the same condition as a Windows kernel transition resetting FS.
+        clear_fs_base();
+        if (self() != expected || guard() != canary || extended() != canary) return 0;
+        return expected;
+    };
+    const auto first = check();
+    uintptr_t other = 0;
+    std::thread worker([&] { other = check(); });
+    worker.join();
+    if (!first || !other || first == other || first != check())
+        throw std::runtime_error("Translated guest FS load lost TLS isolation or flags");
+    // The original instruction must be a direct branch, not a VEH-recovered load.
+    if (*reinterpret_cast<const unsigned char*>(translated.FindFunction("elf_fs_guard_fixture")) != 0xe9)
+        throw std::runtime_error("Guest FS load was not rewritten");
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc != 3 && argc != 6)
         return 1;
@@ -552,6 +595,7 @@ int wmain(int argc, wchar_t** argv) {
         check_code_patch_execution(dependency_file);
         check_code_patch_rejection(dependency_file);
         check_guest_gs_patch_execution(dependency_file);
+        check_guest_fs_patch_execution(dependency_file);
         check_inline_syscall_execution(dependency_file);
         check_image_mapping_lifetime(dependency_file);
         check_thread_destructors_pin_guest_image(dependency_file);

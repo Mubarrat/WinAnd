@@ -1,5 +1,6 @@
 #include "elf_image.h"
 #include "elf_debug_mapping.h"
+#include "guest_fs_patch.h"
 #include "libc/tls.h"
 #include "winand/mapped_image.h"
 #include "winand/guest_syscall.h"
@@ -313,7 +314,8 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
              std::string_view guest_path, ReportMissingImport report_missing,
              Initialization initialization, ResolveTls resolve_tls,
              std::span<const CodePatch> code_patches,
-             std::span<const uint64_t> gs_sites, std::span<const uint64_t> syscall_sites) :
+             std::span<const uint64_t> gs_sites, std::span<const uint64_t> syscall_sites,
+             std::span<const uint64_t> fs_sites) :
     path_(guest_path) {
     const bool profile = !report_missing && ProfileElf();
     const auto start_time = profile ? ::GetTickCount64() : 0;
@@ -341,9 +343,10 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
         end = RoundUp(segment.address + segment.memory_size, page);
     }
     constexpr uint64_t thunk_stride = 64;
-    if (gs_sites.size() > (limit - end) / thunk_stride)
-        throw std::runtime_error("Too many guest GS sites");
-    const auto allocation_size = end + RoundUp(gs_sites.size() * thunk_stride, page);
+    const auto max_thunks = (limit - end) / thunk_stride;
+    if (gs_sites.size() > max_thunks || fs_sites.size() > max_thunks - gs_sites.size())
+        throw std::runtime_error("Too many guest TLS sites");
+    const auto allocation_size = end + RoundUp((gs_sites.size() + fs_sites.size()) * thunk_stride, page);
     memory_ = VirtualAlloc(nullptr, static_cast<size_t>(allocation_size),
                            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!memory_)
@@ -751,6 +754,29 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             }
         }
 
+        if (!fs_sites.empty()) {
+            const auto layout = winand_guest_fs_static_tls_layout();
+            uint64_t thunk_address = end + gs_sites.size() * thunk_stride;
+            uint64_t previous_site_end = 0;
+            for (const auto address : fs_sites) {
+                constexpr size_t length = 9;
+                if (address < previous_site_end || !segment_at(address, length, 1))
+                    throw std::runtime_error("Invalid ELF guest FS site");
+                auto* site = reinterpret_cast<unsigned char*>(base + address);
+                // Also check the original file: a previous patch must not have
+                // created a new, apparently valid FS instruction by accident.
+                const auto original = file.At(address, length);
+                if (std::memcmp(site, original.data(), length) != 0)
+                    throw std::runtime_error("Overlapping ELF guest FS code patch");
+                const auto patch = BuildGuestFsPatch({site, length}, address, thunk_address, layout);
+                static_assert(sizeof(patch.thunk) <= thunk_stride);
+                std::memcpy(base + thunk_address, patch.thunk.data(), patch.thunk_size);
+                std::memcpy(site, patch.instruction.data(), patch.instruction.size());
+                previous_site_end = address + length;
+                thunk_address += thunk_stride;
+            }
+        }
+
         if (!syscall_sites.empty()) {
             static const GuestSyscallHandler handler;
             if (!handler.registration) throw std::runtime_error("Cannot install guest syscall handler");
@@ -774,7 +800,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
         if (allocation_size != end &&
             !VirtualProtect(base + end, static_cast<size_t>(allocation_size - end),
                             PAGE_EXECUTE_READ, &previous))
-            throw std::runtime_error("Cannot protect guest GS thunks");
+            throw std::runtime_error("Cannot protect guest TLS thunks");
         std::vector<winand_image_segment> regions;
         if (!VirtualProtect(base, static_cast<size_t>(end), PAGE_NOACCESS, &previous))
             throw std::runtime_error("Cannot restrict ELF image memory");
@@ -810,12 +836,12 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
         if (profile) {
             const auto done = ::GetTickCount64();
             std::fprintf(stderr, "[WinAnd ELF] %s: deps(inclusive)=%llu ms, map+reloc=%llu ms, "
-                "translate=%llu ms, protect+register=%llu ms, GS=%zu, syscalls=%zu, initializers=%zu\n",
+                "translate=%llu ms, protect+register=%llu ms, GS=%zu, FS=%zu, syscalls=%zu, initializers=%zu\n",
                 path_.c_str(), static_cast<unsigned long long>(dependencies_done - start_time),
                 static_cast<unsigned long long>(relocations_done - dependencies_done),
                 static_cast<unsigned long long>(translation_done - relocations_done),
                 static_cast<unsigned long long>(done - translation_done),
-                gs_sites.size(), syscall_sites.size(), initializers.size());
+                gs_sites.size(), fs_sites.size(), syscall_sites.size(), initializers.size());
             std::fflush(stderr);
         }
         initializers_ = std::move(initializers);

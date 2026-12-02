@@ -78,3 +78,16 @@ __attribute__((naked, visibility("default"))) unsigned long elf_gs_indexed_fixtu
 __attribute__((naked, visibility("default"))) long elf_inline_dup_fixture(int fd) {
     __asm__("movl $32, %eax; syscall; retq");
 }
+
+__attribute__((naked, visibility("default"))) unsigned long elf_fs_guard_fixture(void) {
+    __asm__("movq %fs:0x28, %rax; retq");
+}
+
+__attribute__((naked, visibility("default"))) unsigned long elf_fs_self_fixture(void) {
+    __asm__("movq %fs:0, %rax; retq");
+}
+
+__attribute__((naked, visibility("default"))) unsigned long elf_fs_extended_fixture(void) {
+    __asm__("pushq %r12; stc; movq %fs:0x28, %r12; jnc 1f; "
+            "movq %r12, %rax; popq %r12; retq; 1: xorq %rax, %rax; popq %r12; retq");
+}

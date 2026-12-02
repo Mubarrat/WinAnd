@@ -38,7 +38,8 @@ public:
                    Initialization initialization = Initialization::immediate,
                    ResolveTls resolve_tls = {}, std::span<const CodePatch> code_patches = {},
                    std::span<const std::uint64_t> gs_sites = {},
-                   std::span<const std::uint64_t> syscall_sites = {});
+                   std::span<const std::uint64_t> syscall_sites = {},
+                   std::span<const std::uint64_t> fs_sites = {});
     ~Image();
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;

@@ -34,6 +34,11 @@ winand_apply_defaults(winand_elf_export_index_tests)
 target_include_directories(winand_elf_export_index_tests PRIVATE include)
 add_test(NAME winand_runtime.elf_export_index COMMAND winand_elf_export_index_tests)
 
+add_executable(winand_guest_fs_patch_tests tests/guest_fs_patch_tests.cpp)
+winand_apply_defaults(winand_guest_fs_patch_tests)
+target_include_directories(winand_guest_fs_patch_tests PRIVATE include)
+add_test(NAME winand_runtime.guest_fs_patch COMMAND winand_guest_fs_patch_tests)
+
 add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_vm_startup.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win bcrypt)

@@ -201,6 +201,17 @@ uintptr_t winand_guest_gs_base() {
 
 // The packed layout uses a TLS vector index in the upper half and a byte
 // offset within the module TLS block in the lower half.
+uint64_t winand_guest_fs_static_tls_layout() {
+    static_assert(sizeof(guest_slots) == 88);
+    const auto* blocks = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58));
+    if (!blocks || !blocks[_tls_index]) return UINT64_MAX;
+    const auto address = reinterpret_cast<uintptr_t>(guest_slots);
+    if (address < blocks[_tls_index]) return UINT64_MAX;
+    const auto offset = address - blocks[_tls_index];
+    if (offset > UINT32_MAX) return UINT64_MAX;
+    return (uint64_t{_tls_index} << 32) | static_cast<uint32_t>(offset);
+}
+
 uint64_t winand_guest_gs_static_tls_layout() {
     const auto* blocks = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58));
     const auto offset = reinterpret_cast<uintptr_t>(&guest_gs_base) - blocks[_tls_index];

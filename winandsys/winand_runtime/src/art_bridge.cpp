@@ -57,33 +57,38 @@ const wchar_t bridge_module_anchor = L'\0';
 struct TranslationSites {
     std::vector<uint64_t> gs;
     std::vector<uint64_t> syscalls;
+    std::vector<uint64_t> fs;
 };
 
-TranslationSites ReadTranslationSites(const std::filesystem::path& path, std::span<const char> image) {
+TranslationSites ReadTranslationSites(const std::filesystem::path& path, std::span<const char> image,
+                                      bool fs_only = false) {
     const auto plan = winand::JsonDeserializer::Load(path);
     const auto digest = plan.string({L"sha256"});
     const auto* field = plan.lookup({L"sites"});
     const auto* sites = field ? std::get_if<winand::Value::Array>(&field->data) : nullptr;
     const auto version = plan.number({L"version"});
-    if ((version != 3 && version != 4) || !digest || !sites || image.size() > UINT32_MAX)
-        throw std::runtime_error("Invalid guest GS plan");
+    const auto kind = plan.string({L"kind"});
+    const bool valid = fs_only ? version == 1 && kind && *kind == L"guest-fs-fixed-loads" :
+                                 version == 3 || version == 4;
+    if (!valid || !digest || !sites || image.size() > UINT32_MAX)
+        throw std::runtime_error("Invalid guest translation plan");
 
     BCRYPT_ALG_HANDLE algorithm{};
     if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
-        throw std::runtime_error("Cannot open guest GS plan hash provider");
+        throw std::runtime_error("Cannot open guest translation plan hash provider");
     unsigned char hash[32];
     const auto status = BCryptHash(algorithm, nullptr, 0,
         reinterpret_cast<unsigned char*>(const_cast<char*>(image.data())),
         static_cast<ULONG>(image.size()), hash, sizeof(hash));
     BCryptCloseAlgorithmProvider(algorithm, 0);
-    if (status < 0) throw std::runtime_error("Cannot hash ELF for guest GS plan");
+    if (status < 0) throw std::runtime_error("Cannot hash ELF for guest translation plan");
     constexpr wchar_t hex[] = L"0123456789abcdef";
     std::wstring actual;
     for (const auto byte : hash) {
         actual += hex[byte >> 4];
         actual += hex[byte & 15];
     }
-    if (actual != *digest) throw std::runtime_error("Guest GS plan does not match the staged ELF");
+    if (actual != *digest) throw std::runtime_error("Guest translation plan does not match the staged ELF");
 
     const auto addresses = [](const winand::Value::Array& records) {
         std::vector<uint64_t> result;
@@ -96,7 +101,12 @@ TranslationSites ReadTranslationSites(const std::filesystem::path& path, std::sp
         }
         return result;
     };
-    TranslationSites result{addresses(*sites), {}};
+    TranslationSites result;
+    if (fs_only) {
+        result.fs = addresses(*sites);
+        return result;
+    }
+    result.gs = addresses(*sites);
     if (version == 4) {
         const auto* syscall_field = plan.lookup({L"syscalls"});
         const auto* syscalls = syscall_field ? std::get_if<winand::Value::Array>(&syscall_field->data) : nullptr;
@@ -200,7 +210,11 @@ public:
             const auto& plan = gs_plan.empty() &&
                 path.filename() == L"libclang_rt.ubsan_standalone-x86_64-android.so" ?
                 sanitizer_plan_ : gs_plan;
-            const auto sites = plan.empty() ? TranslationSites{} : ReadTranslationSites(plan, file.bytes());
+            auto sites = plan.empty() ? TranslationSites{} : ReadTranslationSites(plan, file.bytes());
+            auto fs_plan = path;
+            fs_plan += L".winand-fs.json";
+            if (!missing_ && std::filesystem::is_regular_file(fs_plan))
+                sites.fs = ReadTranslationSites(fs_plan, file.bytes(), true).fs;
             if (profile) {
                 const auto plan_done = ::GetTickCount64();
                 const auto name = winand::encode_text(path.filename().wstring(), winand::Encoding::Utf8);
@@ -259,7 +273,7 @@ public:
                         if (auto symbol = dependency->FindTlsSymbol(name)) return symbol;
                     }
                     return std::nullopt;
-                }, std::span<const winand::elf::Image::CodePatch>{}, sites.gs, sites.syscalls);
+                }, std::span<const winand::elf::Image::CodePatch>{}, sites.gs, sites.syscalls, sites.fs);
             if (!missing_ && ::IsDebuggerPresent()) {
                 try {
                     const auto host = std::filesystem::absolute(path).u8string();

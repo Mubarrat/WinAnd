@@ -7,7 +7,10 @@
             "request": "launch",
             "program": "${command:winand.pickExecutable}",
             "justMyCode": true,
-            "stopOnEntry": false
+            "stopOnEntry": false,
+            "env": {
+                "WINAND_PROFILE_ELF": "1"
+            }
         },
         {
             "name": "WinAnd: All Code",
@@ -15,7 +18,10 @@
             "request": "launch",
             "program": "${command:winand.pickExecutable}",
             "justMyCode": false,
-            "stopOnEntry": false
+            "stopOnEntry": false,
+            "env": {
+                "WINAND_PROFILE_ELF": "1"
+            }
         }
     ]
 }

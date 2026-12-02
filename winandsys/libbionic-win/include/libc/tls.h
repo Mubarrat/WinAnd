@@ -23,6 +23,7 @@ BIONIC_API int winand_enter_guest_fs(uintptr_t* previous);
 BIONIC_API void winand_leave_guest_fs(uintptr_t previous);
 BIONIC_API uintptr_t winand_guest_gs_base(void);
 BIONIC_API void android_reset_stack_guards(void);
+BIONIC_API uint64_t winand_guest_fs_static_tls_layout(void);
 BIONIC_API uint64_t winand_guest_gs_static_tls_layout(void);
 BIONIC_API bool winand_guest_gs_translation_active(void);
 BIONIC_API void winand_enter_guest_gs_translation(void);

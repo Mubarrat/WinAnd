@@ -38,7 +38,12 @@ class WinAndAdapterFactory {
         const worker = path.join(path.dirname(executable), "llvm", "bin", "lldb-dap.exe");
         if (!fs.existsSync(worker)) throw new Error("WinAnd's private LLDB is missing. Rebuild winand_devtools_adapter; CMake stages it automatically.");
         adapterOutput?.appendLine("WinAnd native engine: " + worker);
-        return new vscode.DebugAdapterExecutable(executable);
+        return new vscode.DebugAdapterExecutable(executable, [], {
+            env: {
+                ...process.env,
+                LLDB_USE_NATIVE_PDB_READER: process.env.LLDB_USE_NATIVE_PDB_READER ?? "1"
+            }
+        });
     }
 }
 
