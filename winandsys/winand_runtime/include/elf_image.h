@@ -2,6 +2,7 @@
 
 #include "elf_export_index.h"
 
+#include <array>
 #include <span>
 #include <optional>
 #include <cstdint>
@@ -36,7 +37,12 @@ public:
         uint64_t address, thunk_address;
         bool fs;
         unsigned index_offset, slot_offset;
-        std::vector<unsigned char> expected, replacement, thunk;
+        std::array<unsigned char, 15> expected{};
+        std::array<unsigned char, 15> replacement{};
+        std::array<unsigned char, 64> thunk{};
+        unsigned expected_size = 0;
+        unsigned replacement_size = 0;
+        unsigned thunk_size = 0;
     };
     static std::vector<std::string> NeededLibraries(std::span<const char> bytes);
     explicit Image(std::span<const char> file, ResolveFunction resolve = {},

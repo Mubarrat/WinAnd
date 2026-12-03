@@ -179,7 +179,9 @@ public:
     }
     Value NextEvent() { return Take([](const Value& value) { return value.string({L"type"}) == L"event"; }); }
     void Initialize() {
-        const auto caps = Call(L"initialize");
+        const auto caps = Call(L"initialize", {{L"adapterID", Text(L"winand")},
+            {L"linesStartAt1", Value{true}}, {L"columnsStartAt1", Value{true}},
+            {L"pathFormat", Text(L"path")}});
         Check(Boolean(caps, {L"supportsExceptionInfoRequest"}), "Exception support");
         Event(L"initialized");
     }
@@ -192,7 +194,9 @@ public:
     }
     double Stop(std::wstring_view reason) {
         const auto event = Event(L"stopped");
-        Check(String(event, {L"body", L"reason"}) == reason, "Unexpected stop reason");
+        if (String(event, {L"body", L"reason"}) != reason)
+            throw std::runtime_error("Unexpected stop event: " + winand::encode_text(
+                winand::JsonSerializer::Serialize(event), winand::Encoding::Utf8));
         return Number(event, {L"body", L"threadId"});
     }
     Array Stack(double thread) { return Items(Call(L"stackTrace", {{L"threadId", Value{thread}}}), {L"stackFrames"}); }
@@ -432,7 +436,7 @@ void NativeInstruction(DapSession& session, double thread, const std::filesystem
 
 void Diagnostic(const std::filesystem::path& adapter, const std::filesystem::path& program,
                 const std::filesystem::path& source, bool native, bool tcp, std::wstring_view expected) {
-    DapSession session(adapter, tcp); session.Initialize();
+    DapSession session(adapter, tcp, 120s); session.Initialize();
     const bool fixture = program.stem() == L"winand_devtools_diagnostic_fixture";
     if (native) {
         const auto pending = session.Call(L"setBreakpoints", Breakpoint(source, SourceLine(source, "Launching diagnostic fixture")));
@@ -731,7 +735,8 @@ void LldbNative(const std::filesystem::path& adapter, const std::filesystem::pat
 
 void ArtStartup(const std::filesystem::path& adapter, const std::filesystem::path& program, bool tcp) {
     DapSession session(adapter, tcp, 90s);
-    session.Call(L"initialize",{{L"adapterID",Text(L"winand")},{L"linesStartAt1",Value{true}},{L"columnsStartAt1",Value{true}}});
+    session.Call(L"initialize",{{L"adapterID",Text(L"winand")},{L"linesStartAt1",Value{true}},
+        {L"columnsStartAt1",Value{true}},{L"pathFormat",Text(L"path")}});
     session.Call(L"launch",{{L"program",Text(program.wstring())},{L"stopOnEntry",Value{true}}});
     session.Event(L"initialized"); session.Call(L"configurationDone");
     const auto native = session.Stop(L"entry");

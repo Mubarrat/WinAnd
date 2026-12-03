@@ -12,7 +12,14 @@ APK artifacts, and on-demand translation for direct `winand app run`.
 See the [native translation design](design/1-AOT-Translation.md) for the current
 implementation, integrity model, and planned loader boundary.
 
-Performance work will first profile the remaining packed-plan validation. Offline SIMD candidate filtering and bounded parallel plan verification are candidates for measurement. Parallel ELF mapping and relocation need a separate design for dependency ordering, symbol resolution, and TLS registration.
+Packed TLS loading now avoids per-record heap allocations and uses linear-time
+ordered overlap validation without changing the binary plan format. Its
+end-to-end startup impact still needs measurement. SIMD byte scanning is not a
+replacement for instruction decoding because prefix bytes may be embedded in
+other instructions. ART ELF mapping and relocation now use dependency-depth
+waves with bounded workers, synchronized TLS/image registration, and sequential
+dependency-first constructors. A successful full ART launch and a comparative
+performance measurement remain to be verified.
 
 ## Future Windows desktop integration
 

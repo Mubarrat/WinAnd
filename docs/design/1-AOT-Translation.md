@@ -49,6 +49,19 @@ The residual timer includes work beyond bounds and sortedness checks, such as
 record materialization. Profile those operations before choosing an optimization.
 These measurements do not isolate the TLS displacement writes.
 
+The ART bridge now discovers the `DT_NEEDED` graph before mapping and relocates
+independent libraries in dependency-depth waves. A wave uses a bounded pool of
+up to eight workers, limited by the host's reported hardware concurrency.
+Unresolved-import audit mode stays serial because it collects shared reports.
+The loader publishes each completed wave before starting its dependents, then
+runs ELF initializers sequentially in dependency-first order. Mapping failure
+removes images already published from that graph before returning the error.
+The adapter's structured `elf.dependency_graph.mapped` event records image,
+wave, worker-limit, and mapping-time details; `WINAND_PROFILE_ELF=1` also prints
+mapping and initializer microseconds. This establishes parallel loading, but a
+successful Breezy Weather run and a comparable before/after measurement have
+not yet verified a speedup.
+
 - **Offline SIMD scanning.** Benchmark AVX2 candidate filtering in file-backed
   executable ranges against the existing scanner and decoder. Prefix bytes
   can occur inside operands or data. Only decoded instructions at confirmed
@@ -56,14 +69,15 @@ These measurements do not isolate the TLS displacement writes.
 - **Parallel plan verification.** Measure a bounded worker pool for independent
   sidecar reads, hashing, and record validation. Publish results in loader order
   and retain the existing integrity checks.
-- **Parallel ELF mapping.** Evaluate separately. Dependency order alone does
-  not determine symbol resolution or initializer order. Account for cycles,
-  symbol lookup scope, image lifetimes, and TLS registration. Resolve the host
-  TLS layout before binding thunks and run constructors on the launch thread
-  in the existing loader order.
+- **Parallel ELF mapping.** Implemented in the ART bridge as graph discovery,
+  dependency-depth mapping waves, and sequential dependency-first
+  initialization. Remaining verification is a successful real-ART launch and
+  a before/after timing comparison. Cycles are rejected during graph discovery;
+  per-image import lookup remains limited to that image's declared dependency
+  scope, and TLS registration is synchronized by the Bionic TLS registry.
 
-SIMD and parallel ELF loading are proposals. No speedup estimates for them have
-been verified.
+SIMD scanning remains a proposal. Parallel ELF loading is implemented, but no
+speedup estimate has been verified yet.
 
 ## Prepared syscall images
 
@@ -174,6 +188,15 @@ pack complete, verified plan sets with
 `prepare_guest_tls.py --pack-existing <paths>`. Libraries without a binary plan
 use the JSON path.
 
+The runtime represents each 115-byte TLS record with inline fixed-size buffers
+for its 15-byte source/replacement instructions and 64-byte thunk. Reading a
+packed plan therefore does not allocate three heap buffers per record. The
+loader checks each GS and FS address sequence in order and merges the two
+sequences to reject overlaps in linear time, without a temporary range vector
+or sort. The `WATLS001` format and its digests are unchanged. This is an
+allocation and validation-work reduction; a full Breezy Weather comparison has
+not yet measured its end-to-end effect.
+
 The compiler supports the existing fixed FS loads and existing GS emitter
 forms, not arbitrary segment access. Other FS instructions still use the
 existing recovery mechanism. GS discovery remains limited to supplied GS
@@ -181,6 +204,13 @@ plans, including ART and the sanitizer; absent templates retain the legacy
 path. An unsupported GS instruction in a supplied plan fails preparation.
 This is not yet a complete translation-free startup guarantee. The local
 hashes are corruption checks, not authentication of executable templates.
+
+SIMD prefix scanning is not used to classify segment-override instructions.
+Prefix bytes can occur inside immediates or displacements, so the existing
+instruction decoder remains authoritative. ART dependency mapping and
+relocation use the explicit dependency graph described above; ELF initializers
+remain sequential. The dependency graph load path is not yet verified against
+a successful full ART launch, and its speedup is unmeasured.
 
 ## APK native-library preparation (standalone)
 

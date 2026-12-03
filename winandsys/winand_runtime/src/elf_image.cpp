@@ -600,26 +600,28 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 throw std::runtime_error("Prepared TLS layout does not match ELF allocation");
             const auto gs_layout = winand_guest_gs_static_tls_layout();
             const auto fs_layout = winand_guest_fs_static_tls_layout();
-            std::vector<std::pair<uint64_t, uint64_t>> ranges;
-            ranges.reserve(prepared_tls.size());
+            std::uint64_t previous_gs_end = 0;
+            std::uint64_t previous_fs_end = 0;
             for (size_t i = 0; i < prepared_tls.size(); ++i) {
                 const auto& patch = prepared_tls[i];
                 const bool fs = i >= gs_sites.size();
                 const auto address = fs ? fs_sites[i - gs_sites.size()] : gs_sites[i];
-                const auto length = patch.expected.size();
+                const auto length = patch.expected_size;
                 const auto target = end + i * thunk_stride;
                 if (patch.fs != fs || patch.address != address || patch.thunk_address != target ||
                     length < 5 || length > 15 || (fs && length != 9) ||
                     patch.expected[0] != (fs ? 0x64 : 0x65) ||
-                    patch.replacement.size() != length || patch.thunk.size() < 8 ||
-                    patch.thunk.size() > thunk_stride ||
-                    patch.index_offset > patch.thunk.size() - 4 ||
-                    patch.slot_offset > patch.thunk.size() - 4 ||
+                    patch.replacement_size != length || patch.thunk_size < 8 ||
+                    patch.thunk_size > thunk_stride ||
+                    patch.index_offset > patch.thunk_size - 4 ||
+                    patch.slot_offset > patch.thunk_size - 4 ||
                     patch.index_offset + 4 > patch.slot_offset ||
+                    address < (fs ? previous_fs_end : previous_gs_end) ||
                     !segment_at(address, length, 1) ||
                     std::memcmp(base + address, patch.expected.data(), length) != 0 ||
                     std::memcmp(file.At(address, length).data(), patch.expected.data(), length) != 0)
                     throw std::runtime_error("Invalid prepared guest TLS patch");
+                (fs ? previous_fs_end : previous_gs_end) = address + length;
                 const auto layout = fs ? fs_layout : gs_layout;
                 const auto index = static_cast<uint32_t>(layout >> 32);
                 const auto slot = static_cast<uint32_t>(layout);
@@ -633,18 +635,26 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 // AOT has already selected the instructions, emitted the code,
                 // and resolved internal rel32 branches. Bind host TLS only.
                 auto* destination = base + target;
-                std::memcpy(destination, patch.thunk.data(), patch.thunk.size());
+                std::memcpy(destination, patch.thunk.data(), patch.thunk_size);
                 const uint32_t index_displacement = index * 8;
                 const uint32_t slot_displacement = slot + extra;
                 std::memcpy(destination + patch.index_offset, &index_displacement, 4);
                 std::memcpy(destination + patch.slot_offset, &slot_displacement, 4);
                 std::memcpy(base + address, patch.replacement.data(), length);
-                ranges.emplace_back(address, address + length);
             }
-            std::ranges::sort(ranges);
-            for (size_t i = 1; i < ranges.size(); ++i)
-                if (ranges[i].first < ranges[i - 1].second)
+            // GS and FS plan records are each ordered by address. Merge the two
+            // sequences to catch cross-plan overlaps without allocating or sorting.
+            size_t gs = 0, fs = 0;
+            while (gs < gs_sites.size() && fs < fs_sites.size()) {
+                const auto& gs_patch = prepared_tls[gs];
+                const auto& fs_patch = prepared_tls[gs_sites.size() + fs];
+                const auto gs_end = gs_patch.address + gs_patch.expected_size;
+                const auto fs_end = fs_patch.address + fs_patch.expected_size;
+                if (gs_end <= fs_patch.address) ++gs;
+                else if (fs_end <= gs_patch.address) ++fs;
+                else
                     throw std::runtime_error("Overlapping prepared TLS patches");
+            }
         }
 
         if (prepared_tls.empty() && !gs_sites.empty()) {

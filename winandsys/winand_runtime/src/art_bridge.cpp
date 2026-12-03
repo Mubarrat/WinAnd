@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bcrypt.h>
 #include <chrono>
 #include <cmath>
@@ -21,12 +22,14 @@
 #include <cstring>
 #include <fstream>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -201,11 +204,14 @@ std::vector<winand::elf::Image::PreparedTlsPatch> ReadTlsRecords(std::span<const
         patch.address = read64(record);
         patch.thunk_address = read64(record + 8);
         patch.fs = record[16] != 0;
+        patch.expected_size = length;
+        patch.replacement_size = length;
+        patch.thunk_size = thunk_size;
         patch.index_offset = record[19];
         patch.slot_offset = record[20];
-        patch.expected.assign(record + 21, record + 21 + length);
-        patch.replacement.assign(record + 36, record + 36 + length);
-        patch.thunk.assign(record + 51, record + 51 + thunk_size);
+        std::memcpy(patch.expected.data(), record + 21, length);
+        std::memcpy(patch.replacement.data(), record + 36, length);
+        std::memcpy(patch.thunk.data(), record + 51, thunk_size);
         result.push_back(std::move(patch));
     }
     return result;
@@ -493,6 +499,22 @@ void SeedBuildProperties(const std::filesystem::path& system) {
 }
 
 class ArtLibraries {
+    struct Dependency {
+        std::string name;
+        std::filesystem::path path;
+        bool bionic = false;
+    };
+
+    struct LoadNode {
+        std::filesystem::path path;
+        std::shared_ptr<winand::PackageFile> source;
+        std::vector<Dependency> dependencies;
+        bool uses_bionic = false;
+        size_t depth = 0;
+        uint64_t file_start = 0;
+        uint64_t file_done = 0;
+    };
+
 public:
     using MissingImports = std::map<std::string, std::set<std::string>>;
 
@@ -530,18 +552,198 @@ public:
 
     const winand::elf::Image& Load(const std::filesystem::path& path, bool uses_bionic = false,
                                   const std::filesystem::path& gs_plan = {}) {
-        const auto [entry, inserted] = images_.try_emplace(path);
-        if (!inserted) {
-            if (!entry->second)
+        const std::lock_guard loader_lock(load_mutex_);
+        if (const auto loaded = images_.find(path); loaded != images_.end()) {
+            if (!loaded->second)
                 throw std::runtime_error("Circular ELF dependency: " + path.filename().string());
-            return *entry->second;
+            return *loaded->second;
         }
+
+        std::map<std::filesystem::path, LoadNode> graph;
+        std::map<std::filesystem::path, unsigned char> state;
+        std::vector<std::filesystem::path> initialization_order;
+        const bool profile = !missing_ && [] {
+            wchar_t value[2]{};
+            return ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", value, 2) == 1 && value[0] == L'1';
+        }();
+
+        std::function<size_t(const std::filesystem::path&, bool)> discover =
+            [&](const std::filesystem::path& current, bool current_uses_bionic) -> size_t {
+                if (const auto loaded = images_.find(current); loaded != images_.end()) {
+                    if (!loaded->second)
+                        throw std::runtime_error("Circular ELF dependency: " + current.filename().string());
+                    return 0;
+                }
+                if (const auto seen = state.find(current); seen != state.end()) {
+                    if (seen->second == 1)
+                        throw std::runtime_error("Circular ELF dependency: " + current.filename().string());
+                    return graph.at(current).depth;
+                }
+
+                state.emplace(current, 1);
+                auto [entry, inserted] = graph.try_emplace(current);
+                if (!inserted) throw std::runtime_error("Duplicate ELF dependency graph node");
+                auto& node = entry->second;
+                node.path = current;
+                node.uses_bionic = current_uses_bionic;
+                node.file_start = profile ? ::GetTickCount64() : 0;
+                node.source = std::make_shared<winand::PackageFile>(current);
+                node.file_done = profile ? ::GetTickCount64() : 0;
+
+                for (auto& name : winand::elf::Image::NeededLibraries(node.source->bytes())) {
+                    Dependency dependency;
+                    dependency.name = std::move(name);
+                    if (ProvidedByBionic(dependency.name)) {
+                        if (!bionic_)
+                            throw std::runtime_error("libbionic-win.dll is unavailable");
+                        dependency.bionic = true;
+                        node.uses_bionic = true;
+                    } else {
+                        dependency.path = Find(dependency.name);
+                        if (dependency.path.empty())
+                            throw std::runtime_error("Missing ELF dependency: " + dependency.name);
+                        const auto dependency_depth = discover(dependency.path, false);
+                        if (graph.contains(dependency.path))
+                            node.depth = (std::max)(node.depth, dependency_depth + 1);
+                    }
+                    node.dependencies.push_back(std::move(dependency));
+                }
+
+                state[current] = 2;
+                initialization_order.push_back(current);
+                return node.depth;
+            };
+
+        discover(path, uses_bionic);
+
+        std::map<size_t, std::vector<std::filesystem::path>> waves;
+        for (const auto& image_path : initialization_order)
+            waves[graph.at(image_path).depth].push_back(image_path);
+
+        const auto mapping_started = std::chrono::steady_clock::now();
+        size_t maximum_workers = 1;
         try {
+            for (auto& [depth, paths] : waves) {
+                (void)depth;
+                std::vector<std::unique_ptr<winand::elf::Image>> mapped(paths.size());
+                std::vector<std::exception_ptr> failures(paths.size());
+                const auto load_one = [&](size_t index) {
+                    try {
+                        const auto& node = std::as_const(graph).at(paths[index]);
+                        const auto& requested_plan = paths[index] == path ? gs_plan : std::filesystem::path{};
+                        mapped[index] = LoadOne(node, requested_plan);
+                    } catch (...) {
+                        failures[index] = std::current_exception();
+                    }
+                };
+
+                const auto hardware_threads = (std::max)(1u, std::thread::hardware_concurrency());
+                const size_t worker_count = missing_ ? 1 : (std::min)({paths.size(), size_t{8},
+                    static_cast<size_t>(hardware_threads)});
+                maximum_workers = (std::max)(maximum_workers, worker_count);
+                if (worker_count < 2) {
+                    for (size_t i = 0; i < paths.size(); ++i) load_one(i);
+                } else {
+                    std::atomic_size_t next{};
+                    std::vector<std::jthread> workers;
+                    workers.reserve(worker_count);
+                    for (size_t worker = 0; worker < worker_count; ++worker) {
+                        workers.emplace_back([&] {
+                            for (size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                                 index < paths.size();
+                                 index = next.fetch_add(1, std::memory_order_relaxed))
+                                load_one(index);
+                        });
+                    }
+                    workers.clear(); // jthread destructors join before the wave is inspected.
+                }
+
+                for (const auto& failure : failures)
+                    if (failure) std::rethrow_exception(failure);
+
+                std::vector<std::filesystem::path> published;
+                try {
+                    published.reserve(paths.size());
+                    for (size_t i = 0; i < paths.size(); ++i) {
+                        if (!mapped[i]) throw std::runtime_error("ELF mapping wave produced no image");
+                        const auto [entry, inserted] = images_.emplace(paths[i], std::move(mapped[i]));
+                        if (!inserted) throw std::runtime_error("ELF image was concurrently published");
+                        published.push_back(entry->first);
+                    }
+                } catch (...) {
+                    for (const auto& published_path : published) {
+                        const auto entry = images_.find(published_path);
+                        if (entry != images_.end()) {
+                            handles_.erase(entry->second.get());
+                            images_.erase(entry);
+                        }
+                    }
+                    throw;
+                }
+
+                for (const auto& image_path : paths) graph.at(image_path).source.reset();
+            }
+        } catch (...) {
+            // Initializers have not run yet. Do not leave a partially mapped
+            // graph cached for a later retry.
+            for (const auto& image_path : initialization_order) {
+                const auto entry = images_.find(image_path);
+                if (entry == images_.end()) continue;
+                handles_.erase(entry->second.get());
+                images_.erase(entry);
+            }
+            throw;
+        }
+
+        const auto mapping_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - mapping_started).count();
+        RecordDiagnostic(L"elf.dependency_graph.mapped", L"elf.loading", L"information",
+            L"Mapped " + std::to_wstring(graph.size()) + L" ELF images in " +
+            std::to_wstring(waves.size()) + L" dependency waves; worker limit " +
+            std::to_wstring(maximum_workers) + L"; mapping took " +
+            std::to_wstring(mapping_elapsed) + L" microseconds",
+            path.filename().wstring());
+
+        const auto initialization_started = std::chrono::steady_clock::now();
+        for (size_t index = 0; index < initialization_order.size(); ++index) {
+            const auto entry = images_.find(initialization_order[index]);
+            if (entry == images_.end() || !entry->second)
+                throw std::runtime_error("ELF image disappeared before initialization");
+            try {
+                entry->second->Initialize();
+            } catch (...) {
+                for (size_t pending = index; pending < initialization_order.size(); ++pending) {
+                    const auto uninitialized = images_.find(initialization_order[pending]);
+                    if (uninitialized == images_.end()) continue;
+                    handles_.erase(uninitialized->second.get());
+                    images_.erase(uninitialized);
+                }
+                throw;
+            }
+        }
+        if (profile) {
+            const auto initialization_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - initialization_started).count();
+            std::fprintf(stderr, "[WinAnd ELF] dependency graph: images=%zu waves=%zu max_workers=%zu map_us=%lld init_us=%lld\n",
+                graph.size(), waves.size(), maximum_workers,
+                static_cast<long long>(mapping_elapsed), static_cast<long long>(initialization_elapsed));
+            std::fflush(stderr);
+        }
+
+        return *images_.at(path);
+    }
+
+private:
+    std::unique_ptr<winand::elf::Image> LoadOne(const LoadNode& node,
+                                                 const std::filesystem::path& gs_plan) {
+            const auto& path = node.path;
+            bool uses_bionic = node.uses_bionic;
             wchar_t profile_value[2]{};
             const bool profile = !missing_ && ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", profile_value, 2) == 1 && profile_value[0] == L'1';
-            const auto file_start = profile ? ::GetTickCount64() : 0;
-            const winand::PackageFile file(path);
-            const auto file_done = profile ? ::GetTickCount64() : 0;
+            const auto file_start = node.file_start;
+            const auto file_done = node.file_done;
+            if (!node.source) throw std::runtime_error("ELF source mapping was released before load");
+            const auto& file = *node.source;
             PlanTimingScope plan_profile(profile);
             auto plan = gs_plan.empty() &&
                 path.filename() == L"libclang_rt.ubsan_standalone-x86_64-android.so" ?
@@ -607,6 +809,8 @@ public:
                         std::string(host.begin() + 2, host.end());
             }
             std::vector<const winand::elf::Image*> dependencies;
+            dependencies.reserve(node.dependencies.size());
+            size_t dependency_index = 0;
             winand::elf::Image::ReportMissingImport report;
             if (missing_) {
                 report = [&](std::string_view symbol) {
@@ -614,7 +818,7 @@ public:
                         path.filename().wstring(), winand::Encoding::Utf8));
                 };
             }
-            entry->second = std::make_unique<winand::elf::Image>(executable,
+            auto image = std::make_unique<winand::elf::Image>(executable,
                 [&](std::string_view symbol) -> void* {
                     if (unwinder_ && symbol.starts_with("_Unwind_")) {
                         if (auto* address = unwinder_->FindSymbol(symbol)) return address;
@@ -629,16 +833,21 @@ public:
                     return reinterpret_cast<void*>(GetProcAddress(bionic_, name.c_str()));
                 },
                 [&](std::string_view name) {
-                    if (ProvidedByBionic(name)) {
+                    if (dependency_index >= node.dependencies.size() ||
+                        node.dependencies[dependency_index].name != name)
+                        throw std::runtime_error("ELF dependency order changed during graph loading");
+                    const auto& dependency = node.dependencies[dependency_index++];
+                    if (dependency.bionic) {
                         if (!bionic_)
                             throw std::runtime_error("libbionic-win.dll is unavailable");
                         uses_bionic = true;
                         return;
                     }
-                    const auto dependency = Find(name);
-                    if (dependency.empty())
-                        throw std::runtime_error("Missing ELF dependency: " + std::string(name));
-                    dependencies.push_back(&Load(dependency));
+                    const auto& loaded_images = std::as_const(images_);
+                    const auto loaded = loaded_images.find(dependency.path);
+                    if (loaded == loaded_images.end() || !loaded->second)
+                        throw std::runtime_error("ELF dependency was not mapped before its user: " + dependency.name);
+                    dependencies.push_back(loaded->second.get());
                 }, guest_path, std::move(report), winand::elf::Image::Initialization::deferred,
                 [&](std::string_view name) -> std::optional<winand::elf::Image::TlsSymbol> {
                     for (const auto* dependency : dependencies) {
@@ -647,22 +856,17 @@ public:
                     return std::nullopt;
                 }, std::span<const winand::elf::Image::CodePatch>{}, sites.gs, sites.syscalls, sites.fs,
                 syscall_encoding, tls);
+            if (dependency_index != node.dependencies.size())
+                throw std::runtime_error("ELF dependency graph did not cover every DT_NEEDED entry");
             if (!missing_ && ::IsDebuggerPresent()) {
                 try {
                     const auto host = std::filesystem::absolute(path).u8string();
-                    entry->second->PublishDebugMapping(std::string_view(reinterpret_cast<const char*>(host.data()), host.size()));
+                    image->PublishDebugMapping(std::string_view(reinterpret_cast<const char*>(host.data()), host.size()));
                 } catch (...) {} // Debug announcements are optional.
             }
-            entry->second->Initialize();
-            return *entry->second;
-        } catch (...) {
-            if (entry->second) handles_.erase(entry->second.get());
-            images_.erase(entry);
-            throw;
-        }
+            return image;
     }
 
-private:
     const winand::elf::Image* unwinder_ = nullptr;
     enum class Namespace { Default, System, Art, Conscrypt };
     static void* OpenLibrary(void* context, const char* name, int flags) noexcept {
@@ -683,6 +887,7 @@ private:
 
     static void* Open(void* context, const char* name, int flags, Namespace library_namespace) noexcept {
         auto& libraries = *static_cast<ArtLibraries*>(context);
+        const std::lock_guard loader_lock(libraries.load_mutex_);
         try {
             void* handle = &libraries;
             if (name && !ProvidedByBionic(name)) {
@@ -732,6 +937,7 @@ private:
 
     static void* FindSymbol(void* context, void* handle, const char* name) noexcept {
         auto& libraries = *static_cast<ArtLibraries*>(context);
+        const std::lock_guard loader_lock(libraries.load_mutex_);
         if (handle && !libraries.handles_.contains(handle)) return nullptr;
         if (!handle || handle == &libraries) {
             for (const auto& [path, image] : libraries.images_) {
@@ -747,7 +953,9 @@ private:
     }
 
     static int CloseLibrary(void* context, void* handle) noexcept {
-        auto& handles = static_cast<ArtLibraries*>(context)->handles_;
+        auto& libraries = *static_cast<ArtLibraries*>(context);
+        const std::lock_guard loader_lock(libraries.load_mutex_);
+        auto& handles = libraries.handles_;
         const auto entry = handles.find(handle);
         if (entry == handles.end()) return -1;
         if (--entry->second == 0) handles.erase(entry);
@@ -755,7 +963,8 @@ private:
     }
 
     static int FindAddress(void* context, const void* address, Dl_info* info) noexcept {
-        const auto& libraries = *static_cast<ArtLibraries*>(context);
+        auto& libraries = *static_cast<ArtLibraries*>(context);
+        const std::lock_guard loader_lock(libraries.load_mutex_);
         for (const auto& [path, image] : libraries.images_) {
             winand::elf::Image::AddressInfo entry{};
             if (image && image->DescribeAddress(address, entry)) {
@@ -769,6 +978,7 @@ private:
     const std::filesystem::path& system_;
     const std::vector<std::filesystem::path>& dirs_;
     MissingImports* missing_;
+    mutable std::recursive_mutex load_mutex_;
     mutable std::mutex paths_mutex_;
     mutable std::map<std::filesystem::path,std::filesystem::path> paths_;
     std::filesystem::path sanitizer_plan_;

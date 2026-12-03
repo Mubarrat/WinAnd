@@ -22,7 +22,19 @@ when you need a separate trust boundary.
 
 The Debug build optimizes translation-plan JSON parsing while retaining debug
 symbols. AOT removes instruction scanning and thunk generation for prepared
-sites. Plan validation and host TLS binding still run on each launch.
+sites. Packed TLS records use fixed-size inline buffers and ordered linear
+overlap validation, avoiding per-record byte-buffer allocations and a temporary
+sort. Plan hashes, source-byte checks, and host TLS binding still run on each
+launch. This change has not yet been measured against a full Breezy Weather
+launch.
+The ART bridge discovers the `DT_NEEDED` dependency graph before mapping,
+constructs independent dependency-depth waves, and maps/relocates each wave on
+up to eight workers (bounded by host hardware concurrency). Audit mode stays
+serial. ELF initializers run sequentially in dependency-first order. Successful
+graph mapping emits `elf.dependency_graph.mapped` with image/wave/worker and
+elapsed-time details. This code builds and the focused runtime C++ tests pass,
+but the attempted Breezy Weather DAP launch did not complete, so a full ART
+launch and measured speedup have not been verified.
 Set WINAND_PROFILE_ELF=1 to capture sidecar mapping, decoding and parsing,
 CNG SHA-256, and the remaining validation time in microseconds. Mapped-page
 faults can be charged to the phase that first touches those pages. The

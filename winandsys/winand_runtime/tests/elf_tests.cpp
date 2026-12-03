@@ -12,6 +12,7 @@
 #include "winand/dl_backend.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <iostream>
 #include <iterator>
@@ -75,6 +76,32 @@ static void check_deferred_initializers(const winand::PackageFile& dependency) {
 
     // Assert
     if (*value != 19) throw std::runtime_error("Deferred ELF constructor did not execute");
+}
+
+static void check_parallel_image_mapping(const winand::PackageFile& dependency) {
+    constexpr size_t count = 8;
+    std::array<std::unique_ptr<winand::elf::Image>, count> images;
+    std::array<std::exception_ptr, count> failures;
+    std::array<std::jthread, count> workers;
+    for (size_t index = 0; index < count; ++index) {
+        workers[index] = std::jthread([&, index] {
+            try {
+                const auto path = "/apex/fixture/lib64/parallel_" + std::to_string(index) + ".so";
+                images[index] = std::make_unique<winand::elf::Image>(dependency.bytes(),
+                    winand::elf::Image::ResolveFunction{}, winand::elf::Image::LoadDependency{},
+                    path, winand::elf::Image::ReportMissingImport{},
+                    winand::elf::Image::Initialization::deferred);
+            } catch (...) {
+                failures[index] = std::current_exception();
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    for (const auto& failure : failures)
+        if (failure) std::rethrow_exception(failure);
+    for (const auto& image : images)
+        if (!image || !image->FindSymbol("fixture_dependency_value"))
+            throw std::runtime_error("Parallel ELF mapping did not publish every image");
 }
 
 static void check_android_system_namespace() {
@@ -647,17 +674,23 @@ static void check_prepared_tls_execution(const winand::PackageFile& file) {
         // RAX fixed-slot templates from the offline compiler. Only the two
         // Windows TLS displacement fields are resolved by the prepared loader.
         const auto* instruction = static_cast<const unsigned char*>(function);
-        patch.expected.assign(instruction, instruction + 9);
+        patch.expected_size = 9;
+        patch.replacement_size = 9;
+        patch.expected = {};
+        std::memcpy(patch.expected.data(), instruction, patch.expected_size);
         patch.replacement = {0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90};
-        patch.thunk = {0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0,
-                       0x48, 0x8b, 0x80, 0, 0, 0, 0,
-                       0x48, 0x8b, 0x80, static_cast<unsigned char>(fs ? 0x28 : 0), 0, 0, 0};
-        if (!fs) patch.thunk.insert(patch.thunk.end(), {0x48, 0x8b, 0x80, 8, 0, 0, 0});
-        patch.thunk.insert(patch.thunk.end(), {0xe9, 0, 0, 0, 0});
+        const std::array<unsigned char, 30> gs_thunk{
+            0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0,
+            0x48, 0x8b, 0x80, 0, 0, 0, 0,
+            0x48, 0x8b, 0x80, static_cast<unsigned char>(fs ? 0x28 : 0), 0, 0, 0,
+            0x48, 0x8b, 0x80, 8, 0, 0, 0};
+        patch.thunk_size = fs ? 28 : 35;
+        std::copy_n(gs_thunk.begin(), fs ? 23 : 30, patch.thunk.begin());
+        patch.thunk[fs ? 23 : 30] = 0xe9;
         const auto forward = static_cast<uint32_t>(target - (patch.address + 5));
-        const auto backward = static_cast<uint32_t>(patch.address + 9 - (target + patch.thunk.size()));
+        const auto backward = static_cast<uint32_t>(patch.address + 9 - (target + patch.thunk_size));
         std::memcpy(patch.replacement.data() + 1, &forward, 4);
-        std::memcpy(patch.thunk.data() + patch.thunk.size() - 4, &backward, 4);
+        std::memcpy(patch.thunk.data() + patch.thunk_size - 4, &backward, 4);
         return patch;
     };
     Image::PreparedTlsPatch patches[]{make_patch("elf_gs_load_fixture", false, end),
@@ -694,6 +727,19 @@ static void check_prepared_tls_execution(const winand::PackageFile& file) {
         rejected = true;
     }
     if (!rejected) throw std::runtime_error("Prepared TLS accepted an invalid fixup");
+
+    auto repeated_site = patches[0];
+    repeated_site.thunk_address = end + 64;
+    const std::array duplicate_sites{gs, gs};
+    const std::array duplicate_patches{patches[0], repeated_site};
+    rejected = false;
+    try {
+        const Image invalid(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+            {}, {}, duplicate_sites, {}, {}, Image::SyscallEncoding::original, duplicate_patches);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    if (!rejected) throw std::runtime_error("Prepared TLS accepted unordered overlapping sites");
 }
 
 static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
@@ -776,6 +822,7 @@ int wmain(int argc, wchar_t** argv) {
         check_android_system_namespace();
         check_program_header_iteration(dependency_file);
         check_deferred_initializers(dependency_file);
+        check_parallel_image_mapping(dependency_file);
         std::unique_ptr<winand::elf::Image> dependency;
         const winand::elf::Image module(file.bytes(),
             [&](std::string_view name) { return dependency->FindSymbol(name); },

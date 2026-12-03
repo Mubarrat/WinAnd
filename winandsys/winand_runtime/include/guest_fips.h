@@ -89,8 +89,15 @@ std::vector<char> RebaseFipsImage(std::span<const char> original, std::span<cons
     std::vector<FipsRange> changed;
     changed.reserve(patches.size());
     for (const auto& patch : patches) {
-        const auto size = patch.expected.size();
-        if (!size || size != patch.replacement.size()) throw std::runtime_error("Invalid BoringCrypto TLS patch");
+        const auto size = [&] {
+            if constexpr (requires { patch.expected_size; }) return static_cast<size_t>(patch.expected_size);
+            else return patch.expected.size();
+        }();
+        const auto replacement_size = [&] {
+            if constexpr (requires { patch.replacement_size; }) return static_cast<size_t>(patch.replacement_size);
+            else return patch.replacement.size();
+        }();
+        if (!size || size != replacement_size) throw std::runtime_error("Invalid BoringCrypto TLS patch");
         const auto range = FipsFileRange(original, patch.address, size, true);
         if (FipsOverlap(range, expected) ||
             std::memcmp(projected.data() + range.offset, patch.expected.data(), size) ||
