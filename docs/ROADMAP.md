@@ -4,14 +4,15 @@ See the [README](../README.md#project-status) for current capabilities and app-l
 
 ## Ahead-of-time native translation
 
-The first increment prepares inline Linux syscall trap opcodes in separate ELF
-images and verifies the original and prepared bytes before loading. It does
-not remove the need for runtime syscall dispatch. The remaining work is to
-extend prepared TLS coverage, integrate preparation into app build
-and install, and keep on-demand translation for direct `winand app run`.
+AOSP staging prepares verified syscall images and supported FS/GS templates
+before publishing the system tree. BoringCrypto preparation requires verified protected ranges and the original digest location. APK-to-EXE builds embed syscall artifacts.
+Remaining work includes broader TLS instruction coverage, loading the embedded
+APK artifacts, and on-demand translation for direct `winand app run`.
 
 See the [native translation design](design/1-AOT-Translation.md) for the current
 implementation, integrity model, and planned loader boundary.
+
+Performance work will first profile the remaining packed-plan validation. Offline SIMD candidate filtering and bounded parallel plan verification are candidates for measurement. Parallel ELF mapping and relocation need a separate design for dependency ordering, symbol resolution, and TLS registration.
 
 ## Future Windows desktop integration
 

@@ -13,9 +13,12 @@
 #include "winand/dl_backend.h"
 
 #include <algorithm>
+#include <array>
 #include <bcrypt.h>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <filesystem>
 #include <optional>
@@ -24,6 +27,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -61,17 +65,58 @@ struct TranslationSites {
     std::vector<uint64_t> fs;
 };
 
+using PlanClock = std::chrono::steady_clock;
+
+struct PlanTimings {
+    PlanClock::duration open{}, parse{}, hash{};
+};
+
+thread_local PlanTimings* plan_timings = nullptr;
+
+struct PlanTimingScope {
+    PlanTimings timings;
+    PlanClock::time_point started;
+    PlanTimings* previous;
+    explicit PlanTimingScope(bool enabled)
+        : started(enabled ? PlanClock::now() : PlanClock::time_point{}),
+          previous(std::exchange(plan_timings, enabled ? &timings : nullptr)) {}
+    ~PlanTimingScope() { plan_timings = previous; }
+};
+
+class MappedPlan {
+public:
+    explicit MappedPlan(const std::filesystem::path& path)
+        : started_(plan_timings ? PlanClock::now() : PlanClock::time_point{}), file_(path) {
+        if (plan_timings) plan_timings->open += PlanClock::now() - started_;
+    }
+
+    std::span<const char> bytes() const { return file_.bytes(); }
+
+private:
+    PlanClock::time_point started_;
+    winand::PackageFile file_;
+};
+
+winand::Value ReadPlan(const std::filesystem::path& path) {
+    const MappedPlan file(path);
+    const auto opened = plan_timings ? PlanClock::now() : PlanClock::time_point{};
+    const auto bytes = file.bytes();
+    const auto text = bytes.empty() ? std::wstring{} :
+        winand::decode_text(std::string_view(bytes.data(), bytes.size()));
+    auto result = winand::JsonDeserializer::Deserialize(text);
+    if (plan_timings) plan_timings->parse += PlanClock::now() - opened;
+    return result;
+}
+
 std::wstring TranslationDigest(std::span<const char> image) {
     if (image.size() > UINT32_MAX)
         throw std::runtime_error("ELF exceeds the guest translation hash size limit");
-    BCRYPT_ALG_HANDLE algorithm{};
-    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
-        throw std::runtime_error("Cannot open guest translation plan hash provider");
+    const auto start = plan_timings ? PlanClock::now() : PlanClock::time_point{};
     unsigned char hash[32];
-    const auto status = BCryptHash(algorithm, nullptr, 0,
+    const auto status = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
         reinterpret_cast<unsigned char*>(const_cast<char*>(image.data())),
         static_cast<ULONG>(image.size()), hash, sizeof(hash));
-    BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (plan_timings) plan_timings->hash += PlanClock::now() - start;
     if (status < 0) throw std::runtime_error("Cannot hash ELF for guest translation plan");
     constexpr wchar_t hex[] = L"0123456789abcdef";
     std::wstring actual;
@@ -81,6 +126,16 @@ std::wstring TranslationDigest(std::span<const char> image) {
     }
     return actual;
 }
+
+struct OriginalElf {
+    std::span<const char> bytes;
+    mutable std::optional<std::wstring> digest;
+
+    const std::wstring& Digest() const {
+        if (!digest) digest = TranslationDigest(bytes);
+        return *digest;
+    }
+};
 
 std::vector<uint64_t> ReadTranslationAddresses(const winand::Value::Array& records) {
     std::vector<uint64_t> result;
@@ -95,9 +150,9 @@ std::vector<uint64_t> ReadTranslationAddresses(const winand::Value::Array& recor
     return result;
 }
 
-TranslationSites ReadTranslationSites(const std::filesystem::path& path, std::span<const char> image,
+TranslationSites ReadTranslationSites(const std::filesystem::path& path, const OriginalElf& original,
                                       bool fs_only = false) {
-    const auto plan = winand::JsonDeserializer::Load(path);
+    const auto plan = ReadPlan(path);
     const auto digest = plan.string({L"sha256"});
     const auto* field = plan.lookup({L"sites"});
     const auto* sites = field ? std::get_if<winand::Value::Array>(&field->data) : nullptr;
@@ -107,7 +162,7 @@ TranslationSites ReadTranslationSites(const std::filesystem::path& path, std::sp
                                  version == 3 || version == 4;
     if (!valid || !digest || !sites)
         throw std::runtime_error("Invalid guest translation plan");
-    if (TranslationDigest(image) != *digest)
+    if (original.Digest() != *digest)
         throw std::runtime_error("Guest translation plan does not match the staged ELF");
 
     TranslationSites result;
@@ -125,38 +180,15 @@ TranslationSites ReadTranslationSites(const std::filesystem::path& path, std::sp
     return result;
 }
 
-std::vector<winand::elf::Image::PreparedTlsPatch> ReadPreparedTls(
-    const std::filesystem::path& path, std::span<const char> original,
-    const TranslationSites& sites) {
-    auto manifest_path = path;
-    manifest_path += L".winand-tls.json";
-    if (!std::filesystem::exists(manifest_path)) return {};
-    const auto manifest = winand::JsonDeserializer::Load(manifest_path);
-    const auto kind = manifest.string({L"kind"});
-    const auto source = manifest.string({L"sha256"});
-    const auto digest = manifest.string({L"template_sha256"});
-    const auto records = manifest.string({L"records"});
-    constexpr size_t stride = 115;
-    const auto count = sites.gs.size() + sites.fs.size();
-    if (manifest.number({L"version"}) != 1 || !kind || *kind != L"guest-tls-templates" ||
-        !source || !digest || !records || count > 256 * 1024 * 1024 / 64 ||
-        records->size() != count * stride * 2 || TranslationDigest(original) != *source)
-        throw std::runtime_error("Invalid prepared guest TLS manifest");
-    const auto nibble = [](wchar_t ch) -> unsigned {
-        if (ch >= L'0' && ch <= L'9') return ch - L'0';
-        if (ch >= L'a' && ch <= L'f') return ch - L'a' + 10;
-        throw std::runtime_error("Invalid TLS template hex encoding");
-    };
-    std::vector<char> payload(records->size() / 2);
-    for (size_t i = 0; i < payload.size(); ++i)
-        payload[i] = static_cast<char>((nibble((*records)[2 * i]) << 4) |
-                                      nibble((*records)[2 * i + 1]));
-    if (TranslationDigest(payload) != *digest)
-        throw std::runtime_error("Prepared TLS template hash mismatch");
+constexpr size_t tls_record_size = 115;
+constexpr size_t max_tls_records = 256 * 1024 * 1024 / 64;
+
+std::vector<winand::elf::Image::PreparedTlsPatch> ReadTlsRecords(std::span<const char> payload) {
+    const auto count = payload.size() / tls_record_size;
     std::vector<winand::elf::Image::PreparedTlsPatch> result;
     result.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        const auto* record = reinterpret_cast<const unsigned char*>(payload.data() + i * stride);
+        const auto* record = reinterpret_cast<const unsigned char*>(payload.data() + i * tls_record_size);
         const auto read64 = [](const unsigned char* p) {
             uint64_t value = 0;
             for (unsigned j = 0; j < 8; ++j) value |= uint64_t{p[j]} << (j * 8);
@@ -179,13 +211,113 @@ std::vector<winand::elf::Image::PreparedTlsPatch> ReadPreparedTls(
     return result;
 }
 
+std::vector<winand::elf::Image::PreparedTlsPatch> ReadPreparedTls(
+    const std::filesystem::path& path, const OriginalElf& original,
+    const TranslationSites& sites) {
+    auto manifest_path = path;
+    manifest_path += L".winand-tls.json";
+    if (!std::filesystem::exists(manifest_path)) return {};
+    const auto manifest = ReadPlan(manifest_path);
+    const auto kind = manifest.string({L"kind"});
+    const auto source = manifest.string({L"sha256"});
+    const auto digest = manifest.string({L"template_sha256"});
+    const auto records = manifest.string({L"records"});
+    const auto count = sites.gs.size() + sites.fs.size();
+    if (manifest.number({L"version"}) != 1 || !kind || *kind != L"guest-tls-templates" ||
+        !source || !digest || !records || count > max_tls_records ||
+        records->size() != count * tls_record_size * 2 || original.Digest() != *source)
+        throw std::runtime_error("Invalid prepared guest TLS manifest");
+    const auto nibble = [](wchar_t ch) -> unsigned {
+        if (ch >= L'0' && ch <= L'9') return ch - L'0';
+        if (ch >= L'a' && ch <= L'f') return ch - L'a' + 10;
+        throw std::runtime_error("Invalid TLS template hex encoding");
+    };
+    std::vector<char> payload(records->size() / 2);
+    for (size_t i = 0; i < payload.size(); ++i)
+        payload[i] = static_cast<char>((nibble((*records)[2 * i]) << 4) |
+                                      nibble((*records)[2 * i + 1]));
+    if (TranslationDigest(payload) != *digest)
+        throw std::runtime_error("Prepared TLS template hash mismatch");
+    return ReadTlsRecords(payload);
+}
+
+struct PackedTlsPlan {
+    TranslationSites sites;
+    std::vector<winand::elf::Image::PreparedTlsPatch> patches;
+};
+
+std::optional<PackedTlsPlan> ReadPackedTls(const std::filesystem::path& path,
+    const std::filesystem::path& gs_plan, const OriginalElf& original) {
+    auto sidecar = [&](const wchar_t* suffix) {
+        auto result = path;
+        result += suffix;
+        return result;
+    };
+    const auto binary = sidecar(L".winand-tls.bin");
+    if (!std::filesystem::exists(binary)) return {};
+    // Preserve explicit ART/sanitizer plan selection.
+    const auto adjacent_gs = sidecar(L".winand-gs.json");
+    if (!gs_plan.empty() && gs_plan != adjacent_gs) return {};
+    const MappedPlan file(binary);
+    const auto bytes = file.bytes();
+    constexpr size_t hash_offset = 16, hash_size = 32;
+    constexpr size_t header_size = hash_offset + 6 * hash_size;
+    if (bytes.size() < header_size || std::memcmp(bytes.data(), "WATLS001", 8))
+        throw std::runtime_error("Invalid packed guest TLS header");
+    // A Windows x86-64 build is little endian. Copy unaligned fields explicitly.
+    uint32_t count{}, syscall_count{};
+    std::memcpy(&count, bytes.data() + 8, sizeof(count));
+    std::memcpy(&syscall_count, bytes.data() + 12, sizeof(syscall_count));
+    const auto payload = bytes.subspan(header_size);
+    const auto record_bytes = static_cast<size_t>(count) * tls_record_size;
+    if (count > max_tls_records || syscall_count > max_tls_records ||
+        record_bytes > payload.size() ||
+        payload.size() - record_bytes != static_cast<size_t>(syscall_count) * sizeof(uint64_t))
+        throw std::runtime_error("Invalid packed guest TLS payload size");
+    const auto expected_hash = [&](size_t index) {
+        constexpr wchar_t digits[] = L"0123456789abcdef";
+        std::wstring result;
+        result.reserve(hash_size * 2);
+        for (const unsigned char byte : bytes.subspan(hash_offset + index * hash_size, hash_size)) {
+            result += digits[byte >> 4];
+            result += digits[byte & 15];
+        }
+        return result;
+    };
+    if (original.Digest() != expected_hash(0) || TranslationDigest(payload) != expected_hash(5))
+        throw std::runtime_error("Packed guest TLS source or payload digest mismatch");
+    const std::array inputs{adjacent_gs, sidecar(L".winand-fs.json"), sidecar(L".winand-tls.json"),
+                            sidecar(L".winand-syscalls.json")};
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto expected = expected_hash(i + 1);
+        if (expected == std::wstring(64, L'0')) {
+            if (i == 2 || std::filesystem::exists(inputs[i]))
+                throw std::runtime_error("Packed guest TLS plan is stale");
+            continue;
+        }
+        const MappedPlan input(inputs[i]);
+        if (TranslationDigest(input.bytes()) != expected)
+            throw std::runtime_error("Packed guest TLS plan is stale");
+    }
+    PackedTlsPlan result;
+    result.patches = ReadTlsRecords(payload.first(record_bytes));
+    for (const auto& patch : result.patches)
+        (patch.fs ? result.sites.fs : result.sites.gs).push_back(patch.address);
+    result.sites.syscalls.resize(syscall_count);
+    if (syscall_count)
+        std::memcpy(result.sites.syscalls.data(), payload.data() + record_bytes,
+                    static_cast<size_t>(syscall_count) * sizeof(uint64_t));
+    return result;
+}
+
 // The original file remains the source of the existing GS/FS plans and debug
 // mapping. Only the separately prepared image supplies executable bytes.
 winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
-    const std::filesystem::path& path, std::span<const char> original,
+    const std::filesystem::path& path, const OriginalElf& source,
     std::optional<winand::PackageFile>& prepared, std::span<const char>& executable,
     std::vector<uint64_t>& sites) {
     using Encoding = winand::elf::Image::SyscallEncoding;
+    const auto original = source.bytes;
     auto manifest_path = path;
     manifest_path += L".winand-syscalls.json";
     auto image_path = path;
@@ -195,7 +327,7 @@ winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
             throw std::runtime_error("Prepared guest syscall image has no manifest");
         return Encoding::original;
     }
-    const auto manifest = winand::JsonDeserializer::Load(manifest_path);
+    const auto manifest = ReadPlan(manifest_path);
     const auto kind = manifest.string({L"kind"});
     const auto source_digest = manifest.string({L"sha256"});
     const auto translated_digest = manifest.string({L"translated_sha256"});
@@ -204,7 +336,7 @@ winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
     if (manifest.number({L"version"}) != 1 || !kind || *kind != L"guest-syscall-image" ||
         !source_digest || !translated_digest || !records)
         throw std::runtime_error("Invalid prepared guest syscall manifest");
-    if (TranslationDigest(original) != *source_digest)
+    if (source.Digest() != *source_digest)
         throw std::runtime_error("Prepared guest syscall manifest does not match the original ELF");
     auto addresses = ReadTranslationAddresses(*records);
     if (!std::is_sorted(addresses.begin(), addresses.end()) ||
@@ -214,8 +346,13 @@ winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
     if (!addresses.empty()) {
         prepared.emplace(image_path);
         executable = prepared->bytes();
-    } else if (std::filesystem::exists(image_path)) {
-        throw std::runtime_error("Unexpected prepared guest syscall image for an empty plan");
+    } else {
+        if (std::filesystem::exists(image_path))
+            throw std::runtime_error("Unexpected prepared guest syscall image for an empty plan");
+        // Both views refer to the original bytes, whose digest was checked above.
+        if (*translated_digest != source.Digest())
+            throw std::runtime_error("Prepared guest syscall image failed integrity verification");
+        return Encoding::prepared;
     }
     if (executable.size() != original.size() || TranslationDigest(executable) != *translated_digest)
         throw std::runtime_error("Prepared guest syscall image failed integrity verification");
@@ -237,32 +374,31 @@ winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
     for (const auto offset : offsets) {
         if (offset < previous || original[offset] != 0x0f || original[offset + 1] != 0x05 ||
             executable[offset + 1] != 0x0b ||
-            !std::equal(original.begin() + previous, original.begin() + offset + 1,
-                        executable.begin() + previous))
+            std::memcmp(original.data() + previous, executable.data() + previous, offset + 1 - previous) != 0)
             throw std::runtime_error("Unexpected prepared guest syscall instruction change");
         previous = offset + 2;
     }
-    if (!std::equal(original.begin() + previous, original.end(), executable.begin() + previous))
+    if (std::memcmp(original.data() + previous, executable.data() + previous, original.size() - previous) != 0)
         throw std::runtime_error("Unexpected prepared guest syscall image change");
     sites = std::move(addresses);
     return Encoding::prepared;
 }
 
 std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
-    std::span<const char> original, std::span<const char> executable,
+    const OriginalElf& source_elf, std::span<const char> executable,
     const TranslationSites& sites, const std::vector<winand::elf::Image::PreparedTlsPatch>& tls,
     winand::elf::Image::SyscallEncoding encoding) {
     auto manifest_path = path;
     manifest_path += L".winand-fips.json";
     if (!std::filesystem::exists(manifest_path)) return {};
-    const auto plan = winand::JsonDeserializer::Load(manifest_path);
+    const auto plan = ReadPlan(manifest_path);
     const auto kind = plan.string({L"kind"}), algorithm = plan.string({L"algorithm"});
     const auto source = plan.string({L"sha256"});
     const auto gs_hash = plan.string({L"gs_sha256"}), fs_hash = plan.string({L"fs_sha256"});
     const auto syscalls_hash = plan.string({L"syscalls_sha256"});
     const auto tls_hash = plan.string({L"tls_sha256"});
     if (plan.number({L"version"}) != 1 || !kind || *kind != L"guest-boringcrypto-integrity" ||
-        !algorithm || *algorithm != L"hmac-sha256" || !source || TranslationDigest(original) != *source ||
+        !algorithm || *algorithm != L"hmac-sha256" || !source || source_elf.Digest() != *source ||
         !gs_hash || !fs_hash || !syscalls_hash || !tls_hash || encoding != winand::elf::Image::SyscallEncoding::prepared ||
         tls.size() != sites.gs.size() + sites.fs.size())
         throw std::runtime_error("Invalid prepared BoringCrypto integrity manifest");
@@ -271,14 +407,14 @@ std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
         file += suffix;
         return file;
     };
-    const winand::PackageFile gs_plan(sidecar(L".winand-gs.json"));
-    const winand::PackageFile fs_plan(sidecar(L".winand-fs.json"));
-    const winand::PackageFile syscall_plan(sidecar(L".winand-syscalls.json"));
-    const winand::PackageFile tls_plan(sidecar(L".winand-tls.json"));
+    const MappedPlan gs_plan(sidecar(L".winand-gs.json"));
+    const MappedPlan fs_plan(sidecar(L".winand-fs.json"));
+    const MappedPlan syscall_plan(sidecar(L".winand-syscalls.json"));
+    const MappedPlan tls_plan(sidecar(L".winand-tls.json"));
     if (TranslationDigest(gs_plan.bytes()) != *gs_hash || TranslationDigest(fs_plan.bytes()) != *fs_hash ||
         TranslationDigest(syscall_plan.bytes()) != *syscalls_hash || TranslationDigest(tls_plan.bytes()) != *tls_hash)
         throw std::runtime_error("BoringCrypto translation plan hash mismatch");
-    const auto fs = winand::JsonDeserializer::Load(sidecar(L".winand-fs.json"));
+    const auto fs = ReadPlan(sidecar(L".winand-fs.json"));
     if (fs.number({L"unsupported"}) != 0)
         throw std::runtime_error("BoringCrypto has unsupported guest FS instructions");
     const auto symbol = [&](const wchar_t* name) -> std::optional<uint64_t> {
@@ -311,7 +447,7 @@ std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
             result[i] = static_cast<unsigned char>((nibble((*text)[2 * i]) << 4) | nibble((*text)[2 * i + 1]));
         return result;
     };
-    return winand::elf::RebaseFipsImage(original, executable, layout, tls,
+    return winand::elf::RebaseFipsImage(source_elf.bytes, executable, layout, tls,
         digest(L"original_expected"), digest(L"translated_expected"), winand::elf::BoringCryptoHmac);
 }
 
@@ -406,6 +542,7 @@ public:
             const auto file_start = profile ? ::GetTickCount64() : 0;
             const winand::PackageFile file(path);
             const auto file_done = profile ? ::GetTickCount64() : 0;
+            PlanTimingScope plan_profile(profile);
             auto plan = gs_plan.empty() &&
                 path.filename() == L"libclang_rt.ubsan_standalone-x86_64-android.so" ?
                 sanitizer_plan_ : gs_plan;
@@ -419,18 +556,25 @@ public:
                     throw std::runtime_error("BoringCrypto requires the adjacent guest GS plan");
                 plan = adjacent;
             }
-            auto sites = plan.empty() ? TranslationSites{} : ReadTranslationSites(plan, file.bytes());
-            auto fs_plan = path;
-            fs_plan += L".winand-fs.json";
-            if (!missing_ && std::filesystem::is_regular_file(fs_plan))
-                sites.fs = ReadTranslationSites(fs_plan, file.bytes(), true).fs;
-            const auto tls = missing_ ? std::vector<winand::elf::Image::PreparedTlsPatch>{} :
-                ReadPreparedTls(path, file.bytes(), sites);
+            const OriginalElf original{file.bytes(), {}};
+            TranslationSites sites;
+            std::vector<winand::elf::Image::PreparedTlsPatch> tls;
+            if (auto packed = missing_ ? std::nullopt : ReadPackedTls(path, plan, original)) {
+                sites = std::move(packed->sites);
+                tls = std::move(packed->patches);
+            } else {
+                if (!plan.empty()) sites = ReadTranslationSites(plan, original);
+                auto fs_plan = path;
+                fs_plan += L".winand-fs.json";
+                if (!missing_ && std::filesystem::is_regular_file(fs_plan))
+                    sites.fs = ReadTranslationSites(fs_plan, original, true).fs;
+                if (!missing_) tls = ReadPreparedTls(path, original, sites);
+            }
             std::optional<winand::PackageFile> prepared;
             auto executable = file.bytes();
-            const auto syscall_encoding = ReadPreparedSyscalls(path, file.bytes(), prepared,
+            const auto syscall_encoding = ReadPreparedSyscalls(path, original, prepared,
                                                                 executable, sites.syscalls);
-            const auto fips_image = ReadPreparedFips(path, file.bytes(), executable, sites, tls, syscall_encoding);
+            const auto fips_image = ReadPreparedFips(path, original, executable, sites, tls, syscall_encoding);
             if (!fips_image.empty()) {
                 executable = fips_image;
                 RecordDiagnostic(L"guest.fips.expected.prepared", L"elf.loading", L"information",
@@ -442,6 +586,13 @@ public:
                 std::fprintf(stderr, "[WinAnd ELF] %s: open=%llu ms, read+verify translation plan=%llu ms\n",
                     name.c_str(), static_cast<unsigned long long>(file_done - file_start),
                     static_cast<unsigned long long>(plan_done - file_done));
+                const auto micros = [](PlanClock::duration duration) {
+                    return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(duration).count());
+                };
+                const auto& timing = plan_profile.timings;
+                const auto other = PlanClock::now() - plan_profile.started - timing.open - timing.parse - timing.hash;
+                std::fprintf(stderr, "[WinAnd ELF] %s: file_io_us=%lld, parse_alloc_us=%lld, cng_hash_us=%lld, validation_other_us=%lld\n",
+                    name.c_str(), micros(timing.open), micros(timing.parse), micros(timing.hash), micros(other));
                 std::fflush(stderr);
             }
             const auto relative = path.lexically_relative(system_).generic_u8string();
@@ -678,6 +829,14 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 return Fail(error, capacity, message, ERROR_FILE_NOT_FOUND);
             }
             ArtLibraries libraries(system, library_dirs, nullptr, ubsan_plan);
+            // This scope ends before the loader and its dependency graph.
+            struct GuestThreadCleanup {
+                ~GuestThreadCleanup() {
+                    const winand::GuestFsScope fs;
+                    const winand::GuestGsTranslationScope gs;
+                    if (fs.active()) winand_cleanup_guest_thread();
+                }
+            } cleanup;
             libraries.LoadGuestUnwinder();
             SeedBuildProperties(system);
             if (setenv("ANDROID_I18N_ROOT", "/apex/com.android.i18n", 0) != 0 ||

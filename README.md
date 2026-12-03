@@ -47,8 +47,10 @@ Activity is the next milestone.
 
 See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import checks, and DevTools launch setup.
 
-The offline preparation tool prepares syscall images and supported FS/GS templates for staged x86-64 ELF libraries in one pass. Prepared libraries contain the syscall trap opcodes before launch; the loader verifies both original and translated hashes and registers the traps. Supported FS/GS thunks can be compiled offline from staged plans; the loader binds Windows TLS displacements at load time. APK-to-EXE builds automatically embed syscall artifacts for x86-64 APK libraries. Runtime integration for those embedded artifacts is pending. See the [native translation design](docs/design/1-AOT-Translation.md) for the current boundary and remaining work.
+The AOSP staging build prepares syscall images and supported FS/GS templates before publishing the runtime tree. BoringCrypto preparation uses linker symbols or the supported exported digest accessor. Other stripped builds require layouts from the exact matching build. Prepared libraries contain the syscall trap opcodes before launch; the loader verifies both original and translated hashes and registers the traps. Supported FS/GS thunks can be compiled offline from staged plans; the loader binds Windows TLS displacements at load time. APK-to-EXE builds automatically embed syscall artifacts for x86-64 APK libraries. Runtime integration for those embedded artifacts is pending. See the [native translation design](docs/design/1-AOT-Translation.md) for the current boundary and remaining work.
 
+
+Packed TLS plans reduced translation-plan handling from **179.25 s to 25.89 s** across 296 library loads in a Breezy Weather Debug launch through DevTools. The loader still verifies the source ELF and prepared artifacts. The launch reached the existing system-context class-loading error and exited without the earlier pthread teardown fault.
 
 ## Build and test on Windows
 

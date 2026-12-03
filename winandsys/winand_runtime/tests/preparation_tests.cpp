@@ -180,8 +180,18 @@ BORINGSSL_bcm_rodata_start:
 .type BORINGSSL_bcm_rodata_end,@object
 BORINGSSL_bcm_rodata_end:
 )";
-    assembly += R"(.globl BORINGSSL_bcm_text_hash
-.type BORINGSSL_bcm_text_hash,@object
+    if (shared) assembly += R"(.pushsection .text
+.globl FIPS_module_hash
+.type FIPS_module_hash,@function
+FIPS_module_hash:
+lea BORINGSSL_bcm_text_hash(%rip), %rax
+ret
+.size FIPS_module_hash,.-FIPS_module_hash
+.popsection
+.local BORINGSSL_bcm_text_hash
+)";
+    else assembly += ".globl BORINGSSL_bcm_text_hash\n";
+    assembly += R"(.type BORINGSSL_bcm_text_hash,@object
 BORINGSSL_bcm_text_hash:
 .zero 32
 .size BORINGSSL_bcm_text_hash,32
@@ -190,6 +200,7 @@ BORINGSSL_bcm_text_hash:
     Write(source, assembly);
     Require(Run(clang, {L"--target=x86_64-linux-gnu", L"--ld-path=" + linker.wstring(),
                         L"-nostdlib", L"-shared", L"-Wl,--hash-style=sysv,-z,separate-code,-soname,libguest.so",
+                        shared ? L"-Wl,--strip-all" : L"-Wl,--discard-none",
                         L"-o", path.wstring(), source.wstring()}) == 0, "Could not build preparation ELF");
     auto bytes = Read(path);
     const winand::elf::Image mapped(bytes);
@@ -206,7 +217,17 @@ BORINGSSL_bcm_text_hash:
     std::vector ranges{range("BORINGSSL_bcm_text_start", "BORINGSSL_bcm_text_end", true)};
     if (shared) ranges.push_back(range("BORINGSSL_bcm_rodata_start", "BORINGSSL_bcm_rodata_end", false));
     const auto digest = winand::elf::BoringCryptoHmac(bytes, ranges);
-    const auto hash = winand::elf::FipsFileRange(bytes, address("BORINGSSL_bcm_text_hash"), digest.size());
+    auto digest_address = uint64_t{};
+    if (shared) {
+        const auto getter = address("FIPS_module_hash");
+        const auto code = winand::elf::FipsFileRange(bytes, getter, 8, true);
+        int32_t displacement{};
+        std::memcpy(&displacement, bytes.data() + code.offset + 3, sizeof(displacement));
+        digest_address = static_cast<uint64_t>(static_cast<int64_t>(getter) + 7 + displacement);
+    } else {
+        digest_address = address("BORINGSSL_bcm_text_hash");
+    }
+    const auto hash = winand::elf::FipsFileRange(bytes, digest_address, digest.size());
     std::memcpy(bytes.data() + hash.offset, digest.data(), digest.size());
     Write(path, bytes);
     return bytes;
@@ -467,6 +488,28 @@ void CheckPreparation(wchar_t** argv) {
                          L"--objdump", decoder.wstring()}) != 0 &&
             !fs::exists(invalid_fips.wstring() + L".winand-gs.json"),
             "Invalid original FIPS hash published translation artifacts");
+    const auto stock = root / "stock";
+    fs::create_directory(stock);
+    const auto crypto = stock / "libcrypto.so";
+    const auto other = stock / "libart.so";
+    Write(other, shared_original);
+    Write(crypto, bad_hash);
+    const auto stock_tool = (tools / "prepare_guest_tls.py").wstring();
+    const auto prepare_stock = [&] {
+        return Run(python, {L"-B", stock_tool, stock.wstring(), L"--stock", L"--objdump", decoder.wstring()});
+    };
+    Require(prepare_stock() != 0 && !fs::exists(other.wstring() + L".winand-gs.json"),
+            "Stock integrity preflight published artifacts despite a bad original digest");
+    Write(crypto, original);
+    Require(prepare_stock() == 0, "Stock AOT preparation failed");
+    CheckArtifacts(crypto, original);
+    CheckArtifacts(other, shared_original);
+    const auto packed = Read(crypto.wstring() + L".winand-tls.bin");
+    Require(packed.starts_with("WATLS001") && packed.size() == 16 + 6 * 32 + 2 * 115 + 8,
+            "Stock preparation did not pack the two TLS records and syscall address");
+    Require(Run(python, {L"-B", fips_tool, crypto.wstring(), L"--verify"}) == 0,
+            "Stock preparation did not produce a valid BoringCrypto integrity sidecar");
+
     const auto prepared_elf = fs::path(library.wstring() + L".winand-syscalls.elf");
     auto corrupt = Read(prepared_elf);
     corrupt.back() ^= 1;

@@ -1,7 +1,9 @@
 #include "libc/pthread.h"
+#include "libdl/image_lifetime.h"
 
 #include <array>
 #include <mutex>
+#include <utility>
 
 namespace {
 
@@ -16,6 +18,7 @@ struct Key {
 struct KeyValue {
     uint64_t generation = 0;
     const void* value = nullptr;
+    std::shared_ptr<const void> image;
 };
 
 std::mutex key_mutex;
@@ -23,11 +26,11 @@ std::array<Key, PTHREAD_KEYS_MAX> keys;
 
 struct ThreadValues {
     std::array<KeyValue, PTHREAD_KEYS_MAX> entries{};
-    bool cleaned = false;
+    bool cleaning = false;
 
     void cleanup() {
-        if (cleaned) return;
-        cleaned = true;
+        if (cleaning) return;
+        cleaning = true;
         for (unsigned round = 0; round < PTHREAD_DESTRUCTOR_ITERATIONS; ++round) {
             bool invoked = false;
             for (size_t i = 0; i < entries.size(); ++i) {
@@ -41,15 +44,16 @@ struct ThreadValues {
                         destructor = key.destructor;
                     }
                 }
-                auto* value = const_cast<void*>(entry.value);
-                entry = {};
+                auto pending = std::exchange(entry, {});
                 if (destructor) {
-                    destructor(value);
+                    destructor(const_cast<void*>(pending.value));
                     invoked = true;
                 }
             }
             if (!invoked) break;
         }
+        entries = {};
+        cleaning = false;
     }
 
     ~ThreadValues() {
@@ -99,10 +103,15 @@ int pthread_key_delete(pthread_key_t key) {
 
 int pthread_setspecific(pthread_key_t key, const void* value) {
     if (!valid_key(key)) return 22;
-    std::lock_guard lock(key_mutex);
-    const auto& slot = keys[key];
-    if (!slot.active) return 22;
-    values.entries[key] = {slot.generation, value};
+    KeyValue previous;
+    {
+        std::lock_guard lock(key_mutex);
+        const auto& slot = keys[key];
+        if (!slot.active) return 22;
+        auto image = value && slot.destructor
+            ? bionic::pin_elf_image(reinterpret_cast<uintptr_t>(slot.destructor)) : nullptr;
+        previous = std::exchange(values.entries[key], KeyValue{slot.generation, value, std::move(image)});
+    }
     return 0;
 }
 

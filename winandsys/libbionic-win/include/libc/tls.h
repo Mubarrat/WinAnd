@@ -17,6 +17,7 @@ extern "C" {
 BIONIC_API uint64_t winand_tls_register(const void* initialization, size_t initialized_size,
                                       size_t total_size, size_t alignment);
 BIONIC_API void winand_tls_unregister(uint64_t module);
+BIONIC_API void winand_cleanup_guest_thread(void);
 BIONIC_API void* winand_tls_peek(uint64_t module);
 BIONIC_API void* __tls_get_addr(const struct bionic_tls_index* index);
 BIONIC_API int winand_enter_guest_fs(uintptr_t* previous);

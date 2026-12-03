@@ -53,13 +53,15 @@ def file_range(image, address, size, executable=False):
 
 
 def symbols(image):
-    """Read exact linker symbols, not guessed byte patterns or offsets."""
+    """Read the linker symbols and resolve the exported digest accessor if needed."""
     shoff = struct.unpack_from("<Q", image, 40)[0]
     shsize, shnum = struct.unpack_from("<HH", image, 58)
     if not shnum or shsize != fs.SECTION_HEADER.size or shoff + shsize * shnum > len(image):
         raise ValueError("BoringCrypto symbol table unavailable; supply a source-bound layout")
     sections = [fs.SECTION_HEADER.unpack_from(image, shoff + i * shsize) for i in range(shnum)]
     found = {}
+    accessor = None
+    names = {name.encode("ascii"): name for name in SYMBOLS}
     for section in sections:
         _, kind, _, _, offset, size, link, _, _, entsize = section
         if kind not in (2, 11):
@@ -72,18 +74,34 @@ def symbols(image):
             raise ValueError("invalid ELF symbol strings")
         strings = image[start:start + length]
         for pos in range(offset, offset + size, entsize):
-            name_offset, _, _, index, address, extent = fs.SYMBOL.unpack_from(image, pos)
+            name_offset, info, _, index, address, extent = fs.SYMBOL.unpack_from(image, pos)
             end = strings.find(b"\0", name_offset)
             if end < 0:
                 raise ValueError("invalid ELF symbol name")
             if index == 0:
                 continue
-            for name in SYMBOLS:
-                if strings[name_offset:end] == name.encode("ascii"):
-                    if name == SYMBOLS[2] and extent not in (0, HASH_SIZE):
-                        raise ValueError("unsupported BoringCrypto digest size")
-                    if found.setdefault(name, address) != address:
-                        raise ValueError("ambiguous BoringCrypto symbol")
+            raw_name = strings[name_offset:end]
+            if raw_name == b"FIPS_module_hash" and info & 15 == 2:
+                entry = (address, extent)
+                if accessor is not None and accessor != entry:
+                    raise ValueError("ambiguous BoringCrypto digest accessor")
+                accessor = entry
+            name = names.get(raw_name)
+            if name is not None:
+                if name == SYMBOLS[2] and extent not in (0, HASH_SIZE):
+                    raise ValueError("unsupported BoringCrypto digest size")
+                if found.setdefault(name, address) != address:
+                    raise ValueError("ambiguous BoringCrypto symbol")
+    if SYMBOLS[2] not in found and accessor is not None:
+        address, size = accessor
+        if size == 8:
+            start, end = file_range(image, address, size, True)
+            code = image[start:end]
+            # FIPS_module_hash returns the expected digest pointer. Accept only
+            # the exact x86-64 LEA disp32(%rip), %rax; RET implementation.
+            # check_original still independently verifies the pointed-to digest.
+            if code[:3] == b"\x48\x8d\x05" and code[-1:] == b"\xc3":
+                found[SYMBOLS[2]] = address + 7 + struct.unpack_from("<i", code, 3)[0]
     if not all(name in found for name in SYMBOLS[:3]):
         raise ValueError("BoringCrypto linker symbols unavailable; supply a source-bound layout")
     return found
@@ -144,12 +162,17 @@ def translated_bytes(path, image):
     return result
 
 
-def prepare(path, layout=None):
-    image = path.read_bytes()
+def check_original(image, layout=None):
     values, ranges, (start, end) = module_layout(image, layout)
     original = module_hmac(image, ranges)
     if not hmac.compare_digest(original, image[start:end]):
         raise ValueError("original BoringCrypto integrity hash does not match; refusing preparation")
+    return values, ranges, (start, end), original
+
+
+def prepare(path, layout=None):
+    image = path.read_bytes()
+    values, ranges, (start, end), original = check_original(image, layout)
     translated = translated_bytes(path, image)
     if translated[start:end] != original:
         raise ValueError("translation overlaps original BoringCrypto expected hash")
@@ -170,10 +193,7 @@ def prepare_translations(path, objdump, layout):
     # Check the original embedded integrity reference before publishing any
     # derived plans. Use a complete decoder pass, not the staged FS filter.
     import prepare_apk_native as native
-    image = path.read_bytes()
-    _, ranges, (start, end) = module_layout(image, layout)
-    if not hmac.compare_digest(module_hmac(image, ranges), image[start:end]):
-        raise ValueError("original BoringCrypto integrity hash does not match; refusing preparation")
+    check_original(path.read_bytes(), layout)
     decoder = subprocess.check_output([objdump, "--version"], text=True).strip()
     native.prepare_library(path, objdump, decoder)
 

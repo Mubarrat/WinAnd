@@ -319,6 +319,13 @@ void finalize_thread_destructors() {
 }
 }
 
+namespace bionic { void cleanup_pthread_keys(); }
+
+void winand_cleanup_guest_thread() {
+    bionic::finalize_thread_destructors();
+    bionic::cleanup_pthread_keys();
+}
+
 extern "C" BIONIC_API int __cxa_thread_atexit_impl(Destructor callback, void* argument, void* dso) {
     if (!callback) return -1;
     try {

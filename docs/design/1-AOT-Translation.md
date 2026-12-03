@@ -21,11 +21,49 @@ runtime translation path remains compatible.
 
 ## Combined staged preparation
 
-Run the combined preparation command in the [support guide](../../winand/SUPPORT.md)
-with explicit staging roots. It verifies the sidecars against each unchanged
-source ELF and reports unsupported instruction forms.
-Run preparation before launching or distributing the runtime tree.
+The AOSP staging target prepares and verifies syscall images, FS/GS plans,
+and TLS templates for x86-64 shared objects in the private extracted tree.
+It preflights each stock libcrypto.so against its original embedded digest
+and derives a separate integrity sidecar from the verified translated bytes.
+If stock preparation fails, the existing published system tree stays in place.
+The convenience copies in bin/android receive the matching sidecars.
+Unsupported forms fail preparation. The loader still binds Windows TLS
+displacements at load time. See the [staging guide](../../winand/SUPPORT.md#aosp-image-staging)
+for tool and layout configuration.
 APK EXE builds now embed syscall artifacts. Direct-run translation and runtime consumption of the embedded artifacts remain open.
+
+## Performance findings and proposed work
+
+The Breezy Weather Debug DAP comparison measured these totals across 296
+plan reads.
+
+| Phase | JSON | Packed |
+| --- | ---: | ---: |
+| File open and mapping | 0.08 s | 2.32 s |
+| Decoding and JSON parsing | 125.85 s | 3.78 s |
+| CNG SHA-256 | 0.11 s | 0.17 s |
+| Remaining validation | 53.21 s | 19.61 s |
+| Total | 179.25 s | 25.89 s |
+
+The residual timer includes work beyond bounds and sortedness checks, such as
+record materialization. Profile those operations before choosing an optimization.
+These measurements do not isolate the TLS displacement writes.
+
+- **Offline SIMD scanning.** Benchmark AVX2 candidate filtering in file-backed
+  executable ranges against the existing scanner and decoder. Prefix bytes
+  can occur inside operands or data. Only decoded instructions at confirmed
+  boundaries may create patch records. Keep a scalar path for unsupported CPUs.
+- **Parallel plan verification.** Measure a bounded worker pool for independent
+  sidecar reads, hashing, and record validation. Publish results in loader order
+  and retain the existing integrity checks.
+- **Parallel ELF mapping.** Evaluate separately. Dependency order alone does
+  not determine symbol resolution or initializer order. Account for cycles,
+  symbol lookup scope, image lifetimes, and TLS registration. Resolve the host
+  TLS layout before binding thunks and run constructors on the launch thread
+  in the existing loader order.
+
+SIMD and parallel ELF loading are proposals. No speedup estimates for them have
+been verified.
 
 ## Prepared syscall images
 
@@ -115,6 +153,26 @@ copying the templates and binding the host TLS layout. Existing ELF
 relocations and final RX protection still apply. No instruction decoding or
 thunk synthesis takes place in the prepared path. Branch bytes are copied at
 load time, not stored in the prepared syscall ELF.
+
+Debug builds optimize the shared JSON parser, which copies unescaped spans
+in bulk when reading the template payload and instruction records. Loading
+still verifies all source and template digests, validates patch records, and
+binds the two host-dependent TLS displacements. The loader maps JSON sidecars
+and reuses the original ELF's SHA-256 across its manifests during a single
+load. An empty syscall plan reuses that verified byte view. When a separate
+syscall image exists, the loader verifies its hash and compares the bytes
+between every declared change.
+
+Stock preparation also emits a `WATLS001` binary plan. The little-endian
+header contains record counts and SHA-256 digests of the source ELF, the GS,
+FS, TLS and syscall JSON inputs, and the binary payload. A zero digest marks
+absent optional JSON inputs in older staging trees. The payload contains
+the same fixed-width TLS records followed by syscall addresses. The loader
+checks lengths and digests before interpreting the mapped payload and still
+validates the patch bytes and binds host TLS slots. Existing staged trees can
+pack complete, verified plan sets with
+`prepare_guest_tls.py --pack-existing <paths>`. Libraries without a binary plan
+use the JSON path.
 
 The compiler supports the existing fixed FS loads and existing GS emitter
 forms, not arbitrary segment access. Other FS instructions still use the
@@ -206,9 +264,12 @@ original ELF SHA-256 plus `.json`). Each layout is a JSON object with `sha256`
 and `symbols`, an object of integer ELF virtual addresses for
 `BORINGSSL_bcm_text_start`, `BORINGSSL_bcm_text_end`, and
 `BORINGSSL_bcm_text_hash`, plus `BORINGSSL_bcm_rodata_start` and
-`BORINGSSL_bcm_rodata_end` for the shared-library form. Obtain these from the
-matching unstripped build or linker map, not from an unrelated binary or a
-byte-pattern guess. Layout and original digest mismatches are fatal. Older
+`BORINGSSL_bcm_rodata_end` for the shared-library form. Obtain explicit layouts from the matching
+unstripped build or linker map. When the range symbols are exported but the
+digest symbol is hidden, preparation can resolve the digest through the
+exported x86-64 `FIPS_module_hash` accessor. It accepts the eight-byte
+RIP-relative address load and return form and still verifies the original HMAC
+before translation. Layout and original digest mismatches are fatal. Older
 or different integrity algorithms, mutable/relocated protected ranges and
 missing layouts are not supported.
 

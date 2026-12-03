@@ -195,6 +195,39 @@ static void check_thread_destructors_pin_guest_image(const winand::PackageFile& 
         throw std::runtime_error("Guest TLS destructors did not preserve executable image lifetime");
 }
 
+static void check_pthread_destructor_pins_guest_image(const winand::PackageFile& dependency) {
+    using Destructor = void (BIONIC_CALL *)(void*);
+    using Create = int (BIONIC_CALL *)(int*, Destructor);
+    using Set = int (BIONIC_CALL *)(int, const void*);
+    using Delete = int (BIONIC_CALL *)(int);
+    const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
+    const auto create = reinterpret_cast<Create>(GetProcAddress(bionic, "pthread_key_create"));
+    const auto set = reinterpret_cast<Set>(GetProcAddress(bionic, "pthread_setspecific"));
+    const auto remove = reinterpret_cast<Delete>(GetProcAddress(bionic, "pthread_key_delete"));
+    if (!create || !set || !remove) throw std::runtime_error("Guest pthread exports are missing");
+
+    int result = 0, digit = 3, key = -1;
+    int* args[]{&result, &digit};
+    bool pinned = false;
+    bool registered = false;
+    void* address = nullptr;
+    std::thread worker([&] {
+        {
+            const winand::elf::Image image(dependency.bytes());
+            address = image.FindFunction("fixture_tls_destructor");
+            registered = address && !create(&key, reinterpret_cast<Destructor>(address)) && !set(key, args);
+        }
+        MEMORY_BASIC_INFORMATION region{};
+        pinned = VirtualQuery(address, &region, sizeof(region)) && region.State == MEM_COMMIT;
+    });
+    worker.join();
+    MEMORY_BASIC_INFORMATION region{};
+    const bool released = VirtualQuery(address, &region, sizeof(region)) && region.State != MEM_COMMIT;
+    if (key != -1) remove(key);
+    if (!registered || !pinned || result != 3 || !released)
+        throw std::runtime_error("pthread key destructor did not preserve the guest image lifetime");
+}
+
 static void check_image_mapping_lifetime(const winand::PackageFile& dependency) {
     constexpr std::string_view path = "/apex/fixture/lib64/elf_dependency.so";
     {
@@ -737,6 +770,7 @@ int wmain(int argc, wchar_t** argv) {
         check_inline_syscall_execution(dependency_file);
         check_image_mapping_lifetime(dependency_file);
         check_thread_destructors_pin_guest_image(dependency_file);
+        check_pthread_destructor_pins_guest_image(dependency_file);
         check_dynamic_linker(dependency_file);
         check_android_dlopen_ext();
         check_android_system_namespace();

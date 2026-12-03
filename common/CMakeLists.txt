@@ -29,6 +29,11 @@ endfunction()
 
 winand_add_common(winand_common)
 winand_apply_defaults(winand_common)
+# Debug launches can parse megabytes of verified translation plans. Optimize
+# the shared JSON reader while retaining its debug information.
+if(MSVC)
+    set_property(SOURCE src/json.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:/O2>")
+endif()
 
 add_executable(winand_common_tests tests/common_tests.cpp)
 winand_apply_defaults(winand_common_tests)

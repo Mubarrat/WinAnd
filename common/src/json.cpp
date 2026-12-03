@@ -55,8 +55,9 @@ private:
     }
 
     void whitespace() {
-        while (cursor_ < text_.size() &&
-               std::wstring_view(L" \t\r\n").find(text_[cursor_]) != std::wstring_view::npos) {
+        while (cursor_ < text_.size()) {
+            const auto ch = text_[cursor_];
+            if (ch != L' ' && ch != L'\t' && ch != L'\r' && ch != L'\n') break;
             ++cursor_;
         }
     }
@@ -82,8 +83,19 @@ private:
 
     std::wstring string() {
         if (!take(L'"')) invalid();
+        // Most manifest strings require no escape processing. Copy each run
+        // in bulk, including the long hex payloads in prepared TLS plans.
         std::wstring result;
         while (cursor_ < text_.size()) {
+            const auto start = cursor_;
+            while (cursor_ < text_.size()) {
+                const auto ch = text_[cursor_];
+                if (ch == L'"' || ch == L'\\' || ch < 32 ||
+                    (ch >= 0xd800 && ch <= 0xdfff)) break;
+                ++cursor_;
+            }
+            result.append(text_.data() + start, cursor_ - start);
+            if (cursor_ == text_.size()) break;
             wchar_t ch = text_[cursor_++];
             if (ch == L'"') return result;
             if (ch < 32) invalid();

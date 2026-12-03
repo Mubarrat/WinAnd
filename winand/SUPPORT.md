@@ -20,8 +20,26 @@ when you need a separate trust boundary.
 
 ## Offline native preparation
 
-After staging AOSP and building the guest unwinder, run the preparation tool
-from the repository root with Python 3 and LLVM objdump.
+The Debug build optimizes translation-plan JSON parsing while retaining debug
+symbols. AOT removes instruction scanning and thunk generation for prepared
+sites. Plan validation and host TLS binding still run on each launch.
+Set WINAND_PROFILE_ELF=1 to capture sidecar mapping, decoding and parsing,
+CNG SHA-256, and the remaining validation time in microseconds. Mapped-page
+faults can be charged to the phase that first touches those pages. The
+staging build emits compact binary TLS plans. For an existing staging tree,
+use `prepare_guest_tls.py --pack-existing <paths>` to pack complete verified
+JSON plans without invoking the disassembler.
+
+The AOSP staging build runs native preparation automatically before publishing
+the extracted tree. It requires Python 3 and LLVM objdump. Set
+WINAND_FIPS_LAYOUT_DIR to a directory containing matching BoringCrypto layouts
+named <original ELF SHA-256>.json when the stock libraries lack the required range exports or the supported digest accessor.
+A missing layout, mismatched original digest, or unsupported instruction
+stops staging. For extraction-only work, configure with
+-DWINAND_AOSP_PREPARE_NATIVE=OFF.
+
+For an existing staged tree, run the translation tool explicitly from the
+repository root with Python 3 and LLVM objdump.
 
 ~~~powershell
 python winandsys/winand_runtime/tools/prepare_guest_tls.py build/winand/winandsys/system build/winand/winandsys/bin/android --prepare-all --objdump llvm-objdump
@@ -135,6 +153,8 @@ icons composed from raster, solid-color, or simple vector layers. The
 vector renderer supports basic filled paths. Gradients, clipping groups,
 and theme-dependent drawables may still require a raster icon in the APK or
 its density split. WebP decoding depends on the Windows WIC codec.
+
+For timing comparisons, use the same build configuration, runtime tree, and DevTools launch mode. Sum the per-library plan timers and report ART and framework load times separately. Inclusive dependency timings overlap and should not be added together.
 
 ## AOSP image staging
 

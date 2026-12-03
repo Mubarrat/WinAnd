@@ -189,7 +189,18 @@ if(NOT boot_images)
     message(STATUS "No precompiled boot.art was found. An engine will need to generate a compatible boot image.")
 endif()
 
-# The stamp marks a complete extraction and never survives failed staging.
+if(PREPARE_NATIVE)
+    set(layout_args "")
+    if(FIPS_LAYOUT_DIR)
+        list(APPEND layout_args --fips-layout-dir "${FIPS_LAYOUT_DIR}")
+    endif()
+    execute_process(COMMAND "${PYTHON}" -B
+        "${CMAKE_CURRENT_LIST_DIR}/../winand_runtime/tools/prepare_guest_tls.py"
+        "${work}/staged" --stock --objdump "${OBJDUMP}" ${layout_args}
+        COMMAND_ERROR_IS_FATAL ANY)
+endif()
+
+# The stamp marks a complete generation, including preparation when enabled.
 file(WRITE "${work}/staged/.winand-aosp-prebuilts" "x86-64 AOSP system image\n")
 set(previous "${work}/previous")
 if(EXISTS "${OUTPUT}")
