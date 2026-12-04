@@ -52,6 +52,12 @@ filter stops on Windows second-chance exceptions and uncaught Java exceptions.
 Enable **Caught Java exceptions** in the VS Code Breakpoints panel to pause
 on exceptions handled during startup, including class initializer failures
 handled before the VM shuts down.
+In the Breakpoints panel, enable **Java exception classes** and use
+**Edit Condition** to enter a comma-separated list, such as
+`java.lang.ExceptionInInitializerError, java.lang.UnsatisfiedLinkError`.
+JVM class signatures such as `Ljava/lang/NoClassDefFoundError;` also work.
+The filter matches exact classes whether caught or uncaught. An empty list
+adds no exception stops.
 
 The main CMake build stages x64 LLVM-C.dll beside the adapter when the
 LLVM toolchain supplies it. Set WINAND_LLVM_DECODER at configure time to
@@ -148,6 +154,8 @@ implementation; use the opt-in ART test to verify it on Windows.
 JDWP requests have a 5 second reply budget. Transport errors identify the
 command set and command number. A timeout on command `1:7` means the socket
 handshake completed and the VM did not return its ID sizes.
+The adapter ignores unsolicited Android DDMS telemetry while processing JDWP
+replies and Java events. Unexpected packet errors include the packet fields.
 WinAnd creates guest sockets with overlapped-capable Windows handles so the
 agent can send replies while its reader thread waits for another packet.
 

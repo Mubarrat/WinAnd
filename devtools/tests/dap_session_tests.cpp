@@ -336,7 +336,20 @@ private:
             const auto set = static_cast<unsigned char>(header[9]), op = static_cast<unsigned char>(header[10]);
             std::string result;
             unsigned error = 0;
-            if (set == 1 && op == 7) { Check(sequence == 1 && args.empty(), "JDWP IDSizes first"); for (int i = 0; i < 5; ++i) Append(result, 8); }
+            if (set == 1 && op == 7) {
+                Check(sequence == 1 && args.empty(), "JDWP IDSizes first");
+                // An ART telemetry packet may arrive before a command reply.
+                std::string telemetry;
+                Append(telemetry, 19);
+                Append(telemetry, 0x12345678);
+                Append(telemetry, 0, 1);
+                Append(telemetry, 199, 1);
+                Append(telemetry, 1, 1);
+                telemetry += "TEST";
+                Append(telemetry, 0);
+                SendSocket(peer.value, telemetry);
+                for (int i = 0; i < 5; ++i) Append(result, 8);
+            }
             else if (set == 1 && op == 1) { Check(sequence == 2 && args.empty(), "JDWP Version second");
                 WireString(result, "Fixture debugger"); Append(result, 1); Append(result, 8); WireString(result, "17"); WireString(result, "Fixture VM"); }
             else if (interactive && set == 15 && op == 1) {

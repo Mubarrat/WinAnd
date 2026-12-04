@@ -151,8 +151,9 @@ void ManagedSession::Bind(Source& source, std::wstring_view prepared) {
 void ManagedSession::Sync() {
     if (exceptions_dirty_) {
         if (exception_request_) { java_->Clear(4,exception_request_); exception_request_ = 0; }
-        if (caught_exceptions_ || uncaught_exceptions_)
-            exception_request_ = java_->Exceptions(caught_exceptions_, uncaught_exceptions_);
+        if (caught_exceptions_ || uncaught_exceptions_ || !exception_types_.empty())
+            exception_request_ = java_->Exceptions(caught_exceptions_ || !exception_types_.empty(),
+                                                   uncaught_exceptions_ || !exception_types_.empty());
         exceptions_dirty_ = false;
     }
     while (!pending_clear_.empty()) {
@@ -163,9 +164,10 @@ void ManagedSession::Sync() {
         bindings_dirty_ = false;
     }
 }
-void ManagedSession::SetExceptions(bool caught, bool uncaught, bool native_stopped) {
+void ManagedSession::SetExceptions(bool caught, bool uncaught, std::set<std::wstring> types, bool native_stopped) {
     caught_exceptions_ = caught;
     uncaught_exceptions_ = uncaught;
+    exception_types_ = std::move(types);
     exceptions_dirty_ = true;
     if (java_ && !native_stopped) Sync();
 }
@@ -216,7 +218,14 @@ void ManagedSession::Poll(unsigned long pid,bool native_stopped) {
             }
             if (event.kind == 1 && event.request == step_) { reason = L"step"; stop_thread = event.thread; }
             if (event.kind == 8) for (auto& [path,source] : sources_) Bind(source,event.signature);
-            if (event.kind == 4 && event.request == exception_request_) failure = event;
+            if (event.kind == 4 && event.request == exception_request_) {
+                const bool caught = event.catch_location.type != 0;
+                // Class initializers can throw on the first use of a type.
+                // Match the event object itself without waiting for class preparation.
+                if ((caught ? caught_exceptions_ : uncaught_exceptions_) ||
+                    (!exception_types_.empty() && exception_types_.contains(java_->ObjectSignature(event.exception))))
+                    failure = event;
+            }
             if (event.kind == 2) {
                 bool known = false, stop = false; std::optional<Array> locals;
                 const auto lookup = [&](std::wstring_view name) -> std::optional<std::wstring> {

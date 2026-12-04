@@ -31,6 +31,32 @@ namespace winand::devtools {
 namespace {
 using Object = Value::Object;
 using Array = Value::Array;
+constexpr std::wstring_view java_exception_classes = L"winand.java.classes";
+
+void AddJavaExceptionTypes(std::set<std::wstring>& types, std::wstring_view list) {
+    if (list.size() > 4096) throw std::runtime_error("Java exception class list is too long");
+    while (!list.empty()) {
+        const auto comma = list.find(L',');
+        auto item = list.substr(0, comma);
+        list = comma == list.npos ? std::wstring_view{} : list.substr(comma + 1);
+        const auto first = item.find_first_not_of(L" \t\r\n");
+        if (first == item.npos) continue;
+        item = item.substr(first, item.find_last_not_of(L" \t\r\n") - first + 1);
+        if (item.starts_with(L'L') && item.ends_with(L';')) {
+            item.remove_prefix(1);
+            item.remove_suffix(1);
+        }
+        if (item.empty() || item.find_first_of(L";[ \t\r\n") != item.npos)
+            throw std::runtime_error("Use comma-separated Java class names or JVM class signatures");
+        std::wstring name(item);
+        std::replace(name.begin(), name.end(), L'.', L'/');
+        if (name.starts_with(L'/') || name.ends_with(L'/') || name.find(L"//") != name.npos)
+            throw std::runtime_error("Invalid Java exception class name");
+        types.insert(L"L" + name + L";");
+        if (types.size() > 64) throw std::runtime_error("Too many Java exception classes");
+    }
+}
+
 struct Handle {
     HANDLE value = nullptr;
     Handle() = default;
@@ -550,6 +576,11 @@ int RunLldbSession(SOCKET socket, const std::filesystem::path& executable) {
                         auto& filters = std::get<Array>(body.try_emplace(L"exceptionBreakpointFilters",Value{Array{}}).first->second.data);
                         filters.emplace_back(Object{{L"filter",Text(L"winand.java.uncaught")},{L"label",Text(L"Uncaught Java exceptions")},{L"default",Value{true}}});
                         filters.emplace_back(Object{{L"filter",Text(L"winand.java.caught")},{L"label",Text(L"Caught Java exceptions")},{L"default",Value{false}}});
+                        filters.emplace_back(Object{{L"filter",Text(java_exception_classes)},
+                            {L"label",Text(L"Java exception classes")},{L"default",Value{false}},
+                            {L"supportsCondition",Value{true}},
+                            {L"conditionDescription",Text(L"Comma-separated class names, e.g. java.lang.ExceptionInInitializerError")}});
+                        body[L"supportsExceptionFilterOptions"] = Value{true};
                         body[L"supportsExceptionInfoRequest"] = Value{true};
                         // Restart currently cannot recreate the private ART endpoint.
                         body[L"supportsRestartRequest"] = Value{false};
@@ -690,10 +721,11 @@ int RunLldbSession(SOCKET socket, const std::filesystem::path& executable) {
                     auto& args = std::get<Object>(message.at(L"arguments").data);
                     bool java_uncaught = false;
                     bool java_caught = false;
+                    std::set<std::wstring> java_types;
                     const auto take_java_filter = [&](std::wstring_view name) {
                         if (name == L"winand.java.uncaught") { java_uncaught = true; return true; }
                         if (name == L"winand.java.caught") { java_caught = true; return true; }
-                        return false;
+                        return name == java_exception_classes;
                     };
                     if (auto it = args.find(L"filters"); it != args.end()) {
                         auto& filters = std::get<Array>(it->second.data);
@@ -705,10 +737,13 @@ int RunLldbSession(SOCKET socket, const std::filesystem::path& executable) {
                     if (auto it = args.find(L"filterOptions"); it != args.end()) {
                         auto& options = std::get<Array>(it->second.data);
                         std::erase_if(options,[&](const Value& option) {
-                            return take_java_filter(option.string({L"filterId"}).value_or(L""));
+                            const auto filter = option.string({L"filterId"}).value_or(L"");
+                            if (filter == java_exception_classes)
+                                AddJavaExceptionTypes(java_types, option.string({L"condition"}).value_or(L""));
+                            return take_java_filter(filter);
                         });
                     }
-                    managed.SetExceptions(java_caught, java_uncaught);
+                    managed.SetExceptions(java_caught, java_uncaught, std::move(java_types));
                 } else if (command == L"disconnect") {
                     if (stopped && managed.Connected() && request.boolean({L"arguments",L"terminateDebuggee"}) == false)
                         throw std::runtime_error("Resume the native stop before detaching from a live ART VM");

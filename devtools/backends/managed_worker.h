@@ -57,8 +57,10 @@ public:
     bool Connected() const noexcept { return connected_; }
     bool Suspended() const noexcept { return suspended_; }
     void ConfigurationDone() { Post([](auto& session,bool) { session.ConfigurationDone(); }); }
-    void SetExceptions(bool caught, bool uncaught) {
-        Post([caught, uncaught](auto& session, bool stopped) { session.SetExceptions(caught, uncaught, stopped); });
+    void SetExceptions(bool caught, bool uncaught, std::set<std::wstring> types) {
+        Post([caught, uncaught, types = std::move(types)](auto& session, bool stopped) {
+            session.SetExceptions(caught, uncaught, std::move(types), stopped);
+        });
     }
     void NativeContinued() { Post([](auto& session,bool) { session.NativeContinued(); }); }
     void Reset() {

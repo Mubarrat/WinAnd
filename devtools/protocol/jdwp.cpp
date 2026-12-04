@@ -194,8 +194,13 @@ std::optional<JdwpSession::Connection::Packet> JdwpSession::Connection::ReadPack
 }
 
 void JdwpSession::Connection::Queue(Packet packet) {
+    // ART can interleave unsolicited Android DDMS chunks with JDWP replies
+    // and composite events. They carry telemetry, not suspension events.
+    if (packet.flags == 0 && packet.a == 199 && packet.b == 1) return;
     if (packet.flags != 0 || packet.a != 64 || packet.b != 100)
-        throw JdwpTransportError("Unexpected JDWP VM packet");
+        throw JdwpTransportError("Unexpected JDWP VM packet (id " + std::to_string(packet.id) +
+            ", flags " + std::to_string(packet.flags) + ", fields " +
+            std::to_string(packet.a) + ":" + std::to_string(packet.b) + ")");
     if (events.size() >= 4096) throw JdwpTransportError("JDWP event queue overflow");
     events.push_back(std::move(packet.payload));
 }
