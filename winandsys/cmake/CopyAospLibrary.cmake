@@ -1,6 +1,5 @@
 file(COPY_FILE "${SOURCE}" "${DESTINATION}" ONLY_IF_DIFFERENT)
-foreach(suffix IN ITEMS .winand-gs.json .winand-fs.json
-                        .winand-syscalls.json .winand-syscalls.elf .winand-tls.json .winand-fips.json .winand-tls.bin)
+foreach(suffix IN ITEMS .winand-syscalls.bin .winand-syscalls.elf .winand-fips.bin .winand-tls.bin)
     if(EXISTS "${SOURCE}${suffix}")
         file(COPY_FILE "${SOURCE}${suffix}" "${DESTINATION}${suffix}" ONLY_IF_DIFFERENT)
     else()

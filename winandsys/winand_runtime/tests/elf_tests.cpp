@@ -617,6 +617,41 @@ static void check_inline_syscall_execution(const winand::PackageFile& file) {
     const auto prepared_duplicate = reinterpret_cast<Dup>(ahead_of_time.FindFunction("elf_inline_dup_fixture"));
     if (!prepared_duplicate || prepared_duplicate(-1) != -9)
         throw std::runtime_error("Prepared syscall did not dispatch to the Linux syscall handler");
+
+    const auto fused_function = original.FindFunction("elf_fused_getpid_fixture");
+    Image::AddressInfo fused_location{};
+    if (!fused_function || !original.DescribeAddress(fused_function, fused_location))
+        throw std::runtime_error("Could not locate fused syscall fixture");
+    const uint64_t fused_site = reinterpret_cast<uintptr_t>(fused_function) -
+        reinterpret_cast<uintptr_t>(fused_location.base);
+    constexpr char fused_sequence[] = {static_cast<char>(0xb8), 39, 0, 0, 0, 0x0f, 0x05,
+                                       static_cast<char>(0xc3)};
+    std::vector<char> fused_prepared(file.bytes().begin(), file.bytes().end());
+    auto fused_bytes = std::search(fused_prepared.begin(), fused_prepared.end(),
+                                   std::begin(fused_sequence), std::end(fused_sequence));
+    if (fused_bytes == fused_prepared.end() ||
+        std::search(fused_bytes + 1, fused_prepared.end(), std::begin(fused_sequence),
+                    std::end(fused_sequence)) != fused_prepared.end())
+        throw std::runtime_error("Could not identify unique fused syscall fixture bytes");
+    fused_bytes[6] = 0x0b;
+    const Image::FusedSyscallSite fused_record{fused_site, 39};
+    const auto load_fused = [&](bool direct) {
+        return Image(fused_prepared, {}, {}, {}, {}, Image::Initialization::immediate,
+                     {}, {}, {}, {}, {}, Image::SyscallEncoding::prepared, {}, {&fused_record, 1},
+                     false, direct);
+    };
+    const auto direct = load_fused(true);
+    const auto getpid_direct = reinterpret_cast<long (BIONIC_CALL *)(void)>(
+        direct.FindFunction("elf_fused_getpid_fixture"));
+    const long direct_pid = getpid_direct ? getpid_direct() : -1;
+    if (direct_pid != static_cast<long>(GetCurrentProcessId()))
+        throw std::runtime_error("Fused syscall direct bridge did not dispatch getpid");
+    const auto fallback = load_fused(false);
+    const auto getpid_fallback = reinterpret_cast<long (BIONIC_CALL *)(void)>(
+        fallback.FindFunction("elf_fused_getpid_fixture"));
+    const long fallback_pid = getpid_fallback ? getpid_fallback() : -1;
+    if (fallback_pid != static_cast<long>(GetCurrentProcessId()))
+        throw std::runtime_error("Fused syscall fallback did not dispatch getpid");
     const auto reject_sites = [&](std::span<const char> image, std::span<const uint64_t> sites) {
         try {
             const Image invalid(image, {}, {}, {}, {}, Image::Initialization::immediate,
@@ -784,6 +819,24 @@ static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
     // The original instruction must be a direct branch, not a VEH-recovered load.
     if (*reinterpret_cast<const unsigned char*>(translated.FindFunction("elf_fs_guard_fixture")) != 0xe9)
         throw std::runtime_error("Guest FS load was not rewritten");
+
+    const Image direct(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+        {}, {}, {}, {}, sites, Image::SyscallEncoding::original, {}, {}, true);
+    const auto direct_guard = reinterpret_cast<Load>(direct.FindFunction("elf_fs_guard_fixture"));
+    const auto direct_self = reinterpret_cast<Load>(direct.FindFunction("elf_fs_self_fixture"));
+    if (!direct_guard || !direct_self ||
+        *reinterpret_cast<const unsigned char*>(direct.FindFunction("elf_fs_guard_fixture")) != 0x64)
+        throw std::runtime_error("FSGSBASE mode must leave guest FS instructions unchanged");
+    if (winand_guest_fs_hardware_available()) {
+        const winand::GuestFsScope scope;
+        if (!scope.active()) throw std::runtime_error("FSGSBASE mode could not bind guest FS");
+        const auto expected = direct_self();
+        if (!expected || !direct_guard() || reinterpret_cast<const uintptr_t*>(expected)[5] != direct_guard())
+            throw std::runtime_error("Direct guest FS execution did not read Bionic TLS");
+        clear_fs_base();
+        if (direct_self() != expected || !direct_guard())
+            throw std::runtime_error("Direct guest FS execution lost TLS after FS reset");
+    }
 }
 
 void check_fips_integrity();
@@ -800,7 +853,7 @@ int wmain(int argc, wchar_t** argv) {
         std::cerr << "Intentional decoder failure\n";
         return 1;
     }
-    if (argc == 8 && std::wstring_view(argv[1]) == L"--preparation")
+    if (argc == 6 && std::wstring_view(argv[1]) == L"--preparation")
         return RunPreparationTests(argv);
     if (argc != 3 && argc != 6)
         return 1;

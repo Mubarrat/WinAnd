@@ -1,8 +1,8 @@
 #include "native_preparation.h"
 
 #include "encoding.h"
-#include "json.h"
 #include "package_file.h"
+#include "winand/guest_syscall_fast_path.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -14,7 +14,6 @@
 #include <fstream>
 #include <iterator>
 #include <map>
-#include <regex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -54,25 +53,26 @@ private:
     fs::path path_;
 };
 
-std::wstring Hex(Bytes bytes) {
-    constexpr std::wstring_view digits = L"0123456789abcdef";
-    std::wstring result;
-    result.reserve(bytes.size() * 2);
-    for (const unsigned char byte : bytes) {
-        result += digits[byte >> 4];
-        result += digits[byte & 15];
-    }
-    return result;
-}
-
-std::wstring Digest(Bytes bytes) {
+std::array<unsigned char, 32> DigestBytes(Bytes bytes) {
     std::array<unsigned char, 32> hash{};
     if (bytes.size() > ULONG_MAX ||
         BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
                    reinterpret_cast<PUCHAR>(const_cast<char*>(bytes.data())),
                    static_cast<ULONG>(bytes.size()), hash.data(), static_cast<ULONG>(hash.size())) < 0)
         throw std::runtime_error("Cannot calculate SHA-256");
-    return Hex({reinterpret_cast<const char*>(hash.data()), hash.size()});
+    return hash;
+}
+
+template<class T>
+void AppendLittle(std::vector<char>& output, T value) {
+    for (size_t i = 0; i < sizeof(T); ++i)
+        output.push_back(static_cast<char>(static_cast<uint64_t>(value) >> (i * 8)));
+}
+
+void AppendHash(std::vector<char>& output, Bytes input) {
+    const auto hash = DigestBytes(input);
+    output.insert(output.end(), reinterpret_cast<const char*>(hash.data()),
+                  reinterpret_cast<const char*>(hash.data() + hash.size()));
 }
 
 void Write(const fs::path& path, Bytes bytes) {
@@ -304,10 +304,59 @@ std::vector<char> NormalizeSymbolIndices(Bytes image, std::span<const Segment> s
 struct Site {
     uint64_t address;
     size_t offset;
+    uint32_t number{};
+    bool fused{};
 };
 
-std::vector<Site> SyscallSites(Bytes image, std::span<const Segment> segments, const fs::path& decoder,
-                               bool& normalized) {
+struct SyscallSitesResult {
+    std::vector<Site> standalone;
+    std::vector<Site> fused;
+};
+
+struct DecodedInstruction {
+    uint64_t address{};
+    std::vector<unsigned char> bytes;
+    std::string mnemonic;
+    std::string operands;
+};
+
+std::optional<DecodedInstruction> DecodeInstruction(std::string_view line) {
+    const auto colon = line.find(':');
+    if (colon == line.npos) return {};
+    auto address_text = line.substr(0, colon);
+    const auto first = address_text.find_first_not_of(" \t");
+    if (first == address_text.npos) return {};
+    uint64_t address{};
+    const auto [address_end, address_error] = std::from_chars(
+        address_text.data() + first, address_text.data() + address_text.size(), address, 16);
+    if (address_error != std::errc{} || address_end != address_text.data() + address_text.size()) return {};
+    size_t cursor = colon + 1;
+    DecodedInstruction result;
+    result.address = address;
+    while (cursor < line.size()) {
+        while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t')) ++cursor;
+        if (cursor + 2 > line.size() || !std::isxdigit(static_cast<unsigned char>(line[cursor])) ||
+            !std::isxdigit(static_cast<unsigned char>(line[cursor + 1]))) break;
+        unsigned byte{};
+        const auto [end, error] = std::from_chars(line.data() + cursor, line.data() + cursor + 2, byte, 16);
+        if (error != std::errc{} || end != line.data() + cursor + 2) break;
+        result.bytes.push_back(static_cast<unsigned char>(byte));
+        cursor += 2;
+        if (cursor < line.size() && line[cursor] != ' ' && line[cursor] != '\t') break;
+    }
+    while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t')) ++cursor;
+    const auto instruction = line.substr(cursor);
+    const auto split = instruction.find_first_of(" \t");
+    result.mnemonic = std::string(instruction.substr(0, split));
+    if (split != instruction.npos) {
+        const auto operands = instruction.find_first_not_of(" \t", split);
+        if (operands != instruction.npos) result.operands = std::string(instruction.substr(operands));
+    }
+    return result;
+}
+
+SyscallSitesResult SyscallSites(Bytes image, std::span<const Segment> segments, const fs::path& decoder,
+                                bool& normalized) {
     constexpr std::string_view opcode("\x0f\x05", 2);
     const TemporaryFile snapshot(fs::temp_directory_path());
     Write(snapshot.path(), image);
@@ -323,26 +372,54 @@ std::vector<Site> SyscallSites(Bytes image, std::span<const Segment> segments, c
         normalized = true;
     }
     std::istringstream output(std::move(disassembly));
-    static const std::regex instruction(R"(^[ \t]*([0-9a-f]+):[ \t]+((?:[0-9a-f]{2}[ \t]+)+)syscall[ \t\r]*$)");
-    std::map<uint64_t, Site> sites;
+    std::vector<DecodedInstruction> instructions;
+    std::vector<uint64_t> branch_targets;
     for (std::string line; std::getline(output, line);) {
-        const auto end = line.find_last_not_of(" \t\r");
-        if (end < 7 || end == std::string::npos) continue;
-        const auto text = std::string_view(line).substr(0, end + 1);
-        if (!text.ends_with("syscall") || (text[end - 7] != '\t' && text[end - 7] != ' ')) continue;
-        std::smatch match;
-        if (!std::regex_match(line, match, instruction))
-            throw std::runtime_error("Cannot parse decoded syscall instruction");
-        const auto encoding = match[2].str();
-        std::string packed;
-        std::ranges::copy_if(encoding, std::back_inserter(packed), [](char c) { return c != ' ' && c != '\t'; });
-        if (packed != "0f05") throw std::runtime_error("Unsupported decoded syscall encoding");
-        const auto address = std::stoull(match[1].str(), nullptr, 16);
-        const auto offset = SiteOffset(image, segments, address, opcode);
-        sites.try_emplace(address, Site{address, offset});
+        auto decoded = DecodeInstruction(line);
+        if (!decoded || decoded->bytes.empty()) continue;
+        if (decoded->mnemonic.starts_with('j') || decoded->mnemonic.starts_with("call")) {
+            const auto operand = std::string_view(decoded->operands);
+            const auto token_end = operand.find_first_of(" \t<,");
+            auto token = operand.substr(0, token_end);
+            if (token.starts_with("0x")) token.remove_prefix(2);
+            uint64_t target{};
+            const auto [target_end, target_error] = std::from_chars(
+                token.data(), token.data() + token.size(), target, 16);
+            if (!token.empty() && target_error == std::errc{} && target_end == token.data() + token.size())
+                branch_targets.push_back(target);
+        }
+        instructions.push_back(std::move(*decoded));
     }
-    std::vector<Site> result;
-    for (auto& [address, site] : sites) result.push_back(std::move(site));
+
+    SyscallSitesResult result;
+    for (size_t i = 0; i < instructions.size(); ++i) {
+        const auto& instruction = instructions[i];
+        if (instruction.mnemonic != "syscall") continue;
+        if (instruction.bytes.size() != 2 || instruction.bytes[0] != 0x0f || instruction.bytes[1] != 0x05)
+            throw std::runtime_error("Unsupported decoded syscall encoding");
+        bool fused = false;
+        if (i && instructions[i - 1].address <= UINT64_MAX - 5 &&
+            instructions[i - 1].address + 5 == instruction.address &&
+            instructions[i - 1].bytes.size() == 5 && instructions[i - 1].bytes[0] == 0xb8 &&
+            instructions[i - 1].mnemonic == "movl" &&
+            (instructions[i - 1].operands.ends_with(", %eax") || instructions[i - 1].operands.ends_with(",%eax"))) {
+            std::array<unsigned char, 7> sequence{};
+            std::copy(instructions[i - 1].bytes.begin(), instructions[i - 1].bytes.end(), sequence.begin());
+            std::copy(instruction.bytes.begin(), instruction.bytes.end(), sequence.begin() + 5);
+            if (winand::elf::IsFusibleGuestSyscall(sequence, instructions[i - 1].address, branch_targets)) {
+                uint32_t number{};
+                std::memcpy(&number, sequence.data() + 1, sizeof(number));
+                const auto offset = SiteOffset(image, segments, instructions[i - 1].address,
+                                               {reinterpret_cast<const char*>(sequence.data()), sequence.size()});
+                result.fused.push_back({instructions[i - 1].address, offset, number, true});
+                fused = true;
+            }
+        }
+        if (!fused) {
+            const auto offset = SiteOffset(image, segments, instruction.address, opcode);
+            result.standalone.push_back({instruction.address, offset, 0, false});
+        }
+    }
     return result;
 }
 
@@ -367,42 +444,44 @@ PreparedSyscalls PrepareApkSyscalls(Bytes image, Bytes package) {
     const auto decoder = FindDecoder(override_path.empty() ? "llvm-objdump" : encode_text(override_path, Encoding::Utf8));
     bool normalized = false;
     const auto sites = SyscallSites(image, segments, decoder, normalized);
-    if (sites.empty()) return {};
-    const std::array version_args{std::wstring(L"--version")};
-    auto version = Decode(decoder, version_args);
-    const auto end = version.find_last_not_of(" \r\n\t");
-    if (end == std::string::npos) throw std::runtime_error("LLVM objdump returned no version");
-    version.resize(end + 1);
-    if (normalized) version += " (normalized ELF symbol indices)";
+    if (sites.standalone.empty() && sites.fused.empty()) return {};
 
     PreparedSyscalls result;
     result.executable.assign(image.begin(), image.end());
-    Value::Array records;
-    std::set<size_t> offsets;
+    std::vector<Site> all_sites = sites.standalone;
+    all_sites.insert(all_sites.end(), sites.fused.begin(), sites.fused.end());
+    std::ranges::sort(all_sites, {}, &Site::address);
     uint64_t previous_end = 0;
-    for (const auto& site : sites) {
-        if (site.address < previous_end || !offsets.insert(site.offset).second ||
-            !offsets.insert(site.offset + 1).second || site.address > (uint64_t{1} << 53) - 2)
-            throw std::runtime_error("Overlapping or unrepresentable syscall site");
-        result.executable[site.offset + 1] = '\x0b';
-        records.push_back(Value{Value::Object{
-            {L"address", Value{static_cast<double>(site.address)}},
-            {L"offset", Value{static_cast<double>(site.offset)}},
-            {L"bytes", Value{std::wstring(L"0f05")}},
-            {L"instruction", Value{std::wstring(L"syscall")}}
-        }});
-        previous_end = site.address + 2;
+    std::set<size_t> offsets;
+    for (const auto& site : all_sites) {
+        const size_t length = site.fused ? 7 : 2;
+        const auto syscall_offset = site.offset + (site.fused ? 5 : 0);
+        if (site.address < previous_end || site.offset > image.size() || length > image.size() - site.offset ||
+            syscall_offset > image.size() - 2 || !offsets.insert(syscall_offset).second ||
+            !offsets.insert(syscall_offset + 1).second || image[syscall_offset] != '\x0f' ||
+            image[syscall_offset + 1] != '\x05')
+            throw std::runtime_error("Overlapping or invalid guest syscall site");
+        result.executable[syscall_offset + 1] = '\x0b';
+        previous_end = site.address + length;
     }
-    const Value manifest{Value::Object{
-        {L"kind", Value{std::wstring(L"guest-syscall-image")}},
-        {L"version", Value{1.0}},
-        {L"sha256", Value{Digest(image)}},
-        {L"package_sha256", Value{Digest(package)}},
-        {L"translated_sha256", Value{Digest(result.executable)}},
-        {L"decoder", Value{decode_text(version)}},
-        {L"syscalls", Value{std::move(records)}}
-    }};
-    result.manifest = encode_text(manifest.serialize() + L"\n", Encoding::Utf8);
+
+    // WASYSP01 is a typed, little-endian plan: no JSON text is created or parsed.
+    result.plan.insert(result.plan.end(), {'W', 'A', 'S', 'Y', 'S', 'P', '0', '1'});
+    AppendLittle<uint32_t>(result.plan, 1);
+    AppendLittle<uint32_t>(result.plan, normalized ? 1 : 0);
+    AppendLittle<uint32_t>(result.plan, static_cast<uint32_t>(sites.standalone.size()));
+    AppendLittle<uint32_t>(result.plan, static_cast<uint32_t>(sites.fused.size()));
+    AppendHash(result.plan, image);
+    AppendHash(result.plan, package);
+    AppendHash(result.plan, result.executable);
+    for (const auto& site : all_sites) {
+        AppendLittle<uint64_t>(result.plan, site.address);
+        AppendLittle<uint64_t>(result.plan, site.offset);
+        AppendLittle<uint32_t>(result.plan, site.number);
+        result.plan.push_back(site.fused ? 1 : 0);
+        result.plan.push_back(site.fused ? 7 : 2);
+        AppendLittle<uint16_t>(result.plan, 0);
+    }
     return result;
 }
 } // namespace winand::cli

@@ -14,23 +14,21 @@ option(WINAND_AOSP_PREPARE_NATIVE "Prepare and verify native AOT artifacts while
 set(WINAND_FIPS_LAYOUT_DIR "" CACHE PATH "Matching BoringCrypto layouts named by original ELF SHA-256")
 set(aosp_native_dependencies "")
 if(WINAND_AOSP_PREPARE_NATIVE)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     get_filename_component(compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
     find_program(WINAND_FS_OBJDUMP NAMES llvm-objdump HINTS "${compiler_dir}" REQUIRED)
-    file(GLOB aosp_native_dependencies CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_LIST_DIR}/../winand_runtime/tools/*.py")
+    set(aosp_native_dependencies winand_native_prep)
     if(WINAND_FIPS_LAYOUT_DIR)
         if(NOT IS_DIRECTORY "${WINAND_FIPS_LAYOUT_DIR}")
             message(FATAL_ERROR "WINAND_FIPS_LAYOUT_DIR must refer to a directory")
         endif()
-        file(GLOB aosp_fips_layouts CONFIGURE_DEPENDS "${WINAND_FIPS_LAYOUT_DIR}/*.json")
+        file(GLOB aosp_fips_layouts CONFIGURE_DEPENDS "${WINAND_FIPS_LAYOUT_DIR}/*.bin")
         list(APPEND aosp_native_dependencies ${aosp_fips_layouts})
     endif()
 endif()
 set(aosp_image "${WINAND_AOSP_SYSTEM_IMAGE}")
 set(aosp_input "${CMAKE_CURRENT_BINARY_DIR}/aosp-input.txt")
 file(CONFIGURE OUTPUT "${aosp_input}"
-    CONTENT "@WINAND_AOSP_SYSTEM_IMAGE@\n@WINAND_AOSP_IMAGE_NOTICES@\n@WINAND_AOSP_PREPARE_NATIVE@\n@WINAND_FIPS_LAYOUT_DIR@\n@WINAND_FS_OBJDUMP@\n@Python3_EXECUTABLE@\n@aosp_fips_layouts@\n" @ONLY)
+    CONTENT "@WINAND_AOSP_SYSTEM_IMAGE@\n@WINAND_AOSP_IMAGE_NOTICES@\n@WINAND_AOSP_PREPARE_NATIVE@\n@WINAND_FIPS_LAYOUT_DIR@\n@WINAND_FS_OBJDUMP@\n@aosp_fips_layouts@\n" @ONLY)
 
 set(FETCHCONTENT_BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}/_deps")
 set(WINAND_AOSP_DOWNLOAD_CACHE "${CMAKE_CURRENT_BINARY_DIR}/aosp-downloads"
@@ -104,11 +102,11 @@ add_custom_command(
         "-DSEVEN_ZR=${aosp_tools}/7zr.exe"
         "-DSEVEN_Z_INSTALLER=${aosp_tools}/7z2606-x64.exe"
         "-DPREPARE_NATIVE=${WINAND_AOSP_PREPARE_NATIVE}"
-        "-DPYTHON=${Python3_EXECUTABLE}"
         "-DOBJDUMP=${WINAND_FS_OBJDUMP}"
+        "-DNATIVE_PREP=$<TARGET_FILE:winand_native_prep>"
         "-DFIPS_LAYOUT_DIR=${WINAND_FIPS_LAYOUT_DIR}"
         -P "${aosp_script}"
-    DEPENDS winand_unpack_system "${aosp_image}" "${aosp_script}" "${aosp_input}"
+    DEPENDS winand_unpack_system winand_native_prep "${aosp_image}" "${aosp_script}" "${aosp_input}"
         ${WINAND_AOSP_IMAGE_NOTICES} ${aosp_native_dependencies}
         "${aosp_erofs_tools_SOURCE_DIR}/fsck.erofs.exe" "${aosp_tools}/7zr.exe" "${aosp_tools}/7z2606-x64.exe"
     COMMENT "Staging x86-64 AOSP framework libraries and ART APEX"

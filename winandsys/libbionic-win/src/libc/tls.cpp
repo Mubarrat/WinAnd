@@ -63,6 +63,8 @@ struct Block {
 std::mutex modules_mutex;
 std::map<uint64_t, Module> modules;
 uint64_t next_module = 1;
+std::once_flag guest_fs_probe_once;
+bool guest_fs_hardware = false;
 using Destructor = void (BIONIC_CALL *)(void*);
 struct Registration {
     Destructor callback;
@@ -150,7 +152,43 @@ bool set_guest_fs(uintptr_t address, uintptr_t* previous) {
     }
 }
 
+bool probe_guest_fs_hardware() noexcept {
+    int registers[4]{};
+    __cpuid(registers, 0);
+    if (registers[0] < 7) return false;
+    __cpuidex(registers, 7, 0);
+    if (!(registers[1] & 1)) return false;
+
+    constexpr uintptr_t probe_base = 0x12345000;
+    uintptr_t original = 0;
+    volatile LONG have_original = 0;
+    volatile LONG changed = 0;
+    volatile LONG preserved = 0;
+    __try {
+        __try {
+            original = winand_read_fs();
+            have_original = 1;
+            winand_write_fs(probe_base);
+            changed = 1;
+            // A zero return means no other thread was scheduled, so this did
+            // not test whether Windows preserves the FS base on a switch.
+            const BOOL switched = SwitchToThread();
+            preserved = switched != FALSE && winand_read_fs() == probe_base;
+        } __finally {
+            if (have_original && changed) winand_write_fs(original);
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return preserved != 0;
+}
+
 } // namespace
+
+bool winand_guest_fs_hardware_available(void) {
+    std::call_once(guest_fs_probe_once, [] { guest_fs_hardware = probe_guest_fs_hardware(); });
+    return guest_fs_hardware;
+}
 
 LONG winand_recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
     return recover_guest_tls_load(pointers);
@@ -167,7 +205,12 @@ int winand_enter_guest_fs(uintptr_t* previous) {
         guest_slots[0] = reinterpret_cast<uintptr_t>(guest_slots);
     }
     static const StackGuardRecovery recovery;
-    if (!recovery.handler || !set_guest_fs(guest_slots[0], previous)) return -1;
+    if (!recovery.handler) return -1;
+    if (winand_guest_fs_hardware_available()) {
+        if (!set_guest_fs(guest_slots[0], previous)) return -1;
+    } else {
+        *previous = 0;
+    }
     ++guest_fs_depth;
     return 0;
 }
@@ -180,7 +223,7 @@ void android_reset_stack_guards() {
 
 void winand_leave_guest_fs(uintptr_t previous) {
     --guest_fs_depth;
-    winand_write_fs(previous);
+    if (winand_guest_fs_hardware_available()) winand_write_fs(previous);
 }
 
 bool winand_guest_gs_translation_active() {
@@ -233,7 +276,7 @@ int winand_guest_arch_prctl(int operation, uintptr_t argument) {
             return 0;
         case set_fs:
             if (guest_fs_depth && argument == guest_slots[0]) {
-                winand_write_fs(argument);
+                if (winand_guest_fs_hardware_available()) winand_write_fs(argument);
                 return 0;
             }
             errno = 95;

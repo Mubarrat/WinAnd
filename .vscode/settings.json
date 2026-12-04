@@ -1,35 +1,37 @@
 {
-  "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
-  "C_Cpp.intelliSenseEngine": "default",
-  "git.alwaysSignOff": true,
-  "C_Cpp.errorSquiggles": "disabled",
-  "terminal.integrated.profiles.windows": {
-      "x64 Native Tools CMD": {
-          "source": "PowerShell",
-          "args": [
-              "-NoProfile",
-              "-ExecutionPolicy",
-              "Bypass",
-              "-File",
-              "${workspaceFolder}/.vscode/vsdev.ps1",
-              "-Cmd"
-          ],
-          "icon": "terminal-cmd"
-      },
-      "x64 Developer PowerShell": {
-          "source": "PowerShell",
-          "args": [
-              "-NoExit",
-              "-NoProfile",
-              "-ExecutionPolicy",
-              "Bypass",
-              "-File",
-              "${workspaceFolder}/.vscode/vsdev.ps1"
-          ],
-          "icon": "terminal-powershell"
-      }
-  },
-  "terminal.integrated.defaultProfile.windows": "x64 Developer PowerShell",
-  "terminal.integrated.scrollback": 100000,
-  "terminal.integrated.persistentSessionScrollback": 10000
+	"C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
+	"C_Cpp.intelliSenseEngine": "disabled",
+	"clangd.arguments": [
+		"--compile-commands-dir=build/winand"
+	],
+	"git.alwaysSignOff": true,
+	"terminal.integrated.profiles.windows": {
+		"x64 Native Tools CMD": {
+			"source": "PowerShell",
+			"args": [
+				"-NoProfile",
+				"-ExecutionPolicy",
+				"Bypass",
+				"-File",
+				"${workspaceFolder}/.vscode/vsdev.ps1",
+				"-Cmd"
+			],
+			"icon": "terminal-cmd"
+		},
+		"x64 Developer PowerShell": {
+			"source": "PowerShell",
+			"args": [
+				"-NoExit",
+				"-NoProfile",
+				"-ExecutionPolicy",
+				"Bypass",
+				"-File",
+				"${workspaceFolder}/.vscode/vsdev.ps1"
+			],
+			"icon": "terminal-powershell"
+		}
+	},
+	"terminal.integrated.defaultProfile.windows": "x64 Developer PowerShell",
+	"terminal.integrated.scrollback": 100000,
+	"terminal.integrated.persistentSessionScrollback": 10000
 }

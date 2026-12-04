@@ -190,14 +190,31 @@ if(NOT boot_images)
 endif()
 
 if(PREPARE_NATIVE)
-    set(layout_args "")
-    if(FIPS_LAYOUT_DIR)
-        list(APPEND layout_args --fips-layout-dir "${FIPS_LAYOUT_DIR}")
+    if(NOT EXISTS "${NATIVE_PREP}" OR NOT EXISTS "${OBJDUMP}")
+        message(FATAL_ERROR "Native AOT preparation requires winand_native_prep and LLVM objdump")
     endif()
-    execute_process(COMMAND "${PYTHON}" -B
-        "${CMAKE_CURRENT_LIST_DIR}/../winand_runtime/tools/prepare_guest_tls.py"
-        "${work}/staged" --stock --objdump "${OBJDUMP}" ${layout_args}
-        COMMAND_ERROR_IS_FATAL ANY)
+    file(GLOB_RECURSE libraries LIST_DIRECTORIES FALSE "${work}/staged/*.so")
+    foreach(library IN LISTS libraries)
+        file(READ "${library}" elf_magic LIMIT 7 HEX)
+        file(READ "${library}" elf_machine OFFSET 18 LIMIT 2 HEX)
+        if(elf_magic STREQUAL "7f454c46020101" AND elf_machine STREQUAL "3e00")
+            execute_process(COMMAND "${NATIVE_PREP}" aot-plan "${library}" --objdump "${OBJDUMP}"
+                COMMAND_ERROR_IS_FATAL ANY)
+            get_filename_component(name "${library}" NAME)
+            if(name STREQUAL "libcrypto.so")
+                set(fips_layout "")
+                if(FIPS_LAYOUT_DIR)
+                    file(SHA256 "${library}" source_hash)
+                    set(candidate "${FIPS_LAYOUT_DIR}/${source_hash}.bin")
+                    if(EXISTS "${candidate}")
+                        set(fips_layout --layout "${candidate}")
+                    endif()
+                endif()
+                execute_process(COMMAND "${NATIVE_PREP}" fips-plan "${library}" ${fips_layout}
+                    COMMAND_ERROR_IS_FATAL ANY)
+            endif()
+        endif()
+    endforeach()
 endif()
 
 # The stamp marks a complete generation, including preparation when enabled.

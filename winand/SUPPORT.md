@@ -9,7 +9,7 @@ when you need a separate trust boundary.
 
 | Area | Current verification |
 | --- | --- |
-| Windows host | x64 Windows debug builds using clang-cl and Ninja |
+| Windows host | x64 Windows Debug and Release builds using clang-cl and Ninja; Release app-local CRT install verified |
 | Package handling | Builds preserve original inputs. Smoke tests cover raw files and split input, and previous fixtures cover APK, XAPK, and AAB metadata |
 | Runtime integration | Legacy WinAnd launch and package launch ABI V1. CTest uses a fixture DLL for package launch |
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
@@ -18,15 +18,48 @@ when you need a separate trust boundary.
 | Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. The main build loads staged AOSP CI `libart.so` with the guest unwinder. Interpreted ART VM startup and shutdown pass. Android Activity rendering remains open |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. APK native-library integration remains incomplete |
 
+## Release CRT packaging
+
+Release `winand.exe` and `winand_stub.exe` use the static CRT. App EXEs built
+from the stub therefore do not depend on an installed Visual C++ runtime.
+WinAndSys DLLs use the dynamic Release CRT; its Release install places the
+matching `vcruntime140.dll`, `vcruntime140_1.dll`, and `msvcp140.dll` beside
+the runtime DLLs. The install rule is limited to the Release configuration and
+does not include Debug CRT files.
+
+Use the Release preset and install the WinAndSys DLL set into a release root:
+
+```powershell
+cmake --preset ninja-clang-cl-release
+cmake --build --preset build-ninja-clang-release
+cmake --install build/winand --config Release --prefix build/release
+```
+
+The runtime DLLs and app-local CRT will be under `build/release/winandsys/bin`.
+This install rule does not stage the Android system image or other runtime data.
+
 ## Offline native preparation
 
-The Debug build optimizes translation-plan JSON parsing while retaining debug
-symbols. AOT removes instruction scanning and thunk generation for prepared
-sites. Packed TLS records use fixed-size inline buffers and ordered linear
-overlap validation, avoiding per-record byte-buffer allocations and a temporary
-sort. Plan hashes, source-byte checks, and host TLS binding still run on each
-launch. This change has not yet been measured against a full Breezy Weather
-launch.
+The native C++ executable exposes `aot-plan` and `fips-plan`. AOSP staging runs
+these operations for every x86-64 shared library before publishing the staged
+tree. They write packed binary sidecars only:
+
+- `.winand-tls.bin` (`WATLS002`) contains source, translated-image, and payload
+  hashes plus fixed-width FS/GS instruction and thunk records.
+- `.winand-syscalls.bin` (`WASYSP01`) contains source and translated-image
+  hashes plus standalone and fused syscall records. A matching `.winand-syscalls.elf`
+  is written only when syscall sites exist.
+- `.winand-fips.bin` (`WAFIPS02`) records the verified BoringCrypto layout,
+  original HMAC, and translated HMACs for both FS modes.
+
+The runtime memory-maps and validates these binary records. It has no JSON
+translation-plan fallback. Old JSON-only staging trees must be re-prepared with
+`winand_native_prep.exe` before ART startup. The project CMake configuration
+fails if it finds Python source files in the repository source tree.
+
+The Debug build retains debug symbols. Packed TLS records use fixed-size inline
+buffers and ordered linear overlap validation. The loader still verifies hashes
+and source bytes and binds the Windows TLS displacements at load time.
 The ART bridge discovers the `DT_NEEDED` dependency graph before mapping,
 constructs independent dependency-depth waves, and maps/relocates each wave on
 up to eight workers (bounded by host hardware concurrency). Audit mode stays
@@ -35,45 +68,44 @@ graph mapping emits `elf.dependency_graph.mapped` with image/wave/worker and
 elapsed-time details. This code builds and the focused runtime C++ tests pass,
 but the attempted Breezy Weather DAP launch did not complete, so a full ART
 launch and measured speedup have not been verified.
-Set WINAND_PROFILE_ELF=1 to capture sidecar mapping, decoding and parsing,
+Set `WINAND_PROFILE_ELF=1` to capture sidecar mapping, binary record reading,
 CNG SHA-256, and the remaining validation time in microseconds. Mapped-page
-faults can be charged to the phase that first touches those pages. The
-staging build emits compact binary TLS plans. For an existing staging tree,
-use `prepare_guest_tls.py --pack-existing <paths>` to pack complete verified
-JSON plans without invoking the disassembler.
+faults can be charged to the phase that first touches those pages.
 
-The AOSP staging build runs native preparation automatically before publishing
-the extracted tree. It requires Python 3 and LLVM objdump. Set
-WINAND_FIPS_LAYOUT_DIR to a directory containing matching BoringCrypto layouts
-named <original ELF SHA-256>.json when the stock libraries lack the required range exports or the supported digest accessor.
-A missing layout, mismatched original digest, or unsupported instruction
-stops staging. For extraction-only work, configure with
--DWINAND_AOSP_PREPARE_NATIVE=OFF.
-
-For an existing staged tree, run the translation tool explicitly from the
-repository root with Python 3 and LLVM objdump.
+The native preparer uses LLVM objdump. To prepare a library manually:
 
 ~~~powershell
-python winandsys/winand_runtime/tools/prepare_guest_tls.py build/winand/winandsys/system build/winand/winandsys/bin/android --prepare-all --objdump llvm-objdump
+build/winand/winandsys/bin/winand_native_prep.exe aot-plan <library.so> --objdump <llvm-objdump.exe>
+build/winand/winandsys/bin/winand_native_prep.exe fips-plan <libcrypto.so> [--layout <layout.bin>]
 ~~~
+
+For stripped BoringCrypto libraries, `WINAND_FIPS_LAYOUT_DIR` may contain a
+source-hash-named `.bin` layout from the matching build. The `WALAY001` layout
+is 80 bytes: its magic, the original ELF SHA-256, and five little-endian
+64-bit symbol addresses. A mismatched layout or original HMAC stops staging.
+For extraction-only work, configure with `-DWINAND_AOSP_PREPARE_NATIVE=OFF`.
 
 `winand app build` prepares syscall images for x86-64 APK libraries
 automatically. LLVM objdump must be on `PATH` when a library has candidate
 syscall bytes. Set `WINAND_LLVM_OBJDUMP` to use a specific executable.
-The build embeds the resulting artifacts in the EXE. Runtime consumption of
-these artifacts is pending.
+The build embeds the translated image and typed plan in the EXE. Connecting
+those embedded APK records to application-library loading is pending.
 
-Keep the generated sidecars alongside their original libraries and regenerate
-them when the libraries change. For stripped BoringCrypto images, integrity
-preparation requires a source-hash-bound layout from the matching build.
+Keep the generated sidecars beside their original libraries and regenerate
+them when the libraries change. Fused syscalls use direct-call bridges;
+standalone sites keep `ud2` and VEH dispatch. The runtime selects WRFSBASE only
+when CPUID and a guarded `SwitchToThread()` round-trip pass. Otherwise it binds
+the prepared FS thunks. GS always uses prepared AOT thunks with VEH recovery.
+`winand doctor --json` reports `fs_mode` and `syscall_mode` for each runtime.
 See the [design and limitations](../docs/design/1-AOT-Translation.md).
 
-CTest registers the C++ native preparation suite when Python 3, Clang,
-LLD, and LLVM objdump are available. The test executable builds an APK through the CLI and exercises the staged
-preparation scripts on temporary ELF and APK fixtures.
+CTest registers the C++ native preparation suite when Clang, LLD, and LLVM
+objdump are available. The suite checks binary AOT and FIPS plans, rejects a
+stale BoringCrypto digest and unsupported FS instructions, and verifies that
+preparation emits no JSON plan files.
 
 ~~~powershell
-ctest --test-dir build/winand --output-on-failure -R "native_preparation|elf_execution|guest_fs_patch"
+ctest --test-dir build/winand --output-on-failure -R "native_preparation|elf_execution|guest_fast_path|guest_fs_patch"
 ~~~
 
 ## Windows services
@@ -239,11 +271,11 @@ JNI registration returned 0, and the main Looper was prepared.
 System context creation failed with a boot-class-loader
 NoClassDefFoundError. The exception did not expose the class name.
 
-Generate the plans using the commands below and copy each generated JSON
-beside its corresponding ELF with the suffix .winand-gs.json. For example,
-the plan for libart.so goes in bin/android/libart.so.winand-gs.json when
-that is the selected ELF. The sanitizer plan belongs beside the sanitizer
-ELF in system/lib64. The bridge validates both plans against the ELF bytes.
+The ART bridge requires packed `.winand-tls.bin` plans beside `libart.so` and,
+when present, the x86-64 UBSan runtime. AOSP staging generates these plans
+automatically and copies the matching ART plan into `bin/android` when needed.
+The bridge validates the original ELF and all packed record hashes before
+loading it. JSON-only plans are not accepted.
 
 ### Embedded ART JDWP
 

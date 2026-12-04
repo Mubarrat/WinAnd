@@ -28,6 +28,7 @@ winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
 target_link_libraries(winand_elf PRIVATE libbionic-win)
+target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
 
 add_executable(winand_elf_export_index_tests tests/elf_export_index_tests.cpp)
 winand_apply_defaults(winand_elf_export_index_tests)
@@ -39,14 +40,30 @@ winand_apply_defaults(winand_guest_fs_patch_tests)
 target_include_directories(winand_guest_fs_patch_tests PRIVATE include)
 add_test(NAME winand_runtime.guest_fs_patch COMMAND winand_guest_fs_patch_tests)
 
+add_executable(winand_guest_fast_path_tests tests/guest_fast_path_tests.cpp)
+winand_apply_defaults(winand_guest_fast_path_tests)
+target_include_directories(winand_guest_fast_path_tests PRIVATE include "${PROJECT_SOURCE_DIR}/common/include")
+add_test(NAME winand_runtime.guest_fast_path COMMAND winand_guest_fast_path_tests)
+
 add_library(winand_art_bridge SHARED src/art_bridge.cpp src/guest_fips.cpp src/art_vm_startup.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win bcrypt)
 add_dependencies(winand_runtime winand_art_bridge)
 
+add_executable(winand_native_prep tools/prepare_aot.cpp
+    src/guest_fips.cpp
+    "${PROJECT_SOURCE_DIR}/winand/winand/src/native_preparation.cpp")
+winand_apply_defaults(winand_native_prep)
+target_include_directories(winand_native_prep PRIVATE
+    include
+    "${PROJECT_SOURCE_DIR}/common/include"
+    "${PROJECT_SOURCE_DIR}/winand/winand/src")
+target_link_libraries(winand_native_prep PRIVATE winand_common bcrypt)
 set(WINAND_ANDROID_UNWIND_ARCHIVE "" CACHE FILEPATH "Android x86-64 libunwind-exported.a")
 if(WINAND_ANDROID_UNWIND_ARCHIVE)
     find_program(WINAND_UNWIND_LLD NAMES ld.lld REQUIRED)
+    get_filename_component(unwind_compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    find_program(WINAND_UNWIND_OBJDUMP NAMES llvm-objdump HINTS "${unwind_compiler_dir}" REQUIRED)
     set(guest_unwinder "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/android/libwinand-unwind.so")
     add_custom_command(OUTPUT "${guest_unwinder}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/android"
@@ -56,7 +73,15 @@ if(WINAND_ANDROID_UNWIND_ARCHIVE)
         DEPENDS "${WINAND_ANDROID_UNWIND_ARCHIVE}"
         VERBATIM)
     add_custom_target(winand_guest_unwinder DEPENDS "${guest_unwinder}")
-    add_dependencies(winand_art_bridge winand_guest_unwinder)
+    set(guest_unwinder_tls "${guest_unwinder}.winand-tls.bin")
+    add_custom_command(OUTPUT "${guest_unwinder_tls}"
+        COMMAND "$<TARGET_FILE:winand_native_prep>" aot-plan "${guest_unwinder}"
+            --objdump "${WINAND_UNWIND_OBJDUMP}"
+        DEPENDS "${guest_unwinder}" winand_native_prep
+        COMMENT "Preparing packed AOT records for the guest unwinder"
+        VERBATIM)
+    add_custom_target(winand_guest_unwinder_aot DEPENDS "${guest_unwinder_tls}")
+    add_dependencies(winand_art_bridge winand_guest_unwinder_aot)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
@@ -87,14 +112,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
         target_link_libraries(winand_elf_tests PRIVATE winand_elf winand_common libbionic-win bcrypt)
         add_dependencies(winand_elf_tests winand_elf_fixture)
         add_test(NAME winand_runtime.elf_execution COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}")
-        find_package(Python3 QUIET COMPONENTS Interpreter)
         find_program(WINAND_FS_OBJDUMP NAMES llvm-objdump HINTS "${compiler_dir}")
-        if(Python3_Interpreter_FOUND AND WINAND_FS_OBJDUMP)
-            add_dependencies(winand_elf_tests winand)
+        if(WINAND_FS_OBJDUMP)
+            add_dependencies(winand_elf_tests winand winand_native_prep)
             add_test(NAME winand_runtime.native_preparation
-                COMMAND winand_elf_tests --preparation "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tools" "${WINAND_ELF_TEST_CLANG}"
-                    "${WINAND_ELF_TEST_LLD}" "${WINAND_FS_OBJDUMP}" "$<TARGET_FILE:winand>")
+                COMMAND winand_elf_tests --preparation "$<TARGET_FILE:winand_native_prep>"
+                    "${WINAND_ELF_TEST_CLANG}" "${WINAND_ELF_TEST_LLD}" "${WINAND_FS_OBJDUMP}")
         endif()
         set(WINAND_TEST_ANDROID_LIBCXX "" CACHE FILEPATH "Staged Android libc++.so for guest C++ unwind tests")
         if(WINAND_ANDROID_UNWIND_ARCHIVE AND WINAND_TEST_ANDROID_LIBCXX)

@@ -5,9 +5,14 @@ See the [README](../README.md#project-status) for current capabilities and app-l
 ## Ahead-of-time native translation
 
 AOSP staging prepares verified syscall images and supported FS/GS templates
-before publishing the system tree. BoringCrypto preparation requires verified protected ranges and the original digest location. APK-to-EXE builds embed syscall artifacts.
-Remaining work includes broader TLS instruction coverage, loading the embedded
-APK artifacts, and on-demand translation for direct `winand app run`.
+before publishing the system tree, using a native C++ tool and packed binary
+plans. Runtime `%fs` execution uses WRFSBASE when CPUID and a Windows
+thread-switch round-trip pass, with AOT thunks as fallback. `%gs` always uses
+AOT thunks and VEH recovery. Fused syscalls use direct-call bridges; standalone
+sites retain VEH dispatch. BoringCrypto preparation verifies protected ranges
+and emits mode-specific binary integrity hashes. APK-to-EXE builds embed syscall
+artifacts. Remaining work includes broader TLS instruction coverage, loading
+embedded APK artifacts, and on-demand translation for direct `winand app run`.
 
 See the [native translation design](design/1-AOT-Translation.md) for the current
 implementation, integrity model, and planned loader boundary.

@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "winand/guest_syscall_fast_path.h"
+
 namespace winand::elf {
 
 using FipsDigest = std::array<unsigned char, 32>;
@@ -55,6 +57,34 @@ inline FipsRange FipsFileRange(std::span<const char> image, uint64_t address,
     return *result;
 }
 
+// Build the exact fused-syscall bytes the ELF loader installs. Staging uses
+// this projection when it records the transformed HMAC, and runtime uses the
+// same validation and patch builder before selecting that HMAC.
+template<class Sites>
+std::vector<char> ProjectFusedSyscallCalls(std::span<const char> original,
+    std::span<const char> executable, const Sites& sites, uint64_t syscall_area) {
+    if (original.size() != executable.size())
+        throw std::runtime_error("Invalid fused guest syscall image size");
+    std::vector<char> projected(executable.begin(), executable.end());
+    for (size_t i = 0; i < sites.size(); ++i) {
+        const auto address = sites[i].address;
+        const auto number = sites[i].number;
+        if (i > (UINT64_MAX - syscall_area) / 16)
+            throw std::runtime_error("Guest syscall stub area overflows ELF");
+        const auto range = FipsFileRange(original, address, 7, true);
+        const auto* source = reinterpret_cast<const unsigned char*>(original.data() + range.offset);
+        const auto* prepared = reinterpret_cast<const unsigned char*>(executable.data() + range.offset);
+        uint32_t encoded_number{};
+        std::memcpy(&encoded_number, source + 1, sizeof(encoded_number));
+        if (source[0] != 0xb8 || encoded_number != number || source[5] != 0x0f || source[6] != 0x05 ||
+            std::memcmp(source, prepared, 5) || prepared[5] != 0x0f || prepared[6] != 0x0b)
+            throw std::runtime_error("Fused guest syscall bytes do not match the validated plan");
+        const auto patch = BuildGuestSyscallCallPatch(address, syscall_area + i * 16);
+        std::memcpy(projected.data() + range.offset, patch.data(), patch.size());
+    }
+    return projected;
+}
+
 inline bool FipsOverlap(FipsRange a, FipsRange b) {
     return a.offset < b.offset + b.size && b.offset < a.offset + a.size;
 }
@@ -66,7 +96,7 @@ inline bool FipsOverlap(FipsRange a, FipsRange b) {
 template<class Patches, class Hmac>
 std::vector<char> RebaseFipsImage(std::span<const char> original, std::span<const char> executable,
     const FipsLayout& layout, const Patches& patches, const FipsDigest& before,
-    const FipsDigest& after, Hmac hmac) {
+    const FipsDigest& after, Hmac hmac, bool fs_hardware = false) {
     if (original.size() != executable.size() || layout.text_end <= layout.text_start)
         throw std::runtime_error("Invalid BoringCrypto integrity layout");
     std::vector<FipsRange> ranges{FipsFileRange(original, layout.text_start,
@@ -89,6 +119,9 @@ std::vector<char> RebaseFipsImage(std::span<const char> original, std::span<cons
     std::vector<FipsRange> changed;
     changed.reserve(patches.size());
     for (const auto& patch : patches) {
+        if constexpr (requires { patch.fs; }) {
+            if (fs_hardware && patch.fs) continue;
+        }
         const auto size = [&] {
             if constexpr (requires { patch.expected_size; }) return static_cast<size_t>(patch.expected_size);
             else return patch.expected.size();

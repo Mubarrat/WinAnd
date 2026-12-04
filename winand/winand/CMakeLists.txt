@@ -5,6 +5,13 @@ file(GLOB_RECURSE WINAND_CLI_SOURCES CONFIGURE_DEPENDS
 )
 
 set(WINAND_STUB_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../winand_stub")
+winand_add_common(winand_common_static)
+winand_apply_defaults(winand_common_static)
+if(MSVC)
+    set_property(TARGET winand_common_static PROPERTY MSVC_RUNTIME_LIBRARY
+        "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 add_executable(winand
     ${WINAND_CLI_SOURCES}
     "${WINAND_STUB_SOURCE_DIR}/src/stub/app_info.cpp"
@@ -13,6 +20,10 @@ add_executable(winand
     "${WINAND_STUB_SOURCE_DIR}/src/stub/runtime_host.cpp"
 )
 winand_apply_defaults(winand)
+if(MSVC)
+    set_property(TARGET winand PROPERTY MSVC_RUNTIME_LIBRARY
+        "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 target_include_directories(winand PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -21,7 +32,7 @@ target_include_directories(winand PRIVATE
 )
 
 target_link_libraries(winand PRIVATE
-    winand_common
+    winand_common_static
     advapi32
     bcrypt
     shell32

@@ -7,7 +7,7 @@
 namespace winand::cli {
 struct PreparedSyscalls {
     std::vector<char> executable;
-    std::string manifest;
+    std::vector<char> plan;
 };
 
 PreparedSyscalls PrepareApkSyscalls(std::span<const char> image, std::span<const char> package);

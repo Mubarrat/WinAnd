@@ -8,7 +8,7 @@ if(MSVC)
             set(CMAKE_${kind}_${config} "${CMAKE_${kind}_RELEASE}")
         endforeach()
     endforeach()
-    set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
 endif()
 
 function(winand_apply_host_defaults target_name)

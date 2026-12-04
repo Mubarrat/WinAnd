@@ -1,10 +1,16 @@
 #include "guest_fips.h"
+#include "winand/guest_syscall_fast_path.h"
 
 #include <iostream>
 
 namespace {
 
 using namespace winand::elf;
+
+struct TestFusedCallSite {
+    uint64_t address;
+    uint32_t number;
+};
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -74,8 +80,46 @@ void TestRebase() {
     Reject([&] { RebaseFipsImage(original, executable, layout, patches, before, after, BoringCryptoHmac); });
 }
 
+void TestFusedSyscallProjection() {
+    using winand::elf::BuildGuestSyscallCallPatch;
+    using winand::elf::ProjectFusedSyscallCalls;
+
+    auto original = Fixture();
+    constexpr uint64_t syscall_address = 168;
+    constexpr uint32_t syscall_number = 60;
+    const std::array<unsigned char, 7> instruction{0xb8, 60, 0, 0, 0, 0x0f, 0x05};
+    std::memcpy(original.data() + syscall_address, instruction.data(), instruction.size());
+    const FipsLayout layout{160, 192, 256, std::pair<uint64_t, uint64_t>{240, 244}};
+    const std::vector<FipsRange> ranges{
+        FipsFileRange(original, layout.text_start, layout.text_end - layout.text_start, true),
+        FipsFileRange(original, layout.rodata->first, layout.rodata->second - layout.rodata->first)};
+    const auto before = BoringCryptoHmac(original, ranges);
+    std::memcpy(original.data() + 256, before.data(), before.size());
+
+    auto prepared = original;
+    prepared[174] = 0x0b;
+    const std::array sites{TestFusedCallSite{syscall_address, syscall_number}};
+    auto direct = ProjectFusedSyscallCalls(original, prepared, sites, 0x2000);
+    const auto expected_call = BuildGuestSyscallCallPatch(syscall_address, 0x2000);
+    Require(std::memcmp(direct.data() + syscall_address, expected_call.data(), expected_call.size()) == 0,
+            "FIPS syscall projection must use the runtime direct-call bytes");
+
+    auto after_image = direct;
+    after_image[180] = 4;
+    const auto after = BoringCryptoHmac(after_image, ranges);
+    const auto rebased = RebaseFipsImage(original, direct, layout,
+        std::vector<Patch>{{180, {1}, {4}}}, before, after, BoringCryptoHmac);
+    auto rebound = prepared;
+    std::memcpy(rebound.data() + 256, rebased.data() + 256, after.size());
+    Require(rebound[syscall_address + 5] == 0x0f && rebound[syscall_address + 6] == 0x0b,
+            "FIPS rebasing must leave prepared syscall bytes for the ELF loader");
+    Require(std::memcmp(rebound.data() + 256, after.data(), after.size()) == 0,
+            "FIPS rebasing must select the direct-call transformed hash");
+}
+
 } // namespace
 
 void check_fips_integrity() {
     TestRebase();
+    TestFusedSyscallProjection();
 }

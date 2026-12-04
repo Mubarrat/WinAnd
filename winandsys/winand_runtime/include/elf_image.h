@@ -44,6 +44,10 @@ public:
         unsigned replacement_size = 0;
         unsigned thunk_size = 0;
     };
+    struct FusedSyscallSite {
+        std::uint64_t address;
+        std::uint32_t number;
+    };
     static std::vector<std::string> NeededLibraries(std::span<const char> bytes);
     explicit Image(std::span<const char> file, ResolveFunction resolve = {},
                    LoadDependency load_dependency = {}, std::string_view guest_path = {},
@@ -54,7 +58,9 @@ public:
                    std::span<const std::uint64_t> syscall_sites = {},
                    std::span<const std::uint64_t> fs_sites = {},
                    SyscallEncoding syscall_encoding = SyscallEncoding::original,
-                   std::span<const PreparedTlsPatch> prepared_tls = {});
+                   std::span<const PreparedTlsPatch> prepared_tls = {},
+                   std::span<const FusedSyscallSite> fused_syscalls = {},
+                   bool fs_hardware = false, bool syscall_direct = true);
     ~Image();
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;

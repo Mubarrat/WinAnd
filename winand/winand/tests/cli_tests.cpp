@@ -117,6 +117,10 @@ void TestJsonCommands(const std::filesystem::path& cli, const std::filesystem::p
         parse(bad).string({L"error"}).has_value(), "Parse error did not emit JSON");
     Require(doctor.code == 0 && parse(doctor).boolean({L"runtimes", L"0", L"package_abi_v1"}) == true,
         "Doctor did not report the runtime ABI");
+    const auto fs_mode = parse(doctor).string({L"runtimes", L"0", L"fs_mode"});
+    const auto syscall_mode = parse(doctor).string({L"runtimes", L"0", L"syscall_mode"});
+    Require(fs_mode && (*fs_mode == L"wrfsbase" || *fs_mode == L"aot_thunk") &&
+        syscall_mode == L"fused_call+veh", "Doctor did not report the active AOT fast paths");
     Require(services.code == 0 && parse(services).array_size({L"services"}).has_value(), "Service list was not structured");
     Require(runtimes.code == 0 && parse(runtimes).array_size({L"folders"}).has_value(), "Runtime list broke the stub protocol");
     Require(missing_default.code != 0 && conflicting_default.code != 0,

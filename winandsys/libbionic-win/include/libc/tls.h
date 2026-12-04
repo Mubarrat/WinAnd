@@ -20,6 +20,7 @@ BIONIC_API void winand_tls_unregister(uint64_t module);
 BIONIC_API void winand_cleanup_guest_thread(void);
 BIONIC_API void* winand_tls_peek(uint64_t module);
 BIONIC_API void* __tls_get_addr(const struct bionic_tls_index* index);
+BIONIC_API bool winand_guest_fs_hardware_available(void);
 BIONIC_API int winand_enter_guest_fs(uintptr_t* previous);
 BIONIC_API void winand_leave_guest_fs(uintptr_t previous);
 BIONIC_API uintptr_t winand_guest_gs_base(void);

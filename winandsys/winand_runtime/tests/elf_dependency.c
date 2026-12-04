@@ -79,6 +79,10 @@ __attribute__((naked, visibility("default"))) long elf_inline_dup_fixture(int fd
     __asm__("movl $32, %eax; syscall; retq");
 }
 
+__attribute__((naked, visibility("default"))) long elf_fused_getpid_fixture(void) {
+    __asm__("movl $39, %eax; syscall; retq");
+}
+
 __attribute__((naked, visibility("default"))) unsigned long elf_fs_guard_fixture(void) {
     __asm__("movq %fs:0x28, %rax; retq");
 }
