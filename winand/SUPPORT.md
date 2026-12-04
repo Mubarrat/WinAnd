@@ -85,6 +85,36 @@ is 80 bytes: its magic, the original ELF SHA-256, and five little-endian
 64-bit symbol addresses. A mismatched layout or original HMAC stops staging.
 For extraction-only work, configure with `-DWINAND_AOSP_PREPARE_NATIVE=OFF`.
 
+AOSP staging omits the Android x86-64 AddressSanitizer runtime. WinAnd does
+not support its indexed FS instructions. The separate UBSan runtime still
+receives a binary plan when present.
+
+After a failed build, staging reuses the completed extraction and libraries
+whose source and sidecar hashes match their build receipts. Changing the
+image, staging script, tools, notices, or FIPS layouts invalidates this cache.
+Successful publication removes the temporary cache.
+
+The build keeps a separate extracted image cache in
+`build/winand/winandsys/system.extraction-cache`. Changes to native preparation
+tools or FIPS layouts reuse the extracted files. A changed image, extraction
+tool, notices file, or extraction format invalidates this cache.
+The extraction step drops Windows reparse points from the staged Android
+tree before copying it into the cache.
+
+For downloaded images, FIPS planning looks up the system `libcrypto.so`
+under `symbols/system/lib64/` in the matching CI archive. APEX copies use
+their own `symbols/apex/` paths. The planner verifies the mapped ELF bytes
+and the original BoringCrypto HMAC.
+
+Clean and Rebuild remove WinAnd build outputs and dependency build stamps.
+The downloaded AOSP image, extracted image cache, prepared system tree, and
+private DevTools distributions remain in the build directory for reuse.
+Deleting the build directory clears its local caches.
+
+Native preparation shows progress per library. It uses up to half the logical
+CPUs, with at least one worker. The build budgets 3 GiB of available physical
+RAM per worker and reserves 2 GiB for the host when possible.
+
 `winand app build` prepares syscall images for x86-64 APK libraries
 automatically. LLVM objdump must be on `PATH` when a library has candidate
 syscall bytes. Set `WINAND_LLVM_OBJDUMP` to use a specific executable.
@@ -99,10 +129,19 @@ the prepared FS thunks. GS always uses prepared AOT thunks with VEH recovery.
 `winand doctor --json` reports `fs_mode` and `syscall_mode` for each runtime.
 See the [design and limitations](../docs/design/1-AOT-Translation.md).
 
+Native AOT staging skips AOSP copies of `libc.so`, `libm.so`, `libdl.so`,
+`libdl_android.so`, `libstatspull.so`, and `libstatssocket.so`: the ART loader
+resolves these names through `libbionic-win.dll`, so it never maps those guest
+ELFs. This includes the AOSP bootstrap `libc.so` operations such as
+`movl %fs:0x4(%rbx), %eax`. Other unsupported indexed `%fs` operations still
+fail preparation with the library, ELF address, and instruction bytes. A
+non-WRFSBASE AOT/VEH fallback for those forms remains unimplemented.
+
 CTest registers the C++ native preparation suite when Clang, LLD, and LLVM
 objdump are available. The suite checks binary AOT and FIPS plans, rejects a
 stale BoringCrypto digest and unsupported FS instructions, and verifies that
-preparation emits no JSON plan files.
+preparation emits no JSON plan files. It also covers GS instruction-boundary
+recovery and mnemonic parsing for indirect GS calls such as `callq`.
 
 ~~~powershell
 ctest --test-dir build/winand --output-on-failure -R "native_preparation|elf_execution|guest_fast_path|guest_fs_patch"
@@ -202,17 +241,42 @@ For timing comparisons, use the same build configuration, runtime tree, and DevT
 
 ## AOSP image staging
 
-Download the system image artifact from a successful x86-64 non-GMS build
-on [AOSP CI](https://ci.android.com/), such as the `gsi_x86_64-user` target
-on an AOSP GSI branch. Record the branch, target, build ID, artifact name,
-and SHA-256. Extract `system.img` if the artifact comes in a ZIP. WinAnd
-accepts raw ext4 and EROFS images and expands Android sparse images
-automatically. A local build from AOSP source is also supported. Use the
-optional notices argument to stage notices from the matching build.
+The Windows build stages `bin/android/libwinand-unwind.so` and its packed
+TLS plan for ART's x86-64 exception handling. The default uses a pinned
+Android toolchain archive and stages its notice beside the ELF. Set
+`WINAND_ANDROID_UNWIND_ARCHIVE` to use a local x86-64
+`libunwind-exported.a`.
+
+The standard CMake presets automatically download the latest completed
+`aosp_cf_x86_64_only_phone-userdebug` image from the
+[`aosp-android-latest-release` AOSP CI branch](https://ci.android.com/builds/branches/aosp-android-latest-release/grid?target=aosp_cf_x86_64_only_phone-userdebug&legacy=1).
+Google updates this branch at the Q2 and Q4 Android releases; `aosp-main` no
+longer receives new CI builds. The matching Cuttlefish artifact is a ZIP named
+`aosp_cf_x86_64_only_phone-img-<build-id>.zip` ([Cuttlefish build guide](https://source.android.com/docs/devices/cuttlefish/get-started)). CMake downloads that archive
+from the same CI build and extracts `system.img` (or `super.img` when provided).
+The normal build prepares supported native libraries and binary plans and copies them to
+`build/winand/winandsys/bin/android`. It caches the image at
+`build/winand/winandsys/aosp-downloads/<branch>/<target>/system.img` and reuses
+it on later builds; remove that specific image to fetch a newer CI build.
+
+To use an existing local image instead, pass `WINAND_AOSP_SYSTEM_IMAGE`.
+WinAnd accepts raw ext4 and EROFS images and expands Android sparse images
+automatically. A local build from AOSP source is also supported. Staged AOSP
+`NOTICE` and `THIRD-PARTY-NOTICES` files are copied into `bin/android` with
+their image-relative paths. Pass `WINAND_AOSP_IMAGE_NOTICES` to preserve an
+additional notice file from the matching build under its original name.
+For an offline build without AOSP staging, configure with
+`-DWINAND_FETCH_AOSP_PREBUILTS=OFF`.
 
 ```powershell
-cmake --preset ninja-clang-cl-aosp-debug -DWINAND_AOSP_SYSTEM_IMAGE=C:/aosp/system.img -DWINAND_AOSP_IMAGE_NOTICES=C:/aosp/NOTICE.txt
-cmake --build --preset build-ninja-clang-aosp-debug --target aosp_prebuilts
+cmake --preset ninja-clang-cl-debug
+cmake --build --preset build-ninja-clang-debug
+```
+
+The local-image override is configured with:
+
+```powershell
+cmake --preset ninja-clang-cl-debug -DWINAND_AOSP_SYSTEM_IMAGE=C:/aosp/system.img -DWINAND_AOSP_IMAGE_NOTICES=C:/aosp/NOTICE.txt
 ```
 
 CMake verifies the downloaded extraction tools. The Windows staging step

@@ -18,7 +18,12 @@ integrity adjustment remains an explicit compatibility mechanism.
 
 ## Combined staged preparation
 
-The AOSP staging target runs `winand_native_prep aot-plan` on each x86-64
+The standard Windows CMake presets download the image ZIP from the
+`aosp_cf_x86_64_only_phone-userdebug` target on `aosp-android-latest-release`
+when no local `WINAND_AOSP_SYSTEM_IMAGE` is configured, then extract its
+`system.img` or `super.img`. The image and extraction tools stay in the build
+tree. Set `WINAND_FETCH_AOSP_PREBUILTS=OFF` for offline builds. The AOSP
+staging target runs `winand_native_prep aot-plan` on each x86-64
 shared object in the private extracted tree. It emits packed FS/GS thunk
 templates and, when syscall instructions exist, the binary syscall plan and
 same-size translated ELF. For `libcrypto.so`, staging then verifies the
@@ -97,6 +102,9 @@ library has candidate syscall bytes. The original file is never
 rewritten. The decoder examines a snapshot of the hashed file. Only decoded
 `syscall` instructions in executable, file-backed ELF segments can become
 `ud2`; a raw byte search is used only to avoid unnecessary disassembly.
+LLVM instruction bytes are parsed as complete two-digit tokens before they
+are checked against the source ELF. The preparer also re-decodes the confirmed
+GS load boundary for ART instructions whose prefix bytes overlap the load.
 
 For staged runtime libraries, the preparation tools publish adjacent files:
 
@@ -168,10 +176,29 @@ the hashes, sizes, source bytes, record order, patch bounds, and fixups, then
 binds the Windows TLS index and slot displacement. It does no instruction
 decoding or thunk synthesis at load time.
 
-Every staged x86-64 shared object receives a packed TLS plan, including an
-empty plan when no supported FS/GS sites are found. Unsupported decoded forms
-fail preparation. The current compiler covers the supported fixed FS loads and
-the existing GS emitter forms; arbitrary segment access is not supported.
+The offline preparer disassembles a disposable ELF snapshot. If an ordinary
+symbol section index points beyond the section table, it changes that index to
+`SHN_ABS` in the snapshot so LLVM objdump can decode the executable sections.
+It refuses to normalize symbol metadata overlapping executable sections.
+An executable load segment can contain both code sections and symbol metadata.
+The
+original ELF, its hash, and the bytes checked against disassembly remain
+unchanged.
+
+Every successfully prepared x86-64 shared object receives a packed TLS plan,
+including an empty plan when no supported FS/GS sites are found. Unsupported
+decoded forms fail preparation with the library path, instruction address, and
+bytes in the staging error. The current compiler covers fixed-slot 64-bit FS
+loads and the existing GS emitter forms; indexed FS memory operations (for
+example, `movl %fs:0x4(%rbx), %eax`) are not supported. AOSP copies of the
+SONAMEs routed to `libbionic-win.dll` (`libc.so`, `libm.so`, `libdl.so`,
+`libdl_android.so`, `libstatspull.so`, and `libstatssocket.so`) are excluded
+from native AOT preparation because the ART loader never maps them. This
+allows AOSP bootstrap `libc.so` to contain indexed FS operations without
+blocking staging. Such operations remain unsupported for other guest ELFs;
+WRFSBASE can execute original FS instructions only on hosts where its runtime
+probe succeeds, and a compatible AOT/VEH fallback for those forms remains
+unimplemented.
 Each TLS record is represented with inline fixed-size buffers. The loader
 validates the GS and FS address sequences and checks cross-plan overlaps in
 linear time. It memory-maps binary plans only; there is no JSON plan fallback.

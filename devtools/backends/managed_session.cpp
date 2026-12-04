@@ -151,7 +151,8 @@ void ManagedSession::Bind(Source& source, std::wstring_view prepared) {
 void ManagedSession::Sync() {
     if (exceptions_dirty_) {
         if (exception_request_) { java_->Clear(4,exception_request_); exception_request_ = 0; }
-        if (exceptions_) exception_request_ = java_->Exceptions(false,true);
+        if (caught_exceptions_ || uncaught_exceptions_)
+            exception_request_ = java_->Exceptions(caught_exceptions_, uncaught_exceptions_);
         exceptions_dirty_ = false;
     }
     while (!pending_clear_.empty()) {
@@ -162,8 +163,10 @@ void ManagedSession::Sync() {
         bindings_dirty_ = false;
     }
 }
-void ManagedSession::SetExceptions(bool enabled,bool native_stopped) {
-    exceptions_ = enabled; exceptions_dirty_ = true;
+void ManagedSession::SetExceptions(bool caught, bool uncaught, bool native_stopped) {
+    caught_exceptions_ = caught;
+    uncaught_exceptions_ = uncaught;
+    exceptions_dirty_ = true;
     if (java_ && !native_stopped) Sync();
 }
 void ManagedSession::Resume() {
@@ -213,7 +216,7 @@ void ManagedSession::Poll(unsigned long pid,bool native_stopped) {
             }
             if (event.kind == 1 && event.request == step_) { reason = L"step"; stop_thread = event.thread; }
             if (event.kind == 8) for (auto& [path,source] : sources_) Bind(source,event.signature);
-            if (event.kind == 4 && event.request == exception_request_ && !event.catch_location.type) failure = event;
+            if (event.kind == 4 && event.request == exception_request_) failure = event;
             if (event.kind == 2) {
                 bool known = false, stop = false; std::optional<Array> locals;
                 const auto lookup = [&](std::wstring_view name) -> std::optional<std::wstring> {
@@ -401,7 +404,9 @@ Object ManagedSession::Request(const Value& request,bool native_stopped) {
     }
     if (command == L"exceptionInfo" && exception_ && exception_->thread == raw()) {
         const auto signature = java_->ObjectSignature(exception_->exception);
-        return {{L"exceptionId",Text(signature)},{L"breakMode",Text(L"unhandled")},{L"description",Text(L"Uncaught Java exception")}};
+        const bool caught = exception_->catch_location.type != 0;
+        return {{L"exceptionId",Text(signature)},{L"breakMode",Text(caught ? L"always" : L"unhandled")},
+                {L"description",Text(caught ? L"Caught Java exception" : L"Uncaught Java exception")}};
     }
     throw std::runtime_error("This request is not implemented for Java frames");
 }

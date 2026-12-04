@@ -19,7 +19,8 @@ set(winand_llvm_source "https://raw.githubusercontent.com/llvm/llvm-project/llvm
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     message(FATAL_ERROR "The pinned WinAnd LLDB distribution targets Windows x64")
 endif()
-add_custom_target(winand_devtools_lldb_stage
+set(lldb_stamp "${CMAKE_CURRENT_BINARY_DIR}/lldb-stage.stamp")
+add_custom_command(OUTPUT "${lldb_stamp}"
     COMMAND "${CMAKE_COMMAND}"
         "-DCACHE_DIR=${WINAND_DEVTOOLS_DOWNLOAD_CACHE}"
         "-DDESTINATION=${winand_private_llvm}"
@@ -53,11 +54,17 @@ add_custom_target(winand_devtools_lldb_stage
         -P "${CMAKE_CURRENT_LIST_DIR}/StageLldbPython.cmake"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
         "${CMAKE_CURRENT_BINARY_DIR}/bin/THIRD_PARTY_NOTICES.md"
+    COMMAND "${CMAKE_COMMAND}" -E touch "${lldb_stamp}"
+    DEPENDS "${winand_stage_script}" "${CMAKE_CURRENT_LIST_FILE}"
+        "${CMAKE_CURRENT_LIST_DIR}/StageLldbPython.cmake"
+        "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
     USES_TERMINAL VERBATIM)
+add_custom_target(winand_devtools_lldb_stage DEPENDS "${lldb_stamp}")
 add_dependencies(winand_devtools_adapter winand_devtools_lldb_stage)
 
 if(WINAND_DEVTOOLS_STAGE_JADX)
-    add_custom_target(winand_devtools_jadx_stage
+    set(jadx_stamp "${CMAKE_CURRENT_BINARY_DIR}/jadx-stage.stamp")
+    add_custom_command(OUTPUT "${jadx_stamp}"
         COMMAND "${CMAKE_COMMAND}"
             "-DCACHE_DIR=${WINAND_DEVTOOLS_DOWNLOAD_CACHE}"
             "-DDESTINATION=${winand_private_jadx}"
@@ -70,6 +77,9 @@ if(WINAND_DEVTOOLS_STAGE_JADX)
             "-DJADX_NOTICE_HASH=3f34304fa0b9da79fae989cca556d22bd3d08786d6ba171f529a00bfc880e365"
             "-DOFFLINE=${WINAND_DEVTOOLS_OFFLINE}"
             -P "${winand_stage_script}"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${jadx_stamp}"
+        DEPENDS "${winand_stage_script}" "${CMAKE_CURRENT_LIST_FILE}"
         USES_TERMINAL VERBATIM)
+    add_custom_target(winand_devtools_jadx_stage DEPENDS "${jadx_stamp}")
     add_dependencies(winand_devtools_adapter winand_devtools_jadx_stage)
 endif()

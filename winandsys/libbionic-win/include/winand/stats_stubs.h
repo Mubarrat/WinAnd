@@ -20,6 +20,7 @@ BIONIC_API void AStatsEvent_writeBool(AStatsEvent* event, bool value);
 BIONIC_API void AStatsEvent_writeFloat(AStatsEvent* event, float value);
 BIONIC_API void AStatsEvent_writeInt32(AStatsEvent* event, int32_t value);
 BIONIC_API void AStatsEvent_writeInt64(AStatsEvent* event, int64_t value);
+BIONIC_API void AStatsEvent_writeString(AStatsEvent* event, const char* value);
 BIONIC_API void AStatsEvent_addBoolAnnotation(AStatsEvent* event, uint8_t id, bool value);
 BIONIC_API void AStatsEvent_build(AStatsEvent* event);
 BIONIC_API int AStatsEvent_write(AStatsEvent* event);

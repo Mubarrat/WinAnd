@@ -14,6 +14,7 @@ void AStatsEvent_writeBool(AStatsEvent*, bool) {}
 void AStatsEvent_writeFloat(AStatsEvent*, float) {}
 void AStatsEvent_writeInt32(AStatsEvent*, int32_t) {}
 void AStatsEvent_writeInt64(AStatsEvent*, int64_t) {}
+void AStatsEvent_writeString(AStatsEvent*, const char*) {}
 void AStatsEvent_addBoolAnnotation(AStatsEvent*, uint8_t, bool) {}
 void AStatsEvent_build(AStatsEvent*) {}
 int AStatsEvent_write(AStatsEvent*) { return 0; }

@@ -14,11 +14,15 @@ set_target_properties(winand_engine_fixture PROPERTIES OUTPUT_NAME winand_art_br
 add_executable(winand_runtime_tests tests/runtime_tests.cpp ../winand_framework/src/menu.cpp)
 winand_apply_defaults(winand_runtime_tests)
 target_link_libraries(winand_runtime_tests PRIVATE winand_common user32 comctl32 gdi32)
-add_custom_target(winand_runtime_test_dependencies
+set(runtime_fixture_stamp "${test_runtime_dir}/dependencies-$<CONFIG>.stamp")
+add_custom_command(OUTPUT "${runtime_fixture_stamp}"
     DEPENDS winand_runtime winand_framework libbionic-win winand_engine_fixture
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "$<TARGET_FILE:winand_runtime>" "$<TARGET_FILE:winand_framework>" "$<TARGET_FILE:libbionic-win>"
-        "$<TARGET_FILE_DIR:winand_engine_fixture>")
+        "$<TARGET_FILE_DIR:winand_engine_fixture>"
+    COMMAND "${CMAKE_COMMAND}" -E touch "${runtime_fixture_stamp}"
+    VERBATIM)
+add_custom_target(winand_runtime_test_dependencies DEPENDS "${runtime_fixture_stamp}")
 add_dependencies(winand_runtime_tests winand_runtime_test_dependencies)
 add_test(NAME winand_runtime.framework_handoff
     COMMAND winand_runtime_tests "$<TARGET_FILE_DIR:winand_engine_fixture>")
@@ -50,19 +54,36 @@ winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win bcrypt)
 add_dependencies(winand_runtime winand_art_bridge)
 
-add_executable(winand_native_prep tools/prepare_aot.cpp
+add_executable(winand_native_prep tools/prepare_aot.cpp tools/aosp_symbol_archive.cpp
     src/guest_fips.cpp
+    "${PROJECT_SOURCE_DIR}/winand/winand/src/zip_inflate.cpp"
     "${PROJECT_SOURCE_DIR}/winand/winand/src/native_preparation.cpp")
 winand_apply_defaults(winand_native_prep)
 target_include_directories(winand_native_prep PRIVATE
     include
     "${PROJECT_SOURCE_DIR}/common/include"
+    "${PROJECT_SOURCE_DIR}/winand/winand/include"
     "${PROJECT_SOURCE_DIR}/winand/winand/src")
-target_link_libraries(winand_native_prep PRIVATE winand_common bcrypt)
+target_link_libraries(winand_native_prep PRIVATE winand_common bcrypt winhttp)
 set(WINAND_ANDROID_UNWIND_ARCHIVE "" CACHE FILEPATH "Android x86-64 libunwind-exported.a")
+if(NOT WINAND_ANDROID_UNWIND_ARCHIVE)
+    set(unwind_input "${CMAKE_CURRENT_BINARY_DIR}/guest-unwind-input")
+    set(unwind_fetch "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/FetchGuestUnwind.cmake")
+    set(unwind_input_stamp "${CMAKE_CURRENT_BINARY_DIR}/guest-unwind-input.stamp")
+    add_custom_command(OUTPUT "${unwind_input_stamp}"
+        COMMAND "${CMAKE_COMMAND}" "-DDESTINATION=${unwind_input}" -P "${unwind_fetch}"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${unwind_input_stamp}"
+        DEPENDS "${unwind_fetch}" VERBATIM)
+    set(WINAND_ANDROID_UNWIND_ARCHIVE "${unwind_input}/libunwind-exported.a")
+    set(unwind_archive_dependency "${unwind_input_stamp}")
+    set(unwind_notice_command COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${unwind_input}/NOTICE" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/android/libwinand-unwind.NOTICE")
+else()
+    set(unwind_archive_dependency "${WINAND_ANDROID_UNWIND_ARCHIVE}")
+endif()
 if(WINAND_ANDROID_UNWIND_ARCHIVE)
-    find_program(WINAND_UNWIND_LLD NAMES ld.lld REQUIRED)
     get_filename_component(unwind_compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    find_program(WINAND_UNWIND_LLD NAMES ld.lld HINTS "${unwind_compiler_dir}" REQUIRED)
     find_program(WINAND_UNWIND_OBJDUMP NAMES llvm-objdump HINTS "${unwind_compiler_dir}" REQUIRED)
     set(guest_unwinder "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/android/libwinand-unwind.so")
     add_custom_command(OUTPUT "${guest_unwinder}"
@@ -70,7 +91,8 @@ if(WINAND_ANDROID_UNWIND_ARCHIVE)
         COMMAND "${WINAND_UNWIND_LLD}" -shared --hash-style=both --eh-frame-hdr -z separate-code
             -soname libwinand-unwind.so
             -o "${guest_unwinder}" --whole-archive "${WINAND_ANDROID_UNWIND_ARCHIVE}" --no-whole-archive
-        DEPENDS "${WINAND_ANDROID_UNWIND_ARCHIVE}"
+        ${unwind_notice_command}
+        DEPENDS "${unwind_archive_dependency}"
         VERBATIM)
     add_custom_target(winand_guest_unwinder DEPENDS "${guest_unwinder}")
     set(guest_unwinder_tls "${guest_unwinder}.winand-tls.bin")

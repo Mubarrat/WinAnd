@@ -84,6 +84,15 @@ BIONIC_API void* __memcpy_chk(void* dest, const void* src, size_t size, size_t c
     return std::memcpy(dest, src, size);
 }
 
+BIONIC_API void* __mempcpy_chk(void* dest, const void* src, size_t size, size_t capacity) {
+    check_size(size, (std::numeric_limits<int64_t>::max)(),
+               "FORTIFY: mempcpy count exceeds SSIZE_MAX\n");
+    check_size(size, capacity, "FORTIFY: mempcpy destination overflow\n");
+    if (size == 0) return dest;
+    std::memcpy(dest, src, size);
+    return static_cast<char*>(dest) + size;
+}
+
 BIONIC_API void* __memmove_chk(void* dest, const void* src, size_t size, size_t capacity) {
     check_size(size, capacity, "FORTIFY: memmove destination overflow\n");
     return std::memmove(dest, src, size);

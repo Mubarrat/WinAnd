@@ -2,6 +2,7 @@
 #include "package_file.h"
 #include "guest_fips.h"
 #include "winand/guest_syscall_fast_path.h"
+#include "aosp_symbol_archive.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <optional>
@@ -37,7 +39,7 @@ struct Site {
 static uint64_t ParseHex(std::string_view);
 static std::pair<std::vector<Site>, std::vector<Site>> Analyze(
     std::string_view, std::span<const char>, const std::vector<Segment>&,
-    const std::wstring&, const fs::path&, std::wstring_view);
+    const std::wstring&, const fs::path&);
 
 static void Need(bool ok, const char *message) {
     if (!ok)
@@ -150,25 +152,6 @@ static std::string Run(const std::wstring &exe, const std::vector<std::wstring> 
     return {bytes.begin(), bytes.end()};
 }
 
-static std::wstring Hex(std::span<const char> data) {
-    constexpr wchar_t d[] = L"0123456789abcdef";
-    std::wstring s;
-    s.reserve(data.size() * 2);
-    for (unsigned char b : data) {
-        s += d[b >> 4];
-        s += d[b & 15];
-    }
-    return s;
-}
-static std::wstring Sha256(std::span<const char> data) {
-    unsigned char hash[32]{};
-    Need(data.size() <= ULONG_MAX &&
-             BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(const_cast<char *>(data.data())),
-                        static_cast<ULONG>(data.size()), hash, 32) >= 0,
-         "SHA-256 failed");
-    return Hex({reinterpret_cast<const char *>(hash), 32});
-}
-
 static std::vector<Segment> ExecutableSegments(std::span<const char> image) {
     Need(image.size() >= 64 &&
              std::memcmp(image.data(),
@@ -192,6 +175,58 @@ static std::vector<Segment> ExecutableSegments(std::span<const char> image) {
             result.push_back({address, address + size, offset});
     }
     return result;
+}
+
+static Bytes DecoderSnapshot(std::span<const char> image) {
+    Bytes snapshot(image.begin(),image.end());
+    if (image.size()<64) return snapshot;
+    const uint64_t section_offset=ReadLE(image,40,8);
+    const uint64_t section_entry_size=ReadLE(image,58,2);
+    uint64_t section_count=ReadLE(image,60,2);
+    if (!section_offset || !section_entry_size) return snapshot;
+    Need(section_entry_size==64 && section_offset<=image.size() &&
+         section_entry_size<=image.size()-section_offset,
+         "invalid ELF section table for AOT decoder");
+    if (!section_count) section_count=ReadLE(image,section_offset+32,8);
+    Need(section_count<=(image.size()-section_offset)/section_entry_size,
+         "truncated ELF section table for AOT decoder");
+
+    constexpr uint64_t sht_symtab=2, sht_dynsym=11, shn_loreserve=0xff00, shn_abs=0xfff1;
+    for (uint64_t section=0;section<section_count;++section) {
+        const uint64_t header=section_offset+section*section_entry_size;
+        const uint64_t type=ReadLE(image,header+4,4);
+        if (type!=sht_symtab && type!=sht_dynsym) continue;
+        const uint64_t offset=ReadLE(image,header+24,8);
+        const uint64_t size=ReadLE(image,header+32,8);
+        const uint64_t entry_size=ReadLE(image,header+56,8);
+        if (!size) continue;
+        Need(entry_size>=24 && size%entry_size==0 && offset<=image.size() &&
+             size<=image.size()-offset,
+             "invalid ELF symbol table for AOT decoder");
+        for (uint64_t entry=0;entry<size;entry+=entry_size) {
+            const uint64_t index_offset=offset+entry+6;
+            const uint64_t index=ReadLE(image,index_offset,2);
+            if (index<section_count || index>=shn_loreserve) continue;
+            // An executable PT_LOAD may also contain .dynsym. Protect the
+            // instruction sections that objdump actually disassembles.
+            for (uint64_t i=0;i<section_count;++i) {
+                const auto code=section_offset+i*section_entry_size;
+                if (!(ReadLE(image,code+8,8)&4) || ReadLE(image,code+4,4)==8) continue;
+                const auto start=ReadLE(image,code+24,8), length=ReadLE(image,code+32,8);
+                Need(start<=image.size() && length<=image.size()-start,
+                     "invalid ELF executable section for AOT decoder");
+                if (length && index_offset<start+length && start<index_offset+2)
+                    throw std::runtime_error(
+                        "invalid ELF symbol index overlaps executable bytes; refusing to normalize decoder snapshot");
+            }
+            // llvm-objdump rejects ordinary section indexes beyond e_shnum.
+            // Use SHN_ABS only in the disposable decoder input; the source ELF,
+            // hashes, and emitted instruction records always use original bytes.
+            snapshot[static_cast<size_t>(index_offset)]=static_cast<char>(shn_abs&0xff);
+            snapshot[static_cast<size_t>(index_offset+1)]=static_cast<char>(shn_abs>>8);
+        }
+    }
+    return snapshot;
 }
 
 #pragma pack(push, 1)
@@ -438,10 +473,18 @@ static std::vector<Site> AnalyzeFs(std::string_view text, std::span<const char> 
             while (at < line.size() && (line[at] == ' ' || line[at] == '\t')) ++at;
         }
         const auto encoding = std::span(reinterpret_cast<const unsigned char*>(code.data()),code.size());
-        Need(encoding.size()==9 && encoding[0]==0x64 && (encoding[1]==0x48 || encoding[1]==0x4c) &&
-             encoding[2]==0x8b && (encoding[3]&0xc7)==4 && encoding[4]==0x25 && encoding[5]<=80 &&
-             encoding[5]%8==0 && !encoding[6] && !encoding[7] && !encoding[8],
-             "unsupported guest FS instruction");
+        if (!(encoding.size()==9 && encoding[0]==0x64 &&
+              (encoding[1]==0x48 || encoding[1]==0x4c) && encoding[2]==0x8b &&
+              (encoding[3]&0xc7)==4 && encoding[4]==0x25 && encoding[5]<=80 &&
+              encoding[5]%8==0 && !encoding[6] && !encoding[7] && !encoding[8])) {
+            std::ostringstream message;
+            message << "unsupported guest FS instruction at ELF virtual address 0x" << std::hex
+                    << address << ":";
+            for (const unsigned char byte : encoding)
+                message << ' ' << std::setw(2) << std::setfill('0') << unsigned(byte);
+            if (at < line.size()) message << " (" << line.substr(at) << ')';
+            throw std::runtime_error(message.str());
+        }
         std::optional<uint64_t> offset;
         for (const auto& segment : segments) if (address >= segment.begin && address <= segment.end &&
             encoding.size() <= segment.end-address) {
@@ -466,7 +509,6 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder) {
     winand::PackageFile file(elf);
     const auto image=file.bytes();
     const auto segments=ExecutableSegments(image);
-    const auto digest=Sha256(image);
     Need(SetEnvironmentVariableW(L"WINAND_LLVM_OBJDUMP",decoder.c_str())!=0,
          "cannot set native AOT decoder");
     wchar_t temporary[MAX_PATH]{};
@@ -478,9 +520,10 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder) {
         fs::path path;
         ~SnapshotCleanup() { std::error_code ignored; fs::remove(path, ignored); }
     } snapshot_cleanup{snapshot};
-    WriteAtomic(snapshot,image);
+    const auto decoder_image=DecoderSnapshot(image);
+    WriteAtomic(snapshot,decoder_image);
     const auto output=Run(decoder,{L"-d",snapshot.wstring()});
-    auto [gs_sites,_unused_syscalls]=Analyze(output,image,segments,decoder,snapshot,digest);
+    auto [gs_sites,_unused_syscalls]=Analyze(output,image,segments,decoder,snapshot);
     auto fs_sites=AnalyzeFs(output,image,segments);
     const auto syscall_result=winand::cli::PrepareApkSyscalls(image,{});
     const std::span<const char> translated=syscall_result.executable.empty() ?
@@ -567,6 +610,58 @@ static std::optional<std::array<uint64_t,5>> ReadFipsSymbols(std::span<const cha
     return values;
 }
 
+static bool SameMappedImage(std::span<const char> source, std::span<const char> symbols) {
+    if (source.size() < 64 || symbols.size() < 64 ||
+        std::memcmp(source.data(), "\x7f" "ELF\x02\x01\x01", 7) ||
+        std::memcmp(symbols.data(), "\x7f" "ELF\x02\x01\x01", 7) ||
+        ReadLE(source, 16, 2) != 3 || ReadLE(symbols, 16, 2) != 3 ||
+        ReadLE(source, 18, 2) != 62 || ReadLE(symbols, 18, 2) != 62)
+        return false;
+    const auto source_offset = ReadLE(source, 32, 8), symbols_offset = ReadLE(symbols, 32, 8);
+    const auto source_stride = ReadLE(source, 54, 2), symbols_stride = ReadLE(symbols, 54, 2);
+    const auto source_count = ReadLE(source, 56, 2), symbols_count = ReadLE(symbols, 56, 2);
+    if (source_stride != 56 || symbols_stride != 56 || source_offset > source.size() ||
+        symbols_offset > symbols.size() || source_count > (source.size() - source_offset) / source_stride ||
+        symbols_count > (symbols.size() - symbols_offset) / symbols_stride)
+        return false;
+    std::vector<std::array<uint64_t, 6>> source_loads, symbols_loads;
+    const auto collect = [](std::span<const char> image, uint64_t offset, uint64_t count,
+                            std::vector<std::array<uint64_t, 6>> &loads) {
+        for (uint64_t index = 0; index < count; ++index) {
+            const size_t header = static_cast<size_t>(offset + index * 56);
+            if (ReadLE(image, header, 4) != 1)
+                continue;
+            loads.push_back({ReadLE(image, header + 4, 4), ReadLE(image, header + 8, 8),
+                             ReadLE(image, header + 16, 8), ReadLE(image, header + 32, 8),
+                             ReadLE(image, header + 40, 8), ReadLE(image, header + 48, 8)});
+        }
+    };
+    collect(source, source_offset, source_count, source_loads);
+    collect(symbols, symbols_offset, symbols_count, symbols_loads);
+    if (source_loads.empty() || source_loads.size() != symbols_loads.size())
+        return false;
+    for (size_t index = 0; index < source_loads.size(); ++index) {
+        const auto [source_flags, source_file_offset, source_address, source_file_size, source_memory_size,
+                    source_alignment] = source_loads[index];
+        const auto [symbol_flags, symbol_file_offset, symbol_address, symbol_file_size, symbol_memory_size,
+                    symbol_alignment] = symbols_loads[index];
+        if (source_flags != symbol_flags || source_file_offset != symbol_file_offset ||
+            source_address != symbol_address || source_file_size != symbol_file_size ||
+            source_memory_size != symbol_memory_size || source_alignment != symbol_alignment ||
+            source_file_offset > source.size() || source_file_size > source.size() - source_file_offset ||
+            symbol_file_offset > symbols.size() || symbol_file_size > symbols.size() - symbol_file_offset)
+            return false;
+        for (uint64_t byte = 0; byte < source_file_size; ++byte) {
+            const uint64_t file_offset = source_file_offset + byte;
+            if ((file_offset >= 40 && file_offset < 48) || (file_offset >= 58 && file_offset < 64))
+                continue;
+            if (source[static_cast<size_t>(file_offset)] != symbols[static_cast<size_t>(file_offset)])
+                return false;
+        }
+    }
+    return true;
+}
+
 static std::array<unsigned char,32> ParseHash(std::span<const char> bytes,size_t offset) {
     Need(offset<=bytes.size() && 32<=bytes.size()-offset,"truncated AOT digest");
     std::array<unsigned char,32> result{};
@@ -639,7 +734,9 @@ static std::vector<char> DirectCallImage(std::span<const char> image, std::span<
     return winand::elf::ProjectFusedSyscallCalls(image, translated, fused, syscall_area);
 }
 
-static void PrepareFips(const fs::path& elf,const fs::path& layout_path={}) {
+static void PrepareFips(const fs::path& elf, const fs::path &layout_path = {},
+                        const fs::path &symbols_elf_path = {}, std::wstring_view symbols_zip_url = {},
+                        std::string_view symbols_library_path = {}) {
     winand::PackageFile file(elf);
     const auto image=file.bytes();
     std::array<uint64_t,5> symbols{};
@@ -654,8 +751,29 @@ static void PrepareFips(const fs::path& elf,const fs::path& layout_path={}) {
         Need((symbols[3]==0)==(symbols[4]==0),"incomplete BoringCrypto rodata range");
     } else {
         const auto discovered=ReadFipsSymbols(image);
-        Need(discovered.has_value(),"BoringCrypto linker symbols unavailable; supply a binary layout");
-        symbols=*discovered;
+        if (discovered) {
+            symbols=*discovered;
+        } else {
+            std::vector<char> downloaded_symbols;
+            std::vector<char> symbol_file_bytes;
+            std::span<const char> symbol_image;
+            if (!symbols_elf_path.empty()) {
+                winand::PackageFile symbol_file(symbols_elf_path);
+                const auto bytes = symbol_file.bytes();
+                symbol_file_bytes.assign(bytes.begin(), bytes.end());
+                symbol_image = symbol_file_bytes;
+            } else if (!symbols_zip_url.empty()) {
+                downloaded_symbols = FetchAospSymbolElf(symbols_zip_url, symbols_library_path);
+                symbol_image = downloaded_symbols;
+            }
+            Need(!symbol_image.empty(),
+                 "BoringCrypto linker symbols unavailable; provide matching AOSP symbols or a binary layout");
+            Need(SameMappedImage(image, symbol_image),
+                 "unstripped BoringCrypto symbols do not match the staged ELF loadable image");
+            const auto external = ReadFipsSymbols(symbol_image);
+            Need(external.has_value(), "matching unstripped ELF has no complete BoringCrypto symbol layout");
+            symbols=*external;
+        }
     }
     Need(symbols[1]>symbols[0],"invalid BoringCrypto text range");
     std::vector<winand::elf::FipsRange> protected_ranges{
@@ -728,17 +846,45 @@ static void PrepareFips(const fs::path& elf,const fs::path& layout_path={}) {
 }
 
 static uint64_t ParseHex(std::string_view s) {
+    if (s.starts_with("0x") || s.starts_with("0X"))
+        s.remove_prefix(2);
     uint64_t v{};
     auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v, 16);
-    Need(ec == std::errc{} && end == s.data() + s.size(), "invalid address in LLVM disassembly");
+    if (ec != std::errc{} || end != s.data() + s.size())
+        throw std::runtime_error("invalid address in LLVM disassembly: " + std::string(s));
     return v;
+}
+
+static Bytes ReadInstructionBytes(std::string_view line, size_t &cursor) {
+    Bytes bytes;
+    while (cursor < line.size()) {
+        while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t'))
+            ++cursor;
+        const size_t token_start = cursor;
+        while (cursor < line.size() && line[cursor] != ' ' && line[cursor] != '\t')
+            ++cursor;
+        const auto token = line.substr(token_start, cursor - token_start);
+        if (token.size() != 2 || !std::isxdigit(static_cast<unsigned char>(token[0])) ||
+            !std::isxdigit(static_cast<unsigned char>(token[1]))) {
+            cursor = token_start;
+            break;
+        }
+        unsigned value{};
+        const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), value, 16);
+        if (error != std::errc{} || end != token.data() + token.size()) {
+            cursor = token_start;
+            break;
+        }
+        bytes.push_back(static_cast<char>(value));
+    }
+    return bytes;
 }
 
 static Site CorrectNterpInstruction(const std::wstring &decoder, const fs::path &snapshot, uint64_t address,
                                     std::span<const char> encoding) {
     std::wostringstream start, stop;
-    start << std::hex << (address & ~uint64_t{127});
-    stop << std::hex << (address + encoding.size());
+    start << L"0x" << std::hex << (address + 2);
+    stop << L"0x" << std::hex << (address + encoding.size());
     const auto output =
         Run(decoder, {L"-d", L"--start-address=" + start.str(), L"--stop-address=" + stop.str(), snapshot.wstring()});
     size_t cursor = 0;
@@ -753,24 +899,12 @@ static Site CorrectNterpInstruction(const std::wstring &decoder, const fs::path 
         const size_t first = address_text.find_first_not_of(" \t");
         if (first == address_text.npos)
             continue;
+        if (!std::all_of(address_text.begin() + static_cast<std::ptrdiff_t>(first), address_text.end(),
+                         [](unsigned char ch) { return std::isxdigit(ch) != 0; }))
+            continue;
         const uint64_t decoded_address = ParseHex(address_text.substr(first));
         size_t p = colon + 1;
-        Bytes bytes;
-        while (p < line.size()) {
-            while (p < line.size() && (line[p] == ' ' || line[p] == '\t'))
-                ++p;
-            if (p + 2 > line.size() || !std::isxdigit(static_cast<unsigned char>(line[p])) ||
-                !std::isxdigit(static_cast<unsigned char>(line[p + 1])))
-                break;
-            unsigned value{};
-            const auto [next, ec] = std::from_chars(line.data() + p, line.data() + p + 2, value, 16);
-            if (ec != std::errc{} || next != line.data() + p + 2)
-                break;
-            bytes.push_back(static_cast<char>(value));
-            p += 2;
-            if (p < line.size() && line[p] != ' ' && line[p] != '\t')
-                break;
-        }
+        Bytes bytes = ReadInstructionBytes(line, p);
         while (p < line.size() && (line[p] == ' ' || line[p] == '\t'))
             ++p;
         std::string instruction(line.substr(p));
@@ -786,8 +920,7 @@ static Site CorrectNterpInstruction(const std::wstring &decoder, const fs::path 
 
 static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view text, std::span<const char> image,
                                                                const std::vector<Segment> &segments,
-                                                               const std::wstring &decoder, const fs::path &snapshot,
-                                                               std::wstring_view digest) {
+                                                               const std::wstring &decoder, const fs::path &snapshot) {
     std::map<uint64_t, Site> gs, syscalls;
     size_t pos = 0;
     while (pos < text.size()) {
@@ -800,29 +933,12 @@ static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view 
         if (c == line.npos)
             continue;
         size_t p = c + 1;
-        while (p < line.size() && (line[p] == ' ' || line[p] == '\t'))
-            ++p;
         std::string addrstr(line.substr(0, c));
         auto a0 = addrstr.find_first_not_of(" \t");
         if (a0 == addrstr.npos)
             continue;
         uint64_t address = ParseHex(std::string_view(addrstr).substr(a0));
-        Bytes code;
-        while (p + 2 <= line.size()) {
-            while (p < line.size() && (line[p] == ' ' || line[p] == '\t'))
-                ++p;
-            if (p + 2 > line.size() || !std::isxdigit(static_cast<unsigned char>(line[p])) ||
-                !std::isxdigit(static_cast<unsigned char>(line[p + 1])))
-                break;
-            unsigned v{};
-            auto [end, ec] = std::from_chars(line.data() + p, line.data() + p + 2, v, 16);
-            if (ec != std::errc{} || end != line.data() + p + 2)
-                break;
-            code.push_back(static_cast<char>(v));
-            p += 2;
-            if (p < line.size() && line[p] != ' ' && line[p] != '\t')
-                break;
-        }
+        Bytes code = ReadInstructionBytes(line, p);
         while (p < line.size() && (line[p] == ' ' || line[p] == '\t'))
             ++p;
         std::string instruction(line.substr(p));
@@ -833,9 +949,7 @@ static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view 
             continue;
         if (syscall && (code.size() != 2 || uint8_t(code[0]) != 0x0f || uint8_t(code[1]) != 0x05))
             throw std::runtime_error("unsupported decoded syscall encoding");
-        constexpr std::wstring_view staged_art_hash =
-            L"3b53de051a3004be76078506f7a6924e50b467fd4b3277b867afc13328d082d0";
-        if (digest == staged_art_hash && code.size() >= 5 && uint8_t(code[0]) == 0x67 && uint8_t(code[1]) == 0xf0 &&
+        if (code.size() >= 5 && uint8_t(code[0]) == 0x67 && uint8_t(code[1]) == 0xf0 &&
             uint8_t(code[2]) == 0x65 && uint8_t(code[3]) == 0x48 && uint8_t(code[4]) == 0x8b) {
             auto corrected = CorrectNterpInstruction(decoder, snapshot, address, code);
             address = corrected.address;
@@ -847,7 +961,18 @@ static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view 
             if (address >= s.begin && address <= s.end && code.size() <= s.end - address) {
                 const uint64_t off = s.offset + address - s.begin;
                 Need(off <= image.size() && code.size() <= image.size() - off, "decoded instruction exceeds ELF file");
-                Need(std::equal(code.begin(), code.end(), image.begin() + off), "decoder bytes differ from ELF");
+                if (!std::equal(code.begin(), code.end(), image.begin() + off)) {
+                    std::ostringstream message;
+                    message << "decoder bytes differ from ELF at 0x" << std::hex << address << " (file offset 0x"
+                            << off << "): decoded";
+                    for (const unsigned char byte : code)
+                        message << ' ' << std::setw(2) << std::setfill('0') << static_cast<unsigned>(byte);
+                    message << ", ELF";
+                    for (size_t i = 0; i < std::min(code.size(), image.size() - off); ++i)
+                        message << ' ' << std::setw(2) << std::setfill('0')
+                                << static_cast<unsigned>(static_cast<unsigned char>(image[off + i]));
+                    throw std::runtime_error(message.str());
+                }
                 fileoff = off;
                 break;
             }
@@ -871,8 +996,13 @@ static void WriteAtomic(const fs::path &destination, std::span<const char> bytes
     const fs::path temporary = destination.wstring() + L".tmp";
     {
         std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("cannot open syscall preparation output: " + temporary.string());
         out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        Need(bool(out), "cannot write syscall preparation output");
+        out.flush();
+        if (!out) throw std::runtime_error("cannot write syscall preparation output: " + temporary.string() +
+                                           " (" + std::to_string(bytes.size()) + " bytes)");
+        out.close();
+        if (!out) throw std::runtime_error("cannot close syscall preparation output: " + temporary.string());
     }
     if (!MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const auto error = GetLastError();
@@ -895,11 +1025,24 @@ int wmain(int argc, wchar_t **argv) {
         }
         if (argc >= 3 && std::wstring_view(argv[1]) == L"fips-plan") {
             fs::path layout;
+            fs::path symbols_elf;
+            std::wstring symbols_zip_url;
+            std::string symbols_library_path;
             for (int i=3;i<argc;++i) {
                 if (std::wstring_view(argv[i])==L"--layout" && i+1<argc) layout=argv[++i];
+                else if (std::wstring_view(argv[i])==L"--symbols-elf" && i+1<argc) symbols_elf=argv[++i];
+                else if (std::wstring_view(argv[i])==L"--symbols-zip-url" && i+1<argc)
+                    symbols_zip_url=argv[++i];
+                else if (std::wstring_view(argv[i])==L"--symbols-library-path" && i+1<argc)
+                    symbols_library_path=fs::path(argv[++i]).generic_string();
                 else throw std::runtime_error("invalid FIPS planner option");
             }
-            PrepareFips(argv[2],layout);
+            Need(layout.empty() || (symbols_elf.empty() && symbols_zip_url.empty()),
+                 "select either a binary layout or external symbols");
+            Need(symbols_elf.empty() || symbols_zip_url.empty(), "select one external symbol source");
+            Need(symbols_zip_url.empty() || !symbols_library_path.empty(),
+                 "AOSP symbol ZIP planning requires the library's image-relative path");
+            PrepareFips(argv[2],layout,symbols_elf,symbols_zip_url,symbols_library_path);
             return 0;
         }
         throw std::runtime_error("usage: winand_native_prep.exe <aot-plan|fips-plan> ...");

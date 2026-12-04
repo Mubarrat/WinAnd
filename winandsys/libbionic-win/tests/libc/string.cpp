@@ -201,8 +201,9 @@ void fortified_copy_and_length_accept_buffers_at_their_boundary() {
     using Copy = void* (BIONIC_CALL *)(void*, const void*, size_t, size_t);
     using Length = size_t (BIONIC_CALL *)(const char*, size_t);
     const auto copy = std::bit_cast<Copy>(GetProcAddress(module, "__memcpy_chk"));
+    const auto copy_end = std::bit_cast<Copy>(GetProcAddress(module, "__mempcpy_chk"));
     const auto length = std::bit_cast<Length>(GetProcAddress(module, "__strlen_chk"));
-    require(copy && length);
+    require(copy && copy_end && length);
     char text[4];
 
     // Act
@@ -211,6 +212,9 @@ void fortified_copy_and_length_accept_buffers_at_their_boundary() {
 
     // Assert
     require(copied == text && characters == 3 && std::string_view(text) == "abc");
+    require(copy_end(text, "xyz", sizeof(text), sizeof(text)) == text + sizeof(text));
+    require(std::string_view(text) == "xyz");
+    require(copy_end(text, "", 0, 0) == text);
 }
 
 using Finalize = void (BIONIC_CALL *)(void*);

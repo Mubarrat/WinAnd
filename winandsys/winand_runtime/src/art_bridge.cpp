@@ -849,7 +849,7 @@ private:
     }
 
     const winand::elf::Image* unwinder_ = nullptr;
-    enum class Namespace { Default, System, Art, Conscrypt };
+    enum class Namespace { Default, System, Art, Conscrypt, Statsd };
     static void* OpenLibrary(void* context, const char* name, int flags) noexcept {
         return Open(context, name, flags, Namespace::Default);
     }
@@ -866,6 +866,10 @@ private:
         return Open(context, name, flags, Namespace::Conscrypt);
     }
 
+    static void* OpenStatsdLibrary(void* context, const char* name, int flags) noexcept {
+        return Open(context, name, flags, Namespace::Statsd);
+    }
+
     static void* Open(void* context, const char* name, int flags, Namespace library_namespace) noexcept {
         auto& libraries = *static_cast<ArtLibraries*>(context);
         const std::lock_guard loader_lock(libraries.load_mutex_);
@@ -879,6 +883,8 @@ private:
                         filename == L"." || filename == L"..") return nullptr;
                     if (library_namespace == Namespace::Conscrypt) {
                         path = libraries.system_ / L"apex/com.android.conscrypt/lib64" / filename;
+                    } else if (library_namespace == Namespace::Statsd) {
+                        path = libraries.system_ / L"apex/com.android.os.statsd/lib64" / filename;
                     } else if (library_namespace == Namespace::Art) {
                         path = libraries.system_ / L"apex/com.android.art/lib64" / filename;
                         if (filename == L"libicu_jni.so" && !std::filesystem::is_regular_file(path))
@@ -966,7 +972,7 @@ private:
     std::map<std::filesystem::path, std::unique_ptr<winand::elf::Image>> images_;
     std::map<void*, size_t> handles_;
     const WinAndDlBackend backend_{this, OpenLibrary, FindSymbol, CloseLibrary, FindAddress,
-                                  OpenSystemLibrary, OpenArtLibrary, OpenConscryptLibrary};
+                                  OpenSystemLibrary, OpenArtLibrary, OpenConscryptLibrary, OpenStatsdLibrary};
     const WinAndDlBackend* previous_backend_;
 };
 

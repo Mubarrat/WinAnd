@@ -49,6 +49,9 @@ for additional symbol search directories. The native hardware instruction
 breakpoint uses an absolute hexadecimal instructionReference; an empty
 setInstructionBreakpoints list clears it. The default uncaught exception
 filter stops on Windows second-chance exceptions and uncaught Java exceptions.
+Enable **Caught Java exceptions** in the VS Code Breakpoints panel to pause
+on exceptions handled during startup, including class initializer failures
+handled before the VM shuts down.
 
 The main CMake build stages x64 LLVM-C.dll beside the adapter when the
 LLVM toolchain supplies it. Set WINAND_LLVM_DECODER at configure time to
@@ -142,6 +145,17 @@ with server=n, suspend=y. The adapter verifies that the connecting Windows
 process belongs to its launch. The packaged Android app does not host a JDWP
 listener. Actual ART support depends on the staged agent and guest socket
 implementation; use the opt-in ART test to verify it on Windows.
+JDWP requests have a 5 second reply budget. Transport errors identify the
+command set and command number. A timeout on command `1:7` means the socket
+handshake completed and the VM did not return its ID sizes.
+WinAnd creates guest sockets with overlapped-capable Windows handles so the
+agent can send replies while its reader thread waits for another packet.
+
+To inspect decompiled frames in VS Code, run **WinAnd: Build JADX Debug
+Source Index** on the APK or DEX being debugged. Set `javaDecompiledIndex`
+in the WinAnd launch configuration to the resulting `winand-jadx-index.tsv`.
+When original Java source is unavailable, matching frames can open the
+reconstructed source as a read-only Java document.
 
 Use standard DAP threads, stackTrace, scopes, variables, setBreakpoints,
 stepIn, next, stepOut, continue and exceptionInfo for Java debugging. Legacy

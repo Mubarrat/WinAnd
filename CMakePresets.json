@@ -40,7 +40,7 @@
                 "CMAKE_C_COMPILER": "clang-cl.exe",
                 "CMAKE_CXX_COMPILER": "clang-cl.exe",
                 "CMAKE_BUILD_TYPE": "Debug",
-                "WINAND_FETCH_AOSP_PREBUILTS": "OFF"
+                "WINAND_FETCH_AOSP_PREBUILTS": "ON"
             }
         },
         {
@@ -53,12 +53,12 @@
                 "CMAKE_C_COMPILER": "clang-cl.exe",
                 "CMAKE_CXX_COMPILER": "clang-cl.exe",
                 "CMAKE_BUILD_TYPE": "Release",
-                "WINAND_FETCH_AOSP_PREBUILTS": "OFF"
+                "WINAND_FETCH_AOSP_PREBUILTS": "ON"
             }
         },
         {
             "name": "ninja-clang-cl-aosp-debug",
-            "displayName": "Windows x64 Debug + local AOSP system image",
+            "displayName": "Windows x64 Debug with AOSP image staging",
             "inherits": "ninja-clang-cl-debug",
             "cacheVariables": {
                 "WINAND_FETCH_AOSP_PREBUILTS": "ON"

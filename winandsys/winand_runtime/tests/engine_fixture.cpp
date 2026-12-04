@@ -12,6 +12,7 @@ namespace {
 void* ResolveBionic(std::string_view name) {
     if (name != "strlcpy" && name != "getauxval" && name != "hypot" && name != "fmaf" &&
         name != "AStatsEvent_obtain" && name != "AStatsEvent_writeInt64" &&
+        name != "AStatsEvent_writeString" &&
         name != "AStatsEvent_write" && name != "AStatsEvent_release" &&
         name != "isalpha" && name != "tolower_l" && name != "_ctype_" &&
         name != "stdin" && name != "stdout" && name != "stderr" && name != "__sF" &&

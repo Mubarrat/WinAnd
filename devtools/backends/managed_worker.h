@@ -57,7 +57,9 @@ public:
     bool Connected() const noexcept { return connected_; }
     bool Suspended() const noexcept { return suspended_; }
     void ConfigurationDone() { Post([](auto& session,bool) { session.ConfigurationDone(); }); }
-    void SetExceptions(bool enabled) { Post([enabled](auto& session,bool stopped) { session.SetExceptions(enabled,stopped); }); }
+    void SetExceptions(bool caught, bool uncaught) {
+        Post([caught, uncaught](auto& session, bool stopped) { session.SetExceptions(caught, uncaught, stopped); });
+    }
     void NativeContinued() { Post([](auto& session,bool) { session.NativeContinued(); }); }
     void Reset() {
         // Cancel any in-flight transaction, including a wait for native resume.

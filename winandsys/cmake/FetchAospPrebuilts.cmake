@@ -1,10 +1,34 @@
 include(FetchContent)
 
-set(WINAND_AOSP_SYSTEM_IMAGE "" CACHE FILEPATH "x86-64 system.img from AOSP CI or a local AOSP build")
 set(WINAND_AOSP_IMAGE_NOTICES "" CACHE FILEPATH "Optional notices from the AOSP image build")
-if(NOT WINAND_AOSP_SYSTEM_IMAGE OR NOT EXISTS "${WINAND_AOSP_SYSTEM_IMAGE}" OR
-   IS_DIRECTORY "${WINAND_AOSP_SYSTEM_IMAGE}")
-    message(FATAL_ERROR "Set WINAND_AOSP_SYSTEM_IMAGE to an x86-64 system.img from AOSP CI or a local AOSP build")
+set(WINAND_AOSP_CI_BRANCH "aosp-android-latest-release" CACHE STRING "AOSP CI branch used for automatic image downloads")
+set(WINAND_AOSP_CI_TARGET "aosp_cf_x86_64_only_phone-userdebug" CACHE STRING "AOSP CI x86-64 Cuttlefish build target")
+if("${WINAND_AOSP_CI_TARGET}" STREQUAL "gsi_x86_64-userdebug")
+    set(WINAND_AOSP_CI_TARGET "aosp_cf_x86_64_only_phone-userdebug" CACHE STRING
+        "AOSP CI x86-64 Cuttlefish build target" FORCE)
+endif()
+if(WINAND_AOSP_SYSTEM_IMAGE)
+    if(NOT EXISTS "${WINAND_AOSP_SYSTEM_IMAGE}" OR IS_DIRECTORY "${WINAND_AOSP_SYSTEM_IMAGE}")
+        message(FATAL_ERROR "WINAND_AOSP_SYSTEM_IMAGE must refer to a local system.img file")
+    endif()
+    set(aosp_image "${WINAND_AOSP_SYSTEM_IMAGE}")
+    set(aosp_download_metadata_argument "")
+    set(aosp_download_metadata_dependency "")
+else()
+    set(aosp_download_dir "${CMAKE_CURRENT_BINARY_DIR}/aosp-downloads")
+    set(aosp_image "${aosp_download_dir}/${WINAND_AOSP_CI_BRANCH}/${WINAND_AOSP_CI_TARGET}/system.img")
+    set(aosp_download_metadata_argument "-DIMAGE_SHA256_FILE=${aosp_image}.sha256")
+    set(aosp_download_metadata_dependency "${aosp_image}.download.stamp")
+    add_custom_command(OUTPUT "${aosp_download_metadata_dependency}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-DBRANCH=${WINAND_AOSP_CI_BRANCH}"
+            "-DTARGET=${WINAND_AOSP_CI_TARGET}"
+            "-DOUTPUT=${aosp_image}"
+            -P "${CMAKE_CURRENT_LIST_DIR}/DownloadAospSystemImage.cmake"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${aosp_download_metadata_dependency}"
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/DownloadAospSystemImage.cmake"
+        COMMENT "Downloading the latest x86-64 AOSP Cuttlefish image from ${WINAND_AOSP_CI_BRANCH}"
+        VERBATIM)
 endif()
 if(WINAND_AOSP_IMAGE_NOTICES AND (NOT EXISTS "${WINAND_AOSP_IMAGE_NOTICES}" OR
    IS_DIRECTORY "${WINAND_AOSP_IMAGE_NOTICES}"))
@@ -16,7 +40,7 @@ set(aosp_native_dependencies "")
 if(WINAND_AOSP_PREPARE_NATIVE)
     get_filename_component(compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
     find_program(WINAND_FS_OBJDUMP NAMES llvm-objdump HINTS "${compiler_dir}" REQUIRED)
-    set(aosp_native_dependencies winand_native_prep)
+    set(aosp_native_dependencies winand_native_prep "${WINAND_FS_OBJDUMP}")
     if(WINAND_FIPS_LAYOUT_DIR)
         if(NOT IS_DIRECTORY "${WINAND_FIPS_LAYOUT_DIR}")
             message(FATAL_ERROR "WINAND_FIPS_LAYOUT_DIR must refer to a directory")
@@ -25,7 +49,6 @@ if(WINAND_AOSP_PREPARE_NATIVE)
         list(APPEND aosp_native_dependencies ${aosp_fips_layouts})
     endif()
 endif()
-set(aosp_image "${WINAND_AOSP_SYSTEM_IMAGE}")
 set(aosp_input "${CMAKE_CURRENT_BINARY_DIR}/aosp-input.txt")
 file(CONFIGURE OUTPUT "${aosp_input}"
     CONTENT "@WINAND_AOSP_SYSTEM_IMAGE@\n@WINAND_AOSP_IMAGE_NOTICES@\n@WINAND_AOSP_PREPARE_NATIVE@\n@WINAND_FIPS_LAYOUT_DIR@\n@WINAND_FS_OBJDUMP@\n@aosp_fips_layouts@\n" @ONLY)
@@ -88,13 +111,24 @@ winand_apply_defaults(winand_unpack_system)
 target_link_libraries(winand_unpack_system PRIVATE winand_common)
 
 set(aosp_stage "${CMAKE_CURRENT_BINARY_DIR}/system")
-set(aosp_stamp "${aosp_stage}/.winand-aosp-prebuilts")
+set(aosp_stamp "${CMAKE_CURRENT_BINARY_DIR}/aosp-stage.stamp")
+set(aosp_image_dependency "${aosp_image}")
+if(aosp_download_metadata_dependency)
+    set(aosp_image_dependency "${aosp_download_metadata_dependency}")
+endif()
 set(aosp_script "${CMAKE_CURRENT_LIST_DIR}/StageAospPrebuilts.cmake")
+if(WINAND_AOSP_PREPARE_NATIVE)
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        set(aosp_ninja "${CMAKE_MAKE_PROGRAM}")
+    else()
+        find_program(aosp_ninja NAMES ninja REQUIRED)
+    endif()
+endif()
 add_custom_command(
     OUTPUT "${aosp_stamp}"
-    BYPRODUCTS "${aosp_stage}/framework/framework.jar"
     COMMAND "${CMAKE_COMMAND}"
         "-DIMAGE=${aosp_image}"
+        ${aosp_download_metadata_argument}
         "-DUNPACK_SYSTEM=$<TARGET_FILE:winand_unpack_system>"
         "-DIMAGE_NOTICES=${WINAND_AOSP_IMAGE_NOTICES}"
         "-DOUTPUT=${aosp_stage}"
@@ -102,14 +136,19 @@ add_custom_command(
         "-DSEVEN_ZR=${aosp_tools}/7zr.exe"
         "-DSEVEN_Z_INSTALLER=${aosp_tools}/7z2606-x64.exe"
         "-DPREPARE_NATIVE=${WINAND_AOSP_PREPARE_NATIVE}"
+        "-DNINJA=${aosp_ninja}"
         "-DOBJDUMP=${WINAND_FS_OBJDUMP}"
         "-DNATIVE_PREP=$<TARGET_FILE:winand_native_prep>"
         "-DFIPS_LAYOUT_DIR=${WINAND_FIPS_LAYOUT_DIR}"
         -P "${aosp_script}"
-    DEPENDS winand_unpack_system winand_native_prep "${aosp_image}" "${aosp_script}" "${aosp_input}"
+    COMMAND "${CMAKE_COMMAND}" -E touch "${aosp_stamp}"
+    DEPENDS winand_unpack_system winand_native_prep "${aosp_image_dependency}" "${aosp_script}" "${aosp_input}"
+        "${CMAKE_CURRENT_LIST_DIR}/PrepareAospLibrary.cmake"
+        "${CMAKE_CURRENT_LIST_DIR}/RemoveAospReparsePoints.ps1"
         ${WINAND_AOSP_IMAGE_NOTICES} ${aosp_native_dependencies}
         "${aosp_erofs_tools_SOURCE_DIR}/fsck.erofs.exe" "${aosp_tools}/7zr.exe" "${aosp_tools}/7z2606-x64.exe"
     COMMENT "Staging x86-64 AOSP framework libraries and ART APEX"
+    USES_TERMINAL
     VERBATIM
 )
 set(aosp_bin "${CMAKE_CURRENT_BINARY_DIR}/bin/android")
@@ -137,4 +176,26 @@ foreach(path IN LISTS aosp_sources)
         DEPENDS "${aosp_stamp}" "${CMAKE_CURRENT_LIST_FILE}" "${copy_script}"
         VERBATIM)
 endforeach()
+if(WINAND_AOSP_IMAGE_NOTICES)
+    get_filename_component(aosp_notice_name "${WINAND_AOSP_IMAGE_NOTICES}" NAME)
+    set(aosp_notice_copy "${aosp_bin}/${aosp_notice_name}")
+    add_custom_command(OUTPUT "${aosp_notice_copy}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${aosp_bin}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${WINAND_AOSP_IMAGE_NOTICES}" "${aosp_notice_copy}"
+        DEPENDS "${aosp_stamp}" "${WINAND_AOSP_IMAGE_NOTICES}"
+        VERBATIM)
+    list(APPEND aosp_bin_files "${aosp_notice_copy}")
+endif()
+set(aosp_notice_marker "${aosp_bin}/.winand-aosp-notices")
+set(aosp_notice_script "${CMAKE_CURRENT_LIST_DIR}/CopyAospNotices.cmake")
+add_custom_command(OUTPUT "${aosp_notice_marker}"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DSOURCE_DIR=${aosp_stage}"
+        "-DDESTINATION=${aosp_bin}"
+        "-DMARKER=${aosp_notice_marker}"
+        -P "${aosp_notice_script}"
+    DEPENDS "${aosp_stamp}" "${aosp_notice_script}"
+    VERBATIM)
+list(APPEND aosp_bin_files "${aosp_notice_marker}")
 add_custom_target(aosp_prebuilts ALL DEPENDS "${aosp_stamp}" ${aosp_bin_files})

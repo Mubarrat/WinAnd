@@ -57,6 +57,7 @@
 #include <cstring>
 #include <source_location>
 #include <string>
+#include <atomic>
 #include <thread>
 #include "libc/errno.h"
 
@@ -1292,14 +1293,39 @@ void loopback_socket_integrates_with_guest_descriptors() {
     const auto sent = write(client, "x", 1);
     struct pollfd item{duplicate, POLLIN, 0};
     const int ready = poll(&item, 1, 1000);
+    const short initial_events = item.revents;
     char byte = 0;
     const auto received = read(duplicate, &byte, 1);
+    const char initial_byte = byte;
+
+    // JDWP uses separate threads to read and write the same blocking socket.
+    std::atomic<bool> receive_started{false};
+    int64_t simultaneous_read = -1;
+    int64_t simultaneous_write = -1;
+    char inbound = 0, outbound = 0;
+    std::thread reader([&] {
+        receive_started.store(true);
+        receive_started.notify_one();
+        simultaneous_read = bionic_recv(client, &inbound, 1, 0);
+    });
+    receive_started.wait(false);
+    Sleep(30);
+    std::thread writer([&] { simultaneous_write = bionic_send(client, "y", 1, 0); });
+    item.revents = 0;
+    const int duplex_ready = poll(&item, 1, 1000);
+    if (duplex_ready == 1 && (item.revents & POLLIN))
+        bionic_recv(duplicate, &outbound, 1, 0);
+    const auto released = bionic_send(duplicate, "z", 1, 0);
+    reader.join();
+    writer.join();
     const int shutdown = bionic_shutdown(client, 1);
     const auto eof = bionic_recv(duplicate, &byte, 1, 0);
 
     // Assert
     require(S_ISSOCK(info.st_mode) && flags == FD_CLOEXEC && closed == 0);
-    require(sent == 1 && ready == 1 && (item.revents & POLLIN) && received == 1 && byte == 'x');
+    require(sent == 1 && ready == 1 && (initial_events & POLLIN) && received == 1 && initial_byte == 'x');
+    require(duplex_ready == 1 && outbound == 'y' && released == 1 && inbound == 'z' &&
+            simultaneous_read == 1 && simultaneous_write == 1);
     require(shutdown == 0 && eof == 0);
     require(close(duplicate) == 0 && close(client) == 0 && close(listener) == 0);
 }

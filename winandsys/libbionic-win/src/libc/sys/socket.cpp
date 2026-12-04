@@ -307,8 +307,10 @@ int bionic_socket(int domain, int type, int protocol) {
     const int flags = type & (BIONIC_SOCK_CLOEXEC | BIONIC_SOCK_NONBLOCK);
     const int socket_type = type & ~flags;
     if (socket_type != BIONIC_SOCK_STREAM && socket_type != BIONIC_SOCK_DGRAM) return fail(94);
+    // Use an overlapped-capable handle even for blocking guest sockets.
+    // A synchronous Windows handle can serialize send behind a pending recv.
     const SOCKET native = WSASocketW(native_domain, socket_type, protocol, nullptr, 0,
-                                    WSA_FLAG_NO_HANDLE_INHERIT);
+                                    WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
     if (native == INVALID_SOCKET) return fail(socket_error(WSAGetLastError()));
     return adopt_socket(native, flags);
 }
@@ -347,7 +349,8 @@ int bionic_socketpair(int domain, int type, int protocol, int fds[2]) {
     const auto* native_address = reinterpret_cast<const sockaddr*>(&address);
     const int address_size = static_cast<int>(offsetof(sockaddr_un, sun_path)) + length;
     const auto open_stream = [] {
-        return WSASocketW(AF_UNIX, SOCK_STREAM, 0, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+        return WSASocketW(AF_UNIX, SOCK_STREAM, 0, nullptr, 0,
+                          WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
     };
     NativeSocket listener{open_stream()};
     if (listener.value == INVALID_SOCKET || bind(listener.value, native_address, address_size) == SOCKET_ERROR)

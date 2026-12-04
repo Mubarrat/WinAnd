@@ -549,6 +549,7 @@ int RunLldbSession(SOCKET socket, const std::filesystem::path& executable) {
                         auto& body = std::get<Object>(message.try_emplace(L"body",Value{Object{}}).first->second.data);
                         auto& filters = std::get<Array>(body.try_emplace(L"exceptionBreakpointFilters",Value{Array{}}).first->second.data);
                         filters.emplace_back(Object{{L"filter",Text(L"winand.java.uncaught")},{L"label",Text(L"Uncaught Java exceptions")},{L"default",Value{true}}});
+                        filters.emplace_back(Object{{L"filter",Text(L"winand.java.caught")},{L"label",Text(L"Caught Java exceptions")},{L"default",Value{false}}});
                         body[L"supportsExceptionInfoRequest"] = Value{true};
                         // Restart currently cannot recreate the private ART endpoint.
                         body[L"supportsRestartRequest"] = Value{false};
@@ -688,22 +689,26 @@ int RunLldbSession(SOCKET socket, const std::filesystem::path& executable) {
                 else if (command == L"setExceptionBreakpoints") {
                     auto& args = std::get<Object>(message.at(L"arguments").data);
                     bool java_uncaught = false;
+                    bool java_caught = false;
+                    const auto take_java_filter = [&](std::wstring_view name) {
+                        if (name == L"winand.java.uncaught") { java_uncaught = true; return true; }
+                        if (name == L"winand.java.caught") { java_caught = true; return true; }
+                        return false;
+                    };
                     if (auto it = args.find(L"filters"); it != args.end()) {
                         auto& filters = std::get<Array>(it->second.data);
                         std::erase_if(filters,[&](const Value& filter) {
                             const auto* name = std::get_if<std::wstring>(&filter.data);
-                            if (name && *name == L"winand.java.uncaught") { java_uncaught = true; return true; }
-                            return false;
+                            return name && take_java_filter(*name);
                         });
                     }
                     if (auto it = args.find(L"filterOptions"); it != args.end()) {
                         auto& options = std::get<Array>(it->second.data);
                         std::erase_if(options,[&](const Value& option) {
-                            if (option.string({L"filterId"}) == L"winand.java.uncaught") { java_uncaught = true; return true; }
-                            return false;
+                            return take_java_filter(option.string({L"filterId"}).value_or(L""));
                         });
                     }
-                    managed.SetExceptions(java_uncaught);
+                    managed.SetExceptions(java_caught, java_uncaught);
                 } else if (command == L"disconnect") {
                     if (stopped && managed.Connected() && request.boolean({L"arguments",L"terminateDebuggee"}) == false)
                         throw std::runtime_error("Resume the native stop before detaching from a live ART VM");

@@ -30,18 +30,23 @@ JadxSourceIndex JadxSourceIndex::Read(const std::filesystem::path& path) {
     if (!path.is_absolute()) throw std::runtime_error("JADX index path must be absolute");
     auto bytes=ReadFile(path,64*1024*1024);
     std::string_view records(bytes);
-    constexpr std::string_view header="WINAND_JADX_SOURCE_V1\n";
-    if (!records.starts_with(header)) throw std::runtime_error("Unsupported JADX source index");
-    records.remove_prefix(header.size());
+    const auto read_record = [&]() {
+        const auto end = records.find('\n');
+        if (end == records.npos || end > 8192)
+            throw std::runtime_error("Invalid JADX source index record");
+        auto record = records.substr(0, end);
+        records.remove_prefix(end + 1);
+        if (record.ends_with('\r')) record.remove_suffix(1);
+        return record;
+    };
+    if (read_record() != "WINAND_JADX_SOURCE_V1") throw std::runtime_error("Unsupported JADX source index");
     const auto root=std::filesystem::canonical(path).parent_path();
     JadxSourceIndex result;
     size_t count=0;
     std::map<std::string,std::filesystem::path,std::less<>> files;
     while (!records.empty()) {
         if (++count>1000000) throw std::runtime_error("JADX source index exceeds record limit");
-        const auto end=records.find('\n');
-        if (end==records.npos || end>8192) throw std::runtime_error("Invalid JADX source index record");
-        auto record=records.substr(0,end); records.remove_prefix(end+1);
+        auto record = read_record();
         const auto field=[&]() {
             const auto split=record.find('\t');
             if (split==record.npos) throw std::runtime_error("Invalid JADX source index fields");

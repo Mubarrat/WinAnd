@@ -116,6 +116,11 @@ static void check_android_system_namespace() {
             if (std::string_view(name) != "libopenjdk.so" || flags != RTLD_NOW) return nullptr;
             ++*static_cast<int*>(context);
             return context;
+        }, nullptr,
+        [](void* context, const char* name, int flags) noexcept -> void* {
+            if (std::string_view(name) != "libstats-fixture.so" || flags != RTLD_NOW) return nullptr;
+            ++*static_cast<int*>(context);
+            return context;
         }};
     const auto* previous = winand_set_dl_backend(&backend);
     android_dlextinfo options{};
@@ -128,12 +133,17 @@ static void check_android_system_namespace() {
     options.library_namespace = android_get_exported_namespace("com_android_art");
     const bool distinct = options.library_namespace && options.library_namespace != system_namespace;
     const auto* art = android_dlopen_ext("libopenjdk.so", RTLD_NOW, &options);
+    const auto* art_namespace = options.library_namespace;
+    options.library_namespace = android_get_exported_namespace("com_android_os_statsd");
+    const bool statsd_distinct = options.library_namespace && options.library_namespace != system_namespace &&
+        options.library_namespace != art_namespace;
+    const auto* statsd = android_dlopen_ext("libstats-fixture.so", RTLD_NOW, &options);
     options.library_namespace = nullptr;
     const auto* invalid_namespace = android_dlopen_ext("libandroid.so", RTLD_NOW, &options);
     dlerror();
     winand_set_dl_backend(previous);
     if (unknown || opened != &calls || invalid_flags || !distinct || art != &calls ||
-        invalid_namespace || calls != 2)
+        !statsd_distinct || statsd != &calls || invalid_namespace || calls != 3)
         throw std::runtime_error("Guest namespaces did not validate or dispatch their opens");
 }
 

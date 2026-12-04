@@ -5,8 +5,11 @@ See the [README](../README.md#project-status) for current capabilities and app-l
 ## Ahead-of-time native translation
 
 AOSP staging prepares verified syscall images and supported FS/GS templates
-before publishing the system tree, using a native C++ tool and packed binary
-plans. Runtime `%fs` execution uses WRFSBASE when CPUID and a Windows
+before publishing the system tree. Standard Windows CMake builds download the
+x86-64 Cuttlefish image from `aosp-android-latest-release` unless a local system
+image is provided; staged libraries and binary plans are copied under
+`build/winand/winandsys/bin/android`. Preparation uses a native C++ tool and
+packed binary plans. Runtime `%fs` execution uses WRFSBASE when CPUID and a Windows
 thread-switch round-trip pass, with AOT thunks as fallback. `%gs` always uses
 AOT thunks and VEH recovery. Fused syscalls use direct-call bridges; standalone
 sites retain VEH dispatch. BoringCrypto preparation verifies protected ranges

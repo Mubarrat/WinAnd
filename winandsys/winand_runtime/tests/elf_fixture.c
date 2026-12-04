@@ -224,6 +224,7 @@ static int check_guest_wide_format(void) {
 struct AStatsEvent;
 extern struct AStatsEvent* AStatsEvent_obtain(void);
 extern void AStatsEvent_writeInt64(struct AStatsEvent*, long long);
+extern void AStatsEvent_writeString(struct AStatsEvent*, const char*);
 extern int AStatsEvent_write(struct AStatsEvent*);
 extern void AStatsEvent_release(struct AStatsEvent*);
 #endif
@@ -242,6 +243,7 @@ __attribute__((visibility("default"))) int fixture_answer(int tens, int ones) {
     struct AStatsEvent* event = AStatsEvent_obtain();
     if (!event) return 98;
     AStatsEvent_writeInt64(event, 0x123456789LL);
+    AStatsEvent_writeString(event, "WinAnd");
     const int status = AStatsEvent_write(event);
     AStatsEvent_release(event);
     if (status != 0) return 99;

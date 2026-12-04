@@ -108,7 +108,8 @@ struct JdwpSession::Connection {
     struct Field { uint64_t id, declaring_type; std::wstring name, signature; };
     std::vector<Field> InstanceFields(uint64_t object);
     Value::Object ReadValue(std::wstring name, std::wstring signature, std::string_view& data, unsigned tag);
-    std::string Request(unsigned char command, unsigned char set = 1, std::string_view arguments = {});
+    std::string Request(unsigned char command, unsigned char set = 1, std::string_view arguments = {},
+                        std::chrono::milliseconds timeout = std::chrono::seconds(5));
     Winsock winsock;
     SocketHandle handle;
     uint32_t next_id = 0;
@@ -117,7 +118,7 @@ struct JdwpSession::Connection {
     std::string buffered;
     std::deque<std::string> events;
     struct Packet { uint32_t id; unsigned flags, a, b; std::string payload; };
-    std::optional<Packet> ReadPacket(bool blocking);
+    std::optional<Packet> ReadPacket(JdwpDeadline* deadline);
     void Queue(Packet packet);
     JdwpLocation Location(std::string_view& data) const;
     void AppendLocation(std::string& data, const JdwpLocation& location) const;
@@ -159,10 +160,10 @@ void JdwpSession::Connection::Handshake() {
 
 }
 
-std::optional<JdwpSession::Connection::Packet> JdwpSession::Connection::ReadPacket(bool blocking) {
-    JdwpDeadline deadline(std::chrono::seconds(5));
+std::optional<JdwpSession::Connection::Packet> JdwpSession::Connection::ReadPacket(JdwpDeadline* deadline) {
+    const bool blocking = deadline != nullptr;
     for (;;) {
-        if (blocking) deadline.Check();
+        if (deadline) deadline->Check();
         else CheckJdwpCancelled();
         if (buffered.size() >= 11) {
             std::string_view fields(buffered);
@@ -199,7 +200,8 @@ void JdwpSession::Connection::Queue(Packet packet) {
     events.push_back(std::move(packet.payload));
 }
 
-std::string JdwpSession::Connection::Request(unsigned char operation, unsigned char set, std::string_view arguments) {
+std::string JdwpSession::Connection::Request(unsigned char operation, unsigned char set, std::string_view arguments,
+                                            std::chrono::milliseconds timeout) {
     if (transport_failed) throw JdwpTransportError("JDWP transport is no longer synchronized");
     WaitForJdwpRunnable();
     const auto request_id = ++next_id;
@@ -212,17 +214,19 @@ std::string JdwpSession::Connection::Request(unsigned char operation, unsigned c
     packet += arguments;
     try {
         Send(handle.socket, packet);
+        JdwpDeadline deadline(timeout);
         for (;;) {
-            auto reply = ReadPacket(true);
+            auto reply = ReadPacket(&deadline);
             if (reply->flags == 0) { Queue(std::move(*reply)); continue; }
             if (reply->flags != 0x80 || reply->id != request_id) throw JdwpTransportError("Unexpected JDWP reply ID");
             const auto error = (reply->a << 8) | reply->b;
             if (error) throw std::runtime_error("JDWP error " + std::to_string(error) + " (" + std::to_string(set) + ":" + std::to_string(operation) + ")");
             return std::move(reply->payload);
         }
-    } catch (const JdwpTransportError&) {
+    } catch (const JdwpTransportError& error) {
         transport_failed = true;
-        throw;
+        throw JdwpTransportError(std::string(error.what()) + " (command " +
+            std::to_string(set) + ":" + std::to_string(operation) + ")");
     }
 }
 
@@ -617,7 +621,7 @@ std::optional<std::string> JdwpSession::TakeCompositePayload() {
     auto& c = *connection_;
     if (c.transport_failed) throw JdwpTransportError("JDWP transport is no longer synchronized");
     if (c.events.empty()) {
-        auto packet = c.ReadPacket(false);
+        auto packet = c.ReadPacket(nullptr);
         if (packet) c.Queue(std::move(*packet));
     }
     if (c.events.empty()) return {};

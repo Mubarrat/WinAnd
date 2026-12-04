@@ -83,7 +83,7 @@ DWORD Run(const fs::path &executable, std::initializer_list<std::wstring> args) 
 }
 
 std::string BuildElf(const fs::path &path, const fs::path &clang, const fs::path &linker, bool shared,
-                     bool unsupported = false) {
+                     bool unsupported = false, bool nterp_boundary = false) {
     auto source = path;
     source.replace_extension(L".S");
     std::string assembly = R"(.text
@@ -106,7 +106,18 @@ movl $39, %eax
 syscall
 ret
 .size guest_fused_syscall, .-guest_fused_syscall
-.globl BORINGSSL_bcm_text_end
+)";
+    if (nterp_boundary)
+        assembly += R"(.globl guest_nterp_boundary
+.type guest_nterp_boundary,@function
+guest_nterp_boundary:
+.byte 0x67, 0xf0
+mov %gs:0xe0, %rdi
+callq *%gs:0x1d8
+ret
+.size guest_nterp_boundary, .-guest_nterp_boundary
+)";
+    assembly += R"(.globl BORINGSSL_bcm_text_end
 .type BORINGSSL_bcm_text_end,@object
 BORINGSSL_bcm_text_end:
 .byte 0
@@ -185,6 +196,55 @@ void CheckPreparation(wchar_t **argv) {
         const auto root=scratch.path;
         const auto library=root/"native-aot.so";
         const auto original=BuildElf(library,clang,linker,false);
+        auto invalid_symbol_index_image=original;
+        const auto read16=[&](size_t offset) {
+            return static_cast<uint16_t>(static_cast<unsigned char>(invalid_symbol_index_image[offset])) |
+                static_cast<uint16_t>(static_cast<unsigned char>(invalid_symbol_index_image[offset+1])<<8);
+        };
+        const auto read32=[&](size_t offset) {
+            return static_cast<uint32_t>(static_cast<unsigned char>(invalid_symbol_index_image[offset])) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(invalid_symbol_index_image[offset+1]))<<8) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(invalid_symbol_index_image[offset+2]))<<16) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(invalid_symbol_index_image[offset+3]))<<24);
+        };
+        const auto read64=[&](size_t offset) {
+            uint64_t value=0;
+            for(size_t byte=0;byte<8;++byte)
+                value|=static_cast<uint64_t>(static_cast<unsigned char>(invalid_symbol_index_image[offset+byte]))
+                    << (byte*8);
+            return value;
+        };
+        const auto section_offset=read64(40);
+        const auto section_size=read16(58);
+        const auto section_count=read16(60);
+        bool changed_symbol_index=false;
+        for(uint16_t section=0;section<section_count;++section) {
+            const auto header=static_cast<size_t>(section_offset+static_cast<uint64_t>(section)*section_size);
+            if(read32(header+4)!=11) continue; // SHT_DYNSYM
+            const auto symbols=static_cast<size_t>(read64(header+24));
+            const auto bytes=static_cast<size_t>(read64(header+32));
+            const auto entry_size=static_cast<size_t>(read64(header+56));
+            if(entry_size<24 || bytes%entry_size) continue;
+            for(size_t symbol=1;symbol<bytes/entry_size;++symbol) {
+                const auto index_at=symbols+symbol*entry_size+6;
+                const auto index=read16(index_at);
+                if(index && index<section_count) {
+                    const auto invalid=static_cast<uint16_t>(section_count+5);
+                    invalid_symbol_index_image[index_at]=static_cast<char>(invalid&0xff);
+                    invalid_symbol_index_image[index_at+1]=static_cast<char>(invalid>>8);
+                    changed_symbol_index=true;
+                    break;
+                }
+            }
+            if(changed_symbol_index) break;
+        }
+        Require(changed_symbol_index,"Could not create the invalid symbol-index fixture");
+        const auto invalid_symbol_index=root/"invalid-symbol-index.so";
+        Write(invalid_symbol_index,invalid_symbol_index_image);
+        Require(Run(native_prep,{L"aot-plan",invalid_symbol_index.wstring(),L"--objdump",decoder.wstring()})==0 &&
+                Read(invalid_symbol_index)==invalid_symbol_index_image,
+                "Native AOT preparation did not isolate malformed symbol section indexes to its decoder snapshot");
+
         Require(Run(native_prep,{L"aot-plan",library.wstring(),L"--objdump",decoder.wstring()})==0,
                 "Native binary AOT preparation failed");
         const auto tls=Read(library.wstring()+L".winand-tls.bin");
@@ -198,6 +258,12 @@ void CheckPreparation(wchar_t **argv) {
                 !fs::exists(library.wstring()+L".winand-tls.json") &&
                 !fs::exists(library.wstring()+L".winand-syscalls.json"),
                 "Native preparation emitted missing binary records or a JSON plan");
+
+        const auto nterp_boundary=root/"nterp-boundary.so";
+        BuildElf(nterp_boundary,clang,linker,false,false,true);
+        Require(Run(native_prep,{L"aot-plan",nterp_boundary.wstring(),L"--objdump",decoder.wstring()})==0,
+                "Native AOT preparation failed to recover a GS instruction after overlapping prefix bytes");
+
         Require(Run(native_prep,{L"fips-plan",library.wstring()})==0,
                 "Native binary FIPS preparation failed");
         const auto fips=Read(library.wstring()+L".winand-fips.bin");
@@ -206,6 +272,66 @@ void CheckPreparation(wchar_t **argv) {
                 std::memcmp(fips.data()+88,fips.data()+152,32)!=0 &&
                 !fs::exists(library.wstring()+L".winand-fips.json"),
                 "Native FIPS preparation emitted missing binary records or a JSON plan");
+
+        auto stripped_image=original;
+        std::fill(stripped_image.begin()+40,stripped_image.begin()+48,0);
+        std::fill(stripped_image.begin()+58,stripped_image.begin()+64,0);
+        const auto stripped=root/"stripped-fips.so";
+        Write(stripped,stripped_image);
+        Require(Run(native_prep,{L"aot-plan",stripped.wstring(),L"--objdump",decoder.wstring()})==0 &&
+                Run(native_prep,{L"fips-plan",stripped.wstring(),L"--symbols-elf",library.wstring()})==0,
+                "Native FIPS preparation failed to use matching symbols for a stripped ELF");
+        const auto stripped_fips=Read(stripped.wstring()+L".winand-fips.bin");
+        Require(stripped_fips.starts_with("WAFIPS02") && stripped_fips.size()==184,
+                "Native FIPS preparation did not publish a plan from matching external symbols");
+
+        auto mismatched_symbols=original;
+        const uint64_t phoff=static_cast<uint64_t>(static_cast<unsigned char>(mismatched_symbols[32])) |
+            (static_cast<uint64_t>(static_cast<unsigned char>(mismatched_symbols[33]))<<8) |
+            (static_cast<uint64_t>(static_cast<unsigned char>(mismatched_symbols[34]))<<16) |
+            (static_cast<uint64_t>(static_cast<unsigned char>(mismatched_symbols[35]))<<24);
+        const uint16_t phentsize=static_cast<uint16_t>(static_cast<unsigned char>(mismatched_symbols[54])) |
+            (static_cast<uint16_t>(static_cast<unsigned char>(mismatched_symbols[55]))<<8);
+        const uint16_t phnum=static_cast<uint16_t>(static_cast<unsigned char>(mismatched_symbols[56])) |
+            (static_cast<uint16_t>(static_cast<unsigned char>(mismatched_symbols[57]))<<8);
+        bool changed_loadable_byte=false;
+        for(uint16_t index=0;index<phnum;++index){
+            const auto header=static_cast<size_t>(phoff+static_cast<uint64_t>(index)*phentsize);
+            const uint32_t type=static_cast<uint32_t>(static_cast<unsigned char>(mismatched_symbols[header])) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(mismatched_symbols[header+1]))<<8) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(mismatched_symbols[header+2]))<<16) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(mismatched_symbols[header+3]))<<24);
+            const uint32_t flags=static_cast<uint32_t>(static_cast<unsigned char>(mismatched_symbols[header+4])) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(mismatched_symbols[header+5]))<<8) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(mismatched_symbols[header+6]))<<16) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(mismatched_symbols[header+7]))<<24);
+            if(type==1 && (flags&1)){
+                const uint64_t offset=static_cast<uint64_t>(static_cast<unsigned char>(mismatched_symbols[header+8])) |
+                    (static_cast<uint64_t>(static_cast<unsigned char>(mismatched_symbols[header+9]))<<8) |
+                    (static_cast<uint64_t>(static_cast<unsigned char>(mismatched_symbols[header+10]))<<16) |
+                    (static_cast<uint64_t>(static_cast<unsigned char>(mismatched_symbols[header+11]))<<24);
+                const uint64_t file_size=static_cast<uint64_t>(static_cast<unsigned char>(mismatched_symbols[header+32])) |
+                    (static_cast<uint64_t>(static_cast<unsigned char>(mismatched_symbols[header+33]))<<8) |
+                    (static_cast<uint64_t>(static_cast<unsigned char>(mismatched_symbols[header+34]))<<16) |
+                    (static_cast<uint64_t>(static_cast<unsigned char>(mismatched_symbols[header+35]))<<24);
+                Require(file_size>0 && offset+file_size<=mismatched_symbols.size(),
+                        "FIPS fixture has no executable load bytes");
+                mismatched_symbols[static_cast<size_t>(offset+file_size/2)]^=1;
+                changed_loadable_byte=true;
+                break;
+            }
+        }
+        Require(changed_loadable_byte,"FIPS fixture has no executable load segment");
+        const auto bad_symbols=root/"mismatched-fips-symbols.so";
+        Write(bad_symbols,mismatched_symbols);
+        const auto invalid_symbol_source=root/"invalid-symbol-source.so";
+        Write(invalid_symbol_source,stripped_image);
+        Require(Run(native_prep,{L"aot-plan",invalid_symbol_source.wstring(),L"--objdump",decoder.wstring()})==0,
+                "Could not prepare the mismatched symbol source ELF");
+        const auto bad_symbol_status=Run(native_prep,{L"fips-plan",invalid_symbol_source.wstring(),
+            L"--symbols-elf",bad_symbols.wstring()});
+        Require(bad_symbol_status!=0 && !fs::exists(invalid_symbol_source.wstring()+L".winand-fips.bin"),
+                "Native FIPS preparation accepted symbols from a different loadable image");
 
         const winand::PackageFile source(library);
         const auto image=source.bytes();

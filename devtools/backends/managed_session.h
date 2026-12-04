@@ -27,7 +27,7 @@ public:
     static bool IsRequest(const Value& request);
     Value::Object Request(const Value& request, bool native_stopped);
     Value::Array Threads(bool native_stopped);
-    void SetExceptions(bool enabled, bool native_stopped);
+    void SetExceptions(bool caught, bool uncaught, bool native_stopped);
     void NativeContinued();
 private:
     struct Point {
@@ -56,7 +56,8 @@ private:
     std::vector<std::pair<unsigned,uint32_t>> pending_clear_;
     std::optional<JdwpEvent> exception_;
     uint32_t exception_request_ = 0, step_ = 0;
-    bool exceptions_ = true, exceptions_dirty_ = true, configured_ = false, entry_ = false;
+    bool caught_exceptions_ = false, uncaught_exceptions_ = true;
+    bool exceptions_dirty_ = true, configured_ = false, entry_ = false;
     bool bindings_dirty_ = false;
     double stopped_thread_ = 0;
     std::wstring stop_reason_;
