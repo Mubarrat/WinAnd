@@ -65,6 +65,17 @@ target_include_directories(winand_native_prep PRIVATE
     "${PROJECT_SOURCE_DIR}/winand/winand/include"
     "${PROJECT_SOURCE_DIR}/winand/winand/src")
 target_link_libraries(winand_native_prep PRIVATE winand_common bcrypt winhttp)
+get_filename_component(winand_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+find_program(WINAND_BUNDLED_OBJDUMP NAMES llvm-objdump HINTS "${winand_compiler_bin}" REQUIRED)
+add_custom_target(winand_package_tools
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:winand>"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "$<TARGET_FILE:winand_native_prep>" "$<TARGET_FILE_DIR:winand>/winand_native_prep.exe"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${WINAND_BUNDLED_OBJDUMP}" "$<TARGET_FILE_DIR:winand>/llvm-objdump.exe"
+    DEPENDS winand_native_prep "${WINAND_BUNDLED_OBJDUMP}"
+    VERBATIM)
+add_dependencies(winand winand_package_tools)
 set(WINAND_ANDROID_UNWIND_ARCHIVE "" CACHE FILEPATH "Android x86-64 libunwind-exported.a")
 if(NOT WINAND_ANDROID_UNWIND_ARCHIVE)
     set(unwind_input "${CMAKE_CURRENT_BINARY_DIR}/guest-unwind-input")

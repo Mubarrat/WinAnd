@@ -1116,6 +1116,37 @@ void ashmem_views_share_pages_after_descriptors_close() {
     require(munmap(const_cast<char*>(reader), 4096) == 0);
 }
 
+void binder_descriptor_supports_driver_initialization() {
+    const auto read_boot_id = [] {
+        const int id = open("/proc/sys/kernel/random/boot_id", O_RDONLY);
+        require(id >= 0);
+        char bytes[38]{};
+        const auto count = read(id, bytes, sizeof(bytes));
+        require(close(id) == 0);
+        require(count == 37);
+        return std::string(bytes, 37);
+    };
+    const auto boot = read_boot_id();
+    require(boot == read_boot_id() && boot[36] == '\n' && boot[14] == '4');
+    for (size_t i = 0; i < 36; ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) require(boot[i] == '-');
+        else require(std::string_view("0123456789abcdef").find(boot[i]) != std::string_view::npos);
+    }
+    const int fd = open("/dev/binder", O_RDWR | O_CLOEXEC);
+    require(fd >= 0);
+    int32_t protocol = 0;
+    unsigned setting = 1;
+    require(ioctl(fd, static_cast<int>(0xc0046209u), &protocol) == 0 && protocol == 8);
+    require(ioctl(fd, 0x40046205, &setting) == 0);
+    require(ioctl(fd, 0x40046210, &setting) == 0);
+    constexpr size_t length = 1024 * 1024 - 8192;
+    void* view = mmap(nullptr, length, PROT_READ, MAP_PRIVATE | 0x4000, fd, 0);
+    require(view != MAP_FAILED);
+    require(munmap(view, length) == 0);
+    require(ioctl(fd, static_cast<int>(0xc0306201u), &setting) == -1);
+    require(close(fd) == 0);
+}
+
 void ashmem_protection_mask_limits_new_views() {
     // Arrange
     const int fd = open("/dev/ashmem", O_RDWR);
@@ -2844,6 +2875,7 @@ void run_vfs_io_tests() {
     private_file_mapping_survives_close_and_preserves_file_contents();
     ashmem_views_share_pages_after_descriptors_close();
     ashmem_protection_mask_limits_new_views();
+    binder_descriptor_supports_driver_initialization();
     guest_working_directory_controls_relative_paths();
     drives_directory_lists_windows_drive_letters();
     nonblocking_pipe_tracks_duplicated_writer_lifetime();

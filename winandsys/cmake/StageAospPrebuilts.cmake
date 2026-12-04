@@ -108,7 +108,7 @@ file(LOCK "${OUTPUT}.stage.lock" GUARD PROCESS TIMEOUT 0)
 set(reparse_cleanup "${CMAKE_CURRENT_LIST_DIR}/RemoveAospReparsePoints.ps1")
 file(SHA256 "${reparse_cleanup}" reparse_cleanup_hash)
 # Bump this version when the extraction rules or staged input tree change.
-set(extraction_identity "3\n${image_sha256}\n${reparse_cleanup_hash}")
+set(extraction_identity "4\n${image_sha256}\n${reparse_cleanup_hash}")
 foreach(input IN ITEMS "${UNPACK_SYSTEM}" "${EROFS}" "${SEVEN_ZR}" "${SEVEN_Z_INSTALLER}"
                        "${IMAGE_NOTICES}")
     if(input AND EXISTS "${input}")
@@ -255,7 +255,7 @@ stage_apex(com.android.tethering)
 foreach(module IN ITEMS adservices appsearch bt configinfrastructure crashrecovery
         devicelock healthfitness ipsec media mediaprovider nfcservices npumanager
         ondevicepersonalization permission profiling scheduling sdkext
-        telephonycore uprobestats uwb webapp wifi)
+        telephonycore uprobestats uwb virt webapp wifi)
     stage_apex(com.android.${module} "javalib/*.jar")
 endforeach()
 stage_apex(com.android.os.statsd "javalib/*.jar" "lib64/*.so")

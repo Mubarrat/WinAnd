@@ -3,7 +3,8 @@
 The protocol adapter is the active DevTools build. Start it as a child
 process from a DAP client or test harness, with stdin and stdout connected
 to pipes. It uses the packaged EXE's normal launch path and consumes its
-stdout and stderr. Runtime investigation uses the packaged EXE?s normal launch path.
+stdout and stderr, so diagnostics follow the same startup path as a normal
+packaged launch.
 
 The main CMake build places winand_devtools_adapter.exe in
 build/winand/devtools/bin. The WinUI workbench sources are archived in
@@ -13,6 +14,8 @@ Prepared syscall images retain original ELF addresses and debug mapping paths.
 Disassembly of a loaded prepared syscall shows `ud2` where the original ELF
 contains `syscall`. Only registered guest addresses are dispatched by the
 runtime. See the [native translation design](../docs/design/1-AOT-Translation.md).
+The current Binder transaction limitation and proposed broker are documented
+in the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md).
 
 ## VS Code
 

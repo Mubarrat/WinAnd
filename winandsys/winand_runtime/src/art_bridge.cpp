@@ -30,6 +30,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -985,6 +986,111 @@ int Fail(wchar_t* error, std::uint32_t capacity, std::wstring_view message, int 
     return code;
 }
 
+class StartupAppLibraries {
+public:
+    ~StartupAppLibraries() {
+        if (directory.empty()) return;
+        std::error_code ignored;
+        std::filesystem::remove_all(directory, ignored);
+    }
+
+    void Extract(const WinAndGuestV1& guest) {
+        if (!guest.host_exe || !guest.packages || !guest.package_count) return;
+        const winand::PackageFile host(guest.host_exe);
+        const auto records = winand::expanded_packages(host.bytes());
+        if (records.empty()) return;
+        const auto packages = winand::embedded_packages(host.bytes());
+        if (packages.size() != guest.package_count)
+            throw std::runtime_error("Embedded native libraries do not match the launch packages");
+        for (size_t index = 0; index < packages.size(); ++index) {
+            const auto& package = guest.packages[index];
+            if (!package.name || package.name != packages[index].name ||
+                package.size != packages[index].bytes.size() || !package.data ||
+                std::memcmp(package.data, packages[index].bytes.data(), packages[index].bytes.size()) != 0)
+                throw std::runtime_error("Embedded native libraries do not match the launch packages");
+        }
+        constexpr std::string_view prefix = "lib/x86_64/";
+        using Key = std::tuple<size_t, std::string_view, std::string_view>;
+        std::map<Key, std::span<const char>> artifacts;
+        std::set<std::wstring> names;
+        for (const auto& record : records) {
+            if (!record.name.starts_with(".winand/prepared/")) continue;
+            if (!artifacts.emplace(Key{record.package_index, record.container, record.name}, record.bytes).second)
+                throw std::runtime_error("Duplicate embedded native artifact");
+        }
+        for (const auto& record : records) {
+            if (!record.name.starts_with(prefix) || !record.name.ends_with(".so")) continue;
+            const auto name = record.name.substr(prefix.size());
+            if (name.size() <= 3 || name.find_first_not_of(
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+.-") != name.npos ||
+                record.bytes.size() > 256ull * 1024 * 1024)
+                throw std::runtime_error("Invalid embedded native library name or size");
+            auto filename = winand::decode_text(name);
+            auto key = filename;
+            for (auto& c : key) if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
+            if (!names.insert(key).second) throw std::runtime_error("Duplicate embedded native library name");
+            if (ProvidedByBionic(name)) throw std::runtime_error("APK library conflicts with Bionic");
+            const auto base = ".winand/prepared/" + std::string(record.name);
+            const auto find = [&](std::string_view suffix) -> const std::span<const char>* {
+                const auto path = base + std::string(suffix);
+                const auto it = artifacts.find(Key{record.package_index, record.container, path});
+                return it == artifacts.end() ? nullptr : &it->second;
+            };
+            const auto* tls = find(".winand-tls.bin");
+            const auto* syscall = find(".winand-syscalls.bin");
+            const auto* translated = find(".winand-syscalls.elf");
+            if (!tls || !!syscall != !!translated)
+                throw std::runtime_error("Missing embedded native plans. Rebuild the APK package.");
+            if (syscall) {
+                const auto digest = TranslationDigest(packages[record.package_index].bytes);
+                constexpr std::wstring_view hex = L"0123456789abcdef";
+                if (syscall->size() < 120) throw std::runtime_error("Truncated embedded syscall plan");
+                for (size_t i = 0; i < 32; ++i) {
+                    const auto byte = static_cast<unsigned char>((*syscall)[56 + i]);
+                    if (digest[2 * i] != hex[byte >> 4] || digest[2 * i + 1] != hex[byte & 15])
+                        throw std::runtime_error("Embedded syscall plan does not match the APK");
+                }
+            }
+            if (directory.empty()) CreateDirectory();
+            const auto path = directory / filename;
+            Write(path, record.bytes);
+            Write(path.wstring() + L".winand-tls.bin", *tls);
+            if (syscall) {
+                Write(path.wstring() + L".winand-syscalls.bin", *syscall);
+                Write(path.wstring() + L".winand-syscalls.elf", *translated);
+            }
+            paths.push_back(path);
+        }
+    }
+
+    std::filesystem::path directory;
+    std::vector<std::filesystem::path> paths;
+
+private:
+    void CreateDirectory() {
+        const auto temp = std::filesystem::temp_directory_path();
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            uint64_t nonce{};
+            if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&nonce), sizeof(nonce),
+                                BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+                throw std::runtime_error("Cannot generate app library directory name");
+            auto candidate = temp / (L"winand-native-" + std::to_wstring(nonce));
+            if (std::filesystem::create_directory(candidate)) {
+                directory = std::move(candidate);
+                return;
+            }
+        }
+        throw std::runtime_error("Cannot create app library directory");
+    }
+
+    static void Write(const std::filesystem::path& path, std::span<const char> bytes) {
+        std::ofstream output(path, std::ios::binary);
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        output.close();
+    }
+};
+
 int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std::uint32_t capacity) {
     if (!guest || !guest->runtime_folder || !session)
         return Fail(error, capacity, L"Invalid ART bridge launch request.", ERROR_INVALID_PARAMETER);
@@ -1025,6 +1131,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 RecordDiagnostic(L"art.translation.missing", L"art.vm.startup", L"error", message);
                 return Fail(error, capacity, message, ERROR_FILE_NOT_FOUND);
             }
+            StartupAppLibraries app_libraries;
+            app_libraries.Extract(*guest);
             ArtLibraries libraries(system, library_dirs);
             const bool fs_hardware = winand_guest_fs_hardware_available();
             RecordDiagnostic(L"runtime.fast_paths.selected", L"art.vm.startup", L"information",
@@ -1081,6 +1189,22 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             stage = L"art.vm.startup";
             RecordDiagnostic(L"art.vm.started", stage, L"information", L"Calling JNI_CreateJavaVM");
             const winand::GuestGsTranslationScope gs;
+            for (const auto& path : app_libraries.paths) {
+                if (!libraries.Find(path.filename().string()).empty())
+                    throw std::runtime_error("APK native library conflicts with a staged system library: " +
+                                             path.filename().string());
+            }
+            if (!app_libraries.paths.empty()) {
+                library_dirs.push_back(app_libraries.directory);
+                stage = L"app.native.startup";
+                for (const auto& path : app_libraries.paths) {
+                    selected = path;
+                    libraries.Load(path);
+                    RecordDiagnostic(L"app.native.loaded", stage, L"information",
+                                     L"Mapped APK native library and ran ELF initializers", path.filename().wstring());
+                }
+                stage = L"art.vm.startup";
+            }
             bool created = false;
             const auto result = winand::runtime::StartJavaVm(system, create, register_framework, created);
             RecordDiagnostic(created ? L"art.vm.created" : L"art.vm.failed", stage,

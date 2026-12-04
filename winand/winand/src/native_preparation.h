@@ -11,4 +11,5 @@ struct PreparedSyscalls {
 };
 
 PreparedSyscalls PrepareApkSyscalls(std::span<const char> image, std::span<const char> package);
+std::vector<char> PrepareApkTls(std::span<const char> image);
 }

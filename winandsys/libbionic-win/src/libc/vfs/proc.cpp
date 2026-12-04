@@ -2,8 +2,10 @@
 #include "libc/vfs/mapping.h"
 
 #include <Windows.h>
+#include <bcrypt.h>
 #include <Shellapi.h>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdio>
 #include <cstdint>
@@ -146,6 +148,28 @@ std::optional<std::string> proc_executable(std::string_view path) {
 
 std::optional<std::string> proc_snapshot(std::string_view path) {
     if (!path.starts_with("/proc/")) return std::nullopt;
+    if (path == "/proc/sys/kernel/random/boot_id") {
+        // Each WinAnd process hosts a separate guest runtime.
+        static const auto boot_id = []() -> std::optional<std::string> {
+            std::array<unsigned char, 16> bytes{};
+            if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()),
+                                BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+                return std::nullopt;
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            constexpr char hex[] = "0123456789abcdef";
+            std::string result;
+            result.reserve(37);
+            for (size_t i = 0; i < bytes.size(); ++i) {
+                if (i == 4 || i == 6 || i == 8 || i == 10) result += '-';
+                result += hex[bytes[i] >> 4];
+                result += hex[bytes[i] & 15];
+            }
+            result += '\n';
+            return result;
+        }();
+        return boot_id;
+    }
     if (path == "/proc/cpuinfo") return cpu_info();
     if (path == "/proc/meminfo") {
         MEMORYSTATUSEX info{};

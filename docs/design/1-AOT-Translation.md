@@ -216,12 +216,20 @@ plus VEH dispatch. Startup diagnostics and `winand doctor --json` report
 
 ## APK native-library preparation
 
-winand app build currently prepares and embeds syscall artifacts for x86-64
-APK libraries. The runtime does not extract those embedded records into its
-ELF dependency resolver, and APK FS/GS/FIPS preparation is not implemented.
-winand app run does not prepare application libraries on demand. The former
-standalone APK preparation tool has been removed. These runtime and package
-integration steps remain planned.
+`winand app build` embeds packed FS/GS plans for x86-64 APK libraries and
+syscall artifacts where needed. It uses `winand_native_prep.exe` beside the
+CLI and requires LLVM objdump for native preparation. At packaged startup
+the bridge reads the expanded records, checks the launch packages, and
+stages the original ELF and binary plans in a temporary directory for the
+existing ELF loader. It maps app libraries and runs ELF constructors before
+creating the VM. App dependencies are searched after system directories.
+Rebuild older packages that contain native libraries without TLS plans.
+Java class loading, JNI registration through ART, and APK FIPS preparation
+remain unimplemented.
+`winand app run` does not prepare application libraries on demand. The former
+standalone APK preparation tool has been removed. The package build and
+packaged-startup preparation path are implemented; on-demand preparation for
+`winand app run` remains planned.
 
 ## BoringCrypto expected integrity hash
 

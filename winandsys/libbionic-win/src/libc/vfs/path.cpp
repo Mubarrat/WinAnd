@@ -200,7 +200,14 @@ std::optional<RoutedPath> route_path(const Mounts& mounts, std::string_view dire
         {"/tmp", mounts.temp}, {"/data/local/tmp", mounts.temp},
     };
     std::optional<std::wstring> host;
-    if (guest.starts_with("/mnt/") && guest.size() >= 6 && drive_letter(guest[5]) &&
+    // Android init normally publishes these copies from /system/etc/aconfig.
+    if (guest == "/metadata/aconfig/maps/system.package.map") {
+        host = extended_host_path(mounts.system, "/etc/aconfig/package.map");
+    } else if (guest == "/metadata/aconfig/maps/system.flag.map") {
+        host = extended_host_path(mounts.system, "/etc/aconfig/flag.map");
+    } else if (guest == "/metadata/aconfig/boot/system.val") {
+        host = extended_host_path(mounts.system, "/etc/aconfig/flag.val");
+    } else if (guest.starts_with("/mnt/") && guest.size() >= 6 && drive_letter(guest[5]) &&
         (guest.size() == 6 || guest[6] == '/')) {
         const char drive = guest[5] >= 'a' ? guest[5] - 'a' + 'A' : guest[5];
         host = extended_host_path(std::wstring(1, static_cast<wchar_t>(drive)) + LR"(:\)",

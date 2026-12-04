@@ -106,7 +106,7 @@ int windows_error(DWORD error) {
 }
 
 enum class NodeKind {
-    handle, null_device, random, snapshot, virtual_directory, ashmem, pipe, event, timer,
+    handle, null_device, random, snapshot, virtual_directory, ashmem, binder, pipe, event, timer,
     inotify, socket, epoll, process
 };
 
@@ -508,6 +508,10 @@ int open_path(int dirfd, const char* path, int flags, uint32_t mode) {
         if (file->guest_path == "/dev/null") file->kind = NodeKind::null_device;
         else if (file->guest_path == "/dev/random" || file->guest_path == "/dev/urandom") {
             file->kind = NodeKind::random;
+        } else if (file->guest_path == "/dev/binder" || file->guest_path == "/dev/hwbinder" ||
+                   file->guest_path == "/dev/vndbinder") {
+            if ((flags & O_ACCMODE) != O_RDWR) return fail(13);
+            file->kind = NodeKind::binder;
         } else if (file->guest_path == "/dev/ashmem") {
             file->kind = NodeKind::ashmem;
             file->ashmem = std::make_unique<Ashmem>();
@@ -1467,7 +1471,22 @@ HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size, int& s
         };
         if (!file) return error(9);
         std::lock_guard lock(file->io);
-        if (file->ashmem) {
+        if (file->kind == NodeKind::binder) {
+            constexpr uint64_t capacity = 1024 * 1024;
+            if (offset || length > capacity || protection != PROT_READ)
+                return error(22);
+            if (file->handle == INVALID_HANDLE_VALUE) {
+                file->handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                                  0, static_cast<DWORD>(capacity), nullptr);
+                if (!file->handle) {
+                    file->handle = INVALID_HANDLE_VALUE;
+                    return error(windows_error(GetLastError()));
+                }
+            }
+            section_size = capacity;
+            section_protection = PROT_READ;
+            path = file->guest_path;
+        } else if (file->ashmem) {
             const auto& region = *file->ashmem;
             SYSTEM_INFO system{};
             GetSystemInfo(&system);
@@ -2759,6 +2778,27 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
     try {
         const auto file = descriptors().get(fd);
         if (!file) return fail(9);
+        if (file->kind == NodeKind::binder) {
+            // Linux x86-64 Binder UAPI. Transactions need a Binder service backend.
+            switch (static_cast<unsigned>(request)) {
+            case 0xc0046209: { // BINDER_VERSION
+                if (!argument) return fail(14);
+                constexpr int32_t protocol = 8;
+                SIZE_T written{};
+                if (!WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(argument),
+                                        &protocol, sizeof(protocol), &written) || written != sizeof(protocol))
+                    return fail(14);
+                return 0;
+            }
+            case 0x40046205: // BINDER_SET_MAX_THREADS
+            case 0x40046210: // BINDER_ENABLE_ONEWAY_SPAM_DETECTION
+                return argument ? 0 : fail(14);
+            case 0xc0306201: // BINDER_WRITE_READ
+                return fail(38);
+            default:
+                return fail(25);
+            }
+        }
         if (!file->ashmem) return fail(25);
         std::lock_guard lock(file->io);
         auto& region = *file->ashmem;

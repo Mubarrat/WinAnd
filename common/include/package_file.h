@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace winand {
@@ -25,6 +26,16 @@ struct PackageView {
     std::wstring name;
     std::span<const char> bytes;
 };
+
+struct ExpandedPackageView {
+    size_t package_index;
+    std::string_view container;
+    std::string_view name;
+    std::span<const char> bytes;
+};
+
+// Views borrow the executable buffer. Older packages may have no expanded section.
+std::vector<ExpandedPackageView> expanded_packages(std::span<const char> executable);
 
 // Overlay V1 uses little-endian integers. Each entry is name length (u32),
 // payload length (u64), UTF-8 basename, then unchanged payload bytes.

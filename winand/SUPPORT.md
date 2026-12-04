@@ -115,11 +115,15 @@ Native preparation shows progress per library. It uses up to half the logical
 CPUs, with at least one worker. The build budgets 3 GiB of available physical
 RAM per worker and reserves 2 GiB for the host when possible.
 
-`winand app build` prepares syscall images for x86-64 APK libraries
-automatically. LLVM objdump must be on `PATH` when a library has candidate
-syscall bytes. Set `WINAND_LLVM_OBJDUMP` to use a specific executable.
-The build embeds the translated image and typed plan in the EXE. Connecting
-those embedded APK records to application-library loading is pending.
+`winand app build` prepares native plans for x86-64 APK libraries.
+CMake stages `winand_native_prep.exe` and `llvm-objdump.exe` beside
+`winand.exe`. Set `WINAND_LLVM_OBJDUMP` to use a specific executable.
+The build embeds the translated image and packed binary plans in the EXE.
+At packaged startup, the runtime verifies these records, stages supported
+application ELF libraries and plans, and loads them through the existing ELF
+loader before VM startup. Java class loading and application JNI loading are
+not implemented. `winand app run` does not prepare application libraries on
+demand.
 
 Keep the generated sidecars beside their original libraries and regenerate
 them when the libraries change. Fused syscalls use direct-call bridges;
@@ -328,17 +332,31 @@ startup stages, and failures through DAP. A loopback HTTP API is planned.
 
 The bridge prefers `android/libart.so` beside its DLL and falls back to
 `system/apex/com.android.art/lib64/libart.so` in the staged runtime.
+The framework boot classpath includes the virtualization APEX JAR when
+present. The guest VFS exposes the staged system aconfig maps and values at
+the paths Android normally populates under `/metadata/aconfig`.
+The guest Binder device currently supports the driver version query, startup
+configuration, and a read-only mapping. `BINDER_WRITE_READ` returns
+`ENOSYS`; Binder transactions, the ServiceManager, and Android service lookup
+are not implemented. The latest captured Breezy Weather startup reached
+`ActivityThread` construction and then waited in `ServiceManager.getService()`
+while `DisplayManagerGlobal` initialized. The proposed cross-process transport
+is described in the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md).
+The Binder observer reads a UUID from `/proc/sys/kernel/random/boot_id`.
+WinAnd uses one UUID for the lifetime of each guest process.
 
 ### ART VM startup through DevTools
 
 The packaged EXE attempts interpreted ART startup when validated guest GS
 translation plans are staged. Use the DevTools adapter to read the
-structured import and startup events. In the verified Breezy Weather run,
-ART and framework ELF import resolution passed, the VM started, framework
-JNI registration returned 0, and the main Looper was prepared.
-System context creation currently fails when `StatsLog` cannot load
-`libstats_jni.so` from the statsd APEX. The staging target requires this ELF
-and prepares its packed AOT plan alongside other staged native libraries.
+structured import and startup events. In the latest captured Breezy Weather
+run, ART and framework ELF import resolution passed, the VM started,
+framework JNI registration returned 0, and the main Looper was prepared.
+The trace then reached `ActivityThread` construction and blocked in the native
+ServiceManager lookup used by `DisplayManagerGlobal`; system context creation
+and Activity startup remain unverified. The statsd APEX staging includes
+`libstats_jni.so` and its packed AOT plan, so the earlier missing-library
+failure is no longer the current observed blocker.
 
 The ART bridge requires packed `.winand-tls.bin` plans beside `libart.so` and,
 when present, the x86-64 UBSan runtime. AOSP staging generates these plans

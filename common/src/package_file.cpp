@@ -139,6 +139,48 @@ bool has_pe_certificate(std::span<const char> executable) {
     return certificate_offset(executable).has_value();
 }
 
+std::vector<ExpandedPackageView> expanded_packages(std::span<const char> executable) {
+    const auto position = overlay_end(executable);
+    if (!position) return {};
+    auto footer = executable.first(*position).last(footer_size).subspan(magic.size());
+    if (read_integer(footer, 4) != 1)
+        throw std::runtime_error("Unsupported WinAnd package overlay version");
+    const auto count = read_integer(footer, 4);
+    const auto offset = read_integer(footer, 8);
+    if (!count || offset > *position - footer_size)
+        throw std::runtime_error("Invalid WinAnd package index");
+    constexpr size_t expanded_footer_size = 20;
+    if (offset < expanded_footer_size) return {};
+    const auto end = static_cast<size_t>(offset) - expanded_footer_size;
+    auto expanded_footer = executable.subspan(end, expanded_footer_size);
+    if (std::string_view(expanded_footer.data(), 8) != "WINANDEX") return {};
+    expanded_footer = expanded_footer.subspan(8);
+    if (read_integer(expanded_footer, 4) != 1)
+        throw std::runtime_error("Unsupported WinAnd expanded package version");
+    const auto start = read_integer(expanded_footer, 8);
+    if (start > end) throw std::runtime_error("Invalid WinAnd expanded package offset");
+    auto entries = executable.subspan(static_cast<size_t>(start), end - static_cast<size_t>(start));
+    std::vector<ExpandedPackageView> result;
+    while (!entries.empty()) {
+        const auto index = read_integer(entries, 4);
+        const auto container_size = read_integer(entries, 4);
+        const auto name_size = read_integer(entries, 4);
+        const auto size = read_integer(entries, 8);
+        if (index >= count || container_size > entries.size() || !name_size ||
+            name_size > entries.size() - container_size ||
+            size > entries.size() - container_size - name_size)
+            throw std::runtime_error("Invalid WinAnd expanded package entry");
+        const auto container = entries.first(static_cast<size_t>(container_size));
+        entries = entries.subspan(container.size());
+        const auto name = entries.first(static_cast<size_t>(name_size));
+        entries = entries.subspan(name.size());
+        result.push_back({static_cast<size_t>(index), {container.data(), container.size()},
+                          {name.data(), name.size()}, entries.first(static_cast<size_t>(size))});
+        entries = entries.subspan(static_cast<size_t>(size));
+    }
+    return result;
+}
+
 std::vector<PackageView> embedded_packages(std::span<const char> executable) {
     const auto position = overlay_end(executable);
     if (!position)

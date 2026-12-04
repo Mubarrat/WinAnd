@@ -185,7 +185,8 @@ void winand_unregister_image(const void* base) {
 }
 
 void* mmap64(void* address, size_t length, int protection, int flags, int fd, int64_t offset) {
-    constexpr int supported = MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+    constexpr int map_noreserve = 0x4000;
+    constexpr int supported = MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | map_noreserve;
     const bool anonymous = (flags & MAP_ANONYMOUS) != 0;
     const bool shared = (flags & MAP_SHARED) != 0;
     const bool fixed = (flags & MAP_FIXED_NOREPLACE) != 0;

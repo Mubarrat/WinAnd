@@ -22,8 +22,6 @@ void AStatsEventList_addStatsEvent(AStatsEventList*, AStatsEvent*) {}
 void AStatsManager_setPullAtomCallback(int32_t, AStatsManager_PullAtomMetadata*,
                                      AStatsManager_PullAtomCallback, void*) {}
 
-int write_buffer_to_statsd(void* log_msg, size_t size) {
-    (void)log_msg;
-    (void)size;
-    return 0; // >= 0 indicates success (bytes written); telemetry discarded
+int write_buffer_to_statsd(void*, size_t, uint32_t) {
+    return 0; // Telemetry is discarded by the virtual stats libraries.
 }

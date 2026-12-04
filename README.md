@@ -43,11 +43,11 @@ Activity is the next milestone. Think of it as Wine for Android on Windows.
 | Windows launcher | Inspect and package APKs and bundles, select a runtime, and open the Win32 host. |
 | Android native code | ELF fixtures cover relocations, dynamic TLS, unwinding, guest GS translation, and inline Linux syscalls. Bionic coverage is partial and includes Windows-backed IPv4 and IPv6 interface enumeration. |
 | Stock ART | The packaged Breezy Weather launch resolved all strong imports in the staged ART and framework ELF dependency graphs and started and shut down the interpreted Android 17 x86-64 VM. |
-| VM and app launch | Breezy Weather reaches framework JNI registration and main Looper setup. System context creation currently fails when `StatsLog` cannot load `libstats_jni.so` from the statsd APEX. The Activity has yet to start. |
+| VM and app launch | Breezy Weather reaches framework JNI registration, main Looper setup, and `ActivityThread` construction. The latest captured launch is blocked waiting for the native ServiceManager while `DisplayManagerGlobal` initializes; system context creation and Activity startup are not complete. |
 
 See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import checks, and DevTools launch setup.
 
-The standard Windows CMake build downloads the current x86-64 AOSP Cuttlefish image from `aosp-android-latest-release` and stages its libraries under `build/winand/winandsys/bin/android`; a local `system.img` can override the download. Staging uses the native C++ preparer to emit packed binary syscall, FS/GS TLS, and BoringCrypto plans before publishing the runtime tree. No Python preparation source or JSON plan intermediary is used. Packed plans are checked against original and translated hashes. Fused `mov eax, imm32; syscall` sites use direct-call bridges; standalone syscall sites retain the `ud2` VEH path. At startup, the runtime selects direct `%fs` execution with WRFSBASE only when CPUID and a Windows thread-switch round-trip both pass; otherwise it binds the offline FS thunks. GS always uses AOT thunks with VEH recovery. BoringCrypto binary plans carry expected hashes for both FS modes. Embedded APK artifacts are not yet connected to app-library loading. See the [native translation design](docs/design/1-AOT-Translation.md) for the current boundary and remaining work.
+The standard Windows CMake build downloads the current x86-64 AOSP Cuttlefish image from `aosp-android-latest-release` and stages its libraries under `build/winand/winandsys/bin/android`; a local `system.img` can override the download. Staging uses the native C++ preparer to emit packed binary syscall, FS/GS TLS, and BoringCrypto plans before publishing the runtime tree. No Python preparation source or JSON plan intermediary is used. Packed plans are checked against original and translated hashes. Fused `mov eax, imm32; syscall` sites use direct-call bridges; standalone syscall sites retain the `ud2` VEH path. At startup, the runtime selects direct `%fs` execution with WRFSBASE only when CPUID and a Windows thread-switch round-trip both pass; otherwise it binds the offline FS thunks. GS always uses AOT thunks with VEH recovery. BoringCrypto binary plans carry expected hashes for both FS modes. `winand app build` embeds prepared application-native artifacts, and packaged startup loads supported x86-64 ELF libraries before VM startup; Java class-loader integration and application JNI loading remain incomplete. See the [native translation design](docs/design/1-AOT-Translation.md) for the current boundary and remaining work.
 
 Native staging skips AOSP `libc.so`, `libm.so`, and the other libraries routed
 through `libbionic-win.dll`, because the ART loader never maps those ELF copies.
@@ -56,7 +56,7 @@ preparation with a diagnostic naming the library and instruction address; a
 non-WRFSBASE fallback for those forms remains unimplemented.
 
 
-Packed TLS plans reduced translation-plan handling from **179.25 s to 25.89 s** across 296 library loads in a Breezy Weather Debug launch through DevTools. The loader still verifies the source ELF and prepared artifacts. TLS records now use inline fixed-size buffers and linear overlap validation; this change has not yet been measured in a full launch. The launch reached the existing system-context class-loading error and exited without the earlier pthread teardown fault.
+Packed TLS plans reduced translation-plan handling from **179.25 s to 25.89 s** across 296 library loads in a Breezy Weather Debug launch through DevTools. The loader still verifies the source ELF and prepared artifacts. TLS records now use inline fixed-size buffers and linear overlap validation; this change has not yet been measured in a full launch. The latest captured startup instead reaches the native ServiceManager lookup during system-context creation; see the Binder design for the planned service transport.
 
 The ART bridge now discovers each ELF dependency graph before mapping. Independent libraries map and relocate in dependency-depth waves on a bounded worker pool; ELF initializers still run sequentially in dependency-first order. The loader emits an `elf.dependency_graph.mapped` event and `WINAND_PROFILE_ELF=1` reports mapping and initializer timings. The first adapter-driven Breezy Weather verification did not complete successfully, so the parallel path's runtime correctness and speedup remain unverified.
 
@@ -121,9 +121,14 @@ For a trusted package that exceeds the ZIP-bomb thresholds, pass `--no-scan` to 
 
 The [staging guide](winand/SUPPORT.md#aosp-image-staging) covers non-GMS x86-64 images from AOSP CI or local AOSP builds. See also the [design documentation](docs/design/README.md).
 
+The next framework milestone is a user-mode Binder broker shared by apps that
+use the same WinAndSys installation. The [NT namespace and Binder design](docs/design/2-nt-namespace-binder.md)
+describes the planned cross-process transport; the current Binder descriptor
+does not yet process transactions.
+
 ## Next milestones
 
-1. Identify the missing class or dependency during system context creation.
+1. Implement the Binder ServiceManager path required by system-context initialization.
 2. Complete application binding and start the declared Activity in a real APK.
 3. Render the Activity in the Windows host and verify that its UI responds to input.
 

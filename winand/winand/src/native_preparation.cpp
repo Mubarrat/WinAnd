@@ -101,6 +101,7 @@ std::wstring Quote(std::wstring_view arg) {
 std::string Decode(const fs::path& decoder, std::span<const std::wstring> args) {
     const TemporaryFile output(fs::temp_directory_path());
     const TemporaryFile error(fs::temp_directory_path());
+    bool succeeded = false;
     {
         SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
         const Handle stdout_file(CreateFileW(output.path().c_str(), GENERIC_WRITE, FILE_SHARE_READ,
@@ -131,20 +132,35 @@ std::string Decode(const fs::path& decoder, std::span<const std::wstring> args) 
             throw std::runtime_error("LLVM objdump did not exit within two minutes");
         }
         DWORD status{};
-        if (!GetExitCodeProcess(process.get(), &status) || status != 0) {
-            const PackageFile diagnostics(error.path());
-            const auto bytes = diagnostics.bytes();
-            throw std::runtime_error("LLVM objdump failed: " + std::string(bytes.begin(), bytes.end()));
-        }
+        succeeded = GetExitCodeProcess(process.get(), &status) && status == 0;
+    }
+    if (!succeeded) {
+        const PackageFile diagnostics(error.path());
+        const auto bytes = diagnostics.bytes();
+        throw std::runtime_error(decoder.filename().string() + " failed: " +
+                                 std::string(bytes.begin(), bytes.end()));
     }
     const PackageFile result(output.path());
     const auto bytes = result.bytes();
     return {bytes.begin(), bytes.end()};
 }
 
+fs::path ExecutableDirectory() {
+    std::wstring executable(32768, L'\0');
+    const auto size = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (!size || size >= executable.size())
+        throw std::runtime_error("Cannot locate the native preparation tools");
+    executable.resize(size);
+    return fs::path(executable).parent_path();
+}
+
 fs::path FindDecoder(const std::string& name) {
     const auto path = utf16(name);
     if (fs::path(path).has_parent_path()) return fs::absolute(path);
+    if (name == "llvm-objdump") {
+        const auto bundled = ExecutableDirectory() / L"llvm-objdump.exe";
+        if (fs::is_regular_file(bundled)) return bundled;
+    }
     const DWORD size = SearchPathW(nullptr, path.c_str(), L".exe", 0, nullptr, nullptr);
     if (!size) throw std::runtime_error("Cannot find LLVM objdump");
     std::wstring result(size, L'\0');
@@ -424,6 +440,31 @@ SyscallSitesResult SyscallSites(Bytes image, std::span<const Segment> segments, 
 }
 
 } // namespace
+
+std::vector<char> PrepareApkTls(Bytes image) {
+    const auto planner = ExecutableDirectory() / L"winand_native_prep.exe";
+    const TemporaryFile snapshot(fs::temp_directory_path());
+    struct GeneratedFiles {
+        const fs::path& input;
+        ~GeneratedFiles() {
+            for (const auto* suffix : {L".winand-tls.bin", L".winand-syscalls.bin", L".winand-syscalls.elf"}) {
+                std::error_code ignored;
+                fs::remove(input.wstring() + suffix, ignored);
+            }
+        }
+    } cleanup{snapshot.path()};
+    Write(snapshot.path(), image);
+    std::wstring decoder(32768, L'\0');
+    const auto length = GetEnvironmentVariableW(L"WINAND_LLVM_OBJDUMP", decoder.data(),
+                                                static_cast<DWORD>(decoder.size()));
+    if (length >= decoder.size()) throw std::runtime_error("WINAND_LLVM_OBJDUMP path is too long");
+    decoder.resize(length);
+    const auto resolved = FindDecoder(decoder.empty() ? "llvm-objdump" : encode_text(decoder, Encoding::Utf8));
+    const std::wstring args[]{L"aot-plan", snapshot.path().wstring(), L"--objdump", resolved.wstring()};
+    Decode(planner, args);
+    const PackageFile plan(snapshot.path().wstring() + L".winand-tls.bin");
+    return {plan.bytes().begin(), plan.bytes().end()};
+}
 
 PreparedSyscalls PrepareApkSyscalls(Bytes image, Bytes package) {
     if (image.size() < 64 || std::memcmp(image.data(), "\x7f" "ELF\x02\x01\x01", 7) ||

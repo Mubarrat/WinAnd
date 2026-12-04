@@ -474,6 +474,13 @@ Completing ART initialization is only one part of Android compatibility.
 
 Applications also depend on Android framework APIs and services.
 
+The current guest Binder descriptor handles driver initialization but does
+not process Binder transactions. Recent Breezy Weather diagnostics reach
+`ActivityThread` construction and then wait for the native ServiceManager
+during `DisplayManagerGlobal` initialization. The planned per-runtime
+out-of-process broker, private namespace, and initial Binder transport are
+described in the [NT namespace and Binder design](design/2-nt-namespace-binder.md).
+
 After a successful VM boot, WinAnd needs to progressively implement the framework functionality required by real applications.
 
 Potential areas include:

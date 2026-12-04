@@ -243,7 +243,6 @@ void AppendExpandedPackages(const std::filesystem::path& executable, std::span<c
                 data.size() > 256ull * 1024 * 1024)
                 throw std::runtime_error("Invalid APK x86-64 native library entry");
             const auto artifacts = PrepareApkSyscalls(data, packages[index].bytes);
-            if (artifacts.plan.empty()) return;
             const std::string key = std::string(prepared_prefix) + std::string(name);
             const auto add = [&](std::string_view suffix, std::span<const char> bytes) {
                 const auto derived = key + std::string(suffix);
@@ -251,8 +250,11 @@ void AppendExpandedPackages(const std::filesystem::path& executable, std::span<c
                 budget.RequireDisk(bytes.size());
                 write_entry(index, container, derived, bytes);
             };
-            add(".winand-syscalls.elf", artifacts.executable);
-            add(".winand-syscalls.bin", artifacts.plan);
+            add(".winand-tls.bin", PrepareApkTls(data));
+            if (!artifacts.plan.empty()) {
+                add(".winand-syscalls.elf", artifacts.executable);
+                add(".winand-syscalls.bin", artifacts.plan);
+            }
         });
     }
     // V1 readers begin at the original package offset and ignore the preceding

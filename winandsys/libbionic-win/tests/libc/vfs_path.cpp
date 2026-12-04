@@ -47,12 +47,18 @@ void android_aliases_share_their_configured_host_roots() {
     const auto user = route_path(config, "/", "/data/user/0/example/cache");
     const auto temp = route_path(config, "/", "/data/local/tmp/file");
     const auto apex = route_path(config, "/", "/apex/runtime");
+    const auto packages = route_path(config, "/", "/metadata/aconfig/maps/system.package.map");
+    const auto flags = route_path(config, "/", "/metadata/aconfig/maps/system.flag.map");
+    const auto values = route_path(config, "/", "/metadata/aconfig/boot/system.val");
 
     // Assert
     require(sdcard && storage && sdcard->host == storage->host);
     require(data && user && data->host == user->host);
     require(temp && temp->host == LR"(\\?\C:\temp\WinAnd\file)");
     require(apex && apex->host == LR"(\\?\D:\WinAndSys\system\apex\runtime)");
+    require(packages && packages->host == LR"(\\?\D:\WinAndSys\system\etc\aconfig\package.map)");
+    require(flags && flags->host == LR"(\\?\D:\WinAndSys\system\etc\aconfig\flag.map)");
+    require(values && values->host == LR"(\\?\D:\WinAndSys\system\etc\aconfig\flag.val)");
 }
 
 void virtual_paths_have_no_host_filename() {

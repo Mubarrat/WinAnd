@@ -45,17 +45,30 @@ std::wstring TakeJavaException(void* env) {
     clear(env);
     if (!exception) return {};
 
-    auto* type = reinterpret_cast<GetClass>(table[31])(env, exception);
-    auto* to_string = type ? reinterpret_cast<GetMethod>(table[33])(
-        env, type, "toString", "()Ljava/lang/String;") : nullptr;
-    auto* text = to_string ? reinterpret_cast<CallObject>(table[36])(env, exception, to_string, nullptr) : nullptr;
-    const auto* chars = text ? reinterpret_cast<GetChars>(table[169])(env, text, nullptr) : nullptr;
-    const auto detail = chars ? winand::decode_text(chars) : std::wstring{};
-    if (chars) reinterpret_cast<ReleaseChars>(table[170])(env, text, chars);
-    clear(env);
-    if (text) delete_ref(env, text);
-    if (type) delete_ref(env, type);
-    delete_ref(env, exception);
+    const auto call = reinterpret_cast<CallObject>(table[36]);
+    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
+    std::wstring detail;
+    // Bound the walk in case a throwable has a cyclic cause chain.
+    for (unsigned depth = 0; exception && depth < 8; ++depth) {
+        auto* type = reinterpret_cast<GetClass>(table[31])(env, exception);
+        auto* to_string = type ? get_method(env, type, "toString", "()Ljava/lang/String;") : nullptr;
+        auto* text = to_string ? call(env, exception, to_string, nullptr) : nullptr;
+        const auto* chars = text ? reinterpret_cast<GetChars>(table[169])(env, text, nullptr) : nullptr;
+        if (chars) {
+            if (!detail.empty()) detail += L"; caused by ";
+            detail += winand::decode_text(chars);
+            reinterpret_cast<ReleaseChars>(table[170])(env, text, chars);
+        }
+        clear(env);
+        if (text) delete_ref(env, text);
+        auto* get_cause = type ? get_method(env, type, "getCause", "()Ljava/lang/Throwable;") : nullptr;
+        auto* cause = get_cause ? call(env, exception, get_cause, nullptr) : nullptr;
+        clear(env);
+        if (type) delete_ref(env, type);
+        delete_ref(env, exception);
+        exception = cause;
+    }
+    if (exception) delete_ref(env, exception);
     return detail;
 }
 
@@ -184,6 +197,7 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
             "/apex/com.android.uprobestats/javalib/framework-uprobestats.jar",
             "/apex/com.android.uwb/javalib/framework-ranging.jar",
             "/apex/com.android.uwb/javalib/framework-uwb.jar",
+            "/apex/com.android.virt/javalib/framework-virtualization.jar",
             "/apex/com.android.webapp/javalib/framework-webapp.jar",
             "/apex/com.android.wifi/javalib/framework-wifi.jar",
         };
