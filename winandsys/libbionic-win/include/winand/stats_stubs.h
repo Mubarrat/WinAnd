@@ -28,6 +28,8 @@ BIONIC_API void AStatsEventList_addStatsEvent(AStatsEventList* list, AStatsEvent
 BIONIC_API void AStatsManager_setPullAtomCallback(int32_t atom,
     AStatsManager_PullAtomMetadata* metadata, AStatsManager_PullAtomCallback callback, void* cookie);
 
+BIONIC_API int write_buffer_to_statsd(void* log_msg, size_t size);
+
 #ifdef __cplusplus
 }
 #endif

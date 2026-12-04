@@ -280,7 +280,11 @@ cmake --preset ninja-clang-cl-debug -DWINAND_AOSP_SYSTEM_IMAGE=C:/aosp/system.im
 ```
 
 CMake verifies the downloaded extraction tools. The Windows staging step
-extracts the system filesystem and the ART, ICU, Conscrypt, and tethering APEX packages using those portable tools.
+extracts the system filesystem and the ART, ICU, Conscrypt, tethering, and
+statsd APEX packages using those portable tools. The statsd APEX retains its
+`lib64` shared libraries, including `libstats_jni.so` for framework `StatsLog`;
+`libstatspull.so` and `libstatssocket.so` continue to resolve through
+`libbionic-win.dll`.
 It checks the ART ELF architecture and rejects recognized Google app and
 APEX names in the system image. Verify the image's provenance and shipped
 file licenses separately.
@@ -332,8 +336,9 @@ translation plans are staged. Use the DevTools adapter to read the
 structured import and startup events. In the verified Breezy Weather run,
 ART and framework ELF import resolution passed, the VM started, framework
 JNI registration returned 0, and the main Looper was prepared.
-System context creation failed with a boot-class-loader
-NoClassDefFoundError. The exception did not expose the class name.
+System context creation currently fails when `StatsLog` cannot load
+`libstats_jni.so` from the statsd APEX. The staging target requires this ELF
+and prepares its packed AOT plan alongside other staged native libraries.
 
 The ART bridge requires packed `.winand-tls.bin` plans beside `libart.so` and,
 when present, the x86-64 UBSan runtime. AOSP staging generates these plans

@@ -43,7 +43,7 @@ Activity is the next milestone. Think of it as Wine for Android on Windows.
 | Windows launcher | Inspect and package APKs and bundles, select a runtime, and open the Win32 host. |
 | Android native code | ELF fixtures cover relocations, dynamic TLS, unwinding, guest GS translation, and inline Linux syscalls. Bionic coverage is partial and includes Windows-backed IPv4 and IPv6 interface enumeration. |
 | Stock ART | The packaged Breezy Weather launch resolved all strong imports in the staged ART and framework ELF dependency graphs and started and shut down the interpreted Android 17 x86-64 VM. |
-| VM and app launch | Breezy Weather reached framework JNI registration and main Looper setup. System context creation failed with a boot-class-loader NoClassDefFoundError. The Activity has yet to start. |
+| VM and app launch | Breezy Weather reaches framework JNI registration and main Looper setup. System context creation currently fails when `StatsLog` cannot load `libstats_jni.so` from the statsd APEX. The Activity has yet to start. |
 
 See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import checks, and DevTools launch setup.
 

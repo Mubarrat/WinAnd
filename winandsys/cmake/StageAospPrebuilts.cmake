@@ -105,10 +105,10 @@ endif()
 set(work "${OUTPUT}.extract")
 set(extraction_cache "${OUTPUT}.extraction-cache")
 file(LOCK "${OUTPUT}.stage.lock" GUARD PROCESS TIMEOUT 0)
-# Bump this version when the extraction rules or staged input tree change.
 set(reparse_cleanup "${CMAKE_CURRENT_LIST_DIR}/RemoveAospReparsePoints.ps1")
 file(SHA256 "${reparse_cleanup}" reparse_cleanup_hash)
-set(extraction_identity "2\n${image_sha256}\n${reparse_cleanup_hash}")
+# Bump this version when the extraction rules or staged input tree change.
+set(extraction_identity "3\n${image_sha256}\n${reparse_cleanup_hash}")
 foreach(input IN ITEMS "${UNPACK_SYSTEM}" "${EROFS}" "${SEVEN_ZR}" "${SEVEN_Z_INSTALLER}"
                        "${IMAGE_NOTICES}")
     if(input AND EXISTS "${input}")
@@ -254,10 +254,14 @@ stage_apex(com.android.conscrypt)
 stage_apex(com.android.tethering)
 foreach(module IN ITEMS adservices appsearch bt configinfrastructure crashrecovery
         devicelock healthfitness ipsec media mediaprovider nfcservices npumanager
-        ondevicepersonalization os.statsd permission profiling scheduling sdkext
+        ondevicepersonalization permission profiling scheduling sdkext
         telephonycore uprobestats uwb webapp wifi)
     stage_apex(com.android.${module} "javalib/*.jar")
 endforeach()
+stage_apex(com.android.os.statsd "javalib/*.jar" "lib64/*.so")
+if(NOT EXISTS "${work}/staged/apex/com.android.os.statsd/lib64/libstats_jni.so")
+    message(FATAL_ERROR "The statsd APEX is missing lib64/libstats_jni.so required by Android StatsLog")
+endif()
 set(art "${work}/staged/apex/com.android.art")
 if(NOT IS_DIRECTORY "${art}")
     message(FATAL_ERROR "Android system image does not contain the ART APEX")
