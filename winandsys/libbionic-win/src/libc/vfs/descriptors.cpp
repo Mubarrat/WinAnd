@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
@@ -49,6 +50,8 @@
 #include "libc/vfs/proc.h"
 #include "libc/vfs/socket.h"
 #include "libc/vfs/volume.h"
+#include "winand/runtime_namespace.h"
+#include "winand/binder_transport.h"
 
 struct DIR {
     std::mutex mutex;
@@ -77,6 +80,17 @@ int fail(int error) {
     guest_errno = error;
     return -1;
 }
+
+struct BinderWriteRead64 {
+    uint64_t write_size;
+    uint64_t write_consumed;
+    uint64_t write_buffer;
+    uint64_t read_size;
+    uint64_t read_consumed;
+    uint64_t read_buffer;
+};
+
+static_assert(sizeof(BinderWriteRead64) == 48);
 
 int windows_error(DWORD error) {
     switch (error) {
@@ -248,9 +262,16 @@ struct FileDescription {
     std::unique_ptr<Timer> timer;
     std::unique_ptr<Inotify> inotify;
     std::shared_ptr<bionic::vfs::Socket> socket;
+    std::shared_ptr<winand::ipc::BrokerLease> broker_lease;
+    std::mutex binder_buffer_mutex;
+    std::map<uintptr_t, void*> binder_buffers;
     std::unique_ptr<Epoll> epoll;
 
     ~FileDescription() {
+        for (const auto& [address, allocation] : binder_buffers) {
+            static_cast<void>(address);
+            HeapFree(GetProcessHeap(), 0, allocation);
+        }
         if (pipe) {
             {
                 std::lock_guard lock(pipe->mutex);
@@ -263,6 +284,64 @@ struct FileDescription {
         if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
     }
 };
+
+void release_binder_buffers(const std::shared_ptr<FileDescription>& file,
+                            std::span<const std::byte> commands) {
+    size_t cursor = 0;
+    while (commands.size() - cursor >= sizeof(uint32_t)) {
+        uint32_t command{};
+        std::memcpy(&command, commands.data() + cursor, sizeof(command));
+        cursor += sizeof(command);
+        size_t payload = 0;
+        switch (command) {
+        case 0x40086303: { // BC_FREE_BUFFER
+            if (commands.size() - cursor < sizeof(uint64_t)) return;
+            uintptr_t address{};
+            std::memcpy(&address, commands.data() + cursor, sizeof(address));
+            {
+                std::lock_guard lock(file->binder_buffer_mutex);
+                const auto entry = file->binder_buffers.find(address);
+                if (entry != file->binder_buffers.end()) {
+                    HeapFree(GetProcessHeap(), 0, entry->second);
+                    file->binder_buffers.erase(entry);
+                }
+            }
+            payload = sizeof(uint64_t);
+            break;
+        }
+        case 0x40406300: // BC_TRANSACTION
+        case 0x40406301: // BC_REPLY
+            payload = 64;
+            break;
+        case 0x40046304: // BC_INCREFS
+        case 0x40046305: // BC_ACQUIRE
+        case 0x40046306: // BC_RELEASE
+        case 0x40046307: // BC_DECREFS
+            payload = 4;
+            break;
+        case 0x40106308: // BC_INCREFS_DONE
+        case 0x40106309: // BC_ACQUIRE_DONE
+            payload = 16;
+            break;
+        case 0x4008630a: // BC_ATTEMPT_ACQUIRE
+        case 0x40086310: // BC_DEAD_BINDER_DONE
+            payload = 8;
+            break;
+        case 0x400c630e: // BC_REQUEST_DEATH_NOTIFICATION
+        case 0x400c630f: // BC_CLEAR_DEATH_NOTIFICATION
+            payload = 12;
+            break;
+        case 0x630b: // BC_REGISTER_LOOPER
+        case 0x630c: // BC_ENTER_LOOPER
+        case 0x630d: // BC_EXIT_LOOPER
+            break;
+        default:
+            return;
+        }
+        if (payload > commands.size() - cursor) return;
+        cursor += payload;
+    }
+}
 
 class Descriptors {
     struct Entry {
@@ -511,6 +590,26 @@ int open_path(int dirfd, const char* path, int flags, uint32_t mode) {
         } else if (file->guest_path == "/dev/binder" || file->guest_path == "/dev/hwbinder" ||
                    file->guest_path == "/dev/vndbinder") {
             if ((flags & O_ACCMODE) != O_RDWR) return fail(13);
+            HMODULE bionic_module = nullptr;
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCWSTR>(&open_path), &bionic_module)) return fail(5);
+            std::wstring module_path(32768, L'\0');
+            const DWORD module_length = GetModuleFileNameW(bionic_module, module_path.data(),
+                static_cast<DWORD>(module_path.size()));
+            if (!module_length || module_length >= module_path.size()) return fail(36);
+            module_path.resize(module_length);
+            const std::filesystem::path binary_directory(module_path);
+            const auto runtime_directory = binary_directory.parent_path().parent_path();
+            const auto broker_executable = binary_directory.parent_path() / L"winandsys.exe";
+            try {
+                file->broker_lease = std::make_shared<winand::ipc::BrokerLease>(
+                    winand::ipc::BrokerLease::Connect(runtime_directory, broker_executable));
+            } catch (const std::bad_alloc&) {
+                throw;
+            } catch (...) {
+                return fail(5);
+            }
             file->kind = NodeKind::binder;
         } else if (file->guest_path == "/dev/ashmem") {
             file->kind = NodeKind::ashmem;
@@ -2793,8 +2892,167 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
             case 0x40046205: // BINDER_SET_MAX_THREADS
             case 0x40046210: // BINDER_ENABLE_ONEWAY_SPAM_DETECTION
                 return argument ? 0 : fail(14);
-            case 0xc0306201: // BINDER_WRITE_READ
-                return fail(38);
+            case 0xc0306201: { // BINDER_WRITE_READ
+                if (!argument || !file->broker_lease) return fail(14);
+                BinderWriteRead64 write_read{};
+                SIZE_T copied{};
+                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(argument),
+                        &write_read, sizeof(write_read), &copied) || copied != sizeof(write_read))
+                    return fail(14);
+                constexpr size_t request_limit = winand::ipc::binder_transport_max_buffer -
+                    sizeof(winand::ipc::BinderTransportRequest);
+                if (write_read.write_size > request_limit ||
+                    write_read.read_size > winand::ipc::binder_transport_max_buffer ||
+                    (write_read.write_size && !write_read.write_buffer) ||
+                    (write_read.read_size && !write_read.read_buffer)) return fail(22);
+
+                winand::ipc::BinderTransportRequest header{
+                    winand::ipc::binder_transport_magic,
+                    winand::ipc::binder_transport_version,
+                    winand::ipc::binder_transport_write_read,
+                    static_cast<uint32_t>(write_read.write_size),
+                    static_cast<uint32_t>(write_read.read_size)};
+                std::vector<std::byte> packet(sizeof(header) + static_cast<size_t>(write_read.write_size));
+                std::memcpy(packet.data(), &header, sizeof(header));
+                if (write_read.write_size &&
+                    (!ReadProcessMemory(GetCurrentProcess(),
+                        reinterpret_cast<const void*>(write_read.write_buffer),
+                        packet.data() + sizeof(header), static_cast<SIZE_T>(write_read.write_size),
+                        &copied) || copied != write_read.write_size)) return fail(14);
+                release_binder_buffers(file, std::span<const std::byte>(
+                    packet.data() + sizeof(header), static_cast<size_t>(write_read.write_size)));
+#if !defined(NDEBUG)
+                if (write_read.write_size >= 68 &&
+                    *reinterpret_cast<const uint32_t*>(packet.data() + sizeof(header)) == 0x40406300) {
+                    const auto* transaction = packet.data() + sizeof(header) + sizeof(uint32_t);
+                    char diagnostic[160]{};
+                    std::snprintf(diagnostic, sizeof(diagnostic),
+                        "[WinAnd Binder] tx handle=%u code=0x%08x bytes=%llu\n",
+                        *reinterpret_cast<const uint32_t*>(transaction),
+                        *reinterpret_cast<const uint32_t*>(transaction + 16),
+                        static_cast<unsigned long long>(write_read.write_size));
+                    std::fprintf(stderr, "%s", diagnostic);
+                    std::fflush(stderr);
+                }
+#endif
+
+                std::vector<std::byte> response;
+                try {
+                    response = file->broker_lease->Exchange(packet);
+                } catch (const std::bad_alloc&) {
+                    return fail(12);
+                } catch (...) {
+                    return fail(5);
+                }
+                if (response.size() < sizeof(winand::ipc::BinderTransportReply)) return fail(5);
+                winand::ipc::BinderTransportReply result{};
+                std::memcpy(&result, response.data(), sizeof(result));
+#if !defined(NDEBUG)
+                {
+                    uint32_t first_reply = 0;
+                    uint32_t second_reply = 0;
+                    if (result.read_bytes >= 4)
+                        std::memcpy(&first_reply, response.data() + sizeof(result), 4);
+                    if (result.read_bytes >= 8)
+                        std::memcpy(&second_reply, response.data() + sizeof(result) + 4, 4);
+                    char diagnostic[192]{};
+                    std::snprintf(diagnostic, sizeof(diagnostic),
+                        "[WinAnd Binder] reply status=%d write=%u read=%u payload=%u commands=0x%08x,0x%08x\n",
+                        result.status, result.write_consumed, result.read_bytes, result.payload_bytes,
+                        first_reply, second_reply);
+                    std::fprintf(stderr, "%s", diagnostic);
+                    std::fflush(stderr);
+                }
+#endif
+                if (result.magic != winand::ipc::binder_transport_magic ||
+                    result.version != winand::ipc::binder_transport_version ||
+                    result.operation != winand::ipc::binder_transport_write_read ||
+                    result.read_bytes > write_read.read_size ||
+                    result.payload_bytes > winand::ipc::binder_transport_max_buffer ||
+                    response.size() != sizeof(result) + result.read_bytes + result.payload_bytes)
+                    return fail(5);
+                if (result.status) return fail(result.status);
+
+                void* reply_allocation = nullptr;
+                if (result.payload_bytes) {
+                    reply_allocation = HeapAlloc(GetProcessHeap(), 0, result.payload_bytes);
+                    if (!reply_allocation) return fail(12);
+                    std::memcpy(reply_allocation,
+                        response.data() + sizeof(result) + result.read_bytes,
+                        result.payload_bytes);
+                    size_t cursor = 0;
+                    bool registered = false;
+                    while (cursor < result.read_bytes) {
+                        if (result.read_bytes - cursor < sizeof(uint32_t)) {
+                            HeapFree(GetProcessHeap(), 0, reply_allocation);
+                            return fail(5);
+                        }
+                        uint32_t command{};
+                        std::memcpy(&command, response.data() + sizeof(result) + cursor,
+                                    sizeof(command));
+                        cursor += sizeof(command);
+                        if (command == 0x80407203) { // BR_REPLY
+                            if (registered || result.read_bytes - cursor < 64) {
+                                HeapFree(GetProcessHeap(), 0, reply_allocation);
+                                return fail(5);
+                            }
+                            const size_t transaction_offset = sizeof(result) + cursor;
+                            uint64_t data_size{}, offsets_size{}, data_offset{}, offsets_offset{};
+                            std::memcpy(&data_size, response.data() + transaction_offset + 32, 8);
+                            std::memcpy(&offsets_size, response.data() + transaction_offset + 40, 8);
+                            std::memcpy(&data_offset, response.data() + transaction_offset + 48, 8);
+                            std::memcpy(&offsets_offset, response.data() + transaction_offset + 56, 8);
+                            if (data_size || offsets_size) {
+                                if (!data_size || data_offset > result.payload_bytes ||
+                                    data_size > result.payload_bytes - data_offset ||
+                                    offsets_offset > result.payload_bytes ||
+                                    offsets_size > result.payload_bytes - offsets_offset) {
+                                    HeapFree(GetProcessHeap(), 0, reply_allocation);
+                                    return fail(5);
+                                }
+                                const uintptr_t data_address = reinterpret_cast<uintptr_t>(reply_allocation) +
+                                    static_cast<uintptr_t>(data_offset);
+                                const uintptr_t offsets_address = reinterpret_cast<uintptr_t>(reply_allocation) +
+                                    static_cast<uintptr_t>(offsets_offset);
+                                std::memcpy(response.data() + transaction_offset + 48,
+                                            &data_address, sizeof(data_address));
+                                std::memcpy(response.data() + transaction_offset + 56,
+                                            &offsets_address, sizeof(offsets_address));
+                                try {
+                                    std::lock_guard lock(file->binder_buffer_mutex);
+                                    file->binder_buffers.emplace(data_address, reply_allocation);
+                                } catch (const std::bad_alloc&) {
+                                    HeapFree(GetProcessHeap(), 0, reply_allocation);
+                                    return fail(12);
+                                }
+                                registered = true;
+                            }
+                            cursor += 64;
+                        } else if (command == 0x7206 || command == 0x7205 ||
+                                   command == 0x7211 || command == 0x720c) {
+                            continue;
+                        } else {
+                            HeapFree(GetProcessHeap(), 0, reply_allocation);
+                            return fail(5);
+                        }
+                    }
+                    if (!registered) {
+                        HeapFree(GetProcessHeap(), 0, reply_allocation);
+                        return fail(5);
+                    }
+                }
+                if (result.read_bytes &&
+                    (!WriteProcessMemory(GetCurrentProcess(),
+                        reinterpret_cast<void*>(write_read.read_buffer),
+                        response.data() + sizeof(result), result.read_bytes, &copied) ||
+                        copied != result.read_bytes)) return fail(14);
+                write_read.write_consumed = result.write_consumed;
+                write_read.read_consumed = result.read_bytes;
+                if (!WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(argument),
+                        &write_read, sizeof(write_read), &copied) || copied != sizeof(write_read))
+                    return fail(14);
+                return 0;
+            }
             default:
                 return fail(25);
             }

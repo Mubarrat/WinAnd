@@ -262,6 +262,9 @@ The normal build prepares supported native libraries and binary plans and copies
 `build/winand/winandsys/bin/android`. It caches the image at
 `build/winand/winandsys/aosp-downloads/<branch>/<target>/system.img` and reuses
 it on later builds; remove that specific image to fetch a newer CI build.
+The raw extracted system tree also has a content-keyed cache. Relinking the
+host unpacker no longer invalidates that cache; changes to the unpacker or
+package-reader source, extraction tools, cleanup rules, notices, or image do.
 
 To use an existing local image instead, pass `WINAND_AOSP_SYSTEM_IMAGE`.
 WinAnd accepts raw ext4 and EROFS images and expands Android sparse images
@@ -335,10 +338,17 @@ The bridge prefers `android/libart.so` beside its DLL and falls back to
 The framework boot classpath includes the virtualization APEX JAR when
 present. The guest VFS exposes the staged system aconfig maps and values at
 the paths Android normally populates under `/metadata/aconfig`.
-The guest Binder device currently supports the driver version query, startup
-configuration, and a read-only mapping. `BINDER_WRITE_READ` returns
-`ENOSYS`; Binder transactions, the ServiceManager, and Android service lookup
-are not implemented. The latest captured Breezy Weather startup reached
+Packaged runtime startup leaves IPC uninitialized. The first guest open of a
+Binder device resolves the selected WinAndSys directory, opens its SID-scoped
+private namespace and validated RuntimeInfo section, and starts or attaches to
+`winandsys/bin/winandsys.exe` through a versioned readiness Section and Event.
+The broker creates a bounded per-client Section and request/reply Events; it
+retires disconnected processes and exits after 30 idle seconds. The guest
+Binder device supports the driver version query, startup configuration, a
+read-only mapping, and a bounded subset of `BINDER_WRITE_READ`. The broker
+validates command framing but returns `BR_DEAD_REPLY` for transactions because
+peer-node routing and the ServiceManager are not implemented. The latest
+captured Breezy Weather startup reached
 `ActivityThread` construction and then waited in `ServiceManager.getService()`
 while `DisplayManagerGlobal` initialized. The proposed cross-process transport
 is described in the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md).

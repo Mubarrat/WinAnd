@@ -27,6 +27,7 @@ target_include_directories(libbionic-win
 # WaitOnAddress / WakeByAddress* require Synchronization.lib; BCrypt for /dev/urandom
 target_link_libraries(libbionic-win PRIVATE
     winand_common
+    winandsys_ipc
     ntdll
     ws2_32
     iphlpapi

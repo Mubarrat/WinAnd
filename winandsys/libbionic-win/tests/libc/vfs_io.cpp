@@ -52,6 +52,8 @@
 
 #include <Windows.h>
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -1139,6 +1141,63 @@ void binder_descriptor_supports_driver_initialization() {
     require(ioctl(fd, static_cast<int>(0xc0046209u), &protocol) == 0 && protocol == 8);
     require(ioctl(fd, 0x40046205, &setting) == 0);
     require(ioctl(fd, 0x40046210, &setting) == 0);
+    struct BinderWriteRead64 {
+        uint64_t write_size, write_consumed, write_buffer;
+        uint64_t read_size, read_consumed, read_buffer;
+    } write_read{};
+    std::array<unsigned char, 68> write_commands{};
+    const uint32_t transaction_command = 0x40406300;
+    std::memcpy(write_commands.data(), &transaction_command, sizeof(transaction_command));
+    std::array<uint32_t, 20> read_commands{};
+    write_read.write_size = write_commands.size();
+    write_read.write_buffer = reinterpret_cast<uintptr_t>(write_commands.data());
+    write_read.read_size = sizeof(read_commands);
+    write_read.read_buffer = reinterpret_cast<uintptr_t>(read_commands.data());
+    require(ioctl(fd, static_cast<int>(0xc0306201u), &write_read) == 0);
+    require(write_read.write_consumed == write_commands.size() && write_read.read_consumed == 8);
+    require(read_commands[0] == 0x7206 && read_commands[1] == 0x7205);
+    const uint32_t ping_transaction = 0x5f504e47;
+    std::memcpy(write_commands.data() + sizeof(transaction_command) + 16,
+                &ping_transaction, sizeof(ping_transaction));
+    write_read.write_consumed = 0;
+    write_read.read_consumed = 0;
+    read_commands.fill(0);
+    require(ioctl(fd, static_cast<int>(0xc0306201u), &write_read) == 0);
+    require(write_read.write_consumed == write_commands.size() && write_read.read_consumed == 4);
+    require(read_commands[0] == 0x7206);
+    const uint32_t check_service2_transaction = 4;
+    std::memcpy(write_commands.data() + sizeof(transaction_command) + 16,
+                &check_service2_transaction, sizeof(check_service2_transaction));
+    write_read.write_consumed = 0;
+    write_read.read_consumed = 0;
+    read_commands.fill(0);
+    require(ioctl(fd, static_cast<int>(0xc0306201u), &write_read) == 0);
+    require(write_read.read_consumed == 72 && read_commands[1] == 0x80407203);
+    uint64_t reply_data_size{}, reply_offsets_size{}, reply_data_address{}, reply_offsets_address{};
+    const auto* reply_bytes = reinterpret_cast<const std::byte*>(read_commands.data());
+    std::memcpy(&reply_data_size, reply_bytes + 8 + 32, 8);
+    std::memcpy(&reply_offsets_size, reply_bytes + 8 + 40, 8);
+    std::memcpy(&reply_data_address, reply_bytes + 8 + 48, 8);
+    std::memcpy(&reply_offsets_address, reply_bytes + 8 + 56, 8);
+    require(reply_data_size == 44 && reply_offsets_size == 8 &&
+            reply_data_address && reply_offsets_address == reply_data_address + 44);
+    const auto* service_reply = reinterpret_cast<const uint32_t*>(reply_data_address);
+    require(service_reply[0] == 0 && service_reply[1] == 0 && service_reply[2] == 1 &&
+            service_reply[3] == 28 && service_reply[4] == 0x73622a85 && service_reply[10] == 0);
+    uint64_t object_offset{};
+    std::memcpy(&object_offset, reinterpret_cast<const void*>(reply_offsets_address), sizeof(object_offset));
+    require(object_offset == 16);
+    std::array<unsigned char, 12> free_buffer_command{};
+    const uint32_t free_buffer = 0x40086303;
+    std::memcpy(free_buffer_command.data(), &free_buffer, sizeof(free_buffer));
+    std::memcpy(free_buffer_command.data() + sizeof(free_buffer), &reply_data_address,
+                sizeof(reply_data_address));
+    write_read.write_size = free_buffer_command.size();
+    write_read.write_buffer = reinterpret_cast<uintptr_t>(free_buffer_command.data());
+    write_read.write_consumed = 0;
+    write_read.read_consumed = 0;
+    require(ioctl(fd, static_cast<int>(0xc0306201u), &write_read) == 0 &&
+            write_read.write_consumed == free_buffer_command.size());
     constexpr size_t length = 1024 * 1024 - 8192;
     void* view = mmap(nullptr, length, PROT_READ, MAP_PRIVATE | 0x4000, fd, 0);
     require(view != MAP_FAILED);

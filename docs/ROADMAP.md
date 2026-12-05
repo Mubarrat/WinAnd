@@ -474,12 +474,17 @@ Completing ART initialization is only one part of Android compatibility.
 
 Applications also depend on Android framework APIs and services.
 
-The current guest Binder descriptor handles driver initialization but does
-not process Binder transactions. Recent Breezy Weather diagnostics reach
+WinAnd now creates the per-runtime identity namespace lazily, when guest code
+opens a Binder device. This starts or attaches to the per-runtime
+`winandsys.exe` broker and verifies its readiness record. The broker uses
+per-client Sections and Events and validates a subset of Binder command
+streams; transactions to unregistered nodes return `BR_DEAD_REPLY`.
+Recent Breezy Weather diagnostics reach
 `ActivityThread` construction and then wait for the native ServiceManager
-during `DisplayManagerGlobal` initialization. The planned per-runtime
-out-of-process broker, private namespace, and initial Binder transport are
-described in the [NT namespace and Binder design](design/2-nt-namespace-binder.md).
+during `DisplayManagerGlobal` initialization. The out-of-process broker
+bootstrap and bounded command transport are present, but peer-node routing and
+ServiceManager behavior are not implemented. See the
+[NT namespace and Binder design](design/2-nt-namespace-binder.md).
 
 After a successful VM boot, WinAnd needs to progressively implement the framework functionality required by real applications.
 

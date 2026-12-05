@@ -121,10 +121,13 @@ For a trusted package that exceeds the ZIP-bomb thresholds, pass `--no-scan` to 
 
 The [staging guide](winand/SUPPORT.md#aosp-image-staging) covers non-GMS x86-64 images from AOSP CI or local AOSP builds. See also the [design documentation](docs/design/README.md).
 
-The next framework milestone is a user-mode Binder broker shared by apps that
-use the same WinAndSys installation. The [NT namespace and Binder design](docs/design/2-nt-namespace-binder.md)
-describes the planned cross-process transport; the current Binder descriptor
-does not yet process transactions.
+Guest Binder-device access lazily starts or attaches to the per-installation
+`winandsys.exe` broker. The broker uses per-client Sections and Events and
+validates a subset of `BINDER_WRITE_READ`; transactions currently receive
+`BR_DEAD_REPLY`. Peer Binder routing and ServiceManager lookups are not
+implemented, so this does not yet unblock Android system-context creation.
+See the [NT namespace and Binder design](docs/design/2-nt-namespace-binder.md)
+for the implemented boundary and remaining work.
 
 ## Next milestones
 

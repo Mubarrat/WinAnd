@@ -144,6 +144,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E touch "${aosp_stamp}"
     DEPENDS winand_unpack_system winand_native_prep "${aosp_image_dependency}" "${aosp_script}" "${aosp_input}"
         "${CMAKE_CURRENT_LIST_DIR}/PrepareAospLibrary.cmake"
+        "${CMAKE_CURRENT_LIST_DIR}/AospExtractionCacheKey.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/RemoveAospReparsePoints.ps1"
         ${WINAND_AOSP_IMAGE_NOTICES} ${aosp_native_dependencies}
         "${aosp_erofs_tools_SOURCE_DIR}/fsck.erofs.exe" "${aosp_tools}/7zr.exe" "${aosp_tools}/7z2606-x64.exe"
@@ -199,3 +200,7 @@ add_custom_command(OUTPUT "${aosp_notice_marker}"
     VERBATIM)
 list(APPEND aosp_bin_files "${aosp_notice_marker}")
 add_custom_target(aosp_prebuilts ALL DEPENDS "${aosp_stamp}" ${aosp_bin_files})
+add_test(NAME winandsys.aosp_extraction_cache_key
+    COMMAND "${CMAKE_COMMAND}"
+        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/aosp-extraction-cache-key-test"
+        -P "${CMAKE_CURRENT_LIST_DIR}/../tests/aosp_extraction_cache_key_test.cmake")

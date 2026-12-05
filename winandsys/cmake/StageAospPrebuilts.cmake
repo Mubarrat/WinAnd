@@ -106,20 +106,28 @@ set(work "${OUTPUT}.extract")
 set(extraction_cache "${OUTPUT}.extraction-cache")
 file(LOCK "${OUTPUT}.stage.lock" GUARD PROCESS TIMEOUT 0)
 set(reparse_cleanup "${CMAKE_CURRENT_LIST_DIR}/RemoveAospReparsePoints.ps1")
-file(SHA256 "${reparse_cleanup}" reparse_cleanup_hash)
-# Bump this version when the extraction rules or staged input tree change.
-set(extraction_identity "4\n${image_sha256}\n${reparse_cleanup_hash}")
-foreach(input IN ITEMS "${UNPACK_SYSTEM}" "${EROFS}" "${SEVEN_ZR}" "${SEVEN_Z_INSTALLER}"
-                       "${IMAGE_NOTICES}")
-    if(input AND EXISTS "${input}")
-        file(SHA256 "${input}" input_hash)
-        string(APPEND extraction_identity "\n${input}\n${input_hash}")
-    endif()
-endforeach()
-string(SHA256 extraction_key "${extraction_identity}")
+include("${CMAKE_CURRENT_LIST_DIR}/AospExtractionCacheKey.cmake")
+set(extraction_key_arguments
+    IMAGE_SHA256 "${image_sha256}"
+    CLEANUP_SOURCE "${reparse_cleanup}"
+    UNPACK_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../tools/unpack_system.cpp"
+    PACKAGE_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../../common/src/package_file.cpp"
+    PACKAGE_HEADER "${CMAKE_CURRENT_LIST_DIR}/../../common/include/package_file.h"
+    UNPACK_BINARY "${UNPACK_SYSTEM}"
+    EROFS "${EROFS}"
+    SEVEN_ZR "${SEVEN_ZR}"
+    SEVEN_Z_INSTALLER "${SEVEN_Z_INSTALLER}")
+if(IMAGE_NOTICES)
+    list(APPEND extraction_key_arguments IMAGE_NOTICES "${IMAGE_NOTICES}")
+endif()
+winand_compute_aosp_extraction_cache_keys(extraction ${extraction_key_arguments})
+set(extraction_key "${extraction_CURRENT}")
+set(legacy_extraction_key "${extraction_LEGACY}")
+file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/AospExtractionCacheKey.cmake" extraction_key_script_hash)
 file(SHA256 "${CMAKE_SCRIPT_MODE_FILE}" stage_script_hash)
 file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/PrepareAospLibrary.cmake" worker_hash)
-set(stage_identity "${image_sha256}\n${stage_script_hash}\n${worker_hash}\n${PREPARE_NATIVE}\n${fips_symbols_viewer_url}")
+set(stage_identity
+    "${image_sha256}\n${stage_script_hash}\n${worker_hash}\n${extraction_key_script_hash}\n${PREPARE_NATIVE}\n${fips_symbols_viewer_url}")
 foreach(input IN ITEMS "${UNPACK_SYSTEM}" "${EROFS}" "${SEVEN_ZR}" "${SEVEN_Z_INSTALLER}"
                        "${IMAGE_NOTICES}" "${NATIVE_PREP}" "${OBJDUMP}")
     if(input AND EXISTS "${input}")
@@ -155,10 +163,14 @@ if(EXISTS "${extraction_cache}/key" AND
    EXISTS "${extraction_cache}/staged/apex/com.android.art/lib64/libart.so")
     file(READ "${extraction_cache}/key" saved_extraction)
 endif()
-if(saved_extraction STREQUAL extraction_key)
+if(saved_extraction STREQUAL extraction_key OR saved_extraction STREQUAL legacy_extraction_key)
     message(STATUS "Reusing the extracted AOSP system image")
     file(MAKE_DIRECTORY "${work}")
     file(COPY "${extraction_cache}/staged" DESTINATION "${work}")
+    if(saved_extraction STREQUAL legacy_extraction_key)
+        file(WRITE "${extraction_cache}/key.tmp" "${extraction_key}")
+        file(RENAME "${extraction_cache}/key.tmp" "${extraction_cache}/key")
+    endif()
 else()
 message(STATUS "Extracting the AOSP system image")
 file(MAKE_DIRECTORY "${work}/tools" "${work}/staged/apex")

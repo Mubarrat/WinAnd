@@ -2,16 +2,21 @@
 
 ## Status
 
-**Planned.** This document defines a proposed Windows user-mode IPC design for
-apps using the same WinAndSys installation. It does not describe implemented
-Binder transactions or a running broker.
+**Partially implemented.** WinAndSys starts a user-mode broker lazily when
+guest code opens a Binder device. The broker now registers bounded per-client
+Section/Event channels and validates a subset of the x86-64 Binder command
+stream. Handle 0 currently answers the liveness probe and returns null results
+for the supported legacy and Android 17 ServiceManager lookup calls. It does
+not route transactions to peer processes or provide Android services.
 
 | Area | Current state |
 | --- | --- |
-| Guest Binder device | `libbionic-win.dll` accepts `/dev/binder`, answers `BINDER_VERSION`, accepts startup configuration ioctls, and maps a read-only 1 MiB section. |
-| Binder transactions | `BINDER_WRITE_READ` returns `ENOSYS`. No Binder node, reference, reply, death-notification, or ServiceManager transaction implementation exists. |
-| Observed startup blocker | The latest Breezy Weather trace reached `ActivityThread` construction and waited in `ServiceManager.getService()` during `DisplayManagerGlobal` initialization. |
-| NT namespace and broker | Not implemented. `winandsys/winandsys/CMakeLists.txt` is currently empty; the parent build includes this directory, which is the intended home for the broker and shared IPC code. |
+| Guest Binder device | `libbionic-win.dll` accepts the three Binder device paths, answers `BINDER_VERSION` and supported startup configuration ioctls, maps a read-only 1 MiB section, and sends bounded `BINDER_WRITE_READ` records to the broker. |
+| Binder command handling | The broker validates known x86-64 `BC_*` command sizes. Handle-0 PING receives `BR_TRANSACTION_COMPLETE`; `getService`, `checkService`, `getService2`, and `checkService2` receive a null service reply. Other targets receive `BR_DEAD_REPLY`. Peer nodes, service registration, death notifications, and real Android services are not implemented. |
+| Shared transport | Implemented as a versioned per-runtime control Section plus per-client Section and request/reply Events. Each client has a bounded request/reply slot; the broker checks client process liveness and exits after five seconds without attached clients. A later client safely elects and starts a replacement broker. This is transport plumbing, not complete Binder IPC. |
+| Observed startup blocker | The latest Breezy Weather trace reports a null `IServiceManager` proxy when `DisplayManagerGlobal` calls `getService2`. The broker’s current handle-0 null-service reply does not yet provide the display service required for system-context creation. |
+| Runtime identity and private namespace | Implemented in the `winandsys_ipc` C++ support target: it resolves the directory path, derives the SHA-256 alias, creates/opens a user-SID private namespace, and writes/verifies RuntimeInfo. Namespace initialization is deferred until the guest first opens `/dev/binder`, `/dev/hwbinder`, or `/dev/vndbinder`. |
+| Out-of-process broker | Partially implemented. Release builds install `winandsys.exe`; Binder open starts or attaches to one broker for the selected runtime, registers a client slot, and uses bounded Section/Event request and reply records. Broker startup, per-runtime isolation, parent/child exchange, and Binder command decoding have Windows tests. Crash recovery and full multi-thread Binder dispatch are not implemented. |
 | APK Activity launch | Not implemented end to end. Loading prepared application ELF libraries does not provide Java class loading, application JNI registration, Android services, or an Activity host. |
 
 The design is driven by the observed service lookup and by the requirement for
@@ -105,30 +110,38 @@ length, not constant time.
 The broker is a normal user-mode executable staged with WinAndSys. A client
 that needs Binder or intent IPC:
 
-1. Resolves the selected runtime directory and opens the namespace. If this
+1. Resolves the selected runtime directory and opens the namespace. The
+   runtime does not create these objects during ordinary startup. If this
    is the first process, it creates the namespace; if another client won the
    creation race, it opens the existing namespace with the same boundary and
    alias prefix.
 2. Opens the broker control Section and readiness Event.
-3. If no ready broker exists, starts the broker from that exact runtime's
-   directory. Broker startup uses a versioned shared control Section with an
-   atomic initialization state, plus a readiness Event, to coordinate
-   simultaneous clients. It must handle creator crashes and stale `starting`
-   state; a named mutex or an unbounded wait is not the recovery mechanism.
+3. If no control Section exists, starts `winandsys.exe` from the same
+   installation's `bin` directory. The executable receives the canonical
+   runtime directory as `--runtime-dir` and publishes a versioned readiness
+   record through the Section and Event. Concurrent clients wait for this
+   bounded startup handshake.
 4. Verifies the broker protocol version and RuntimeInfo path before attaching.
-5. Registers its process identity and per-connection queue, then monitors the
-   broker and peer process handles for termination.
+   The client retains process, Section, and Event handles in a Binder
+   descriptor-owned lease.
 
 The broker is per runtime identity and is shared by clients running under the
 same Windows user boundary. It does not need a Windows service, administrator
 rights, or machine-wide installation. Clients and broker use RAII-owned
-handles and bounded waits. If startup fails, an app receives a diagnostic
-error instead of waiting indefinitely in a framework service lookup.
+handles and bounded waits. Each client claims one of 32 process-owned channel
+slots; the broker retires slots when their process exits and shuts down after
+five seconds with no clients. Shutdown uses a shared stopping state and
+rechecks the slot table before exit, so an arriving client either attaches
+before shutdown or waits for the old process to exit and starts a replacement
+under a shared launcher election. Startup failure returns an I/O error from
+Binder open.
 
-Broker election and recovery are a design requirement that must be proven by
-multi-process tests. `CreateFileMappingW` creation/open races, shared atomic
-publication, broker crashes during initialization, and namespace-handle
-lifetime all need explicit coverage before the broker is considered reliable.
+Broker startup uses a shared control Section, an interlocked launcher election,
+and a bounded readiness Event wait. Tests verify repeated attachment, a
+Section/Event round trip from a child process, command validation, isolation
+between runtime paths, idle shutdown, and restart after idle shutdown. Recovery
+from termination during initialization and broader concurrent crash recovery
+still need explicit coverage.
 
 ## Cross-process message transport
 
@@ -175,11 +188,12 @@ signals cannot lose messages.
 
 `libbionic-win.dll` continues to expose the Android `/dev/binder` descriptor
 API. Its descriptor is a client endpoint to the broker, not the broker itself.
-The broker implements the shared Binder object namespace and forwards
+The current Section/Event protocol validates and transports command records;
+it does not yet implement the shared Binder object namespace or forward
 transactions between app processes.
 
-The broker initially owns the ServiceManager registry represented by Binder
-handle 0. It must implement the Android x86-64 Binder wire protocol, including
+The broker is intended to own the ServiceManager registry represented by
+Binder handle 0. It still needs to implement the Android x86-64 Binder wire protocol, including
 validated `BINDER_WRITE_READ` buffers, command parsing, transaction data and
 object offsets, node/reference ownership, replies, death notifications, and
 thread wakeups. Required driver behavior includes:
@@ -187,9 +201,10 @@ thread wakeups. Required driver behavior includes:
 - `BINDER_VERSION`: report the supported 64-bit Binder protocol version.
 - Driver configuration ioctls: accept supported options and return an
   explicit unsupported error for unknown options.
-- `BINDER_WRITE_READ`: consume bounded write commands and return complete
-  read commands such as `BR_TRANSACTION_COMPLETE`, `BR_REPLY`,
-  `BR_TRANSACTION`, and `BR_DEAD_BINDER` when applicable.
+- `BINDER_WRITE_READ`: currently consumes a bounded subset of write commands
+  and returns `BR_TRANSACTION_COMPLETE` plus `BR_DEAD_REPLY` for unregistered
+  transactions. It does not yet produce `BR_REPLY`, `BR_TRANSACTION`, or
+  `BR_DEAD_BINDER` for live nodes.
 - Binder mmap: provide the guest's Binder command/reply area with validated
   size and lifetime. Keep it separate from inter-process transport Sections
   unless the wire protocol and ownership model prove direct sharing safe.
@@ -229,19 +244,23 @@ registered mappings rather than copied as trusted host pointers.
 
 ## Implementation location and stages
 
-The current `winandsys/winandsys/CMakeLists.txt` is empty. Proposed code
-belongs in this C++20 module, with public client interfaces under
-`winandsys/winandsys/include/` and implementation under
-`winandsys/winandsys/src/`. Add the broker executable and module to the
-existing Windows CMake targets; do not put IPC code in the AOT preparer or
-package parser.
+The `winandsys/winandsys/CMakeLists.txt` builds the internal `winandsys_ipc`
+static support library, the out-of-process `winandsys.exe` broker, and their
+tests. Public interfaces live under `winandsys/winandsys/include/`;
+implementations live under `winandsys/winandsys/src/`. Release installation
+places the broker at `winandsys/bin/winandsys.exe`. `libbionic-win.dll` links
+the support code and lazily acquires a broker lease when a Binder device is
+opened. Do not put IPC code in the AOT preparer or package parser.
 
 Implement in reviewable steps:
 
-1. **Namespace and identity:** canonical path helper, SID boundary, explicit
-   ACLs, RuntimeInfo validation, versioning, and handle-lifetime tests.
-2. **Broker bootstrap:** per-runtime process start/attach, protocol handshake,
-   crash recovery, and diagnostics.
+1. **Namespace and identity:** implemented; canonical path helper, SHA-256
+   alias, SID boundary, explicit ACLs, versioned RuntimeInfo, and same-user
+   cross-process tests are in the module. Namespace creation is lazy.
+2. **Broker bootstrap:** partially implemented; per-runtime process
+   start/attach, readiness handshake, idle shutdown, restart after idle exit,
+   and path isolation work. Crash recovery during startup and structured
+   diagnostics remain.
 3. **Intent endpoint:** bounded Section/Event queue, package endpoint
    registration, warm relaunch handoff, and a Windows client API.
 4. **Binder transport:** per-process endpoints, validated command/reply

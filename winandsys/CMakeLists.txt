@@ -47,7 +47,7 @@ if(MSVC)
         endif()
     endforeach()
 
-    install(TARGETS winand_runtime winand_framework winand_art_bridge libbionic-win
+    install(TARGETS winand_runtime winand_framework winand_art_bridge libbionic-win winandsys
         RUNTIME DESTINATION winandsys/bin
         LIBRARY DESTINATION winandsys/bin
         CONFIGURATIONS Release)
