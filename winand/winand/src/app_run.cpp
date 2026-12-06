@@ -1,8 +1,8 @@
 #include "app_run.h"
 
 #include "encoding.h"
-#include "cli_output.h"
-#include "runtime_commands.h"
+#include "cli/output.h"
+#include "internal/runtime_registry.h"
 #include "stub/locator.h"
 #include "stub/runtime_host.h"
 

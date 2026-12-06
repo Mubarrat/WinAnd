@@ -2921,6 +2921,37 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                         &copied) || copied != write_read.write_size)) return fail(14);
                 release_binder_buffers(file, std::span<const std::byte>(
                     packet.data() + sizeof(header), static_cast<size_t>(write_read.write_size)));
+                const size_t command_end = packet.size();
+                for (size_t cursor = sizeof(header); cursor < command_end;) {
+                    uint32_t command{};
+                    if (command_end - cursor < sizeof(command)) return fail(22);
+                    std::memcpy(&command, packet.data() + cursor, sizeof(command));
+                    cursor += sizeof(command);
+                    const size_t command_size = (command >> 16) & 0x3fff;
+                    if (command_size > command_end - cursor) return fail(22);
+                    if (command == 0x40406300 || command == 0x40406301) {
+                        // Flatten the two guest buffers into the broker envelope.
+                        for (size_t field = 0; field < 2; ++field) {
+                            const size_t size_field = cursor + 32 + field * 8;
+                            const size_t address_field = cursor + 48 + field * 8;
+                            uint64_t length{}, address{};
+                            std::memcpy(&length, packet.data() + size_field, sizeof(length));
+                            std::memcpy(&address, packet.data() + address_field, sizeof(address));
+                            if (length > winand::ipc::binder_transport_max_buffer - packet.size() ||
+                                (field == 1 && length % sizeof(uint64_t) != 0)) return fail(22);
+                            const uint64_t offset = length ? packet.size() : 0;
+                            if (length) {
+                                packet.resize(packet.size() + static_cast<size_t>(length));
+                                if (!address || !ReadProcessMemory(GetCurrentProcess(),
+                                        reinterpret_cast<const void*>(address), packet.data() + offset,
+                                        static_cast<SIZE_T>(length), &copied) || copied != length)
+                                    return fail(14);
+                            }
+                            std::memcpy(packet.data() + address_field, &offset, sizeof(offset));
+                        }
+                    }
+                    cursor += command_size;
+                }
 #if !defined(NDEBUG)
                 if (write_read.write_size >= 68 &&
                     *reinterpret_cast<const uint32_t*>(packet.data() + sizeof(header)) == 0x40406300) {

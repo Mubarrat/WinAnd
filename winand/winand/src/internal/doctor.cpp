@@ -1,9 +1,8 @@
-#include "doctor.h"
-#include "cli_output.h"
+#include "cli/output.h"
 
 #include "encoding.h"
 #include "package_file.h"
-#include "runtime_commands.h"
+#include "internal/runtime_registry.h"
 
 #include <windows.h>
 
@@ -189,16 +188,17 @@ void Doctor(const std::string& folder) {
         SetResult(std::move(report));
     }
     if (!compatible)
-        throw CLI::RuntimeError("No compatible package runtime was found", 1);
+        throw std::runtime_error("No compatible package runtime was found");
 }
 
 } // namespace
 
-void AddDoctorCommand(CLI::App& root) {
-    auto& command = *root.add_subcommand("doctor", "Inspect runtime discovery, architecture, and launch exports");
-    const auto folder = std::make_shared<std::string>();
-    command.add_option("--winandsys", *folder, "Inspect only this runtime folder");
-    command.callback([folder] { Doctor(*folder); });
-}
-
 } // namespace winand::cli
+
+namespace winand::commands {
+int DoctorAction(const std::filesystem::path& runtime) {
+    const auto folder = runtime.empty() ? std::string{} : encode_text(runtime.wstring(), Encoding::Utf8);
+    winand::cli::Doctor(folder);
+    return 0;
+}
+}

@@ -1,8 +1,8 @@
 #include <windows.h>
 
 int main() {
-    wchar_t name[128]{};
-    if (!GetEnvironmentVariableW(L"WINAND_SERVICE_STOP_EVENT", name, 128))
+    wchar_t name[256]{};
+    if (!GetEnvironmentVariableW(L"WINAND_SERVICE_STOP_EVENT", name, 256))
         return 1;
     const auto signal = OpenEventW(SYNCHRONIZE, FALSE, name);
     if (!signal)

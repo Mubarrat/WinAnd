@@ -40,13 +40,15 @@ void TestCommands(const std::filesystem::path& cli, const std::filesystem::path&
     const auto doctor = Run(cli, {L"doctor", L"--winandsys", runtime.wstring()}, log);
 
     // Assert
-    Require(help.code == 0 && help.output.find("Quick Aliases") != std::string::npos, "Top-level shortcut group missing");
+    Require(help.code == 0 && help.output.find("  build  ") != std::string::npos &&
+        help.output.find("  run  ") != std::string::npos, "Top-level shortcut commands are missing");
     Require(built.code == 0, "Split package build failed");
     Require(inspected.code == 0 && inspected.output.find("split.apk") != std::string::npos &&
         inspected.output.find("more.apk") != std::string::npos, "Inspect did not find both splits");
     Require(launched.code == 42 && nested.code == 42, "Run lost the guest arguments");
-    Require(extra.code != 0 && extra.output.find("not expected") != std::string::npos, "Unexpected positional input accepted");
-    Require(bad_name.code != 0 && bad_name.output.find("Service names must") != std::string::npos, "Invalid service name accepted");
+    Require(extra.code != 0, "Unexpected positional input accepted");
+    Require(bad_name.code != 0 && bad_name.output.find("Expected a service name") != std::string::npos,
+        "Invalid service name accepted");
     Require(doctor.code == 0 && doctor.output.find("package ABI V1 present") != std::string::npos, "Doctor missed fixture ABI");
 }
 

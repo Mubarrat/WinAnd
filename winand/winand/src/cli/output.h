@@ -4,7 +4,7 @@
 
 namespace winand::cli {
 
-bool& JsonMode();
+bool &JsonMode();
 void SetResult(Value::Object fields);
 void EmitResult(int code, std::wstring error = {});
 

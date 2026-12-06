@@ -5,14 +5,15 @@
 **Partially implemented.** WinAndSys starts a user-mode broker lazily when
 guest code opens a Binder device. The broker now registers bounded per-client
 Section/Event channels and validates a subset of the x86-64 Binder command
-stream. Handle 0 currently answers the liveness probe and returns null results
+stream. Handle 0 answers the liveness probe and reports the
+`android.os.IServiceManager` interface descriptor. It returns null results
 for the supported legacy and Android 17 ServiceManager lookup calls. It does
 not route transactions to peer processes or provide Android services.
 
 | Area | Current state |
 | --- | --- |
 | Guest Binder device | `libbionic-win.dll` accepts the three Binder device paths, answers `BINDER_VERSION` and supported startup configuration ioctls, maps a read-only 1 MiB section, and sends bounded `BINDER_WRITE_READ` records to the broker. |
-| Binder command handling | The broker validates known x86-64 `BC_*` command sizes. Handle-0 PING receives `BR_TRANSACTION_COMPLETE`; `getService`, `checkService`, `getService2`, and `checkService2` receive a null service reply. Other targets receive `BR_DEAD_REPLY`. Peer nodes, service registration, death notifications, and real Android services are not implemented. |
+| Binder command handling | The broker validates known x86-64 `BC_*` command sizes. Synchronous handle-0 PING receives `BR_TRANSACTION_COMPLETE` and an empty `BR_REPLY`; `getService`, `checkService`, `getService2`, and `checkService2` receive a null service reply. Other targets receive `BR_DEAD_REPLY`. Peer nodes, service registration, death notifications, and real Android services are not implemented. |
 | Shared transport | Implemented as a versioned per-runtime control Section plus per-client Section and request/reply Events. Each client has a bounded request/reply slot; the broker checks client process liveness and exits after five seconds without attached clients. A later client safely elects and starts a replacement broker. This is transport plumbing, not complete Binder IPC. |
 | Observed startup blocker | The latest Breezy Weather trace reports a null `IServiceManager` proxy when `DisplayManagerGlobal` calls `getService2`. The broker’s current handle-0 null-service reply does not yet provide the display service required for system-context creation. |
 | Runtime identity and private namespace | Implemented in the `winandsys_ipc` C++ support target: it resolves the directory path, derives the SHA-256 alias, creates/opens a user-SID private namespace, and writes/verifies RuntimeInfo. Namespace initialization is deferred until the guest first opens `/dev/binder`, `/dev/hwbinder`, or `/dev/vndbinder`. |
@@ -145,6 +146,14 @@ still need explicit coverage.
 
 ## Cross-process message transport
 
+### Configured worker processes
+
+The broker loads enabled executable registrations from the installation's
+`services` directory. It owns each worker's job and keeps running while
+workers are alive, even without attached Binder clients. This supervisor
+launches processes. Binder node registration and service lookup are separate
+protocol work.
+
 ### Intent handoff
 
 Each running package registers a versioned endpoint in the namespace:
@@ -185,6 +194,11 @@ waiter; the queue state remains authoritative, so coalesced or repeated event
 signals cannot lose messages.
 
 ## Binder driver backend
+
+Transport version 2 copies the Parcel bytes and object-offset table for
+`BC_TRANSACTION` and `BC_REPLY` into the request Section. The broker checks
+their ranges before processing the command. Binder object translation and
+dispatch to the process that owns a service are still pending.
 
 `libbionic-win.dll` continues to expose the Android `/dev/binder` descriptor
 API. Its descriptor is a client endpoint to the broker, not the broker itself.

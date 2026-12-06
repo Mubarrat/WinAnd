@@ -166,13 +166,61 @@ bool broker_decodes_binder_commands(const winand::ipc::BrokerLease& lease) {
     std::memcpy(request.data() + sizeof(request_header) + sizeof(bc_transaction) + 16,
                 &ping_transaction, sizeof(ping_transaction));
     const auto ping_response = lease.Exchange(request);
-    if (ping_response.size() != sizeof(BinderTransportReply) + sizeof(uint32_t)) return false;
+    if (ping_response.size() != sizeof(BinderTransportReply) + 72) return false;
     BinderTransportReply ping_reply{};
     std::memcpy(&ping_reply, ping_response.data(), sizeof(ping_reply));
-    uint32_t ping_command{};
-    std::memcpy(&ping_command, ping_response.data() + sizeof(ping_reply), sizeof(ping_command));
+    uint32_t ping_commands[2]{};
+    std::memcpy(ping_commands, ping_response.data() + sizeof(ping_reply), sizeof(ping_commands));
     const bool ping_succeeded = ping_reply.status == 0 && ping_reply.write_consumed == 68 &&
-        ping_reply.read_bytes == sizeof(uint32_t) && ping_command == br_transaction_complete;
+        ping_reply.read_bytes == 72 && ping_reply.payload_bytes == 0 &&
+        ping_commands[0] == br_transaction_complete && ping_commands[1] == 0x80407203;
+
+    const uint32_t interface_transaction = 0x5f4e5446;
+    std::memcpy(request.data() + sizeof(request_header) + sizeof(bc_transaction) + 16,
+                &interface_transaction, sizeof(interface_transaction));
+    const auto descriptor_reply = lease.Exchange(request);
+    constexpr size_t descriptor_offset = sizeof(BinderTransportReply) + 72;
+    constexpr char16_t descriptor[] = u"android.os.IServiceManager";
+    uint32_t descriptor_length{};
+    if (descriptor_reply.size() < descriptor_offset + sizeof(descriptor_length) + sizeof(descriptor))
+        return false;
+    std::memcpy(&descriptor_length, descriptor_reply.data() + descriptor_offset, sizeof(descriptor_length));
+    if (descriptor_length != std::size(descriptor) - 1 ||
+        std::memcmp(descriptor_reply.data() + descriptor_offset + sizeof(descriptor_length),
+                    descriptor, sizeof(descriptor)) != 0) return false;
+
+    const size_t transaction = sizeof(request_header) + sizeof(bc_transaction);
+    const uint64_t parcel_size = 4;
+    uint64_t parcel_offset = request.size();
+    std::memcpy(request.data() + transaction + 32, &parcel_size, sizeof(parcel_size));
+    std::memcpy(request.data() + transaction + 48, &parcel_offset, sizeof(parcel_offset));
+    request.resize(request.size() + parcel_size);
+    if (lease.Exchange(request) != descriptor_reply) return false;
+    --parcel_offset; // A Parcel must never overlap the command stream.
+    std::memcpy(request.data() + transaction + 48, &parcel_offset, sizeof(parcel_offset));
+    const auto invalid_parcel = lease.Exchange(request);
+    if (invalid_parcel.size() != sizeof(BinderTransportReply)) return false;
+    BinderTransportReply invalid_parcel_reply{};
+    std::memcpy(&invalid_parcel_reply, invalid_parcel.data(), sizeof(invalid_parcel_reply));
+    if (invalid_parcel_reply.status != 22 || invalid_parcel_reply.write_consumed != 0)
+        return false;
+
+    ++parcel_offset;
+    const uint64_t offsets_offset = request.size();
+    const uint64_t offsets_size = sizeof(uint64_t);
+    const uint64_t invalid_object_position = parcel_size;
+    std::memcpy(request.data() + transaction + 40, &offsets_size, sizeof(offsets_size));
+    std::memcpy(request.data() + transaction + 48, &parcel_offset, sizeof(parcel_offset));
+    std::memcpy(request.data() + transaction + 56, &offsets_offset, sizeof(offsets_offset));
+    request.resize(request.size() + offsets_size);
+    std::memcpy(request.data() + offsets_offset, &invalid_object_position,
+                sizeof(invalid_object_position));
+    const auto invalid_object = lease.Exchange(request);
+    if (invalid_object.size() != sizeof(BinderTransportReply)) return false;
+    BinderTransportReply invalid_object_reply{};
+    std::memcpy(&invalid_object_reply, invalid_object.data(), sizeof(invalid_object_reply));
+    if (invalid_object_reply.status != 22 || invalid_object_reply.write_consumed != 0)
+        return false;
 
     request_header.write_bytes = 1;
     request_header.read_capacity = 16;

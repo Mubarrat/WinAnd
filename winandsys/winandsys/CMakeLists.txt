@@ -15,6 +15,15 @@ winand_apply_defaults(winandsys_ipc)
 target_include_directories(winandsys_ipc PUBLIC include)
 target_link_libraries(winandsys_ipc PUBLIC advapi32 bcrypt)
 
+add_library(winandsys_ipc_static STATIC ${WINAND_NAMESPACE_SOURCES} ${WINAND_NAMESPACE_HEADERS})
+winand_apply_defaults(winandsys_ipc_static)
+target_include_directories(winandsys_ipc_static PUBLIC include)
+target_link_libraries(winandsys_ipc_static PUBLIC advapi32 bcrypt)
+if(MSVC)
+    set_property(TARGET winandsys_ipc_static PROPERTY MSVC_RUNTIME_LIBRARY
+        "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 file(GLOB_RECURSE WINAND_BROKER_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/*.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/*.cpp"

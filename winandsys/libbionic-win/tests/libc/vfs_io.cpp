@@ -1163,8 +1163,8 @@ void binder_descriptor_supports_driver_initialization() {
     write_read.read_consumed = 0;
     read_commands.fill(0);
     require(ioctl(fd, static_cast<int>(0xc0306201u), &write_read) == 0);
-    require(write_read.write_consumed == write_commands.size() && write_read.read_consumed == 4);
-    require(read_commands[0] == 0x7206);
+    require(write_read.write_consumed == write_commands.size() && write_read.read_consumed == 72);
+    require(read_commands[0] == 0x7206 && read_commands[1] == 0x80407203);
     const uint32_t check_service2_transaction = 4;
     std::memcpy(write_commands.data() + sizeof(transaction_command) + 16,
                 &check_service2_transaction, sizeof(check_service2_transaction));
@@ -1179,14 +1179,11 @@ void binder_descriptor_supports_driver_initialization() {
     std::memcpy(&reply_offsets_size, reply_bytes + 8 + 40, 8);
     std::memcpy(&reply_data_address, reply_bytes + 8 + 48, 8);
     std::memcpy(&reply_offsets_address, reply_bytes + 8 + 56, 8);
-    require(reply_data_size == 44 && reply_offsets_size == 8 &&
-            reply_data_address && reply_offsets_address == reply_data_address + 44);
+    require(reply_data_size == 48 && reply_offsets_size == 0 && reply_data_address);
     const auto* service_reply = reinterpret_cast<const uint32_t*>(reply_data_address);
     require(service_reply[0] == 0 && service_reply[1] == 0 && service_reply[2] == 1 &&
-            service_reply[3] == 28 && service_reply[4] == 0x73622a85 && service_reply[10] == 0);
-    uint64_t object_offset{};
-    std::memcpy(&object_offset, reinterpret_cast<const void*>(reply_offsets_address), sizeof(object_offset));
-    require(object_offset == 16);
+            service_reply[3] == 32 && service_reply[4] == 0x73622a85 &&
+            service_reply[10] == 0 && service_reply[11] == 0);
     std::array<unsigned char, 12> free_buffer_command{};
     const uint32_t free_buffer = 0x40086303;
     std::memcpy(free_buffer_command.data(), &free_buffer, sizeof(free_buffer));

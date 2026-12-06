@@ -13,7 +13,7 @@ when you need a separate trust boundary.
 | Package handling | Builds preserve original inputs. Smoke tests cover raw files and split input, and previous fixtures cover APK, XAPK, and AAB metadata |
 | Runtime integration | Legacy WinAnd launch and package launch ABI V1. CTest uses a fixture DLL for package launch |
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
-| Services | Windows SCM registration, startup, recovery, status, start, stop, restart, and removal. The elevated lifecycle test below is opt-in |
+| Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
 | Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. The main build loads staged AOSP CI `libart.so` with the guest unwinder. Interpreted ART VM startup and shutdown pass. Android Activity rendering remains open |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. APK native-library integration remains incomplete |
@@ -151,32 +151,40 @@ recovery and mnemonic parsing for indirect GS calls such as `callq`.
 ctest --test-dir build/winand --output-on-failure -R "native_preparation|elf_execution|guest_fast_path|guest_fs_patch"
 ~~~
 
-## Windows services
+## Runtime services
 
-Register a trusted background executable from an elevated prompt:
+Register trusted executables under a WinAndSys installation:
 
-```powershell
-winand service add "C:\Program Files\WinAnd\Apps\Example.exe" --name Example
-winand service start Example
-winand service status Example
-winand service stop Example
-winand service remove Example
-```
+~~~powershell
+winand service --runtime C:\WinAndSys add C:\Apps\Example.exe --name Example
+winand service --runtime C:\WinAndSys list
+winand service --runtime C:\WinAndSys start Example
+winand service --runtime C:\WinAndSys status Example
+winand service --runtime C:\WinAndSys stop Example
+winand service --runtime C:\WinAndSys remove Example
+~~~
 
-Services start automatically by default. Use `--manual` for on-demand startup.
-The executable runs under Windows LocalService in session 0. Give that
-account access to the executable and its dependencies, and place the service
-host and executable in directories ordinary users cannot modify. Background
-apps should have a runtime configured without interactive prompts. A child
-can open the event named in `WINAND_SERVICE_STOP_EVENT` for graceful shutdown.
-After five seconds during an explicit stop, WinAnd terminates the remaining
-process tree if needed.
+Omit --runtime to use the default registered runtime or the only registered
+runtime. Service names are case insensitive and can be reused in other
+installations. The broker reads the binary records under WinAndSys/services
+at startup and checks for changes while running.
 
-## Release verification
+Services run under the broker's Windows user. Adding a service enables it
+for the next broker start. Add with --manual to leave it disabled. Start
+enables the service and starts the broker if needed. Stop disables it for
+future broker starts. Restart requests a fresh process. These changes take
+effect asynchronously. A worker can listen to WINAND_SERVICE_STOP_EVENT for
+graceful shutdown. The broker closes the worker's job after five seconds
+if it still has not exited. Packaged workers inherit the broker's runtime
+selection, which an explicit --winandsys argument can override.
+
+Legacy WinAnd.AppService.* registrations remain in the Windows Service
+Control Manager until removed there. Register the executable in the desired
+runtime to use the broker model.
+n## Release verification
 
 - Run `ctest --test-dir <build> --output-on-failure` for the normal suite.
-- In a disposable elevated Windows VM configure with
-  `-DWINAND_TEST_WINDOWS_SERVICES=ON` and run `winand.service_lifecycle`.
+- Run the winand.service_lifecycle fixture to verify broker service isolation.
 - Build, inspect, run, install, update and uninstall on clean Windows. Check Start
   menu shortcuts, Windows Settings, associations, locked executable handling,
   and both user and elevated scopes.

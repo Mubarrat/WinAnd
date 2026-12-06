@@ -1,5 +1,7 @@
 file(GLOB_RECURSE WINAND_CLI_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h"
 )
@@ -33,6 +35,7 @@ target_include_directories(winand PRIVATE
 
 target_link_libraries(winand PRIVATE
     winand_common_static
+    winandsys_ipc_static
     advapi32
     bcrypt
     shell32
@@ -55,15 +58,20 @@ add_test(NAME winand.cli COMMAND winand_cli_tests
     "$<TARGET_FILE:winand>" "$<TARGET_FILE_DIR:winand_stub_test_runtime>" "${CMAKE_CURRENT_BINARY_DIR}/test-cli")
 set_tests_properties(winand.cli PROPERTIES TIMEOUT 90)
 
-option(WINAND_TEST_WINDOWS_SERVICES "Run elevated Windows SCM tests in a disposable VM" OFF)
-if(WINAND_TEST_WINDOWS_SERVICES)
+add_executable(winand_typed_cli_tests tests/cli.cpp)
+winand_apply_defaults(winand_typed_cli_tests)
+target_include_directories(winand_typed_cli_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME winand.typed_cli COMMAND winand_typed_cli_tests)
+
+if(WIN32)
     add_executable(winand_service_test_worker tests/service_worker.cpp)
     winand_apply_defaults(winand_service_test_worker)
     add_executable(winand_service_tests tests/service_tests.cpp)
     winand_apply_defaults(winand_service_tests)
     target_include_directories(winand_service_tests PRIVATE "../tests/include")
-    add_dependencies(winand_service_tests winand winand_service_test_worker)
+    add_dependencies(winand_service_tests winand winand_service_test_worker winandsys)
     add_test(NAME winand.service_lifecycle COMMAND winand_service_tests
-        "$<TARGET_FILE:winand>" "$<TARGET_FILE:winand_service_test_worker>" "${CMAKE_CURRENT_BINARY_DIR}/test-service")
+        "$<TARGET_FILE:winand>" "$<TARGET_FILE:winand_service_test_worker>" "$<TARGET_FILE:winandsys>"
+        "${CMAKE_CURRENT_BINARY_DIR}/test-service")
     set_tests_properties(winand.service_lifecycle PROPERTIES TIMEOUT 210)
 endif()

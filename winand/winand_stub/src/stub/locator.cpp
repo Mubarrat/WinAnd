@@ -59,6 +59,17 @@ LocateResult LocateConfiguredRuntime(const CommandLine& cmd, const ConfigPaths& 
         return {folder, {}};
     }
 
+    const DWORD service_runtime_size = GetEnvironmentVariableW(L"WINAND_SERVICE_RUNTIME", nullptr, 0);
+    if (service_runtime_size) {
+        std::wstring folder(service_runtime_size, L'\0');
+        const DWORD actual = GetEnvironmentVariableW(L"WINAND_SERVICE_RUNTIME", folder.data(),
+                                                     service_runtime_size);
+        if (!actual || actual >= service_runtime_size)
+            return {{}, L"Cannot read the service runtime directory."};
+        folder.resize(actual);
+        return {fs::path(folder), {}};
+    }
+
     // A saved selection supplies the runtime for its directory, including when the manual
     // file needs repair. Other config consumers still read the manual file.
     const fs::path* candidates[] = {

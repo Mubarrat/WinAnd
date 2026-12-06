@@ -1,5 +1,5 @@
-#include "cli_output.h"
-#include "runtime_commands.h"
+#include "cli/output.h"
+#include "internal/runtime_registry.h"
 
 #include "encoding.h"
 #include "json.h"
@@ -200,47 +200,46 @@ void SetDefaultRuntime(const std::filesystem::path& folder) {
     UpdateRuntime(Action::Default, encode_text(folder.wstring(), Encoding::Utf8));
 }
 
-void AddRuntimeCommands(CLI::App& app) {
-    auto* runtime = app.add_subcommand("runtime", "Manage registered WinAndSys folders");
-    runtime->require_subcommand(1);
+} // namespace winand::cli
 
-    auto* list = runtime->add_subcommand("list", "List registered WinAndSys runtimes");
-    list->callback(ListRuntimes);
-
-    const auto add_command = [runtime](const char* name, const char* help, Action action) {
-        auto* command = runtime->add_subcommand(name, help);
-        auto* folder = command->add_option("folder", "WinAndSys runtime folder")->required();
-        command->callback([folder, action] {
-            const auto input = folder->as<std::string>();
-            UpdateRuntime(action, input);
-            if (JsonMode())
-                SetResult({{L"folder", Value{utf16(input)}}});
-        });
-    };
-    add_command("add", "Register an existing WinAndSys installation", Action::Add);
-    add_command("remove", "Unregister a WinAndSys installation", Action::Remove);
-    auto* preferred = runtime->add_subcommand("default", "Set or clear the default WinAndSys runtime");
-    auto* folder = preferred->add_option("folder", "Registered WinAndSys runtime folder");
-    auto* clear = preferred->add_flag("--clear", "Clear the default runtime preference");
-    folder->excludes(clear);
-    preferred->callback([folder, clear] {
-        if (clear->count()) {
-            const auto file = RegistryPath();
-            const RegistryLock lock(file);
-            auto registry = LoadRegistry(file);
-            if (registry.preferred) {
-                registry.preferred.reset();
-                SaveRegistry(file, registry);
-            }
-            if (JsonMode()) SetResult({{L"default", Value{}}});
-            return;
-        }
-        if (!folder->count())
-            throw CLI::RequiredError("folder or --clear");
-        const auto input = folder->as<std::string>();
-        UpdateRuntime(Action::Default, input);
-        if (JsonMode()) SetResult({{L"folder", Value{utf16(input)}}});
-    });
+namespace winand::commands {
+using namespace winand::cli;
+namespace {
+std::string Utf8(const std::filesystem::path& value) {
+    return encode_text(value.wstring(), Encoding::Utf8);
+}
 }
 
-} // namespace winand::cli
+int RuntimeListAction() { winand::cli::ListRuntimes(); return 0; }
+int RuntimeAddAction(const std::filesystem::path& folder) {
+    const auto input = Utf8(folder);
+    winand::cli::UpdateRuntime(winand::cli::Action::Add, input);
+    if (winand::cli::JsonMode()) winand::cli::SetResult({{L"folder", Value{utf16(input)}}});
+    return 0;
+}
+int RuntimeRemoveAction(const std::filesystem::path& folder) {
+    const auto input = Utf8(folder);
+    winand::cli::UpdateRuntime(winand::cli::Action::Remove, input);
+    if (winand::cli::JsonMode()) winand::cli::SetResult({{L"folder", Value{utf16(input)}}});
+    return 0;
+}
+int RuntimeDefaultAction(const std::filesystem::path& folder, bool clear) {
+    if (clear && !folder.empty()) throw std::runtime_error("Use either a folder or --clear");
+    if (!clear && folder.empty()) throw std::runtime_error("Expected a folder or --clear");
+    if (clear) {
+        const auto file = winand::cli::RegistryPath();
+        const winand::cli::RegistryLock lock(file);
+        auto registry = winand::cli::LoadRegistry(file);
+        if (registry.preferred) {
+            registry.preferred.reset();
+            winand::cli::SaveRegistry(file, registry);
+        }
+        if (winand::cli::JsonMode()) winand::cli::SetResult({{L"default", Value{}}});
+        return 0;
+    }
+    const auto input = Utf8(folder);
+    winand::cli::UpdateRuntime(winand::cli::Action::Default, input);
+    if (winand::cli::JsonMode()) winand::cli::SetResult({{L"folder", Value{utf16(input)}}});
+    return 0;
+}
+} // namespace winand::commands

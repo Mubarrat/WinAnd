@@ -1,4 +1,5 @@
 #include "winand/runtime_namespace.h"
+#include "winand/runtime_services.h"
 #include "winand/binder_transport.h"
 
 #include <windows.h>
@@ -116,11 +117,12 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
             header.operation != binder_transport_write_read ||
             header.write_bytes > binder_transport_max_buffer ||
             header.read_capacity > binder_transport_max_buffer ||
-            request.size() != sizeof(header) + header.write_bytes) {
+            request.size() < sizeof(header) + header.write_bytes) {
             reply.status = 22;
         } else {
             size_t cursor = sizeof(header);
-            const size_t end = request.size();
+            const size_t end = sizeof(header) + header.write_bytes;
+            size_t parcel_cursor = end;
             while (cursor < end && reply.status == 0) {
                 if (end - cursor < sizeof(uint32_t)) { reply.status = 22; break; }
                 const uint32_t command = load_u32(request.data() + cursor);
@@ -158,31 +160,76 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                 if (payload > end - cursor) { reply.status = 22; break; }
                 const std::byte* command_payload = request.data() + cursor;
                 cursor += payload;
+                if (effect == Effect::transaction || effect == Effect::reply) {
+                    BinderTransactionData64 transaction{};
+                    std::memcpy(&transaction, command_payload, sizeof(transaction));
+                    const auto consume = [&](uint64_t offset, uint64_t length) {
+                        if (!length) return offset == 0;
+                        if (offset != parcel_cursor || length > request.size() - parcel_cursor)
+                            return false;
+                        parcel_cursor += static_cast<size_t>(length);
+                        return true;
+                    };
+                    if (!consume(transaction.buffer, transaction.data_size) ||
+                        transaction.offsets_size % sizeof(uint64_t) != 0 ||
+                        !consume(transaction.offsets, transaction.offsets_size)) {
+                        reply.status = 22;
+                        break;
+                    }
+                    // Validate object positions before a transaction handler
+                    // can interpret anything in the Parcel as a Binder object.
+                    uint64_t previous_end = 0;
+                    constexpr uint64_t minimum_object_size = sizeof(uint32_t);
+                    for (uint64_t index = 0; index < transaction.offsets_size;
+                         index += sizeof(uint64_t)) {
+                        uint64_t position{};
+                        std::memcpy(&position, request.data() + transaction.offsets + index,
+                                    sizeof(position));
+                        if (position % alignof(uint32_t) != 0 || position < previous_end ||
+                            position > transaction.data_size ||
+                            transaction.data_size - position < minimum_object_size) {
+                            reply.status = 22;
+                            break;
+                        }
+                        previous_end = position + minimum_object_size;
+                    }
+                    if (reply.status != 0) break;
+                }
                 if (effect == Effect::transaction) {
                     append_u32(commands, 0x7206); // BR_TRANSACTION_COMPLETE
                     const uint32_t target_handle = load_u32(command_payload);
                     const uint32_t transaction_code = load_u32(command_payload + 16);
+                    const uint32_t flags = load_u32(command_payload + 20);
+                    constexpr uint32_t one_way = 1;
+                    const bool ping = target_handle == 0 && transaction_code == 0x5f504e47;
                     uint64_t data_size = 0;
                     uint64_t offsets_size = 0;
                     uint64_t payload_offset = 0;
                     uint64_t offsets_offset = 0;
-                    if (target_handle == 0 && (transaction_code == 2 || transaction_code == 4)) {
+                    constexpr uint32_t interface_transaction = 0x5f4e5446;
+                    if (target_handle == 0 && transaction_code == interface_transaction) {
+                        // IBinder::getInterfaceDescriptor reads a String16 directly.
+                        constexpr std::u16string_view descriptor = u"android.os.IServiceManager";
+                        append_u32(payload_data, static_cast<uint32_t>(descriptor.size()));
+                        const auto* bytes = reinterpret_cast<const std::byte*>(descriptor.data());
+                        payload_data.insert(payload_data.end(), bytes, bytes + descriptor.size() * sizeof(char16_t));
+                        payload_data.resize((payload_data.size() + sizeof(char16_t) + 3) & ~size_t{3});
+                        data_size = payload_data.size();
+                    } else if (target_handle == 0 && (transaction_code == 2 || transaction_code == 4)) {
                         // Android 17 IServiceManager.getService2/checkService2:
                         // return ServiceWithMetadata(null, false), represented
-                        // as a null flat Binder object with its offset table.
+                        // as a null flat Binder object without an offset entry.
                         append_u32(payload_data, 0);   // AIDL no-exception marker
                         append_u32(payload_data, 0);   // Service union: serviceWithMetadata
                         append_u32(payload_data, 1);   // typed ServiceWithMetadata present
-                        append_u32(payload_data, 28);  // parcelable payload size
+                        append_u32(payload_data, 32);  // parcelable payload size
                         append_u32(payload_data, 0x73622a85); // BINDER_TYPE_BINDER
                         append_u32(payload_data, 0);   // flat_binder_object flags
                         append_u64(payload_data, 0);   // null binder
                         append_u64(payload_data, 0);   // null cookie
+                        append_u32(payload_data, 0);   // Binder stability: undeclared
                         append_u32(payload_data, 0);   // isLazyService=false
-                        append_u64(payload_data, 16);  // binder object offset
-                        data_size = 44;
-                        offsets_size = 8;
-                        offsets_offset = data_size;
+                        data_size = 48;
                     } else if (target_handle == 0 &&
                                (transaction_code == 1 || transaction_code == 3)) {
                         // Legacy getService/checkService return a nullable
@@ -192,17 +239,14 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                         append_u32(payload_data, 0);   // flat_binder_object flags
                         append_u64(payload_data, 0);   // null binder
                         append_u64(payload_data, 0);   // null cookie
-                        append_u64(payload_data, 4);   // binder object offset
-                        data_size = 28;
-                        offsets_size = 8;
-                        offsets_offset = data_size;
-                    } else if (target_handle == 0 && transaction_code == UINT32_C(0x5f504e47)) {
-                        // ProcessState's context-manager liveness probe.
-                    } else {
+                        append_u32(payload_data, 0);   // Binder stability: undeclared
+                        data_size = 32;
+                    } else if (!ping) {
                         append_u32(commands, 0x7205); // BR_DEAD_REPLY for an unregistered node
                     }
-                    if (target_handle == 0 && (transaction_code == 2 || transaction_code == 4 ||
-                            transaction_code == 1 || transaction_code == 3)) {
+                    // A synchronous libbinder call waits for a reply even
+                    // when the caller supplied no Parcel to receive it.
+                    if (data_size != 0 || (ping && (flags & one_way) == 0)) {
                         append_u32(commands, 0x80407203); // BR_REPLY
                         BinderTransactionData64 transaction_reply{};
                         transaction_reply.code = transaction_code;
@@ -220,7 +264,7 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                     append_u32(commands, 0x7211); // BR_FAILED_REPLY
                 }
             }
-            if (reply.status == 0 && cursor == end) {
+            if (reply.status == 0 && cursor == end && parcel_cursor == request.size()) {
                 reply.write_consumed = header.write_bytes;
                 if (commands.empty() && header.read_capacity >= sizeof(uint32_t))
                     append_u32(commands, 0x720c); // BR_NOOP
@@ -233,6 +277,11 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                 reply.status = 22;
             }
         }
+    }
+    if (reply.status != 0) {
+        commands.clear();
+        payload_data.clear();
+        reply.write_consumed = 0;
     }
     reply.read_bytes = static_cast<uint32_t>(commands.size());
     reply.payload_bytes = static_cast<uint32_t>(payload_data.size());
@@ -623,7 +672,10 @@ int RunBroker(const std::filesystem::path& runtime_directory) {
         }
     }
 
-    ULONGLONG idle_since = GetTickCount64();
+    RuntimeServices services(runtime_directory, identity.alias_prefix);
+    bool services_running = services.Refresh();
+    ULONGLONG last_service_check = GetTickCount64();
+    ULONGLONG idle_since = last_service_check;
     for (;;) {
         const DWORD waited = WaitForMultipleObjects(static_cast<DWORD>(requests.size()),
                                                      requests.data(), FALSE, 500);
@@ -694,7 +746,11 @@ int RunBroker(const std::filesystem::path& runtime_directory) {
             if (reply.get()) SetEvent(reply.get());
         }
 
-        bool has_clients = false;
+        if (GetTickCount64() - last_service_check >= 500) {
+            services_running = services.Refresh();
+            last_service_check = GetTickCount64();
+        }
+        bool has_clients = services_running;
         for (const auto& slot : control->slots) {
             if (slot.claimed && slot.owner_pid > 0) {
                 has_clients = true;

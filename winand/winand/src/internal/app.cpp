@@ -1,9 +1,7 @@
-#include "app_commands.h"
-
 #include "app_build.h"
 #include "app_install.h"
 #include "app_run.h"
-#include "cli_output.h"
+#include "cli/output.h"
 #include "encoding.h"
 #include "json.h"
 #include "package_archive.h"
@@ -52,21 +50,6 @@ std::vector<fs::path> PackagePaths(const PackageOptions& options) {
     return paths;
 }
 
-void AddPackageOptions(CLI::App& command, PackageOptions& options) {
-    command.add_option("file", options.file, "Primary package file")->required();
-    command.add_option("--package", options.splits, "Additional split package file (repeatable)")
-        ->expected(1)->allow_extra_args(false)->take_all();
-}
-
-void AddBuildOptions(CLI::App& command, BuildOptions& options) {
-    AddPackageOptions(command, options);
-    command.add_flag("--no-scan", options.no_scan,
-                     "Skip ZIP bomb thresholds for trusted packages; still check free disk space");
-    auto* output = command.add_option("-o,--o,--out,--output", options.output, "Exact output executable path");
-    command.add_option("-d,--dir,--o-dir,--out-dir,--output-dir", options.directory,
-                       "Output directory")->excludes(output);
-}
-
 fs::path BundledStub(const fs::path& host) {
     const auto base = host.parent_path() / L"winand_stub.exe";
     if (!fs::is_regular_file(base))
@@ -75,6 +58,8 @@ fs::path BundledStub(const fs::path& host) {
 }
 
 void BuildOrInstall(const BuildOptions& options, bool install) {
+    if (!options.output.empty() && !options.directory.empty())
+        throw std::runtime_error("Choose either an exact output path or an output directory");
     if (install && options.system && !IsUserAnAdmin())
         throw std::runtime_error("Run WinAnd as administrator to use --system");
     const auto packages = PackagePaths(options);
@@ -148,12 +133,6 @@ std::optional<bool> AppSelector::scope() const {
     if (system) return true;
     if (user) return false;
     return std::nullopt;
-}
-
-void AddSelector(CLI::App& command, AppSelector& selector) {
-    command.add_option("target", selector.target, "Installed app ID, package name, or executable path")->required();
-    auto* user = command.add_flag("--user", selector.user, "Use the per-user installation");
-    command.add_flag("--system", selector.system, "Use the system-wide installation")->excludes(user);
 }
 
 void PrintDocument(Value::Object document) {
@@ -250,121 +229,106 @@ InstalledApp RequireApp(const AppSelector& selector) {
     return std::move(*app);
 }
 
-void AddInspect(CLI::App& parent, bool shortcut = false) {
-    auto& inspect = *parent.add_subcommand("inspect", "Inspect an installed app, packaged EXE, or package file");
-    if (shortcut)
-        inspect.group("Quick Aliases");
-    const auto selector = std::make_shared<AppSelector>();
-    AddSelector(inspect, *selector);
-    inspect.callback([selector] { Inspect(*selector); });
-}
-
-void AddManagementCommands(CLI::App& app) {
-    auto& list = *app.add_subcommand("list", "List installed WinAnd apps");
-    list.alias("lists");
-    list.callback(ListApps);
-    AddInspect(app);
-
-    auto& uninstall = *app.add_subcommand("uninstall", "Remove an installed app and its Windows registrations");
-    uninstall.alias("remove");
-    const auto uninstall_selector = std::make_shared<AppSelector>();
-    AddSelector(uninstall, *uninstall_selector);
-    uninstall.callback([uninstall_selector] {
-        const auto app = RequireApp(*uninstall_selector);
-        UninstallApp(app, stub::CommandLine::ParseCurrentProcess().exe_path);
-        if (JsonMode())
-            SetResult({{L"id", Value{app.id}}});
-    });
-
-    auto& clear = *app.add_subcommand("clear", "Clear Android app storage or cache");
-    clear.require_subcommand(1, 1);
-    const auto add_clear = [](CLI::App& parent, const char* name, bool cache) {
-        auto& command = *parent.add_subcommand(name,
-            cache ? "Remove cache and code cache" : "Remove the app's private data for the current user");
-        const auto selector = std::make_shared<AppSelector>();
-        AddSelector(command, *selector);
-        command.callback([selector, cache] {
-            const auto installed = RequireApp(*selector);
-            ClearAppData(installed, cache);
-            if (JsonMode())
-                SetResult({{L"id", Value{installed.id}}, {L"cleared", Value{std::wstring(cache ? L"cache" : L"storage")}}});
-        });
-    };
-    add_clear(clear, "storage", false);
-    add_clear(clear, "cache", true);
-    add_clear(app, "clear-data", false);
-    add_clear(app, "clear-cache", true);
-
-    auto& update = *app.add_subcommand("update", "Replace an existing WinAnd app's stub");
-    const auto selector = std::make_shared<AppSelector>();
-    AddSelector(update, *selector);
-    update.callback([selector] {
-        const auto target = utf16(selector->target);
-        const auto installed = FindInstalledApp(target, selector->scope());
-        if (installed && installed->system)
-            RequireElevation();
-        const auto exe = installed ? installed->executable : fs::absolute(fs::path(target));
-        const auto base = BundledStub(stub::CommandLine::ParseCurrentProcess().exe_path);
-        bool originally_signed = false;
-        {
-            const PackageFile original(exe);
-            originally_signed = has_pe_certificate(original.bytes());
-        }
-        UpdateApp(base, exe);
-        if (originally_signed)
-            std::cerr << "The updated executable is unsigned and must be signed again if a signature is required.\n";
-        if (JsonMode())
-            SetResult({{L"output", Value{exe.wstring()}}, {L"previous_certificate_present", Value{originally_signed}}});
-        else
-            std::cout << encode_text(exe.wstring(), Encoding::Utf8) << '\n';
-    });
-}
-
-void AddLaunchCommands(CLI::App& parent, const std::vector<std::string>& forwarded, bool shortcuts) {
-    const auto add = [&](const char* name, const char* help) -> CLI::App& {
-        auto& command = *parent.add_subcommand(name, help);
-        if (shortcuts)
-            command.group("Quick Aliases");
-        return command;
-    };
-
-    auto& build = add("build", "Build a Windows EXE containing the original packages");
-    const auto build_options = std::make_shared<BuildOptions>();
-    AddBuildOptions(build, *build_options);
-    build.callback([build_options] { BuildOrInstall(*build_options, false); });
-
-    auto& install = add("install", "Build and install a packaged app");
-    const auto install_options = std::make_shared<BuildOptions>();
-    AddBuildOptions(install, *install_options);
-    install.add_flag("--system", install_options->system, "Install for all users (requires administrator privileges)");
-    install.callback([install_options] { BuildOrInstall(*install_options, true); });
-
-    auto& run = add("run", "Launch package files without building an EXE");
-    run.footer("Pass app arguments after a literal --.");
-    const auto run_options = std::make_shared<RunOptions>();
-    AddPackageOptions(run, *run_options);
-    auto* folder = run.add_option("--winandsys", run_options->folder, "WinAndSys runtime folder");
-    run.add_option("--runtime", run_options->runtime, "Registered runtime folder name")->excludes(folder);
-    run.callback([run_options, forwarded] {
-        const auto host = stub::CommandLine::ParseCurrentProcess().exe_path;
-        const int status = RunApp(host, PackagePaths(*run_options), fs::path(utf16(run_options->folder)),
-                                  utf16(run_options->runtime), forwarded);
-        if (JsonMode())
-            SetResult({{L"exit_code", Value{static_cast<double>(status)}}});
-        if (status)
-            throw CLI::RuntimeError("The app exited with a nonzero status", status);
-    });
-}
-
 } // namespace
 
-void AddAppCommands(CLI::App& root, std::vector<std::string> forwarded) {
-    auto& app = *root.add_subcommand("app", "Build, install, or run packaged apps");
-    app.require_subcommand(1, 1);
-    AddLaunchCommands(app, forwarded, false);
-    AddManagementCommands(app);
-    AddLaunchCommands(root, forwarded, true);
-    AddInspect(root, true);
+} // namespace winand::cli
+
+namespace winand::commands {
+namespace fs = std::filesystem;
+using namespace winand::cli;
+namespace {
+std::string Utf8Path(const fs::path& path) {
+    return encode_text(path.wstring(), Encoding::Utf8);
+}
+winand::cli::AppSelector Selector(const std::string& target, bool user, bool system) {
+    if (user && system)
+        throw std::runtime_error("--user and --system cannot be used together");
+    return {target, user, system};
+}
 }
 
-} // namespace winand::cli
+int AppBuild(const fs::path& file, const std::vector<fs::path>& packages,
+             const fs::path& output, const fs::path& directory, bool no_scan) {
+    BuildOptions options;
+    options.file = Utf8Path(file);
+    for (const auto& package : packages) options.splits.push_back(Utf8Path(package));
+    options.output = output.empty() ? "" : Utf8Path(output);
+    options.directory = directory.empty() ? "" : Utf8Path(directory);
+    options.no_scan = no_scan;
+    BuildOrInstall(options, false);
+    return 0;
+}
+
+int AppInstall(const fs::path& file, const std::vector<fs::path>& packages,
+               const fs::path& output, const fs::path& directory, bool no_scan, bool system) {
+    BuildOptions options;
+    options.file = Utf8Path(file);
+    for (const auto& package : packages) options.splits.push_back(Utf8Path(package));
+    options.output = output.empty() ? "" : Utf8Path(output);
+    options.directory = directory.empty() ? "" : Utf8Path(directory);
+    options.no_scan = no_scan;
+    options.system = system;
+    BuildOrInstall(options, true);
+    return 0;
+}
+
+int AppRun(const fs::path& file, const std::vector<fs::path>& packages,
+           const fs::path& runtime_folder, const std::string& runtime,
+           const std::vector<std::string>& arguments) {
+    if (!runtime_folder.empty() && !runtime.empty())
+        throw std::runtime_error("--winandsys and --runtime cannot be used together");
+    PackageOptions options;
+    options.file = Utf8Path(file);
+    for (const auto& package : packages) options.splits.push_back(Utf8Path(package));
+    const auto host = stub::CommandLine::ParseCurrentProcess().exe_path;
+    const int status = RunApp(host, PackagePaths(options), runtime_folder,
+                              utf16(runtime), arguments);
+    if (JsonMode()) SetResult({{L"exit_code", Value{static_cast<double>(status)}}});
+    return status;
+}
+
+int AppList() { ListApps(); return 0; }
+
+int AppInspect(const std::string& target, bool user, bool system) {
+    Inspect(Selector(target, user, system)); return 0;
+}
+
+int AppUninstall(const std::string& target, bool user, bool system) {
+    const auto installed = RequireApp(Selector(target, user, system));
+    UninstallApp(installed, stub::CommandLine::ParseCurrentProcess().exe_path);
+    if (JsonMode()) SetResult({{L"id", Value{installed.id}}});
+    return 0;
+}
+
+int AppClear(const std::string& target, bool user, bool system, bool cache) {
+    const auto installed = RequireApp(Selector(target, user, system));
+    ClearAppData(installed, cache);
+    if (JsonMode())
+        SetResult({{L"id", Value{installed.id}},
+                   {L"cleared", Value{std::wstring(cache ? L"cache" : L"storage")}}});
+    return 0;
+}
+
+int AppUpdate(const std::string& target, bool user, bool system) {
+    const auto selected = Selector(target, user, system);
+    const auto path = utf16(selected.target);
+    const auto installed = FindInstalledApp(path, selected.scope());
+    if (installed && installed->system) RequireElevation();
+    const auto executable = installed ? installed->executable : fs::absolute(fs::path(path));
+    const auto base = BundledStub(stub::CommandLine::ParseCurrentProcess().exe_path);
+    bool signed_before = false;
+    {
+        const PackageFile original(executable);
+        signed_before = has_pe_certificate(original.bytes());
+    }
+    UpdateApp(base, executable);
+    if (signed_before)
+        std::cerr << "The updated executable is unsigned and must be signed again if a signature is required.\n";
+    if (JsonMode())
+        SetResult({{L"output", Value{executable.wstring()}},
+                   {L"previous_certificate_present", Value{signed_before}}});
+    else
+        std::cout << encode_text(executable.wstring(), Encoding::Utf8) << '\n';
+    return 0;
+}
+} // namespace winand::commands
