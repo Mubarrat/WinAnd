@@ -3,6 +3,13 @@ include(FetchContent)
 set(WINAND_AOSP_IMAGE_NOTICES "" CACHE FILEPATH "Optional notices from the AOSP image build")
 set(WINAND_AOSP_CI_BRANCH "aosp-android-latest-release" CACHE STRING "AOSP CI branch used for automatic image downloads")
 set(WINAND_AOSP_CI_TARGET "aosp_cf_x86_64_only_phone-userdebug" CACHE STRING "AOSP CI x86-64 Cuttlefish build target")
+if(DEFINED ENV{LOCALAPPDATA} AND NOT "$ENV{LOCALAPPDATA}" STREQUAL "")
+    set(aosp_cache_default "$ENV{LOCALAPPDATA}/WinAnd/aosp-cache")
+else()
+    set(aosp_cache_default "${CMAKE_BINARY_DIR}/_cache/aosp")
+endif()
+set(WINAND_AOSP_CACHE_DIR "${aosp_cache_default}" CACHE PATH
+    "Persistent cache for extracted AOSP system images (survives CMake clean)")
 if("${WINAND_AOSP_CI_TARGET}" STREQUAL "gsi_x86_64-userdebug")
     set(WINAND_AOSP_CI_TARGET "aosp_cf_x86_64_only_phone-userdebug" CACHE STRING
         "AOSP CI x86-64 Cuttlefish build target" FORCE)
@@ -51,7 +58,7 @@ if(WINAND_AOSP_PREPARE_NATIVE)
 endif()
 set(aosp_input "${CMAKE_CURRENT_BINARY_DIR}/aosp-input.txt")
 file(CONFIGURE OUTPUT "${aosp_input}"
-    CONTENT "@WINAND_AOSP_SYSTEM_IMAGE@\n@WINAND_AOSP_IMAGE_NOTICES@\n@WINAND_AOSP_PREPARE_NATIVE@\n@WINAND_FIPS_LAYOUT_DIR@\n@WINAND_FS_OBJDUMP@\n@aosp_fips_layouts@\n" @ONLY)
+    CONTENT "@WINAND_AOSP_SYSTEM_IMAGE@\n@WINAND_AOSP_IMAGE_NOTICES@\n@WINAND_AOSP_PREPARE_NATIVE@\n@WINAND_FIPS_LAYOUT_DIR@\n@WINAND_FS_OBJDUMP@\n@WINAND_AOSP_CACHE_DIR@\n@aosp_fips_layouts@\n" @ONLY)
 
 set(FETCHCONTENT_BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}/_deps")
 set(WINAND_AOSP_DOWNLOAD_CACHE "${CMAKE_CURRENT_BINARY_DIR}/aosp-downloads"
@@ -131,6 +138,7 @@ add_custom_command(
         ${aosp_download_metadata_argument}
         "-DUNPACK_SYSTEM=$<TARGET_FILE:winand_unpack_system>"
         "-DIMAGE_NOTICES=${WINAND_AOSP_IMAGE_NOTICES}"
+        "-DCACHE_DIR=${WINAND_AOSP_CACHE_DIR}"
         "-DOUTPUT=${aosp_stage}"
         "-DEROFS=${aosp_erofs_tools_SOURCE_DIR}/fsck.erofs.exe"
         "-DSEVEN_ZR=${aosp_tools}/7zr.exe"

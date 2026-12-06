@@ -17,6 +17,11 @@ and emits mode-specific binary integrity hashes. APK-to-EXE builds embed syscall
 artifacts. Remaining work includes broader TLS instruction coverage, loading
 embedded APK artifacts, and on-demand translation for direct `winand app run`.
 
+Raw AOSP extraction is content-keyed in a persistent cache under
+`%LOCALAPPDATA%/WinAnd/aosp-cache` by default. The cache survives CMake clean
+and is independent of Debug or Release helper executable bytes; set
+`WINAND_AOSP_CACHE_DIR` to move it.
+
 See the [native translation design](design/1-AOT-Translation.md) for the current
 implementation, integrity model, and planned loader boundary.
 

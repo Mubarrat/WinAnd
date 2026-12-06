@@ -26,7 +26,8 @@ using Charlie = cli::Flag<cli::Names<"-c">>;
 using Number = cli::Option<int,
 	cli::Names<"--number", "-n">,
 	cli::DefaultValue<3>,
-	cli::Range<1, 10>>;
+	cli::Range<1, 10>,
+	cli::Description<"Number used by the test command">>;
 using Mode = cli::Option<std::string,
 	cli::Names<"--mode">,
 	cli::DefaultValue<cli::FixedString{"text"}>,
@@ -142,9 +143,25 @@ using Show = cli::Command<"show", [](cli::Output& output) {
 	output.Write(42);
 }>;
 using Root = cli::Group<"output-test", Show>;
+using JsonFlag = cli::Flag<cli::Names<"--json">,
+	cli::OneOfGroup<cli::OutputFormatSelection>>;
+inline void ConfigureJson(cli::GlobalContext& context, const JsonFlag& parameter) {
+	if (parameter.value) context.output.SetFormat(cli::OutputFormat::json);
+}
+using JsonOption = cli::GlobalOption<JsonFlag, &ConfigureJson, cli::GlobalPhase::configure>;
 using VersionRegistry = cli::ExtendGlobalOptionsT<
 	cli::DefaultGlobalOptions,
-	cli::VersionOption<"test-version">>;
+	cli::VersionOption<"test-version">,
+	JsonOption>;
+using JsonRegistry = cli::ExtendGlobalOptionsT<cli::DefaultGlobalOptions, JsonOption>;
+}
+
+namespace one_of_test {
+struct ScopeSelection {};
+using User = cli::Flag<cli::Names<"--user">, cli::OneOfGroup<ScopeSelection>>;
+using System = cli::Flag<cli::Names<"--system">, cli::OneOfGroup<ScopeSelection>>;
+using Select = cli::Command<"select", [](User, System) -> int { return 0; }>;
+using Root = cli::Group<"one-of", Select>;
 }
 
 namespace {
@@ -401,7 +418,6 @@ int main() {
 		const auto error_text = error.str();
 		check(!error_text.empty());
 	}
-
 	{
 		const auto converted = cli::ToValue<std::int64_t>::Convert(42);
 		check(std::get<double>(converted.data) == 42.0);
@@ -579,6 +595,114 @@ int main() {
 	}
 
 	{
+		const std::vector<std::string_view> arguments {
+			"show", "--json", "--format", "text"
+		};
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		check(cli::RunArguments<output_test::Root, output_test::JsonRegistry>(
+			arguments, output, diagnostics) == 2);
+		check(diagnostics.str().find("'--json' cannot be combined with '--format'") != std::string::npos);
+		check(output.str().find("42") == std::string::npos);
+	}
+
+	{
+		const std::vector<std::string_view> arguments {
+			"show", "--format", "text", "--json"
+		};
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		check(cli::RunArguments<output_test::Root, output_test::JsonRegistry>(
+			arguments, output, diagnostics) == 2);
+		check(diagnostics.str().find("'--format' cannot be combined with '--json'") != std::string::npos);
+	}
+
+	{
+		const std::vector<std::string_view> arguments {
+			"show", "--quiet", "--verbose"
+		};
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		check(cli::RunArguments<output_test::Root>(arguments, output, diagnostics) == 2);
+		check(diagnostics.str().find("'--quiet' cannot be combined with '--verbose'") != std::string::npos);
+	}
+
+	{
+		const std::vector<std::string_view> arguments {
+			"show", "--format", "json", "--format", "text"
+		};
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		check(cli::RunArguments<output_test::Root>(arguments, output, diagnostics) == 2);
+		check(diagnostics.str().find("'--format' was specified more than once") != std::string::npos);
+	}
+
+	{
+		const std::vector<std::string_view> arguments {
+			"select", "--user", "--system"
+		};
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		check(cli::RunArguments<one_of_test::Root>(arguments, output, diagnostics) == 2);
+		check(diagnostics.str().find("'--user' cannot be combined with '--system'") != std::string::npos);
+	}
+
+	{
+		const std::vector<std::string_view> arguments { "show", "--format", "json", "--help" };
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		check(cli::RunArguments<output_test::Root, output_test::JsonRegistry>(arguments, output, diagnostics) == 0);
+		check(output.str().find("\"usage\":") != std::string::npos);
+		check(output.str().find("\"parameters\"") != std::string::npos);
+		check(output.str().find("Usage:") == std::string::npos);
+		const auto text = output.str();
+		check(std::count(text.begin(), text.end(), '\n') == 1);
+	}
+
+	{
+		const std::vector<std::string_view> arguments { "show", "--format", "jsonl", "--help" };
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		check(cli::RunArguments<output_test::Root>(arguments, output, diagnostics) == 0);
+		const auto text = output.str();
+		check(text.find("\"parameters\"") != std::string::npos);
+		check(std::count(text.begin(), text.end(), '\n') == 1);
+	}
+
+	{
+		const std::vector<std::string_view> arguments { "show", "-VV" };
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		check(cli::RunArguments<output_test::Root>(arguments, output, diagnostics) == 0);
+		check(output.str() == "42\n");
+	}
+
+	{
+		const std::vector<std::string_view> arguments { "install", "--help" };
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		check(cli::RunArguments<test_cli::commands::Root>(arguments, output, diagnostics) == 0);
+		const auto text = output.str();
+		const auto number_line = text.substr(text.find("--number"), text.find('\n', text.find("--number")) - text.find("--number"));
+		check(number_line.find("Number used by the test command") != std::string::npos);
+	}
+
+	{
+		cli::Table table{
+			.title = {},
+			.columns = {"Name", "State"},
+			.rows = {{"display", "running"}},
+			.show_header = true
+		};
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		cli::Output session(output, diagnostics);
+		session.Write(table);
+		session.Finish();
+		check(output.str() == "Name\tState\ndisplay\trunning\n");
+	}
+
+	{
 		const std::vector<std::string_view> arguments { "-v" };
 		std::ostringstream output;
 		check(cli::RunArguments<output_test::Root, output_test::VersionRegistry>(
@@ -595,6 +719,25 @@ int main() {
 
 	{
 		check(cli::detail::DisplayWidthUtf8("a界e\xCC\x81👩‍💻") == 6);
+	}
+
+	{
+		std::ostringstream output;
+		cli::print_help_rows(output, {
+			{ "      --output-format <value>", "Select output format with --format: auto, text, json, or jsonl" }
+		}, 48);
+		const auto text = output.str();
+		check(text.starts_with("      --output-format <value>\n"));
+		check(text.find("--form\n") == std::string::npos);
+		check(text.find("for\nmat") == std::string::npos);
+		check(text.find("format:") != std::string::npos);
+		std::size_t line_start = 0;
+		while (line_start < text.size()) {
+			const auto line_end = text.find('\n', line_start);
+			const auto line_length = (line_end == std::string::npos ? text.size() : line_end) - line_start;
+			check(line_length <= 48);
+			line_start = line_end == std::string::npos ? text.size() : line_end + 1;
+		}
 	}
 
 	return 0;

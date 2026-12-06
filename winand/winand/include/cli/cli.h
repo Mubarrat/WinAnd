@@ -145,6 +145,10 @@ struct Optional {};
 struct AfterSubcommand {};
 struct AfterSeparator {};
 struct Local {};
+struct Repeatable {};
+
+template<class Group>
+struct OneOfGroup {};
 
 template<FixedString Text>
 struct Description {};
@@ -576,6 +580,51 @@ public:
 
 template<class Parameter>
 inline constexpr bool has_default_v = FindDefault<typename PolicyList<Parameter>::type>::exists;
+
+template<class Policy>
+struct OneOfGroupInfo {
+	static constexpr bool exists = false;
+	using type = void;
+};
+
+template<class Group>
+struct OneOfGroupInfo<OneOfGroup<Group>> {
+	static constexpr bool exists = true;
+	using type = Group;
+};
+
+template<class Policies>
+struct FindOneOfGroup;
+
+template<>
+struct FindOneOfGroup<TypeList<>> {
+	static constexpr bool exists = false;
+	using type = void;
+};
+
+template<class Head, class... Tail>
+struct FindOneOfGroup<TypeList<Head, Tail...>> {
+private:
+	using tail = FindOneOfGroup<TypeList<Tail...>>;
+
+public:
+	static constexpr bool exists = OneOfGroupInfo<Head>::exists || tail::exists;
+	using type = std::conditional_t<OneOfGroupInfo<Head>::exists,
+		typename OneOfGroupInfo<Head>::type, typename tail::type>;
+};
+
+template<class Parameter>
+using ParameterOneOfGroup = FindOneOfGroup<typename PolicyList<Parameter>::type>;
+
+template<class Left, class Right>
+inline constexpr bool shares_one_of_group_v = ParameterOneOfGroup<Left>::exists &&
+	ParameterOneOfGroup<Right>::exists &&
+	std::is_same_v<typename ParameterOneOfGroup<Left>::type,
+		typename ParameterOneOfGroup<Right>::type>;
+
+template<class Parameter>
+inline constexpr bool is_repeatable_v = is_std_vector_v<typename Parameter::value_type> ||
+	has_policy_v<Repeatable, Parameter>;
 
 template<class Parameter>
 inline constexpr bool is_required_v = has_policy_v<Required, Parameter> ||
@@ -1029,6 +1078,11 @@ struct IsGroup<Group<NameSpec, FirstChild, OtherChildren...>> : std::true_type {
 
 template<class T>
 inline constexpr bool is_group_v = IsGroup<T>::value;
+
+template<class GroupType>
+struct GroupHelpDescription {
+	static constexpr std::string_view value{};
+};
 
 // ============================================================================
 // ValueParser customization point
@@ -1736,6 +1790,10 @@ enum class OutputFormat {
 	json,
 	jsonl
 };
+
+struct OutputFormatSelection {};
+struct VerbositySelection {};
+struct ColorSelection {};
 
 enum class ColorMode {
 	automatic,
@@ -3212,10 +3270,41 @@ inline std::string RenderTree(const TreeNode& root) {
 template<>
 struct TextPresenter<Table> {
 	static void Write(const Table& value, const Output& output) {
-		if (!value.title.empty()) output.WriteStyledLine(TextStyle::emphasis, value.title);
-		auto table = value;
-		table.title.clear();
-		output.WriteText(detail::RenderTable(table));
+		if (output.IsInteractiveOutput()) {
+			if (!value.title.empty()) output.WriteStyledLine(TextStyle::emphasis, value.title);
+			auto table = value;
+			table.title.clear();
+			output.WriteText(detail::RenderTable(table));
+			return;
+		}
+		std::string text;
+		const auto append_cell = [&](std::string_view cell) {
+			for (const char character : cell) {
+				if (character == '\t') text += "\\t";
+				else if (character == '\r') text += "\\r";
+				else if (character == '\n') text += "\\n";
+				else text.push_back(character);
+			}
+		};
+		if (!value.title.empty()) {
+			text += value.title;
+			text.push_back('\n');
+		}
+		if (value.show_header) {
+			for (std::size_t index = 0; index < value.columns.size(); ++index) {
+				if (index != 0) text.push_back('\t');
+				append_cell(value.columns[index]);
+			}
+			text.push_back('\n');
+		}
+		for (const auto& row : value.rows) {
+			for (std::size_t index = 0; index < row.size(); ++index) {
+				if (index != 0) text.push_back('\t');
+				append_cell(row[index]);
+			}
+			text.push_back('\n');
+		}
+		output.WriteText(text);
 	}
 };
 
@@ -3617,48 +3706,112 @@ public:
 	static constexpr std::string_view key = head::exists ? head::key : tail::key;
 };
 
+struct HelpRow {
+	std::string signature;
+	std::string description;
+};
+
+template<class NameSet>
+struct HasShortName;
+
+template<FixedString... NamesValue>
+struct HasShortName<Names<NamesValue...>> : std::bool_constant<((
+	NamesValue.view().size() == 2 && NamesValue.view().front() == '-' &&
+	NamesValue.view()[1] != '-') || ...)> {};
+
 template<class Parameter>
-void print_parameter(std::ostream& output, bool group_context = false, const Localization* localization = nullptr) {
-	output << "  ";
-	if constexpr (is_option_v<Parameter> || is_flag_v<Parameter>) {
-		NamesPrinter<typename Parameter::names>::print(output);
+HelpRow make_parameter_help_row(bool group_context, const Localization* localization) {
+	std::ostringstream signature;
+	if constexpr (is_named_parameter_v<Parameter>) {
+		signature << (HasShortName<typename Parameter::names>::value ? "  " : "      ");
+		NamesPrinter<typename Parameter::names>::print(signature);
 		if constexpr (is_option_v<Parameter>) {
 			using value_type = typename Parameter::value_type;
-			if constexpr (is_std_vector_v<value_type>) {
-				output << " <" << value_type_hint<typename IsStdVector<value_type>::value_type>() << "...>";
-			} else if constexpr (is_std_optional_v<value_type>) {
-				output << " <" << value_type_hint<typename IsStdOptional<value_type>::value_type>() << ">";
-			} else {
-				output << " <" << value_type_hint<value_type>() << ">";
-			}
+			if constexpr (is_std_vector_v<value_type>)
+				signature << " <" << value_type_hint<typename IsStdVector<value_type>::value_type>() << "...>";
+			else if constexpr (is_std_optional_v<value_type>)
+				signature << " <" << value_type_hint<typename IsStdOptional<value_type>::value_type>() << ">";
+			else signature << " <" << value_type_hint<value_type>() << ">";
 		}
 	} else if constexpr (is_positional_v<Parameter>) {
-		output << '<' << Parameter::name.view() << '>';
+		signature << "  <" << Parameter::name.view() << '>';
 	} else if constexpr (is_rest_v<Parameter>) {
-		output << '<' << Parameter::name.view() << "...>";
+		signature << "  <" << Parameter::name.view() << "...>";
 	}
-	if constexpr (is_required_v<Parameter>) {
-		output << " (" << (localization ? localization->Translate("cli.required", "required") : "required") << ")";
-	}
+	if constexpr (is_required_v<Parameter>)
+		signature << " (" << (localization ? localization->Translate("cli.required", "required") : "required") << ")";
+
 	using description = FindDescription<typename PolicyList<Parameter>::type>;
+	std::string description_text;
 	if constexpr (description::exists) {
-		auto text = std::string(description::value);
+		description_text = std::string(description::value);
 		if constexpr (description::localized) {
-			if (localization) text = localization->Translate(description::key, description::value);
+			if (localization) description_text = localization->Translate(description::key, description::value);
 		}
-		output << "\n      " << text;
 	}
+	const auto append_note = [&](std::string_view note) {
+		if (!description_text.empty()) description_text += " ";
+		description_text += "[";
+		description_text += note;
+		description_text += "]";
+	};
 	if (group_context && is_named_parameter_v<Parameter>) {
-		if constexpr (ParameterInfo<Parameter>::before_subcommand) {
-			output << " [" << (localization ? localization->Translate("cli.help.before_or_after_subcommand", "before or after subcommand") : "before or after subcommand") << "]";
-		} else {
-			output << " [" << (localization ? localization->Translate("cli.help.after_subcommand", "after subcommand") : "after subcommand") << "]";
+		if constexpr (ParameterInfo<Parameter>::before_subcommand)
+			append_note(localization ? localization->Translate("cli.help.before_or_after_subcommand", "before or after subcommand") : "before or after subcommand");
+		else append_note(localization ? localization->Translate("cli.help.after_subcommand", "after subcommand") : "after subcommand");
+	}
+	if (group_context && (is_positional_v<Parameter> || is_rest_v<Parameter>))
+		append_note(localization ? localization->Translate("cli.help.selected_command_position", "supplied in the selected command's argument position") : "supplied in the selected command's argument position");
+	return {signature.str(), std::move(description_text)};
+}
+
+inline void print_help_rows(std::ostream& output, const std::vector<HelpRow>& rows, std::size_t terminal_width) {
+	std::size_t signature_width = 0;
+	for (const auto& row : rows)
+		signature_width = (std::max)(signature_width, detail::DisplayWidthUtf8(row.signature));
+	const std::size_t description_column = signature_width + 3;
+	constexpr std::size_t minimum_inline_description_width = 24;
+	const bool description_fits_first_line = terminal_width >= description_column + minimum_inline_description_width;
+	const std::size_t continuation_indent = 10;
+	const std::size_t description_indent = description_fits_first_line ? description_column : continuation_indent;
+	const std::size_t text_width = terminal_width > description_indent
+		? terminal_width - description_indent : 1;
+	for (const auto& row : rows) {
+		const auto width = detail::DisplayWidthUtf8(row.signature);
+		output << row.signature;
+		if (row.description.empty()) {
+			output << '\n';
+			continue;
 		}
+		if (description_fits_first_line) {
+			output << std::string(signature_width - width + 3, ' ');
+		} else {
+			output << '\n' << std::string(description_indent, ' ');
+		}
+		std::size_t offset = 0;
+		std::size_t line_width = 0;
+		while (offset < row.description.size()) {
+			while (offset < row.description.size() && row.description[offset] == ' ') ++offset;
+			if (offset == row.description.size()) break;
+			const auto word_end = row.description.find(' ', offset);
+			const auto word_length = (word_end == std::string::npos ? row.description.size() : word_end) - offset;
+			const auto word = std::string_view(row.description).substr(offset, word_length);
+			const auto word_width = detail::DisplayWidthUtf8(word);
+			const auto separator_width = line_width == 0 ? 0u : 1u;
+			if (line_width != 0 && line_width + separator_width + word_width > text_width) {
+				output << '\n' << std::string(description_indent, ' ');
+				line_width = 0;
+			}
+			if (line_width != 0) {
+				output << ' ';
+				++line_width;
+			}
+			output.write(word.data(), static_cast<std::streamsize>(word.size()));
+			line_width += word_width;
+			offset += word_length;
+		}
+		output << '\n';
 	}
-	if (group_context && (is_positional_v<Parameter> || is_rest_v<Parameter>)) {
-		output << " [" << (localization ? localization->Translate("cli.help.selected_command_position", "supplied in the selected command's argument position") : "supplied in the selected command's argument position") << "]";
-	}
-	output << '\n';
 }
 
 template<class List>
@@ -3666,8 +3819,12 @@ struct ParameterPrinter;
 
 template<class... Parameters>
 struct ParameterPrinter<TypeList<Parameters...>> {
-	static void print(std::ostream& output, bool group_context = false, const Localization* localization = nullptr) {
-		(print_parameter<Parameters>(output, group_context, localization), ...);
+	static void print(std::ostream& output, bool group_context = false, const Localization* localization = nullptr,
+		std::size_t terminal_width = 80) {
+		std::vector<HelpRow> rows;
+		rows.reserve(sizeof...(Parameters));
+		(rows.push_back(make_parameter_help_row<Parameters>(group_context, localization)), ...);
+		print_help_rows(output, rows, terminal_width);
 	}
 };
 
@@ -3690,27 +3847,37 @@ struct CommandAliasPrinter {
 };
 
 template<class Child>
-void print_child_help_line(std::ostream& output, const Localization* localization = nullptr) {
-	output << "  " << Child::name.view();
-	CommandAliasPrinter<Child::name_spec>::print(output);
-	if constexpr (!is_group_v<Child>) {
-		using help_info = CommandHelpInfo<typename Child::help_policy>;
-		if constexpr (help_info::localized) {
-			const auto description = localization
-				? localization->Translate(help_info::key, Child::help.view())
-				: std::string(Child::help.view());
-			if (!description.empty()) output << "  " << description;
-		} else if constexpr (Child::help.view().size() > 0) {
-			output << "  " << Child::help.view();
-		}
+HelpRow make_child_help_row(const Localization* localization) {
+	std::ostringstream signature;
+	signature << "  " << Child::name.view();
+	std::vector<std::string> aliases;
+	append_command_aliases<Child::name_spec>(aliases);
+	if (!aliases.empty()) {
+		signature << " (aliases: ";
+		for (std::size_t index = 0; index < aliases.size(); ++index)
+			signature << (index == 0 ? "" : ", ") << aliases[index];
+		signature << ')';
 	}
-	output << '\n';
+	std::string description;
+	if constexpr (is_group_v<Child>) {
+		description = std::string(GroupHelpDescription<Child>::value);
+	} else {
+		using help_info = CommandHelpInfo<typename Child::help_policy>;
+		if constexpr (help_info::localized)
+			description = localization ? localization->Translate(help_info::key, Child::help.view()) : std::string(Child::help.view());
+		else description = std::string(Child::help.view());
+	}
+	return {signature.str(), std::move(description)};
 }
 
 template<class... Children>
 struct ChildHelpPrinter<TypeList<Children...>> {
-	static void print(std::ostream& output, const Localization* localization = nullptr) {
-		(print_child_help_line<Children>(output, localization), ...);
+	static void print(std::ostream& output, const Localization* localization = nullptr,
+		std::size_t terminal_width = 80) {
+		std::vector<HelpRow> rows;
+		rows.reserve(sizeof...(Children));
+		(rows.push_back(make_child_help_row<Children>(localization)), ...);
+		print_help_rows(output, rows, terminal_width);
 	}
 };
 
@@ -3745,7 +3912,8 @@ struct CommandUsagePrinter<TypeList<Parameters...>> {
 };
 
 template<class Tree, class GlobalParameters = TypeList<>>
-void PrintHelp(std::ostream& output, std::string_view path = {}, const Localization* localization = nullptr) {
+void PrintHelp(std::ostream& output, std::string_view path = {}, const Localization* localization = nullptr,
+	std::size_t terminal_width = 80) {
 	if (path.empty()) {
 		path = Tree::name.view();
 	}
@@ -3757,18 +3925,18 @@ void PrintHelp(std::ostream& output, std::string_view path = {}, const Localizat
 		using promoted = typename Tree::promoted_parameters;
 		if constexpr (!std::is_same_v<promoted, TypeList<>>) {
 			output << (localization ? localization->Translate("cli.help.shared_parameters_heading", "Shared parameters") : "Shared parameters") << ":\n";
-			ParameterPrinter<promoted>::print(output, true, localization);
+			ParameterPrinter<promoted>::print(output, true, localization, terminal_width);
 			output << '\n';
 		}
 		output << (localization ? localization->Translate("cli.help.commands", "Commands") : "Commands") << ":\n";
-		ChildHelpPrinter<typename Tree::children>::print(output, localization);
+		ChildHelpPrinter<typename Tree::children>::print(output, localization, terminal_width);
 	} else {
 		output << (localization ? localization->Translate("cli.help.usage", "Usage") : "Usage") << ": " << path;
 		CommandUsagePrinter<typename Tree::parameters>::print(output);
 		output << "\n\n";
 		if constexpr (!std::is_same_v<typename Tree::parameters, TypeList<>>) {
 			output << (localization ? localization->Translate("cli.help.parameters", "Parameters") : "Parameters") << ":\n";
-			ParameterPrinter<typename Tree::parameters>::print(output, false, localization);
+			ParameterPrinter<typename Tree::parameters>::print(output, false, localization, terminal_width);
 		}
 		using help_info = CommandHelpInfo<typename Tree::help_policy>;
 		if constexpr (help_info::localized) {
@@ -3782,7 +3950,7 @@ void PrintHelp(std::ostream& output, std::string_view path = {}, const Localizat
 	}
 	if constexpr (!std::is_same_v<GlobalParameters, TypeList<>>) {
 		output << "\n" << (localization ? localization->Translate("cli.help.global_options", "Global options") : "Global options") << ":\n";
-		ParameterPrinter<GlobalParameters>::print(output, false, localization);
+		ParameterPrinter<GlobalParameters>::print(output, false, localization, terminal_width);
 	}
 }
 
@@ -3845,19 +4013,32 @@ struct GlobalOptionTraits<GlobalOptions<Extensions...>> {
 };
 
 template<class Tree, class GlobalParameters>
+winand::Value HelpDocument(std::string_view path, const Localization* localization);
+
+template<class Tree, class GlobalParameters>
 void WriteHelp(Output& output, std::string_view path) {
-	std::ostringstream stream;
 	const auto localization = output.LocalizationContext();
-	PrintHelp<Tree, GlobalParameters>(stream, path, &localization);
-	output.WriteText(stream.str());
+	const auto format = output.Options().format;
+	if (format == OutputFormat::json || format == OutputFormat::jsonl) {
+		output.Write(HelpDocument<Tree, GlobalParameters>(path, &localization));
+	} else {
+		std::ostringstream stream;
+		PrintHelp<Tree, GlobalParameters>(stream, path, &localization, output.TerminalWidth());
+		output.WriteText(stream.str());
+	}
 }
 
 template<class Tree, class GlobalParameters>
 void WriteHelpToOutput(Output& output, std::string_view path) {
-	std::ostringstream stream;
 	const auto localization = output.LocalizationContext();
-	PrintHelp<Tree, GlobalParameters>(stream, path, &localization);
-	output.WriteText(stream.str());
+	const auto format = output.Options().format;
+	if (format == OutputFormat::json || format == OutputFormat::jsonl) {
+		output.Write(HelpDocument<Tree, GlobalParameters>(path, &localization));
+	} else {
+		std::ostringstream stream;
+		PrintHelp<Tree, GlobalParameters>(stream, path, &localization, output.TerminalWidth());
+		output.WriteText(stream.str());
+	}
 }
 
 template<class Extension>
@@ -3914,15 +4095,21 @@ GlobalResult ApplyGlobalExtensions(GlobalContext& context, const Tuple& values) 
 }
 
 using HelpFlag = Flag<Names<"-h", "--help">, LocalizedDescription<"cli.option.help", "Show this help message">>;
-using VerboseFlag = Flag<Names<"-V", "--verbose">, LocalizedDescription<"cli.option.verbose", "Increase output verbosity; repeat for debug output">>;
-using QuietFlag = Flag<Names<"-q", "--quiet">, LocalizedDescription<"cli.option.quiet", "Suppress status and warning messages">>;
-using NoColorFlag = Flag<Names<"--no-color">, LocalizedDescription<"cli.option.no_color", "Disable colored output">>;
+using VerboseFlag = Flag<Names<"-V", "--verbose">,
+	LocalizedDescription<"cli.option.verbose", "Increase output verbosity; repeat for debug output">,
+	Repeatable, OneOfGroup<VerbositySelection>>;
+using QuietFlag = Flag<Names<"-q", "--quiet">,
+	LocalizedDescription<"cli.option.quiet", "Suppress status and warning messages">,
+	OneOfGroup<VerbositySelection>>;
+using NoColorFlag = Flag<Names<"--no-color">,
+	LocalizedDescription<"cli.option.no_color", "Disable colored output">,
+	OneOfGroup<ColorSelection>>;
 using OutputFormatOption = Option<OutputFormat, Names<"--format", "--output-format">,
 	LocalizedDescription<"cli.option.output", "Select output format with --format: auto, text, json, or jsonl">,
-	DefaultValue<OutputFormat::automatic>>;
+	DefaultValue<OutputFormat::automatic>, OneOfGroup<OutputFormatSelection>>;
 using ColorModeOption = Option<ColorMode, Names<"--color">,
 	LocalizedDescription<"cli.option.color", "Color policy: auto, always, or never">,
-	DefaultValue<ColorMode::automatic>>;
+	DefaultValue<ColorMode::automatic>, OneOfGroup<ColorSelection>>;
 using InteractiveModeOption = Option<InteractiveMode, Names<"--interactive">,
 	LocalizedDescription<"cli.option.interactive", "Interactive rendering: auto, always, or never">,
 	DefaultValue<InteractiveMode::automatic>>;
@@ -4146,6 +4333,30 @@ bool parse_parameter_value(std::string_view text, Parameter& parameter, std::str
 	return ValueParser<typename Parameter::value_type>::parse(text, parameter.value, error);
 }
 
+template<class NameSet>
+struct FirstName;
+
+template<FixedString First, FixedString... Rest>
+struct FirstName<Names<First, Rest...>> {
+	static constexpr auto value = First;
+};
+
+template<class NameSet>
+struct FirstLongName;
+
+template<FixedString Only>
+struct FirstLongName<Names<Only>> {
+	static constexpr auto value = Only;
+};
+
+template<FixedString First, FixedString Second, FixedString... Rest>
+struct FirstLongName<Names<First, Second, Rest...>> {
+	static constexpr auto value = [] {
+		if constexpr (First.view().starts_with("--")) return First;
+		else return FirstLongName<Names<Second, Rest...>>::value;
+	}();
+};
+
 template<std::size_t I, class... Parameters>
 int parse_option_recursive(
 	std::string_view name,
@@ -4162,11 +4373,29 @@ int parse_option_recursive(
 		using parameter_type = std::tuple_element_t<I, std::tuple<Parameters...>>;
 		if constexpr (is_named_parameter_v2<parameter_type>) {
 			if (parameter_matches_name<parameter_type>(name)) {
-					if (seen[I]) {
-					if constexpr (!is_std_vector_v<typename parameter_type::value_type> && !is_flag_v<parameter_type>) {
+				if (seen[I]) {
+					if constexpr (!is_repeatable_v<parameter_type>) {
 						error = "option '" + std::string(name) + "' was specified more than once";
 						return OptionParseState::failed;
 					}
+				}
+				bool group_conflict = false;
+				std::string conflicting_name;
+				[&]<std::size_t... J>(std::index_sequence<J...>) {
+					(( [&] {
+						using other_type = std::tuple_element_t<J, std::tuple<Parameters...>>;
+						if constexpr (J != I && is_named_parameter_v2<other_type> &&
+							shares_one_of_group_v<parameter_type, other_type>) {
+							if (seen[J]) {
+								group_conflict = true;
+								conflicting_name = std::string(FirstLongName<typename other_type::names>::value.view());
+							}
+						}
+					}()), ...);
+				}(std::make_index_sequence<sizeof...(Parameters)>{});
+				if (group_conflict) {
+					error = "option '" + conflicting_name + "' cannot be combined with '" + std::string(name) + "'";
+					return OptionParseState::failed;
 				}
 				if constexpr (is_flag_v<parameter_type>) {
 					if (has_inline_value) {
@@ -4282,14 +4511,6 @@ template<class Tuple, std::size_t... I>
 void initialize_defaults(Tuple& values, std::index_sequence<I...>) {
 	(initialize_default(std::get<I>(values)), ...);
 }
-
-template<class NameSet>
-struct FirstName;
-
-template<FixedString First, FixedString... Rest>
-struct FirstName<Names<First, Rest...>> {
-	static constexpr auto value = First;
-};
 
 template<class Parameter>
 std::string parameter_display_name() {
@@ -4568,6 +4789,148 @@ std::array<bool, Count> ArraySlice(const std::array<bool, N>& values) {
 template<class Tree, class GlobalParameterList>
 void HelpOutputThunk(Output& output, std::string_view path) {
 	WriteHelp<Tree, GlobalParameterList>(output, path);
+}
+
+template<class NameSet>
+struct HelpNamesSchema;
+
+template<FixedString... NamesValue>
+struct HelpNamesSchema<Names<NamesValue...>> {
+	static winand::Value Convert() {
+		winand::Value::Array names;
+		(names.emplace_back(ToValue<std::string_view>::Convert(NamesValue.view())), ...);
+		return winand::Value{std::move(names)};
+	}
+};
+
+template<class Parameter>
+winand::Value HelpParameterSchema(const Localization* localization) {
+	std::string kind;
+	std::string value_hint;
+	if constexpr (is_flag_v<Parameter>) {
+		kind = "flag";
+	} else if constexpr (is_option_v<Parameter>) {
+		kind = "option";
+		using value_type = typename Parameter::value_type;
+		value_hint = "<";
+		if constexpr (is_std_vector_v<value_type>) {
+			value_hint += value_type_hint<typename IsStdVector<value_type>::value_type>();
+			value_hint += "...";
+		} else if constexpr (is_std_optional_v<value_type>) {
+			value_hint += value_type_hint<typename IsStdOptional<value_type>::value_type>();
+		} else {
+			value_hint += value_type_hint<value_type>();
+		}
+		value_hint += ">";
+	} else if constexpr (is_positional_v<Parameter>) {
+		kind = "positional";
+	} else {
+		kind = "rest";
+	}
+	using description = FindDescription<typename PolicyList<Parameter>::type>;
+	std::string description_text;
+	if constexpr (description::exists) {
+		description_text = std::string(description::value);
+		if constexpr (description::localized) {
+			if (localization) description_text = localization->Translate(description::key, description::value);
+		}
+	}
+	winand::Value::Array names;
+	if constexpr (is_named_parameter_v<Parameter>) {
+		auto name_values = HelpNamesSchema<typename Parameter::names>::Convert();
+		names = std::move(std::get<winand::Value::Array>(name_values.data));
+	}
+	winand::Value::Object result{
+		{L"kind", ToValue<std::string>::Convert(kind)},
+		{L"names", winand::Value{std::move(names)}},
+		{L"value_hint", ToValue<std::string>::Convert(value_hint)},
+		{L"description", ToValue<std::string>::Convert(description_text)},
+		{L"required", ToValue<bool>::Convert(is_required_v<Parameter>)}
+	};
+	if constexpr (is_positional_v<Parameter> || is_rest_v<Parameter>)
+		result.emplace(L"name", ToValue<std::string_view>::Convert(Parameter::name.view()));
+	return winand::Value{std::move(result)};
+}
+
+template<class List>
+struct HelpParameterListSchema;
+
+template<class... Parameters>
+struct HelpParameterListSchema<TypeList<Parameters...>> {
+	static winand::Value Convert(const Localization* localization) {
+		winand::Value::Array values;
+		values.reserve(sizeof...(Parameters));
+		(values.push_back(HelpParameterSchema<Parameters>(localization)), ...);
+		return winand::Value{std::move(values)};
+	}
+};
+
+template<class Child>
+winand::Value HelpChildSchema(const Localization* localization) {
+	std::vector<std::string> aliases;
+	append_command_aliases<Child::name_spec>(aliases);
+	std::string description;
+	if constexpr (is_group_v<Child>) {
+		description = std::string(GroupHelpDescription<Child>::value);
+	} else {
+		using help_info = CommandHelpInfo<typename Child::help_policy>;
+		if constexpr (help_info::localized)
+			description = localization ? localization->Translate(help_info::key, Child::help.view()) : std::string(Child::help.view());
+		else description = std::string(Child::help.view());
+	}
+	return winand::Value{winand::Value::Object{
+		{L"name", ToValue<std::string_view>::Convert(Child::name.view())},
+		{L"aliases", ToValue<std::vector<std::string>>::Convert(aliases)},
+		{L"description", ToValue<std::string>::Convert(description)},
+		{L"kind", ToValue<std::string>::Convert(is_group_v<Child> ? "group" : "command")}
+	}};
+}
+
+template<class List>
+struct HelpChildrenSchema;
+
+template<class... Children>
+struct HelpChildrenSchema<TypeList<Children...>> {
+	static winand::Value Convert(const Localization* localization) {
+		winand::Value::Array values;
+		values.reserve(sizeof...(Children));
+		(values.push_back(HelpChildSchema<Children>(localization)), ...);
+		return winand::Value{std::move(values)};
+	}
+};
+
+template<class Tree, class GlobalParameters>
+winand::Value HelpDocument(std::string_view path, const Localization* localization) {
+	std::ostringstream usage;
+	usage << path;
+	if constexpr (is_group_v<Tree>) {
+		usage << " [" << (localization
+			? localization->Translate("cli.help.shared_parameters", "shared parameters")
+			: "shared parameters") << "] <" << (localization
+			? localization->Translate("cli.help.command", "command")
+			: "command") << "> [" << (localization
+			? localization->Translate("cli.help.arguments", "arguments")
+			: "arguments") << "]";
+	} else {
+		CommandUsagePrinter<typename Tree::parameters>::print(usage);
+	}
+	winand::Value::Object document{
+		{L"usage", ToValue<std::string>::Convert(usage.str())},
+		{L"global_options", HelpParameterListSchema<GlobalParameters>::Convert(localization)}
+	};
+	if constexpr (is_group_v<Tree>) {
+		document.emplace(L"commands", HelpChildrenSchema<typename Tree::children>::Convert(localization));
+		document.emplace(L"shared_parameters", HelpParameterListSchema<typename Tree::promoted_parameters>::Convert(localization));
+	} else {
+		document.emplace(L"parameters", HelpParameterListSchema<typename Tree::parameters>::Convert(localization));
+		using help_info = CommandHelpInfo<typename Tree::help_policy>;
+		std::string description;
+		if constexpr (help_info::localized)
+			description = localization ? localization->Translate(help_info::key, Tree::help.view()) : std::string(Tree::help.view());
+		else description = std::string(Tree::help.view());
+		document.emplace(L"description", ToValue<std::string>::Convert(description));
+	}
+	return winand::Value{std::move(document)};
 }
 
 template<class Tree, class Registry>

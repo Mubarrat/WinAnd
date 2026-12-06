@@ -228,6 +228,19 @@ winand doctor --json
 winand app build app.apk --json
 ```
 
+`--json` and `--format` select the same output mode and cannot be combined.
+`--quiet` and `--verbose` are mutually exclusive; repeat `-V` to request debug
+verbosity. Repeating a scalar option or non-repeatable flag is a parse error
+with exit code 2. Repeated vector options such as `--package` remain supported.
+
+Help output stays aligned plain text in text mode. With `--format json` or
+`--format jsonl`, help emits a compact object containing usage, commands or
+parameters, and global options. `app list`, `runtime list`, and `service list`
+render aligned tables in an interactive terminal and tab-separated rows when
+output is redirected. JSON inventory output remains command-specific. The
+service registry currently records service name, running state, and automatic
+start state; it does not expose Binder handles or process IDs.
+
 For `run --json`, select a runtime via an override, sidecar config, or
 unambiguous registration. JSON mode returns an error when runtime selection
 would require a prompt. Guest output is redirected to standard error, and
@@ -273,9 +286,13 @@ The normal build prepares supported native libraries and binary plans and copies
 `build/winand/winandsys/bin/android`. It caches the image at
 `build/winand/winandsys/aosp-downloads/<branch>/<target>/system.img` and reuses
 it on later builds; remove that specific image to fetch a newer CI build.
-The raw extracted system tree also has a content-keyed cache. Relinking the
-host unpacker no longer invalidates that cache; changes to the unpacker or
-package-reader source, extraction tools, cleanup rules, notices, or image do.
+The raw extracted system tree has a content-keyed cache in
+`%LOCALAPPDATA%/WinAnd/aosp-cache` (override it with
+`WINAND_AOSP_CACHE_DIR`). It is shared across Debug and Release build trees
+and survives CMake clean. Its key tracks the source extraction rules, image,
+notices, package reader, and extraction tools; relinking the unpacker does not
+invalidate it. Prepared-library reuse is keyed to the native preparer sources
+and inputs, not the Debug or Release executable bytes.
 
 To use an existing local image instead, pass `WINAND_AOSP_SYSTEM_IMAGE`.
 WinAnd accepts raw ext4 and EROFS images and expands Android sparse images
@@ -308,7 +325,8 @@ APEX names in the system image. Verify the image's provenance and shipped
 file licenses separately.
 All Windows presets share `build/winand`. Reconfigure with the desired
 preset before switching between Debug, Release, and the Android-enabled build.
-Extraction tools and staged files live under `build/winand/winandsys`.
+Extraction tools and staged files live under `build/winand/winandsys`; the
+persistent raw AOSP extraction cache remains outside that build directory.
 The extracted system goes to `build/winand/winandsys/system`. The system
 framework stays under `framework/`. ART retains its APEX paths under
 `apex/com.android.art/`, including `lib64/libart.so` and

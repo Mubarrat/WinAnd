@@ -12,6 +12,9 @@ namespace winand::commands::schema::app {
 namespace parameters {
 namespace cli = winand::cli;
 
+struct InstallScopeSelection {};
+struct RuntimeSelection {};
+
 using File = cli::Positional<std::filesystem::path, "file", cli::Description<"Primary APK/package file">>;
 using Packages = cli::Option<std::vector<std::filesystem::path>, cli::Names<"--package">,
 	cli::Description<"Additional split package file (repeatable)">>;
@@ -27,13 +30,17 @@ using System = cli::Flag<cli::Names<"--system">,
 using Target = cli::Positional<std::string, "target",
 	cli::Description<"Installed app ID, package name, or executable path">>;
 using User = cli::Flag<cli::Names<"--user">,
-	cli::Description<"Use the per-user installation">>;
+	cli::Description<"Use the per-user installation">,
+	cli::OneOfGroup<InstallScopeSelection>>;
 using ScopeSystem = cli::Flag<cli::Names<"--system">,
-	cli::Description<"Use the system-wide installation">>;
+	cli::Description<"Use the system-wide installation">,
+	cli::OneOfGroup<InstallScopeSelection>>;
 using RuntimeFolder = cli::Option<std::filesystem::path, cli::Names<"--winandsys">,
-	cli::Description<"WinAndSys runtime folder">>;
+	cli::Description<"WinAndSys runtime folder">,
+	cli::OneOfGroup<RuntimeSelection>>;
 using RuntimeName = cli::Option<std::string, cli::Names<"--runtime">,
-	cli::Description<"Registered runtime folder name">>;
+	cli::Description<"Registered runtime folder name">,
+	cli::OneOfGroup<RuntimeSelection>>;
 using AppArguments = cli::Rest<std::string, "arguments", cli::AfterSeparator>;
 }
 
@@ -164,3 +171,15 @@ using Group = winand::cli::Group<
 	Update>;
 
 } // namespace winand::commands::schema::app
+
+namespace winand::cli {
+template<>
+struct GroupHelpDescription<winand::commands::schema::app::Group> {
+	static constexpr std::string_view value = "Inspect, package, install, and run Android apps";
+};
+
+template<>
+struct GroupHelpDescription<winand::commands::schema::app::Clear> {
+	static constexpr std::string_view value = "Remove app data or cache";
+};
+} // namespace winand::cli

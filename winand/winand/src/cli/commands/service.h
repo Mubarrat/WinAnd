@@ -57,3 +57,10 @@ WINAND_SERVICE_COMMAND(Remove, "remove", "Remove a runtime service")
 using Group = cli::Group<"service", Add, List, Start, Stop, Restart, Status, Remove>;
 
 } // namespace winand::commands::schema::service
+
+namespace winand::cli {
+template<>
+struct GroupHelpDescription<winand::commands::schema::service::Group> {
+	static constexpr std::string_view value = "Inspect and manage services in a runtime";
+};
+} // namespace winand::cli

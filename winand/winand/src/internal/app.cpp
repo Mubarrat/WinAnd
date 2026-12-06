@@ -159,13 +159,21 @@ void ListApps(Output& output) {
         output.Write(Value{Value::Object{{L"apps", Value{std::move(records)}}}});
         return;
     }
-    if (apps.empty())
-        output.WriteLine("No installed WinAnd apps.");
+    winand::cli::Table table{
+        .title = {},
+        .columns = {"App Name", "Package ID", "Version", "Install Scope"},
+        .rows = {}
+    };
+    table.rows.reserve(apps.size());
     for (const auto& app : apps) {
-        const auto line = app.id + L"  " + app.name + L"  " + app.version +
-            (app.system ? L"  [system]  " : L"  [user]  ") + app.executable.wstring();
-        output.WriteLine(encode_text(line, Encoding::Utf8));
+        table.rows.push_back({
+            encode_text(app.name, Encoding::Utf8),
+            encode_text(app.package, Encoding::Utf8),
+            encode_text(app.version, Encoding::Utf8),
+            app.system ? "System" : "User"
+        });
     }
+    output.Write(table);
 }
 
 void Inspect(const AppSelector& selector, Output& output) {

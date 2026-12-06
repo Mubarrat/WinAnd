@@ -10,7 +10,9 @@ namespace cli = winand::cli;
 using Root = cli::Group<"winand", app::Group, app::Build, app::Install, app::Run, app::Inspect, runtime::Group,
                         doctor::Command, service::Group>;
 
-using JsonFlag = cli::Flag<cli::Names<"--json">, cli::Description<"Emit machine-readable JSON output">>;
+using JsonFlag = cli::Flag<cli::Names<"--json">,
+	cli::Description<"Emit machine-readable JSON output">,
+	cli::OneOfGroup<cli::OutputFormatSelection>>;
 
 inline void ConfigureJson(cli::GlobalContext& context, const JsonFlag& parameter) {
 	if (parameter.value) context.output.SetFormat(cli::OutputFormat::json);

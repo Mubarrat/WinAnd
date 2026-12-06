@@ -103,7 +103,12 @@ if(EXISTS "${OUTPUT}" AND NOT EXISTS "${OUTPUT}/.winand-aosp-prebuilts")
     endif()
 endif()
 set(work "${OUTPUT}.extract")
-set(extraction_cache "${OUTPUT}.extraction-cache")
+if(NOT DEFINED CACHE_DIR OR "${CACHE_DIR}" STREQUAL "")
+    message(FATAL_ERROR "CACHE_DIR is required for persistent AOSP extraction caching")
+endif()
+get_filename_component(CACHE_DIR "${CACHE_DIR}" ABSOLUTE)
+file(MAKE_DIRECTORY "${CACHE_DIR}/extraction")
+file(LOCK "${CACHE_DIR}/extraction.lock" GUARD PROCESS TIMEOUT 3600)
 file(LOCK "${OUTPUT}.stage.lock" GUARD PROCESS TIMEOUT 0)
 set(reparse_cleanup "${CMAKE_CURRENT_LIST_DIR}/RemoveAospReparsePoints.ps1")
 include("${CMAKE_CURRENT_LIST_DIR}/AospExtractionCacheKey.cmake")
@@ -123,18 +128,54 @@ endif()
 winand_compute_aosp_extraction_cache_keys(extraction ${extraction_key_arguments})
 set(extraction_key "${extraction_CURRENT}")
 set(legacy_extraction_key "${extraction_LEGACY}")
+set(extraction_cache "${CACHE_DIR}/extraction/${extraction_key}")
+set(legacy_build_extraction_cache "${OUTPUT}.extraction-cache")
 file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/AospExtractionCacheKey.cmake" extraction_key_script_hash)
 file(SHA256 "${CMAKE_SCRIPT_MODE_FILE}" stage_script_hash)
 file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/PrepareAospLibrary.cmake" worker_hash)
 set(stage_identity
     "${image_sha256}\n${stage_script_hash}\n${worker_hash}\n${extraction_key_script_hash}\n${PREPARE_NATIVE}\n${fips_symbols_viewer_url}")
-foreach(input IN ITEMS "${UNPACK_SYSTEM}" "${EROFS}" "${SEVEN_ZR}" "${SEVEN_Z_INSTALLER}"
-                       "${IMAGE_NOTICES}" "${NATIVE_PREP}" "${OBJDUMP}")
+foreach(input IN ITEMS "${EROFS}" "${SEVEN_ZR}" "${SEVEN_Z_INSTALLER}"
+                       "${IMAGE_NOTICES}" "${OBJDUMP}")
     if(input AND EXISTS "${input}")
         file(SHA256 "${input}" input_hash)
         string(APPEND stage_identity "\n${input}\n${input_hash}")
     endif()
 endforeach()
+if(PREPARE_NATIVE)
+    file(GLOB_RECURSE preparation_headers LIST_DIRECTORIES FALSE
+        "${CMAKE_CURRENT_LIST_DIR}/../winand_runtime/include/*.h"
+        "${CMAKE_CURRENT_LIST_DIR}/../winand_runtime/include/*.hpp"
+        "${CMAKE_CURRENT_LIST_DIR}/../../winand/winand/include/*.h"
+        "${CMAKE_CURRENT_LIST_DIR}/../../winand/winand/include/*.hpp"
+        "${CMAKE_CURRENT_LIST_DIR}/../../winand/winand/src/*.h"
+        "${CMAKE_CURRENT_LIST_DIR}/../../winand/winand/src/*.hpp"
+        "${CMAKE_CURRENT_LIST_DIR}/../../common/include/*.h"
+        "${CMAKE_CURRENT_LIST_DIR}/../../common/include/*.hpp")
+    file(GLOB_RECURSE preparation_common_sources LIST_DIRECTORIES FALSE
+        "${CMAKE_CURRENT_LIST_DIR}/../../common/src/*.c"
+        "${CMAKE_CURRENT_LIST_DIR}/../../common/src/*.cpp")
+    set(preparation_inputs ${preparation_headers} ${preparation_common_sources})
+    list(APPEND preparation_inputs
+            "${CMAKE_CURRENT_LIST_DIR}/../winand_runtime/CMakeLists.txt"
+            "${CMAKE_CURRENT_LIST_DIR}/../../common/CMakeLists.txt"
+            "${CMAKE_CURRENT_LIST_DIR}/../winand_runtime/tools/prepare_aot.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/../winand_runtime/tools/aosp_symbol_archive.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/../winand_runtime/src/guest_fips.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/../../winand/winand/src/zip_inflate.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/../../winand/winand/src/native_preparation.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/../../common/src/package_file.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/../../common/include/package_file.h")
+    list(REMOVE_DUPLICATES preparation_inputs)
+    list(SORT preparation_inputs)
+    foreach(input IN LISTS preparation_inputs)
+        if(NOT EXISTS "${input}")
+            message(FATAL_ERROR "AOSP preparation source is missing: ${input}")
+        endif()
+        file(SHA256 "${input}" input_hash)
+        string(APPEND stage_identity "\n${input}\n${input_hash}")
+    endforeach()
+endif()
 if(FIPS_LAYOUT_DIR)
     file(GLOB layouts LIST_DIRECTORIES FALSE "${FIPS_LAYOUT_DIR}/*.bin")
     foreach(layout IN LISTS layouts)
@@ -162,6 +203,27 @@ if(EXISTS "${extraction_cache}/key" AND
    EXISTS "${extraction_cache}/staged/framework/framework.jar" AND
    EXISTS "${extraction_cache}/staged/apex/com.android.art/lib64/libart.so")
     file(READ "${extraction_cache}/key" saved_extraction)
+endif()
+if(EXISTS "${extraction_cache}" AND
+   NOT saved_extraction STREQUAL extraction_key AND
+   NOT saved_extraction STREQUAL legacy_extraction_key)
+    file(REMOVE_RECURSE "${extraction_cache}")
+    set(saved_extraction "")
+endif()
+if(NOT saved_extraction AND EXISTS "${legacy_build_extraction_cache}/key" AND
+   EXISTS "${legacy_build_extraction_cache}/staged/framework/framework.jar" AND
+   EXISTS "${legacy_build_extraction_cache}/staged/apex/com.android.art/lib64/libart.so")
+    file(READ "${legacy_build_extraction_cache}/key" saved_extraction)
+    if(saved_extraction STREQUAL extraction_key OR saved_extraction STREQUAL legacy_extraction_key)
+        set(migration_cache "${CACHE_DIR}/extraction/.${extraction_key}.migration")
+        file(REMOVE_RECURSE "${migration_cache}")
+        file(MAKE_DIRECTORY "${migration_cache}")
+        file(COPY "${legacy_build_extraction_cache}/staged" DESTINATION
+            "${migration_cache}")
+        file(WRITE "${migration_cache}/key" "${extraction_key}")
+        file(RENAME "${migration_cache}" "${extraction_cache}")
+        set(saved_extraction "${extraction_key}")
+    endif()
 endif()
 if(saved_extraction STREQUAL extraction_key OR saved_extraction STREQUAL legacy_extraction_key)
     message(STATUS "Reusing the extracted AOSP system image")
@@ -305,13 +367,19 @@ file(GLOB_RECURSE asan_libraries LIST_DIRECTORIES FALSE
 foreach(library IN LISTS asan_libraries)
     file(REMOVE "${library}")
 endforeach()
-file(REMOVE_RECURSE "${extraction_cache}")
-file(MAKE_DIRECTORY "${extraction_cache}")
 execute_process(COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
     -File "${reparse_cleanup}" -Root "${work}/staged" COMMAND_ERROR_IS_FATAL ANY)
-file(COPY "${work}/staged" DESTINATION "${extraction_cache}")
-file(WRITE "${extraction_cache}/key.tmp" "${extraction_key}")
-file(RENAME "${extraction_cache}/key.tmp" "${extraction_cache}/key")
+if(NOT EXISTS "${extraction_cache}/key" OR
+   NOT EXISTS "${extraction_cache}/staged/framework/framework.jar" OR
+   NOT EXISTS "${extraction_cache}/staged/apex/com.android.art/lib64/libart.so")
+    file(REMOVE_RECURSE "${extraction_cache}")
+    set(extraction_cache_temp "${CACHE_DIR}/extraction/.${extraction_key}.tmp")
+    file(REMOVE_RECURSE "${extraction_cache_temp}")
+    file(MAKE_DIRECTORY "${extraction_cache_temp}")
+    file(COPY "${work}/staged" DESTINATION "${extraction_cache_temp}")
+    file(WRITE "${extraction_cache_temp}/key" "${extraction_key}")
+    file(RENAME "${extraction_cache_temp}" "${extraction_cache}")
+endif()
 endif()
 file(MAKE_DIRECTORY "${work}/receipts")
 file(WRITE "${work}/extracted.key.tmp" "${stage_key}")

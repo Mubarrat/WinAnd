@@ -22,7 +22,15 @@ The standard Windows CMake presets download the image ZIP from the
 `aosp_cf_x86_64_only_phone-userdebug` target on `aosp-android-latest-release`
 when no local `WINAND_AOSP_SYSTEM_IMAGE` is configured, then extract its
 `system.img` or `super.img`. The image and extraction tools stay in the build
-tree. Set `WINAND_FETCH_AOSP_PREBUILTS=OFF` for offline builds. The AOSP
+tree. Raw extracted system files are cached by content under
+`%LOCALAPPDATA%/WinAnd/aosp-cache` by default; `WINAND_AOSP_CACHE_DIR` can
+select another persistent location. This cache survives CMake clean and is
+shared across Debug and Release configurations. The extraction key includes
+the image, extraction sources and rules, notices, package reader, and external
+extraction tools, but excludes configuration-specific compiled helper binaries.
+Prepared AOT reuse follows source and preparation inputs, so switching between
+Debug and Release does not by itself invalidate the staged tree. Set
+`WINAND_FETCH_AOSP_PREBUILTS=OFF` for offline builds. The AOSP
 staging target runs `winand_native_prep aot-plan` on each x86-64
 shared object in the private extracted tree. It emits packed FS/GS thunk
 templates and, when syscall instructions exist, the binary syscall plan and

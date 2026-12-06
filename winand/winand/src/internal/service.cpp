@@ -91,13 +91,25 @@ int ServiceListAction(const fs::path& selected, Output& output) {
     auto entries = ipc::ReadRuntimeServices(runtime.root);
     std::ranges::sort(entries, {}, &ipc::RuntimeService::name);
     Value::Array records;
+    Table table{
+        .title = {},
+        .columns = {"Service Name", "State", "Automatic"},
+        .rows = {}
+    };
     for (const auto& entry : entries) {
-        if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+        if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl) {
             records.push_back(Value{winand::cli::Describe(runtime, entry)});
-        else winand::cli::Print(runtime, entry, output);
+        } else {
+            table.rows.push_back({
+                encode_text(entry.name, Encoding::Utf8),
+                ipc::RuntimeServiceRunning(runtime.alias, entry.name) ? "running" : "stopped",
+                entry.enabled ? "yes" : "no"
+            });
+        }
     }
     if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
         output.Write(Value{Value::Object{{L"services", Value{std::move(records)}}}});
+    else output.Write(table);
     return 0;
 }
 

@@ -48,3 +48,10 @@ using Default = cli::Command<
 using Group = cli::Group<"runtime", List, Add, Remove, Default>;
 
 } // namespace winand::commands::schema::runtime
+
+namespace winand::cli {
+template<>
+struct GroupHelpDescription<winand::commands::schema::runtime::Group> {
+	static constexpr std::string_view value = "Manage WinAndSys runtime installations";
+};
+} // namespace winand::cli

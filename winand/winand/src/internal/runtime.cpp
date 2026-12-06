@@ -8,6 +8,9 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 
@@ -129,15 +132,46 @@ void ListRuntimes(Output& output) {
     const auto registry = AvailableRuntimes();
     if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl) {
         output.Write(RegistryDocument(registry));
-    } else if (registry.folders.empty()) {
-        output.WriteLine("No registered WinAndSys runtimes. Use 'winand runtime add <folder>'.");
     } else {
+        Table table{
+            .title = {},
+            .columns = {"Name", "Status", "Architecture", "Path", "Default"},
+            .rows = {}
+        };
         for (const auto& folder : registry.folders) {
-            std::string line = encode_text(folder.wstring(), Encoding::Utf8);
-            if (registry.preferred && SameFolder(folder, *registry.preferred))
-                line += " (default)";
-            output.WriteLine(line);
+            const auto runtime_file = folder / L"winand_runtime.dll";
+            std::ifstream stream(runtime_file, std::ios::binary);
+            std::array<unsigned char, 64> dos{};
+            std::array<unsigned char, 6> signature_and_machine{};
+            std::string architecture = "unknown";
+            std::uint32_t pe_offset{};
+            if (stream.read(reinterpret_cast<char*>(dos.data()), static_cast<std::streamsize>(dos.size())) &&
+                dos[0] == 'M' && dos[1] == 'Z') {
+                pe_offset = static_cast<std::uint32_t>(dos[0x3c]) |
+                    (static_cast<std::uint32_t>(dos[0x3d]) << 8) |
+                    (static_cast<std::uint32_t>(dos[0x3e]) << 16) |
+                    (static_cast<std::uint32_t>(dos[0x3f]) << 24);
+                stream.seekg(pe_offset, std::ios::beg);
+                if (stream.read(reinterpret_cast<char*>(signature_and_machine.data()),
+                    static_cast<std::streamsize>(signature_and_machine.size())) &&
+                    signature_and_machine[0] == 'P' && signature_and_machine[1] == 'E' &&
+                    signature_and_machine[2] == 0 && signature_and_machine[3] == 0) {
+                    const auto machine = static_cast<std::uint16_t>(signature_and_machine[4]) |
+                        (static_cast<std::uint16_t>(signature_and_machine[5]) << 8);
+                    if (machine == IMAGE_FILE_MACHINE_AMD64) architecture = "x64";
+                    else if (machine == IMAGE_FILE_MACHINE_ARM64) architecture = "ARM64";
+                    else if (machine == IMAGE_FILE_MACHINE_I386) architecture = "x86";
+                }
+            }
+            table.rows.push_back({
+                encode_text(folder.filename().wstring(), Encoding::Utf8),
+                "registered",
+                architecture,
+                encode_text(folder.wstring(), Encoding::Utf8),
+                registry.preferred && SameFolder(folder, *registry.preferred) ? "yes" : "no"
+            });
         }
+        output.Write(table);
     }
 }
 
