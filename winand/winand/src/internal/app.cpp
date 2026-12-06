@@ -1,7 +1,7 @@
+#include "cli/cli.h"
 #include "app_build.h"
 #include "app_install.h"
 #include "app_run.h"
-#include "cli/output.h"
 #include "encoding.h"
 #include "json.h"
 #include "package_archive.h"
@@ -11,7 +11,6 @@
 #include <shlobj.h>
 #include "stub/args.h"
 
-#include <iostream>
 #include <memory>
 #include <stdexcept>
 
@@ -57,7 +56,7 @@ fs::path BundledStub(const fs::path& host) {
     return base;
 }
 
-void BuildOrInstall(const BuildOptions& options, bool install) {
+void BuildOrInstall(const BuildOptions& options, bool install, Output& writer) {
     if (!options.output.empty() && !options.directory.empty())
         throw std::runtime_error("Choose either an exact output path or an output directory");
     if (install && options.system && !IsUserAnAdmin())
@@ -115,10 +114,10 @@ void BuildOrInstall(const BuildOptions& options, bool install) {
             throw;
         }
     }
-    if (JsonMode())
-        SetResult({{L"output", Value{output.wstring()}}, {L"package", Value{metadata.package_id}}});
+    if (writer.Options().format == OutputFormat::json || writer.Options().format == OutputFormat::jsonl)
+        writer.Write(Value{Value::Object{{L"output", Value{output.wstring()}}, {L"package", Value{metadata.package_id}}}});
     else
-        std::cout << encode_text(output.wstring(), Encoding::Utf8) << '\n';
+        writer.WriteLine(encode_text(output.wstring(), Encoding::Utf8));
 }
 
 struct AppSelector {
@@ -135,11 +134,8 @@ std::optional<bool> AppSelector::scope() const {
     return std::nullopt;
 }
 
-void PrintDocument(Value::Object document) {
-    if (JsonMode())
-        SetResult(std::move(document));
-    else
-        std::cout << encode_text(Value{std::move(document)}.serialize(), Encoding::Utf8);
+void PrintDocument(Value::Object document, Output& output) {
+    output.Write(Value{std::move(document)});
 }
 
 Value::Object AppRecord(const InstalledApp& app) {
@@ -154,25 +150,25 @@ Value::Object AppRecord(const InstalledApp& app) {
     };
 }
 
-void ListApps() {
+void ListApps(Output& output) {
     const auto apps = InstalledApps();
-    if (JsonMode()) {
+    if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl) {
         Value::Array records;
         for (const auto& app : apps)
             records.push_back(Value{AppRecord(app)});
-        SetResult({{L"apps", Value{std::move(records)}}});
+        output.Write(Value{Value::Object{{L"apps", Value{std::move(records)}}}});
         return;
     }
     if (apps.empty())
-        std::cout << "No installed WinAnd apps.\n";
+        output.WriteLine("No installed WinAnd apps.");
     for (const auto& app : apps) {
         const auto line = app.id + L"  " + app.name + L"  " + app.version +
             (app.system ? L"  [system]  " : L"  [user]  ") + app.executable.wstring();
-        std::cout << encode_text(line, Encoding::Utf8) << '\n';
+        output.WriteLine(encode_text(line, Encoding::Utf8));
     }
 }
 
-void Inspect(const AppSelector& selector) {
+void Inspect(const AppSelector& selector, Output& output) {
     const auto input = utf16(selector.target);
     const auto installed = FindInstalledApp(input, selector.scope());
     const auto file = installed ? installed->executable : fs::absolute(fs::path(input));
@@ -181,7 +177,7 @@ void Inspect(const AppSelector& selector) {
         if (!installed)
             throw std::runtime_error("App or file not found");
         document.emplace(L"missing", Value{true});
-        PrintDocument(std::move(document));
+        PrintDocument(std::move(document), output);
         return;
     }
 
@@ -219,7 +215,7 @@ void Inspect(const AppSelector& selector) {
     }
     document.emplace(L"path", Value{file.wstring()});
     document.emplace(L"files", Value{std::move(files)});
-    PrintDocument(std::move(document));
+    PrintDocument(std::move(document), output);
 }
 
 InstalledApp RequireApp(const AppSelector& selector) {
@@ -248,33 +244,33 @@ winand::cli::AppSelector Selector(const std::string& target, bool user, bool sys
 }
 
 int AppBuild(const fs::path& file, const std::vector<fs::path>& packages,
-             const fs::path& output, const fs::path& directory, bool no_scan) {
+             const fs::path& output_path, const fs::path& directory, bool no_scan, Output& output) {
     BuildOptions options;
     options.file = Utf8Path(file);
     for (const auto& package : packages) options.splits.push_back(Utf8Path(package));
-    options.output = output.empty() ? "" : Utf8Path(output);
+    options.output = output_path.empty() ? "" : Utf8Path(output_path);
     options.directory = directory.empty() ? "" : Utf8Path(directory);
     options.no_scan = no_scan;
-    BuildOrInstall(options, false);
+    BuildOrInstall(options, false, output);
     return 0;
 }
 
 int AppInstall(const fs::path& file, const std::vector<fs::path>& packages,
-               const fs::path& output, const fs::path& directory, bool no_scan, bool system) {
+               const fs::path& output_path, const fs::path& directory, bool no_scan, bool system, Output& output) {
     BuildOptions options;
     options.file = Utf8Path(file);
     for (const auto& package : packages) options.splits.push_back(Utf8Path(package));
-    options.output = output.empty() ? "" : Utf8Path(output);
+    options.output = output_path.empty() ? "" : Utf8Path(output_path);
     options.directory = directory.empty() ? "" : Utf8Path(directory);
     options.no_scan = no_scan;
     options.system = system;
-    BuildOrInstall(options, true);
+    BuildOrInstall(options, true, output);
     return 0;
 }
 
 int AppRun(const fs::path& file, const std::vector<fs::path>& packages,
            const fs::path& runtime_folder, const std::string& runtime,
-           const std::vector<std::string>& arguments) {
+           const std::vector<std::string>& arguments, Output& output) {
     if (!runtime_folder.empty() && !runtime.empty())
         throw std::runtime_error("--winandsys and --runtime cannot be used together");
     PackageOptions options;
@@ -282,34 +278,36 @@ int AppRun(const fs::path& file, const std::vector<fs::path>& packages,
     for (const auto& package : packages) options.splits.push_back(Utf8Path(package));
     const auto host = stub::CommandLine::ParseCurrentProcess().exe_path;
     const int status = RunApp(host, PackagePaths(options), runtime_folder,
-                              utf16(runtime), arguments);
-    if (JsonMode()) SetResult({{L"exit_code", Value{static_cast<double>(status)}}});
+                              utf16(runtime), arguments, output);
+    if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+        output.Write(Value{Value::Object{{L"exit_code", Value{static_cast<double>(status)}}}});
     return status;
 }
 
-int AppList() { ListApps(); return 0; }
+int AppList(Output& output) { ListApps(output); return 0; }
 
-int AppInspect(const std::string& target, bool user, bool system) {
-    Inspect(Selector(target, user, system)); return 0;
+int AppInspect(const std::string& target, bool user, bool system, Output& output) {
+    Inspect(Selector(target, user, system), output); return 0;
 }
 
-int AppUninstall(const std::string& target, bool user, bool system) {
+int AppUninstall(const std::string& target, bool user, bool system, Output& output) {
     const auto installed = RequireApp(Selector(target, user, system));
     UninstallApp(installed, stub::CommandLine::ParseCurrentProcess().exe_path);
-    if (JsonMode()) SetResult({{L"id", Value{installed.id}}});
+    if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+        output.Write(Value{Value::Object{{L"id", Value{installed.id}}}});
     return 0;
 }
 
-int AppClear(const std::string& target, bool user, bool system, bool cache) {
+int AppClear(const std::string& target, bool user, bool system, bool cache, Output& output) {
     const auto installed = RequireApp(Selector(target, user, system));
     ClearAppData(installed, cache);
-    if (JsonMode())
-        SetResult({{L"id", Value{installed.id}},
-                   {L"cleared", Value{std::wstring(cache ? L"cache" : L"storage")}}});
+    if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+        output.Write(Value{Value::Object{{L"id", Value{installed.id}},
+            {L"cleared", Value{std::wstring(cache ? L"cache" : L"storage")}}}});
     return 0;
 }
 
-int AppUpdate(const std::string& target, bool user, bool system) {
+int AppUpdate(const std::string& target, bool user, bool system, Output& output) {
     const auto selected = Selector(target, user, system);
     const auto path = utf16(selected.target);
     const auto installed = FindInstalledApp(path, selected.scope());
@@ -323,12 +321,12 @@ int AppUpdate(const std::string& target, bool user, bool system) {
     }
     UpdateApp(base, executable);
     if (signed_before)
-        std::cerr << "The updated executable is unsigned and must be signed again if a signature is required.\n";
-    if (JsonMode())
-        SetResult({{L"output", Value{executable.wstring()}},
-                   {L"previous_certificate_present", Value{signed_before}}});
+        output.Warning("The updated executable is unsigned and must be signed again if a signature is required.");
+    if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+        output.Write(Value{Value::Object{{L"output", Value{executable.wstring()}},
+            {L"previous_certificate_present", Value{signed_before}}}});
     else
-        std::cout << encode_text(executable.wstring(), Encoding::Utf8) << '\n';
+        output.WriteLine(encode_text(executable.wstring(), Encoding::Utf8));
     return 0;
 }
 } // namespace winand::commands

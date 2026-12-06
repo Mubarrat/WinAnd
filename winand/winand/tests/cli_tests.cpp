@@ -93,7 +93,7 @@ void TestJsonCommands(const std::filesystem::path& cli, const std::filesystem::p
 
     // Act
     const auto build = Run(cli, {L"app", L"build", base, L"-o", output, L"--json"}, log);
-    const auto inspect = Run(cli, {L"inspect", output, L"--json"}, log);
+    const auto inspect = Run(cli, {L"inspect", output, L"--format", L"json"}, log);
     const auto version = Run(cli, {L"--version", L"--json"}, log);
     const auto help = Run(cli, {L"app", L"build", L"--help", L"--json"}, log);
     const auto bad = Run(cli, {L"app", L"run", base, L"--not-an-option", L"--json"}, log);
@@ -112,11 +112,12 @@ void TestJsonCommands(const std::filesystem::path& cli, const std::filesystem::p
         "Build did not report its output path");
     Require(build.output.starts_with('{') && build.output.find('\n') == build.output.size() - 1,
         "JSON CLI output occupied more than one line");
-    Require(inspect.code == 0 && parse(inspect).boolean({L"ok"}) == true, "Inspect shortcut did not emit JSON");
+    Require(inspect.code == 0 && parse(inspect).string({L"package"}).has_value(),
+        "Inspect shortcut did not emit its structured package document");
     Require(version.code == 0 && parse(version).string({L"version"}) == L"0.1.0", "Version was not structured");
-    Require(help.code == 0 && parse(help).string({L"help"}).has_value(), "Help was not structured");
-    Require(bad.code != 0 && parse(bad).boolean({L"ok"}) == false &&
-        parse(bad).string({L"error"}).has_value(), "Parse error did not emit JSON");
+    Require(help.code == 0 && parse(help).string({}).has_value(), "Help was not emitted through structured output");
+    Require(bad.code != 0 && bad.output.find("not-an-option") != std::string::npos,
+        "Parse error did not reach the diagnostic output");
     Require(doctor.code == 0 && parse(doctor).boolean({L"runtimes", L"0", L"package_abi_v1"}) == true,
         "Doctor did not report the runtime ABI");
     const auto fs_mode = parse(doctor).string({L"runtimes", L"0", L"fs_mode"});

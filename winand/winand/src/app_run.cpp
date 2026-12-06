@@ -1,7 +1,7 @@
 #include "app_run.h"
 
 #include "encoding.h"
-#include "cli/output.h"
+#include "cli/cli.h"
 #include "internal/runtime_registry.h"
 #include "stub/locator.h"
 #include "stub/runtime_host.h"
@@ -76,13 +76,12 @@ private:
     int sink_ = -1;
 };
 
-void Print(std::wstring_view message) {
-    const auto stream = GetStdHandle(STD_ERROR_HANDLE);
-    DWORD mode = 0;
-    DWORD count = 0;
-    if (!GetConsoleMode(stream, &mode) ||
-        !WriteConsoleW(stream, message.data(), static_cast<DWORD>(message.size()), &count, nullptr))
-        std::cerr << encode_text(message, Encoding::Utf8);
+void Print(Output& output, std::wstring_view message) {
+    const auto text = encode_text(message, Encoding::Utf8);
+    if (text.ends_with(": "))
+        output.WriteText(text);
+    else
+        output.Status(text);
 }
 
 std::optional<std::wstring> ReadLine() {
@@ -119,27 +118,27 @@ fs::path NamedRuntime(const RuntimeCatalog& catalog, const std::wstring& name) {
     return *result;
 }
 
-void EditConfig(const fs::path& file) {
+void EditConfig(const fs::path& file, Output& output) {
     if (!stub::CreateAppConfig(file)) {
-        Print(L"Could not create or open " + file.wstring() + L"\n");
+        Print(output, L"Could not create or open " + file.wstring() + L"\n");
         return;
     }
     const auto argument = L'"' + file.wstring() + L'"';
     if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", L"notepad.exe", argument.c_str(),
                                                nullptr, SW_SHOWNORMAL)) <= 32)
-        Print(L"Edit this file and run the command again: " + file.wstring() + L"\n");
+        Print(output, L"Edit this file and run the command again: " + file.wstring() + L"\n");
 }
 
-bool Remember(const stub::ConfigPaths& paths, const fs::path& folder, bool registered) {
+bool Remember(const stub::ConfigPaths& paths, const fs::path& folder, bool registered, Output& output) {
     for (;;) {
-        Print(L"\nRemember " + folder.wstring() + L"?\n"
+        Print(output, L"\nRemember " + folder.wstring() + L"?\n"
               L"1. Don't remember\n"
               L"2. Save in the executable/package directory\n");
         if (paths.working_generated)
-            Print(L"3. Save in the working directory\n");
+            Print(output, L"3. Save in the working directory\n");
         if (registered)
-            Print(L"4. Mark as default\n");
-        Print(L"Choice [1], or 0 to go back: ");
+            Print(output, L"4. Mark as default\n");
+        Print(output, L"Choice [1], or 0 to go back: ");
         const auto input = ReadLine();
         if (!input || *input == L"0")
             return false;
@@ -155,32 +154,32 @@ bool Remember(const stub::ConfigPaths& paths, const fs::path& folder, bool regis
                 SetDefaultRuntime(folder);
                 return true;
             } catch (const std::runtime_error& error) {
-                Print(decode_text(error.what()) + L"\n");
+                Print(output, decode_text(error.what()) + L"\n");
             }
         } else if (save_to) {
             if (stub::SaveRuntime(*save_to, folder))
                 return true;
-            Print(L"Could not save " + save_to->wstring() + L"\n");
+            Print(output, L"Could not save " + save_to->wstring() + L"\n");
         }
     }
 }
 
 std::optional<RuntimeHost> SelectRuntime(const stub::ConfigPaths& paths, const RuntimeCatalog& catalog,
-                                         std::wstring reason) {
+                                         std::wstring reason, Output& output) {
     if (!catalog.error.empty())
-        Print(catalog.error + L"\n");
+        Print(output, catalog.error + L"\n");
     const size_t browse = catalog.folders.size() + 1;
     for (;;) {
-        Print(L"\n" + reason + L"\n");
+        Print(output, L"\n" + reason + L"\n");
         for (size_t index = 0; index < catalog.folders.size(); ++index)
-            Print(std::to_wstring(index + 1) + L". " + catalog.folders[index].wstring() +
+            Print(output, std::to_wstring(index + 1) + L". " + catalog.folders[index].wstring() +
                   (catalog.preferred == index ? L" (default)\n" : L"\n"));
-        Print(std::to_wstring(browse) + L". Enter a WinAndSys runtime folder\n");
+        Print(output, std::to_wstring(browse) + L". Enter a WinAndSys runtime folder\n");
         if (paths.working_config)
-            Print(std::to_wstring(browse + 1) + L". Create or edit " + paths.working_config->wstring() + L"\n");
+            Print(output, std::to_wstring(browse + 1) + L". Create or edit " + paths.working_config->wstring() + L"\n");
         const size_t edit_package = browse + (paths.working_config ? 2 : 1);
-        Print(std::to_wstring(edit_package) + L". Create or edit " + paths.executable_config.wstring() + L"\n");
-        Print(L"Choice, or 0 to cancel: ");
+        Print(output, std::to_wstring(edit_package) + L". Create or edit " + paths.executable_config.wstring() + L"\n");
+        Print(output, L"Choice, or 0 to cancel: ");
         const auto input = ReadLine();
         if (!input || input->empty() || *input == L"0")
             return std::nullopt;
@@ -194,7 +193,7 @@ std::optional<RuntimeHost> SelectRuntime(const stub::ConfigPaths& paths, const R
             choice = choice * 10 + static_cast<size_t>(ch - L'0');
         }
         if (choice == edit_package || (paths.working_config && choice == browse + 1)) {
-            EditConfig(choice == edit_package ? paths.executable_config : *paths.working_config);
+            EditConfig(choice == edit_package ? paths.executable_config : *paths.working_config, output);
             return std::nullopt;
         }
         fs::path folder;
@@ -202,7 +201,7 @@ std::optional<RuntimeHost> SelectRuntime(const stub::ConfigPaths& paths, const R
         if (registered) {
             folder = catalog.folders[choice - 1];
         } else if (choice == browse) {
-            Print(L"Runtime folder: ");
+            Print(output, L"Runtime folder: ");
             const auto input_folder = ReadLine();
             if (!input_folder)
                 return std::nullopt;
@@ -219,7 +218,7 @@ std::optional<RuntimeHost> SelectRuntime(const stub::ConfigPaths& paths, const R
             continue;
         }
         if (auto runtime = RuntimeHost::Load(folder, reason, true)) {
-            if (Remember(paths, folder, registered))
+            if (Remember(paths, folder, registered, output))
                 return runtime;
         }
     }
@@ -228,8 +227,10 @@ std::optional<RuntimeHost> SelectRuntime(const stub::ConfigPaths& paths, const R
 } // namespace
 
 int RunApp(const fs::path& host, std::span<const fs::path> packages,
-           const fs::path& runtime_folder, const std::wstring& runtime_name, std::span<const std::string> args) {
-    const GuestOutput guest_output(JsonMode());
+           const fs::path& runtime_folder, const std::wstring& runtime_name, std::span<const std::string> args,
+           Output& output) {
+    const bool json = output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl;
+    const GuestOutput guest_output(json);
     stub::CommandLine command;
     command.exe_path = fs::absolute(packages.front());
     const stub::ConfigPaths paths(command.exe_path);
@@ -259,12 +260,12 @@ int RunApp(const fs::path& host, std::span<const fs::path> packages,
             }
         }
         if (!runtime) {
-            if (JsonMode()) {
+            if (json) {
                 if (!catalog->error.empty())
                     configured.error += L" " + catalog->error;
                 throw std::runtime_error(encode_text(configured.error, Encoding::Utf8));
             }
-            runtime = SelectRuntime(paths, *catalog, configured.error);
+            runtime = SelectRuntime(paths, *catalog, configured.error, output);
         }
     }
     if (!runtime)

@@ -1,11 +1,10 @@
-#include "cli/output.h"
+#include "cli/cli.h"
 #include "encoding.h"
 #include "internal/runtime_registry.h"
 #include "winand/runtime_namespace.h"
 #include "winand/runtime_services.h"
 
 #include <algorithm>
-#include <iostream>
 #include <memory>
 #include <stdexcept>
 
@@ -55,12 +54,12 @@ Value::Object Describe(const Installation& runtime, const ipc::RuntimeService& s
             {L"automatic", Value{service.enabled}}};
 }
 
-void Print(const Installation& runtime, const ipc::RuntimeService& service) {
-    if (JsonMode())
-        SetResult(Describe(runtime, service));
+void Print(const Installation& runtime, const ipc::RuntimeService& service, Output& output) {
+    if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+        output.Write(Value{Describe(runtime, service)});
     else
-        std::cout << encode_text(service.name, Encoding::Utf8) << '\t' <<
-            (ipc::RuntimeServiceRunning(runtime.alias, service.name) ? "running" : "stopped") << '\n';
+        output.WriteLine(encode_text(service.name, Encoding::Utf8) + "\t" +
+            (ipc::RuntimeServiceRunning(runtime.alias, service.name) ? "running" : "stopped"));
 }
 } // namespace
 
@@ -74,7 +73,7 @@ std::string PathText(const fs::path& path) { return encode_text(path.wstring(), 
 }
 
 int ServiceAddAction(const fs::path& selected, const fs::path& path,
-                     const std::string& input_name, bool manual) {
+                     const std::string& input_name, bool manual, Output& output) {
     const auto runtime = winand::cli::Select(PathText(selected));
     const auto file = fs::canonical(path);
     if (!fs::is_regular_file(file) || _wcsicmp(file.extension().c_str(), L".exe"))
@@ -83,24 +82,27 @@ int ServiceAddAction(const fs::path& selected, const fs::path& path,
         input_name.empty() ? file.stem().wstring() : utf16(input_name)),
         file, !manual, winand::cli::Revision()};
     ipc::WriteRuntimeService(runtime.root, entry, false);
-    winand::cli::Print(runtime, entry);
+    winand::cli::Print(runtime, entry, output);
     return 0;
 }
 
-int ServiceListAction(const fs::path& selected) {
+int ServiceListAction(const fs::path& selected, Output& output) {
     const auto runtime = winand::cli::Select(PathText(selected));
     auto entries = ipc::ReadRuntimeServices(runtime.root);
     std::ranges::sort(entries, {}, &ipc::RuntimeService::name);
-    Value::Array output;
+    Value::Array records;
     for (const auto& entry : entries) {
-        if (JsonMode()) output.push_back(Value{winand::cli::Describe(runtime, entry)});
-        else winand::cli::Print(runtime, entry);
+        if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+            records.push_back(Value{winand::cli::Describe(runtime, entry)});
+        else winand::cli::Print(runtime, entry, output);
     }
-    if (JsonMode()) SetResult({{L"services", Value{std::move(output)}}});
+    if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+        output.Write(Value{Value::Object{{L"services", Value{std::move(records)}}}});
     return 0;
 }
 
-int ServiceAction(const std::string& action, const fs::path& selected, const std::string& input_name) {
+int ServiceAction(const std::string& action, const fs::path& selected, const std::string& input_name,
+                  Output& output) {
     const auto runtime = winand::cli::Select(PathText(selected));
     const auto key = ipc::NormalizeServiceName(utf16(input_name));
     auto entries = ipc::ReadRuntimeServices(runtime.root);
@@ -108,7 +110,8 @@ int ServiceAction(const std::string& action, const fs::path& selected, const std
     if (entry == entries.end()) throw std::runtime_error("Service is not registered in the selected runtime");
     if (action == "remove") {
         ipc::RemoveRuntimeService(runtime.root, key);
-        if (JsonMode()) SetResult({{L"name", Value{key}}});
+        if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+            output.Write(Value{Value::Object{{L"name", Value{key}}}});
         return 0;
     }
     if (action == "stop") {
@@ -123,7 +126,9 @@ int ServiceAction(const std::string& action, const fs::path& selected, const std
         }
         const auto lease = ipc::BrokerLease::Connect(runtime.root, runtime.broker);
     }
-    if (action == "status" || JsonMode()) winand::cli::Print(runtime, *entry);
+    if (action == "status" || output.Options().format == OutputFormat::json ||
+        output.Options().format == OutputFormat::jsonl)
+        winand::cli::Print(runtime, *entry, output);
     return 0;
 }
 } // namespace winand::commands

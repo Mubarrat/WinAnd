@@ -213,10 +213,13 @@ build/fuzz/package_fuzz.exe -max_total_time=60 -max_len=1048576 build/fuzz/corpu
 
 ## CLI automation
 
-Pass `--json` before or after the command name. Standard output contains one
-UTF-8 JSON object. Successful results include `"ok": true` and any
-command-specific fields. Errors include `"ok": false`, `"error"`, and
-`"exit_code"`. The process exit status still indicates success or failure.
+Pass `--json` before or after the command name, or use `--format json` or
+`--format jsonl`. Standard output contains the command's structured result
+directly, without a process-global result envelope. For example, `app build`
+returns its `output` and `package` fields, while `doctor` returns host and
+runtime fields. Diagnostics, including errors, go to standard error; the
+process exit status indicates success or failure. `--format text` selects
+human-readable output; `--format auto` uses the command's text presentation.
 
 ```powershell
 winand inspect app.apk --json

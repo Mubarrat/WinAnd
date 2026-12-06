@@ -1,4 +1,4 @@
-#include "cli/output.h"
+#include "cli/cli.h"
 
 #include "encoding.h"
 #include "package_file.h"
@@ -6,7 +6,6 @@
 
 #include <windows.h>
 
-#include <iostream>
 #include <memory>
 #include <stdexcept>
 
@@ -128,18 +127,18 @@ unsigned HostArchitecture() {
 #endif
 }
 
-void Doctor(const std::string& folder) {
+void Doctor(const std::string& folder, Output& output) {
     const auto host = HostArchitecture();
-    const bool json = JsonMode();
+    const bool json = output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl;
     if (!json)
-        std::cout << "WinAnd host: " << Architecture(host) << '\n';
+        output.WriteLine(std::string("WinAnd host: ") + Architecture(host));
     auto catalog = folder.empty() ? RegisteredRuntimes() : stub::RuntimeCatalog{};
     if (!folder.empty())
         catalog.folders.push_back(std::filesystem::absolute(std::filesystem::path(utf16(folder))));
     if (!json && !catalog.error.empty())
-        std::cout << "Runtime discovery: " << encode_text(catalog.error, Encoding::Utf8) << '\n';
+        output.WriteLine("Runtime discovery: " + encode_text(catalog.error, Encoding::Utf8));
     if (!json && catalog.folders.empty())
-        std::cout << "No runtime folders to inspect. Use --winandsys or register a folder.\n";
+        output.WriteLine("No runtime folders to inspect. Use --winandsys or register a folder.");
 
     bool compatible = false;
     Value::Array runtimes;
@@ -148,7 +147,7 @@ void Doctor(const std::string& folder) {
         const bool preferred = catalog.preferred == index;
         Value::Object record{{L"folder", Value{runtime.wstring()}}, {L"preferred", Value{preferred}}};
         if (!json)
-            std::cout << encode_text(runtime.wstring(), Encoding::Utf8) << (preferred ? " (default)" : "") << ": ";
+            output.WriteText(encode_text(runtime.wstring(), Encoding::Utf8) + (preferred ? " (default)" : "") + ": ");
         try {
             const PackageFile dll(runtime / L"winand_runtime.dll");
             const auto info = Probe(dll.bytes());
@@ -163,19 +162,19 @@ void Doctor(const std::string& folder) {
                 record.emplace(L"fs_mode", Value{utf16(fs_hardware ? "wrfsbase" : "aot_thunk")});
                 record.emplace(L"syscall_mode", Value{utf16("fused_call+veh")});
             } else {
-                std::cout << Architecture(info.architecture) << ", package ABI V1 "
-                          << (info.package_abi ? "present" : "missing") << ", legacy ABI "
-                          << (info.legacy_abi ? "present" : "missing") << ", fs_mode="
-                          << (fs_hardware ? "wrfsbase" : "aot_thunk") << ", syscall_mode=fused_call+veh";
+                std::string line = std::string(Architecture(info.architecture)) + ", package ABI V1 " +
+                    (info.package_abi ? "present" : "missing") + ", legacy ABI " +
+                    (info.legacy_abi ? "present" : "missing") + ", fs_mode=" +
+                    (fs_hardware ? "wrfsbase" : "aot_thunk") + ", syscall_mode=fused_call+veh";
                 if (!matches)
-                    std::cout << ", architecture mismatch";
-                std::cout << '\n';
+                    line += ", architecture mismatch";
+                output.WriteLine(line);
             }
         } catch (const std::runtime_error& error) {
             if (json)
                 record.emplace(L"error", Value{decode_text(error.what())});
             else
-                std::cout << error.what() << '\n';
+                output.WriteLine(error.what());
         }
         if (json)
             runtimes.push_back(Value{std::move(record)});
@@ -185,7 +184,7 @@ void Doctor(const std::string& folder) {
                              {L"runtimes", Value{std::move(runtimes)}}};
         if (!catalog.error.empty())
             report.emplace(L"discovery_error", Value{catalog.error});
-        SetResult(std::move(report));
+        output.Write(Value{std::move(report)});
     }
     if (!compatible)
         throw std::runtime_error("No compatible package runtime was found");
@@ -196,9 +195,9 @@ void Doctor(const std::string& folder) {
 } // namespace winand::cli
 
 namespace winand::commands {
-int DoctorAction(const std::filesystem::path& runtime) {
+int DoctorAction(const std::filesystem::path& runtime, winand::cli::Output& output) {
     const auto folder = runtime.empty() ? std::string{} : encode_text(runtime.wstring(), Encoding::Utf8);
-    winand::cli::Doctor(folder);
+    winand::cli::Doctor(folder, output);
     return 0;
 }
 }

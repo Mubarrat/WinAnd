@@ -1,4 +1,4 @@
-#include "cli/output.h"
+#include "cli/cli.h"
 #include "internal/runtime_registry.h"
 
 #include "encoding.h"
@@ -8,7 +8,6 @@
 #include <shlobj.h>
 
 #include <algorithm>
-#include <iostream>
 #include <memory>
 #include <stdexcept>
 
@@ -126,18 +125,18 @@ Registry AvailableRuntimes() {
     return registry;
 }
 
-void ListRuntimes() {
+void ListRuntimes(Output& output) {
     const auto registry = AvailableRuntimes();
-    if (JsonMode()) {
-        SetResult(std::get<Value::Object>(RegistryDocument(registry).data));
+    if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl) {
+        output.Write(RegistryDocument(registry));
     } else if (registry.folders.empty()) {
-        std::cout << "No registered WinAndSys runtimes. Use 'winand runtime add <folder>'.\n";
+        output.WriteLine("No registered WinAndSys runtimes. Use 'winand runtime add <folder>'.");
     } else {
         for (const auto& folder : registry.folders) {
-            std::cout << encode_text(folder.wstring(), Encoding::Utf8);
+            std::string line = encode_text(folder.wstring(), Encoding::Utf8);
             if (registry.preferred && SameFolder(folder, *registry.preferred))
-                std::cout << " (default)";
-            std::cout << '\n';
+                line += " (default)";
+            output.WriteLine(line);
         }
     }
 }
@@ -210,20 +209,22 @@ std::string Utf8(const std::filesystem::path& value) {
 }
 }
 
-int RuntimeListAction() { winand::cli::ListRuntimes(); return 0; }
-int RuntimeAddAction(const std::filesystem::path& folder) {
+int RuntimeListAction(winand::cli::Output& output) { winand::cli::ListRuntimes(output); return 0; }
+int RuntimeAddAction(const std::filesystem::path& folder, winand::cli::Output& output) {
     const auto input = Utf8(folder);
     winand::cli::UpdateRuntime(winand::cli::Action::Add, input);
-    if (winand::cli::JsonMode()) winand::cli::SetResult({{L"folder", Value{utf16(input)}}});
+    if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+        output.Write(Value{Value::Object{{L"folder", Value{utf16(input)}}}});
     return 0;
 }
-int RuntimeRemoveAction(const std::filesystem::path& folder) {
+int RuntimeRemoveAction(const std::filesystem::path& folder, winand::cli::Output& output) {
     const auto input = Utf8(folder);
     winand::cli::UpdateRuntime(winand::cli::Action::Remove, input);
-    if (winand::cli::JsonMode()) winand::cli::SetResult({{L"folder", Value{utf16(input)}}});
+    if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+        output.Write(Value{Value::Object{{L"folder", Value{utf16(input)}}}});
     return 0;
 }
-int RuntimeDefaultAction(const std::filesystem::path& folder, bool clear) {
+int RuntimeDefaultAction(const std::filesystem::path& folder, bool clear, winand::cli::Output& output) {
     if (clear && !folder.empty()) throw std::runtime_error("Use either a folder or --clear");
     if (!clear && folder.empty()) throw std::runtime_error("Expected a folder or --clear");
     if (clear) {
@@ -234,12 +235,14 @@ int RuntimeDefaultAction(const std::filesystem::path& folder, bool clear) {
             registry.preferred.reset();
             winand::cli::SaveRegistry(file, registry);
         }
-        if (winand::cli::JsonMode()) winand::cli::SetResult({{L"default", Value{}}});
+        if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+            output.Write(Value{Value::Object{{L"default", Value{}}}});
         return 0;
     }
     const auto input = Utf8(folder);
     winand::cli::UpdateRuntime(winand::cli::Action::Default, input);
-    if (winand::cli::JsonMode()) winand::cli::SetResult({{L"folder", Value{utf16(input)}}});
+    if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
+        output.Write(Value{Value::Object{{L"folder", Value{utf16(input)}}}});
     return 0;
 }
 } // namespace winand::commands

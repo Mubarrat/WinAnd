@@ -1,10 +1,16 @@
 #include "cli/cli.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <streambuf>
 #include <string>
+#include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace cli = winand::cli;
@@ -131,6 +137,24 @@ using CheckFile = cli::Command<
 using Root = cli::Group<"fs-test", CheckFile>;
 }
 
+namespace output_test {
+using Show = cli::Command<"show", [](cli::Output& output) {
+	output.Write(42);
+}>;
+using Root = cli::Group<"output-test", Show>;
+using VersionRegistry = cli::ExtendGlobalOptionsT<
+	cli::DefaultGlobalOptions,
+	cli::VersionOption<"test-version">>;
+}
+
+namespace {
+class FailedOutputBuffer final : public std::streambuf {
+protected:
+	std::streamsize xsputn(const char*, std::streamsize) override { return 0; }
+	int_type overflow(int_type) override { return traits_type::eof(); }
+};
+}
+
 static_assert(cli::contains_v<test_cli::args::Alpha,
 	test_cli::commands::Root::promoted_parameters>);
 static_assert(cli::contains_v<test_cli::args::Number,
@@ -188,7 +212,19 @@ int main() {
 		std::ostringstream error;
 		check(cli::RunArguments<test_cli::commands::Root>(arguments, output, error) == 2);
 		check(error.str().find("Did you mean 'install'?") != std::string::npos);
-		check(error.str().find("Usage: testcli [shared parameters]") != std::string::npos);
+		check(output.str().find("Usage: testcli [shared parameters]") != std::string::npos);
+	}
+
+	{
+		const std::vector<std::string_view> arguments { "missing" };
+		std::ostringstream output;
+		std::ostringstream error;
+		cli::OutputOptions settings;
+		settings.color = cli::ColorMode::always;
+		check(cli::RunArguments<test_cli::commands::Root>(arguments, output, error, settings) == 2);
+		check(error.str() == "\x1b[31merror: unknown command 'missing'\x1b[0m\n");
+		check(output.str().find("Usage: testcli [shared parameters]") != std::string::npos);
+		check(output.str().find("\x1b[31m") == std::string::npos);
 	}
 
 	{
@@ -364,6 +400,201 @@ int main() {
 		check(cli::RunArguments<separator_test::Root>(arguments, std::cout, error) == 2);
 		const auto error_text = error.str();
 		check(!error_text.empty());
+	}
+
+	{
+		const auto converted = cli::ToValue<std::int64_t>::Convert(42);
+		check(std::get<double>(converted.data) == 42.0);
+
+		const auto precise_integer = cli::ToValue<std::int64_t>::Convert(INT64_C(9007199254740993));
+		check(std::get<std::wstring>(precise_integer.data) == L"9007199254740993");
+	}
+
+	{
+		cli::Localization localization;
+		localization.AddCatalog("en-US", {
+			{ "greeting", "Hello {name}" }
+		});
+		localization.AddCatalog("fr", {
+			{ "greeting", "Bonjour {name}" },
+			{ "only.french", "Disponible" }
+		});
+		localization.SetLocale("fr_CA");
+		check(localization.Locale() == "fr-CA");
+		check(localization.Format("greeting", { cli::Arg("name", "Sam") }) == "Bonjour Sam");
+		check(localization.Translate("only.english") == "only.english");
+		localization.SetLocale("zz-ZZ");
+		check(localization.Locale() == "en-US");
+	}
+
+	{
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		cli::OutputOptions settings;
+		settings.format = cli::OutputFormat::json;
+		{
+			cli::Output session(output, diagnostics, settings);
+			session.Write(7);
+			session.Finish();
+		}
+		check(output.str() == "7\n");
+		check(diagnostics.str().empty());
+	}
+
+	{
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		cli::OutputOptions settings;
+		settings.format = cli::OutputFormat::jsonl;
+		cli::Output session(output, diagnostics, settings);
+		auto lease = session.KeepAlive();
+		std::thread producer([&session, lease = std::move(lease)]() mutable {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			session.WriteRecord(9);
+		});
+		session.Finish();
+		producer.join();
+		check(output.str() == "9\n");
+		session.WriteRecord(10);
+		check(output.str() == "9\n");
+	}
+
+	{
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		cli::OutputOptions settings;
+		settings.format = cli::OutputFormat::json;
+		{
+			cli::Output session(output, diagnostics, settings);
+			session.WriteRecord(1);
+			session.WriteRecord(2);
+			session.Finish();
+		}
+		check(output.str() == "[1,2]\n");
+	}
+
+	{
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		cli::OutputOptions settings;
+		settings.format = cli::OutputFormat::jsonl;
+		{
+			cli::Output session(output, diagnostics, settings);
+			std::thread first([&session] {
+				for (int value = 0; value < 200; ++value) {
+					session.WriteRecord(value);
+				}
+			});
+			std::thread second([&session] {
+				for (int value = 200; value < 400; ++value) {
+					session.WriteRecord(value);
+				}
+			});
+			first.join();
+			second.join();
+			session.Finish();
+		}
+		const auto output_text = output.str();
+		check(std::count(output_text.begin(), output_text.end(), '\n') == 400);
+		check(diagnostics.str().empty());
+	}
+
+	{
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		cli::OutputOptions settings;
+		settings.format = cli::OutputFormat::json;
+		cli::Output session(output, diagnostics, settings);
+		session.Write(5);
+		session.Warning("visible warning");
+		session.Finish();
+		check(output.str() == "5\n");
+		check(diagnostics.str().find("visible warning") != std::string::npos);
+	}
+
+	{
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		cli::OutputOptions settings;
+		settings.color = cli::ColorMode::always;
+		cli::Output session(output, diagnostics, settings);
+		session.Error("failure\n");
+		session.Status("ready");
+		session.Finish();
+		check(diagnostics.str() == "\x1b[31merror: failure\x1b[0m\nready\n");
+	}
+
+	{
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		cli::Output session(output, diagnostics);
+		{
+			auto progress = session.BeginProgress("indexing", 2);
+			progress.Advance();
+			progress.Advance();
+		}
+		session.Finish();
+		check(diagnostics.str().find("indexing...\n") != std::string::npos);
+		check(diagnostics.str().find("indexing... done\n") != std::string::npos);
+	}
+
+	{
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		cli::Output session(output, diagnostics);
+		auto lease = session.KeepAlive();
+		const auto cancellation = lease.Token();
+		session.Cancel();
+		check(cancellation.IsCancellationRequested());
+		session.Finish();
+		session.WriteText("after close");
+		check(output.str().empty());
+	}
+
+	{
+		FailedOutputBuffer buffer;
+		std::ostream output(&buffer);
+		std::ostringstream diagnostics;
+		cli::Output session(output, diagnostics);
+		session.WriteLine("pipe");
+		session.Finish();
+		check(session.ExitCode() != 0);
+	}
+
+	{
+		const std::vector<std::string_view> arguments { "show", "--format=json" };
+		std::ostringstream output;
+		std::ostringstream diagnostics;
+		check(cli::RunArguments<output_test::Root>(arguments, output, diagnostics) == 0);
+		check(output.str() == "42\n");
+		check(diagnostics.str().empty());
+	}
+
+	{
+		const std::vector<std::string_view> arguments { "--version" };
+		std::ostringstream output;
+		check(cli::RunArguments<output_test::Root, output_test::VersionRegistry>(
+			arguments, output) == 0);
+		check(output.str() == "test-version\n");
+	}
+
+	{
+		const std::vector<std::string_view> arguments { "-v" };
+		std::ostringstream output;
+		check(cli::RunArguments<output_test::Root, output_test::VersionRegistry>(
+			arguments, output) == 0);
+		check(output.str() == "test-version\n");
+	}
+
+	{
+		const std::vector<std::string_view> arguments { "-V", "show" };
+		std::ostringstream output;
+		check(cli::RunArguments<output_test::Root>(arguments, output) == 0);
+		check(output.str() == "42\n");
+	}
+
+	{
+		check(cli::detail::DisplayWidthUtf8("a界e\xCC\x81👩‍💻") == 6);
 	}
 
 	return 0;

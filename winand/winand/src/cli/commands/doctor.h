@@ -1,15 +1,23 @@
 #pragma once
 
-#include "cli/args.h"
+#include "cli/cli.h"
 #include "internal/commands.h"
 
+#include <filesystem>
+
 namespace winand::commands::schema::doctor {
-namespace a = winand::args;
 namespace cli = winand::cli;
-using Command = cli::Command<"doctor",
-                             [](a::global::Json json, a::app::RuntimeFolder runtime) -> int {
-                                 cli::JsonMode() = json.value;
-                                 return winand::commands::DoctorAction(runtime.value);
-                             },
-                             "Inspect runtime discovery, architecture, and launch exports">;
+
+namespace parameters {
+using RuntimeFolder = cli::Option<std::filesystem::path, cli::Names<"--winandsys">,
+	cli::Description<"WinAndSys runtime folder">>;
+}
+
+using Command = cli::Command<
+	"doctor",
+	[](parameters::RuntimeFolder runtime, cli::Output& output) -> int {
+		return winand::commands::DoctorAction(runtime.value, output);
+	},
+	"Inspect runtime discovery, architecture, and launch exports">;
+
 } // namespace winand::commands::schema::doctor

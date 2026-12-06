@@ -61,6 +61,7 @@ set_tests_properties(winand.cli PROPERTIES TIMEOUT 90)
 add_executable(winand_typed_cli_tests tests/cli.cpp)
 winand_apply_defaults(winand_typed_cli_tests)
 target_include_directories(winand_typed_cli_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(winand_typed_cli_tests PRIVATE winand_common)
 add_test(NAME winand.typed_cli COMMAND winand_typed_cli_tests)
 
 if(WIN32)
