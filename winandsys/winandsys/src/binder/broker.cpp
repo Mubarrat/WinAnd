@@ -1,6 +1,14 @@
-#include "winand/runtime_namespace.h"
+﻿#include "winand/runtime_namespace.h"
 #include "winand/runtime_services.h"
 #include "winand/binder_transport.h"
+#include "winand/binder/aidl.hpp"
+#include "winand/binder/services/activity_client_controller.hpp"
+#include "winand/binder/services/activity_task_manager.hpp"
+#include "winand/binder/services/connectivity_manager.hpp"
+#include "winand/binder/services/display_manager.hpp"
+#include "winand/binder/services/job_scheduler.hpp"
+#include "winand/binder/services/notification_manager.hpp"
+#include "winand/binder/services/package_manager.hpp"
 
 #include <windows.h>
 
@@ -118,6 +126,26 @@ struct BinderTransactionData64 {
 
 static_assert(sizeof(BinderTransactionData64) == 64);
 
+enum class BuiltinServiceId : uint32_t {
+    activity_task,
+    connectivity,
+    display,
+    jobscheduler,
+    notification,
+    package,
+};
+
+using BuiltinServiceMap = binder::ServiceMap<
+    binder::ServiceEntry<"activity_task", BuiltinServiceId::activity_task>,
+    binder::ServiceEntry<"connectivity", BuiltinServiceId::connectivity>,
+    binder::ServiceEntry<"display", BuiltinServiceId::display>,
+    binder::ServiceEntry<"jobscheduler", BuiltinServiceId::jobscheduler>,
+    binder::ServiceEntry<"notification", BuiltinServiceId::notification>,
+    binder::ServiceEntry<"package", BuiltinServiceId::package>>;
+
+static_assert(BuiltinServiceMap::Find("display") ==
+              static_cast<uint32_t>(BuiltinServiceId::display));
+
 struct BinderServiceNode {
     uint64_t id{};
     uint32_t owner_pid{};
@@ -127,6 +155,11 @@ struct BinderServiceNode {
     uint32_t stability{12}; // libbinder SYSTEM stability.
     bool builtin_job_scheduler{};
     bool builtin_connectivity{};
+    bool builtin_package_manager{};
+    bool builtin_activity_task_manager{};
+    bool builtin_activity_client_controller{};
+    bool builtin_display_manager{};
+    bool builtin_notification_manager{};
 };
 
 struct BinderDelivery {
@@ -218,6 +251,47 @@ struct BinderBrokerState {
         BinderServiceNode service{};
         service.id = next_node_id++;
         service.builtin_connectivity = true;
+        services.emplace(name, service);
+    }
+
+    void register_package_manager() {
+        constexpr std::u16string_view name = u"package";
+        if (services.contains(name)) return;
+        BinderServiceNode service{};
+        service.id = next_node_id++;
+        service.builtin_package_manager = true;
+        services.emplace(name, service);
+    }
+
+    void register_activity_task_manager() {
+        constexpr std::u16string_view name = u"activity_task";
+        if (services.contains(name)) return;
+        BinderServiceNode controller{};
+        controller.id = next_node_id++;
+        controller.builtin_activity_client_controller = true;
+        nodes.emplace(controller.id, controller);
+
+        BinderServiceNode service{};
+        service.id = next_node_id++;
+        service.builtin_activity_task_manager = true;
+        services.emplace(name, service);
+    }
+
+    void register_display_manager() {
+        constexpr std::u16string_view name = u"display";
+        if (services.contains(name)) return;
+        BinderServiceNode service{};
+        service.id = next_node_id++;
+        service.builtin_display_manager = true;
+        services.emplace(name, service);
+    }
+
+    void register_notification_manager() {
+        constexpr std::u16string_view name = u"notification";
+        if (services.contains(name)) return;
+        BinderServiceNode service{};
+        service.id = next_node_id++;
+        service.builtin_notification_manager = true;
         services.emplace(name, service);
     }
 
@@ -338,82 +412,6 @@ bool read_string16(std::span<const std::byte> parcel, size_t& cursor,
     cursor = (cursor + 3) & ~size_t{3};
     return cursor <= parcel.size();
 }
-
-class BuiltinJobScheduler final {
-public:
-    static constexpr std::u16string_view descriptor = u"android.app.job.IJobScheduler";
-    static constexpr uint32_t interface_transaction = 0x5f4e5446;
-    static constexpr uint32_t ping_transaction = 0x5f504e47;
-
-    static bool Reply(uint32_t code, std::span<const std::byte> parcel,
-                      std::vector<std::byte>& result) {
-        if (code == interface_transaction) {
-            append_string16(result, descriptor);
-            return true;
-        }
-        if (code == ping_transaction) return true;
-        if (parcel.size() < 3 * sizeof(uint32_t) ||
-            load_u32(parcel.data() + 2 * sizeof(uint32_t)) != 0x53595354)
-            return false;
-        size_t cursor = 3 * sizeof(uint32_t);
-        std::u16string token;
-        if (!read_string16(parcel, cursor, token) || token != descriptor) return false;
-
-        append_u32(result, 0); // AIDL no-exception result.
-        switch (code) {
-        case 1: // schedule
-        case 2: // enqueue
-        case 3: // scheduleAsPackage
-            append_u32(result, 0); // RESULT_FAILURE: no jobs are accepted yet.
-            return true;
-        case 4: // cancel
-        case 5: // cancelAll
-        case 6: // cancelAllInNamespace
-        case 18: // registerUserVisibleJobObserver
-        case 19: // unregisterUserVisibleJobObserver
-        case 20: // notePendingUserRequestedAppStop
-            return true;
-        case 7: // getAllPendingJobs: empty Map
-        case 13: // getPendingJobReasonStats: empty Map
-        case 12: // getPendingJobReasonsHistory: empty List
-        case 16: // getStartedJobs: empty List
-            append_u32(result, 0);
-            return true;
-        case 8: // getAllPendingJobsInNamespace: empty ParceledListSlice
-        case 17: // getAllJobSnapshots: empty ParceledListSlice
-            append_u32(result, 1); // Parcelable present.
-            append_u32(result, 0); // Empty list.
-            return true;
-        case 9: // getPendingJob: null JobInfo
-        case 14: // canRunUserInitiatedJobs: false
-        case 15: // hasRunUserInitiatedJobsPermission: false
-            append_u32(result, 0);
-            return true;
-        case 10: // getPendingJobReason: undefined
-            append_u32(result, 0);
-            return true;
-        case 11: // getPendingJobReasons: one undefined reason
-            append_u32(result, 1);
-            append_u32(result, 0);
-            return true;
-        default:
-            result.clear();
-            return false;
-        }
-    }
-};
-
-class BuiltinConnectivity final {
-public:
-    static constexpr std::u16string_view descriptor = u"android.net.IConnectivityManager";
-    static constexpr uint32_t interface_transaction = 0x5f4e5446;
-
-    static bool Reply(uint32_t code, std::vector<std::byte>& result) {
-        if (code != interface_transaction) return false;
-        append_string16(result, descriptor);
-        return true;
-    }
-};
 
 bool translate_binder_objects(BinderBrokerState& state, uint32_t source_pid,
                               uint32_t destination_pid,
@@ -678,8 +676,28 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                             append_u32(payload_data, 0); // AIDL no-exception result
                             data_size = sizeof(uint32_t);
                         } else {
-                            if (service_name == u"jobscheduler") state.register_job_scheduler();
-                            if (service_name == u"connectivity") state.register_connectivity();
+                            if (const auto builtin = BuiltinServiceMap::Find(service_name)) {
+                                switch (static_cast<BuiltinServiceId>(*builtin)) {
+                                case BuiltinServiceId::activity_task:
+                                    state.register_activity_task_manager();
+                                    break;
+                                case BuiltinServiceId::connectivity:
+                                    state.register_connectivity();
+                                    break;
+                                case BuiltinServiceId::display:
+                                    state.register_display_manager();
+                                    break;
+                                case BuiltinServiceId::jobscheduler:
+                                    state.register_job_scheduler();
+                                    break;
+                                case BuiltinServiceId::notification:
+                                    state.register_notification_manager();
+                                    break;
+                                case BuiltinServiceId::package:
+                                    state.register_package_manager();
+                                    break;
+                                }
+                            }
                             const auto found = state.services.find(service_name);
                             if (found != state.services.end()) {
                                 const auto& service = found->second;
@@ -752,15 +770,82 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                         } else if (target->builtin_job_scheduler) {
                             const auto parcel = request.subspan(static_cast<size_t>(transaction.buffer),
                                 static_cast<size_t>(transaction.data_size));
-                            if (BuiltinJobScheduler::Reply(transaction_code, parcel, payload_data)) {
+                            if (binder::BuiltinJobScheduler::Reply(
+                                    transaction_code, parcel, payload_data)) {
                                 data_size = payload_data.size();
-                                builtin_ping = transaction_code == BuiltinJobScheduler::ping_transaction;
+                                builtin_ping = transaction_code ==
+                                    binder::BuiltinJobScheduler::ping_transaction;
                             } else {
                                 append_u32(commands, 0x7211); // BR_FAILED_REPLY
                             }
                         } else if (target->builtin_connectivity) {
-                            if (BuiltinConnectivity::Reply(transaction_code, payload_data)) {
+                            const auto parcel = request.subspan(static_cast<size_t>(transaction.buffer),
+                                static_cast<size_t>(transaction.data_size));
+                            if (binder::BuiltinConnectivityManager::Reply(
+                                    transaction_code, parcel, payload_data)) {
                                 data_size = payload_data.size();
+                                builtin_ping = transaction_code ==
+                                    binder::BuiltinConnectivityManager::ping_transaction;
+                            } else {
+                                append_u32(commands, 0x7211); // BR_FAILED_REPLY
+                            }
+                        } else if (target->builtin_display_manager) {
+                            const auto parcel = request.subspan(static_cast<size_t>(transaction.buffer),
+                                static_cast<size_t>(transaction.data_size));
+                            if (binder::BuiltinDisplayManager::Reply(transaction_code, parcel, payload_data)) {
+                                data_size = payload_data.size();
+                                builtin_ping = transaction_code == binder::BuiltinDisplayManager::ping_transaction;
+                            } else {
+                                append_u32(commands, 0x7211); // BR_FAILED_REPLY
+                            }
+                        } else if (target->builtin_notification_manager) {
+                            const auto parcel = request.subspan(static_cast<size_t>(transaction.buffer),
+                                static_cast<size_t>(transaction.data_size));
+                            if (binder::BuiltinNotificationManager::Reply(
+                                    transaction_code, parcel, payload_data)) {
+                                data_size = payload_data.size();
+                                builtin_ping = transaction_code ==
+                                    binder::BuiltinNotificationManager::ping_transaction;
+                            } else {
+                                append_u32(commands, 0x7211); // BR_FAILED_REPLY
+                            }
+                        } else if (target->builtin_package_manager) {
+                            const auto parcel = request.subspan(static_cast<size_t>(transaction.buffer),
+                                static_cast<size_t>(transaction.data_size));
+                            if (binder::BuiltinPackageManager::Reply(
+                                    transaction_code, parcel, payload_data)) {
+                                data_size = payload_data.size();
+                                builtin_ping = transaction_code ==
+                                    binder::BuiltinPackageManager::ping_transaction;
+                            } else {
+                                append_u32(commands, 0x7211); // BR_FAILED_REPLY
+                            }
+                        } else if (target->builtin_activity_task_manager) {
+                            state.register_activity_task_manager();
+                            const auto controller_node = std::find_if(state.nodes.begin(), state.nodes.end(),
+                                [](const auto& entry) {
+                                    return entry.second.builtin_activity_client_controller;
+                                });
+                            const uint32_t controller_handle = controller_node == state.nodes.end()
+                                ? 0 : state.handle_for(caller_pid, controller_node->first);
+                            const auto parcel = request.subspan(static_cast<size_t>(transaction.buffer),
+                                static_cast<size_t>(transaction.data_size));
+                            if (binder::BuiltinActivityTaskManager::ReplyWithController(
+                                    transaction_code, parcel, controller_handle, payload_data,
+                                    data_size, offsets_size, offsets_offset)) {
+                                builtin_ping = transaction_code ==
+                                    binder::BuiltinActivityTaskManager::ping_transaction;
+                            } else {
+                                append_u32(commands, 0x7211); // BR_FAILED_REPLY
+                            }
+                        } else if (target->builtin_activity_client_controller) {
+                            const auto parcel = request.subspan(static_cast<size_t>(transaction.buffer),
+                                static_cast<size_t>(transaction.data_size));
+                            if (binder::BuiltinActivityClientController::Reply(
+                                    transaction_code, parcel, payload_data)) {
+                                data_size = payload_data.size();
+                                builtin_ping = transaction_code ==
+                                    binder::BuiltinActivityClientController::ping_transaction;
                             } else {
                                 append_u32(commands, 0x7211); // BR_FAILED_REPLY
                             }
@@ -800,9 +885,15 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                     } else if (!ping) {
                         append_u32(commands, 0x7205); // BR_DEAD_REPLY for an unregistered node
                     }
+                    if (flags & one_way) {
+                        payload_data.clear();
+                        data_size = 0;
+                        offsets_size = 0;
+                        offsets_offset = 0;
+                    }
                     // A synchronous libbinder call waits for a reply even
                     // when the caller supplied no Parcel to receive it.
-                    if (data_size != 0 || ((ping || builtin_ping) && (flags & one_way) == 0)) {
+                    if ((flags & one_way) == 0 && (data_size != 0 || ping || builtin_ping)) {
                         append_u32(commands, 0x80407203); // BR_REPLY
                         BinderTransactionData64 transaction_reply{};
                         transaction_reply.code = transaction_code;

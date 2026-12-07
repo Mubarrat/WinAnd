@@ -6,21 +6,22 @@
 guest code opens a Binder device. Windows tests cover Android 17 kernel Parcel
 headers and Service AIDL return objects, ServiceManager registration and
 lookup, cross-process synchronous transactions with Binder object translation,
-process disconnect cleanup, and Binder death notices. A DevTools launch
-creates system and app `ContextImpl` objects. Breezy Weather currently throws
-in Application.onCreate because WorkManager is not initialized, before launcher
-Activity creation. The guest Binder mapping and protocol command set remain
-partial; Android display/window services are not implemented.
+process disconnect cleanup, and Binder death notices. A DevTools launch has
+reached system and app `ContextImpl` creation. AOSP's versioned
+`/dev/ashmem<boot_id>` path now opens, and notification channel deletion and
+creation transactions receive successful replies. The latest capture then
+stopped on a native SIGSEGV before Activity/window verification. Binder
+transport and Android display/window support remain partial.
 
 | Area | Current state |
 | --- | --- |
 | Guest Binder device | `libbionic-win.dll` accepts the three Binder device paths, answers `BINDER_VERSION` and supported startup configuration ioctls, maps a read-only 1 MiB section, and sends bounded `BINDER_WRITE_READ` records to the broker. |
 | Binder command handling | The broker validates a supported subset of x86-64 `BC_*` command sizes and object offsets. Handle 0 supports descriptor and PING transactions plus `getService`, `checkService`, `getService2`, `checkService2`, `addService`, and `listServices`. Unknown services return null. Other handles route synchronous transactions to their owning Windows process; Binder and handle objects are translated at process boundaries. Registered death recipients receive `BR_DEAD_BINDER`, and failed peers return `BR_DEAD_REPLY`. |
 | Shared transport | Implemented as a versioned per-runtime control Section plus per-client Section and request/reply Events. Each client has a bounded request/reply slot; process disconnect or exit removes owned services and nodes, returns dead replies to pending callers, and notifies death recipients. The broker exits after five seconds without attached clients; a later client elects and starts a replacement broker. |
-| Observed startup blocker | DevTools verifies ART initialization, framework JNI registration, main Looper setup, `ActivityThread` construction, ServiceManager lookup, and system and app `ContextImpl` creation. The APK class loader is supplied to `LoadedApk`; its `AppComponentFactory.instantiateClassLoader` hook runs before the launcher class is loaded. Breezy Weather's Application.onCreate then throws because WorkManager is uninitialized, so launcher Activity construction has not been reached. In the latest run `DestroyJavaVM` returned 0; the older teardown access violation did not reproduce. The frame callback can dispatch one main-Looper message per Windows tick, but no real APK frame is verified. Native Looper polling, Choreographer/vsync, display/window services, and live input remain incomplete. |
+| Observed startup blocker | DevTools verifies ART initialization, framework JNI registration, main Looper setup, `ActivityThread` construction, ServiceManager lookup, and system and app `ContextImpl` creation. The versioned ashmem path succeeds, and the broker answers notification channel deletion and creation calls. The latest adapter capture then reports a native SIGSEGV; launcher Activity construction and a real APK frame remain unverified. Native Looper polling, Choreographer/vsync, window management, and live input remain incomplete. |
 | Runtime identity and private namespace | Implemented in the `winandsys_ipc` C++ support target: it resolves the directory path, derives the SHA-256 alias, creates/opens a user-SID private namespace, and writes/verifies RuntimeInfo. Namespace initialization is deferred until the guest first opens `/dev/binder`, `/dev/hwbinder`, or `/dev/vndbinder`. |
 | Out-of-process broker | Partially implemented. Release builds install `winandsys.exe`; Binder open starts or attaches to one broker for the selected runtime, registers a client slot, and uses bounded Section/Event request and reply records. Broker startup, per-runtime isolation, parent/child exchange, service registry, peer transaction, Binder object transfer, peer death, and death notifications have Windows tests. Crash recovery during broker initialization and concurrent Binder dispatch have not been verified. |
-| APK Activity launch | Partially implemented in source, not verified end to end. Packaged builds retain package ID and launcher Activity metadata; startup extracts APKs, creates the app class loader, invokes the app component factory hook, and creates an app `ContextImpl` and Application object. Breezy Weather currently fails in Application.onCreate because WorkManager is not initialized; launcher Activity creation and the renderer's real-APK path have not been reached. Display/window services, live input, and real-frame validation remain open. |
+| APK Activity launch | Partially implemented in source, not verified end to end. Packaged builds retain package ID and launcher Activity metadata; startup extracts APKs, creates the app class loader, invokes the app component factory hook, and creates an app `ContextImpl` and Application object. App startup proceeds through the observed notification channel calls, then the latest capture stops on a native SIGSEGV before Activity/window and frame verification. |
 
 The design is driven by the observed service lookup and by the requirement for
 IPC between Android apps running in separate Windows processes. It also allows
@@ -233,10 +234,36 @@ The broker implements this currently tested command subset:
 The implemented ServiceManager slice handles legacy and Android 17 lookup,
 registration, and listing. It does not implement every Android
 `IServiceManager` method, lazy-service behavior, notifications, dump-priority
-filtering, or authorization policy. Reaching
-`ActivityThread.getSystemContext()` additionally requires the display service
-behavior used by `DisplayManagerGlobal`; a functioning Binder transport by
-itself does not implement that Android service.
+filtering, or authorization policy. `IDisplayManager` now answers the subset
+observed during system-context creation; a functioning Binder transport by
+itself does not implement Android services or windows.
+
+### Typed AIDL dispatch and built-in services
+
+The broker's built-in services use a small C++20 Binder engine split
+across `include/winand/binder/`: `FixedString` and AIDL method/interface
+descriptors, compile-time duplicate transaction checks, a sorted compile-time
+service-name map, bounds-checked Parcel reading, reply writing, and CRTP
+`AidlService` dispatch. The dispatcher verifies the interface token, reads
+declared argument tuples, emits the AIDL no-exception word, invokes typed
+handlers, and serializes the declared result type.
+
+Reply serialization supports wire primitives, strings, optionals, vectors,
+semantic null markers, and aggregates with an explicit `ForEachField`
+structured-binding adapter. C++20 does not provide general aggregate
+reflection; `DisplayInfo` and `OverlayProperties` currently have adapters, so
+an arbitrary aggregate is not automatically serializable without one.
+`IDisplayManager` implements the subset observed during context startup,
+including display info and IDs, UID presence, preferred color/mode, HDR output
+types, and overlay support. `INotificationManager` handles deletion and
+creation of notification channels/groups; `IPackageManager`,
+`IActivityClientController`, `IJobScheduler`, and `IConnectivityManager` have
+their current built-in subsets in separate service files. Methods with opaque
+Parcelable or Binder-object arguments use the narrow raw compatibility hook.
+`IActivityTaskManager.getActivityClientController` retains a specialized reply
+path because the returned Binder handle requires an object-offset table. These
+services are partial; they do not implement the full Android service or window
+system.
 
 The IPC protocol must validate every offset, length, object type, handle, and
 shared-memory range before dereferencing it. Malformed guest commands return
@@ -290,8 +317,10 @@ Implement in reviewable steps:
    command subset. Remaining work includes file-descriptor object transfer,
    complete reference accounting, missing driver commands and ioctls, and
    multithread dispatch stress coverage.
-5. **Framework milestone:** implement the minimal display-service behavior
-   needed for system context, then add app-specific services driven by traces.
+5. **Framework milestone:** partially implemented; typed built-in display
+   service handlers now answer the observed system-context queries. Add the
+   remaining display/window services, lifecycle dispatch, and app-specific
+   services from runtime traces.
 
 Each stage retains explicit partial status until its tests pass on Windows.
 

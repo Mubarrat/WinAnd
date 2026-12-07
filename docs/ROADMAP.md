@@ -487,18 +487,21 @@ a Binder device. This starts or attaches to the per-runtime `winandsys.exe`
 broker and verifies its readiness record. The broker now implements a tested
 subset of ServiceManager registration and lookup, Android 17 kernel Parcel and
 typed `Service` return encoding, cross-process synchronous transactions, Binder
-object translation, and death notifications. Binder FDs, complete driver
-reference accounting, unimplemented ServiceManager methods, and Android
-framework services remain. A DevTools Breezy Weather launch creates Android's
-system and app `ContextImpl` objects; `LoadedApk` uses the APK class loader and
-the app component factory hook. The Application object is created, but its
-onCreate currently throws because WorkManager is not initialized, before
-launcher Activity creation. The latest teardown returned `DestroyJavaVM: 0`;
-the previously reported teardown access violation did not reproduce. The frame
-callback can dispatch one queued message on the prepared main Looper per
-Windows tick, but a real APK frame is not verified. Full native-poll/Choreographer
-integration, display/window services, live input, and ongoing lifecycle behavior
-remain incomplete. See the
+object translation, and death notifications. Built-in service implementations
+are split into nested service files and use the C++20 AIDL dispatch engine for
+typed methods and validated raw fallbacks. They cover a partial
+`IDisplayManager`, notification channel operations, and existing PackageManager,
+ActivityTaskManager, ActivityClientController, JobScheduler, and Connectivity
+subsets. Binder FDs, complete driver reference accounting, unimplemented
+ServiceManager methods, and Android framework services remain.
+A DevTools Breezy Weather launch has created Android's system and app
+`ContextImpl` objects; `LoadedApk` uses the APK class loader and the app
+component factory hook. The versioned ashmem path succeeds, and the broker
+answers notification channel deletion and creation transactions. The latest
+adapter capture then stops on a native SIGSEGV. A real launcher Activity and
+frame remain unverified. Full
+native-poll/Choreographer integration, window services, live input, and ongoing
+lifecycle behavior remain incomplete. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).
 
 After a successful VM boot, WinAnd needs to progressively implement the framework functionality required by real applications.

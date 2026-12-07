@@ -81,6 +81,25 @@ int fail(int error) {
     return -1;
 }
 
+bool is_ashmem_device(std::string_view path) noexcept {
+    constexpr std::string_view prefix = "/dev/ashmem";
+    if (path == prefix) return true;
+    if (!path.starts_with(prefix)) return false;
+    const auto boot_id = path.substr(prefix.size());
+    if (boot_id.size() != 36) return false;
+    for (size_t index = 0; index < boot_id.size(); ++index) {
+        if (index == 8 || index == 13 || index == 18 || index == 23) {
+            if (boot_id[index] != '-') return false;
+            continue;
+        }
+        const char value = boot_id[index];
+        if (!((value >= '0' && value <= '9') ||
+              (value >= 'a' && value <= 'f') ||
+              (value >= 'A' && value <= 'F'))) return false;
+    }
+    return true;
+}
+
 struct BinderWriteRead64 {
     uint64_t write_size;
     uint64_t write_consumed;
@@ -611,7 +630,7 @@ int open_path(int dirfd, const char* path, int flags, uint32_t mode) {
                 return fail(5);
             }
             file->kind = NodeKind::binder;
-        } else if (file->guest_path == "/dev/ashmem") {
+        } else if (is_ashmem_device(file->guest_path)) {
             file->kind = NodeKind::ashmem;
             file->ashmem = std::make_unique<Ashmem>();
         } else return fail(2);
@@ -1238,7 +1257,7 @@ int stat_path(int dirfd, const char* path, struct stat& result, int flags) {
     }
     if (routed->kind == bionic::vfs::PathKind::device) {
         const bool is_null = routed->guest == "/dev/null";
-        const bool is_ashmem = routed->guest == "/dev/ashmem";
+        const bool is_ashmem = is_ashmem_device(routed->guest);
         const bool is_binder = routed->guest == "/dev/binder" ||
             routed->guest == "/dev/hwbinder" || routed->guest == "/dev/vndbinder";
         if (!is_null && !is_ashmem && routed->guest != "/dev/random" &&

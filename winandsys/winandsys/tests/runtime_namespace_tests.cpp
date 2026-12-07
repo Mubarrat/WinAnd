@@ -262,7 +262,8 @@ void append_test_interface_token(std::vector<std::byte>& data, std::u16string_vi
 std::vector<std::byte> service_manager_transaction(uint32_t code,
                                                     std::span<const std::byte> parcel,
                                                     std::span<const uint64_t> offsets,
-                                                    uint32_t target_handle = 0) {
+                                                    uint32_t target_handle = 0,
+                                                    uint32_t transaction_flags = 0) {
     using namespace winand::ipc;
     constexpr uint32_t bc_transaction = 0x40406300;
     BinderTransportRequest header{binder_transport_magic, binder_transport_version,
@@ -273,6 +274,7 @@ std::vector<std::byte> service_manager_transaction(uint32_t code,
     auto* transaction = request.data() + sizeof(header) + sizeof(bc_transaction);
     std::memcpy(transaction, &target_handle, sizeof(target_handle));
     std::memcpy(transaction + 16, &code, sizeof(code));
+    std::memcpy(transaction + 20, &transaction_flags, sizeof(transaction_flags));
     const uint64_t data_size = parcel.size();
     const uint64_t offsets_size = offsets.size_bytes();
     const uint64_t data_offset = parcel.empty() ? 0 : request.size();
@@ -530,6 +532,215 @@ bool broker_exposes_connectivity(const winand::ipc::BrokerLease& lease) {
     return query_reply.status == 0 && query_reply.read_bytes == 72 &&
         descriptor_length == descriptor.size() &&
         std::memcmp(query_parcel + 4, descriptor.data(), descriptor.size() * 2) == 0;
+}
+
+bool broker_exposes_package_manager(const winand::ipc::BrokerLease& lease) {
+    using namespace winand::ipc;
+    std::vector<std::byte> lookup;
+    append_test_u32(lookup, 0);
+    append_test_u32(lookup, UINT32_MAX);
+    append_test_interface_token(lookup, u"android.os.IServiceManager");
+    append_test_string16(lookup, u"package");
+    const auto found = lease.Exchange(service_manager_transaction(4, lookup, {}));
+    if (found.size() != sizeof(BinderTransportReply) + 72 + 60) return false;
+    BinderTransportReply found_reply{};
+    std::memcpy(&found_reply, found.data(), sizeof(found_reply));
+    if (found_reply.status || found_reply.read_bytes != 72 || found_reply.payload_bytes != 60)
+        return false;
+    const auto* found_parcel = found.data() + sizeof(found_reply) + found_reply.read_bytes;
+    uint32_t object_type{}, handle{}, stability{};
+    std::memcpy(&object_type, found_parcel + 20, sizeof(object_type));
+    std::memcpy(&handle, found_parcel + 28, sizeof(handle));
+    std::memcpy(&stability, found_parcel + 44, sizeof(stability));
+    if (object_type != 0x73682a85 || !handle || stability != 12) return false;
+
+    constexpr std::u16string_view descriptor = u"android.content.pm.IPackageManager";
+    const auto queried = lease.Exchange(service_manager_transaction(0x5f4e5446, {}, {}, handle));
+    if (queried.size() < sizeof(BinderTransportReply) + 72 + 4 + descriptor.size() * 2)
+        return false;
+    BinderTransportReply query_reply{};
+    std::memcpy(&query_reply, queried.data(), sizeof(query_reply));
+    const auto* query_parcel = queried.data() + sizeof(query_reply) + query_reply.read_bytes;
+    uint32_t descriptor_length{};
+    std::memcpy(&descriptor_length, query_parcel, sizeof(descriptor_length));
+    if (query_reply.status || query_reply.read_bytes != 72 ||
+        descriptor_length != descriptor.size() ||
+        std::memcmp(query_parcel + 4, descriptor.data(), descriptor.size() * 2))
+        return false;
+
+    std::vector<std::byte> request;
+    append_test_u32(request, 0);
+    append_test_u32(request, UINT32_MAX);
+    append_test_interface_token(request, descriptor);
+    const auto activity_info = lease.Exchange(service_manager_transaction(11, request, {}, handle));
+    if (activity_info.size() != sizeof(BinderTransportReply) + 72 + 8) return false;
+    BinderTransportReply activity_reply{};
+    std::memcpy(&activity_reply, activity_info.data(), sizeof(activity_reply));
+    uint32_t activity_result[2]{};
+    std::memcpy(activity_result, activity_info.data() + sizeof(activity_reply) +
+        activity_reply.read_bytes, sizeof(activity_result));
+    if (activity_reply.status || activity_reply.read_bytes != 72 ||
+        activity_reply.payload_bytes != 8 || activity_result[0] != 0 || activity_result[1] != 0)
+        return false;
+
+    const auto package_info = lease.Exchange(service_manager_transaction(3, request, {}, handle));
+    if (package_info.size() != sizeof(BinderTransportReply) + 72 + 8) return false;
+    BinderTransportReply package_reply{};
+    std::memcpy(&package_reply, package_info.data(), sizeof(package_reply));
+    uint32_t package_result[2]{};
+    std::memcpy(package_result, package_info.data() + sizeof(package_reply) +
+        package_reply.read_bytes, sizeof(package_result));
+    if (package_reply.status || package_reply.read_bytes != 72 ||
+        package_reply.payload_bytes != 8 || package_result[0] != 0 || package_result[1] != 0)
+        return false;
+
+    const auto service_info = lease.Exchange(service_manager_transaction(14, request, {}, handle));
+    if (service_info.size() != sizeof(BinderTransportReply) + 72 + 8) return false;
+    BinderTransportReply info_reply{};
+    std::memcpy(&info_reply, service_info.data(), sizeof(info_reply));
+    const auto* info_parcel = service_info.data() + sizeof(info_reply) + info_reply.read_bytes;
+    uint32_t result[2]{};
+    std::memcpy(result, info_parcel, sizeof(result));
+    if (info_reply.status != 0 || info_reply.read_bytes != 72 ||
+        info_reply.payload_bytes != 8 || result[0] != 0 || result[1] != 0)
+        return false;
+
+    std::vector<std::byte> component_update;
+    append_test_u32(component_update, 0);
+    append_test_u32(component_update, UINT32_MAX);
+    append_test_interface_token(component_update, descriptor);
+    append_test_u32(component_update, 0); // Empty component enabled-state update list.
+    const auto update = lease.Exchange(
+        service_manager_transaction(90, component_update, {}, handle));
+    if (update.size() != sizeof(BinderTransportReply) + 72 + 4) return false;
+    BinderTransportReply update_reply{};
+    std::memcpy(&update_reply, update.data(), sizeof(update_reply));
+    uint32_t update_exception{};
+    std::memcpy(&update_exception,
+        update.data() + sizeof(update_reply) + update_reply.read_bytes, sizeof(update_exception));
+    if (update_reply.status || update_reply.read_bytes != 72 || update_reply.payload_bytes != 4 ||
+        update_exception != 0) return false;
+
+    std::vector<std::byte> component_request;
+    append_test_u32(component_request, 0);
+    append_test_u32(component_request, UINT32_MAX);
+    append_test_interface_token(component_request, descriptor);
+    append_test_string16(component_request, u"org.breezyweather/.MainActivity");
+    append_test_u32(component_request, 0); // userId
+    const auto component_state = lease.Exchange(
+        service_manager_transaction(92, component_request, {}, handle));
+    if (component_state.size() != sizeof(BinderTransportReply) + 72 + 8) return false;
+    BinderTransportReply component_reply{};
+    std::memcpy(&component_reply, component_state.data(), sizeof(component_reply));
+    const auto* component_parcel = component_state.data() + sizeof(component_reply) +
+        component_reply.read_bytes;
+    uint32_t component_result[2]{};
+    std::memcpy(component_result, component_parcel, sizeof(component_result));
+    return component_reply.status == 0 && component_reply.read_bytes == 72 &&
+        component_reply.payload_bytes == 8 && component_result[0] == 0 &&
+        component_result[1] == 0;
+}
+
+bool broker_exposes_activity_client_controller(const winand::ipc::BrokerLease& lease) {
+    using namespace winand::ipc;
+    std::vector<std::byte> lookup;
+    append_test_u32(lookup, 0);
+    append_test_u32(lookup, UINT32_MAX);
+    append_test_interface_token(lookup, u"android.os.IServiceManager");
+    append_test_string16(lookup, u"activity_task");
+    const auto found = lease.Exchange(service_manager_transaction(4, lookup, {}));
+    if (found.size() != sizeof(BinderTransportReply) + 72 + 60) return false;
+    BinderTransportReply found_reply{};
+    std::memcpy(&found_reply, found.data(), sizeof(found_reply));
+    if (found_reply.status || found_reply.read_bytes != 72 || found_reply.payload_bytes != 60)
+        return false;
+    const auto* found_parcel = found.data() + sizeof(found_reply) + found_reply.read_bytes;
+    uint32_t manager_handle{};
+    std::memcpy(&manager_handle, found_parcel + 28, sizeof(manager_handle));
+    if (!manager_handle) return false;
+
+    std::vector<std::byte> get_controller;
+    append_test_u32(get_controller, 0);
+    append_test_u32(get_controller, UINT32_MAX);
+    append_test_interface_token(get_controller, u"android.app.IActivityTaskManager");
+    const auto controller = lease.Exchange(
+        service_manager_transaction(16, get_controller, {}, manager_handle));
+    if (controller.size() != sizeof(BinderTransportReply) + 72 + 32 + 8) return false;
+    BinderTransportReply controller_reply{};
+    std::memcpy(&controller_reply, controller.data(), sizeof(controller_reply));
+    if (controller_reply.status || controller_reply.read_bytes != 72 ||
+        controller_reply.payload_bytes != 40) return false;
+    const auto* controller_parcel = controller.data() + sizeof(controller_reply) +
+        controller_reply.read_bytes;
+    uint32_t controller_result{}, object_type{}, controller_handle{}, stability{};
+    std::memcpy(&controller_result, controller_parcel, sizeof(controller_result));
+    std::memcpy(&object_type, controller_parcel + 4, sizeof(object_type));
+    std::memcpy(&controller_handle, controller_parcel + 12, sizeof(controller_handle));
+    std::memcpy(&stability, controller_parcel + 28, sizeof(stability));
+    uint64_t object_offset{};
+    std::memcpy(&object_offset, controller_parcel + 32, sizeof(object_offset));
+    if (controller_result || object_type != 0x73682a85 || !controller_handle ||
+        stability != 12 || object_offset != sizeof(uint32_t)) return false;
+
+    const auto descriptor = lease.Exchange(service_manager_transaction(
+        0x5f4e5446, {}, {}, controller_handle));
+    if (descriptor.size() < sizeof(BinderTransportReply) + 72 + 4) return false;
+    BinderTransportReply descriptor_reply{};
+    std::memcpy(&descriptor_reply, descriptor.data(), sizeof(descriptor_reply));
+    const auto* descriptor_parcel = descriptor.data() + sizeof(descriptor_reply) +
+        descriptor_reply.read_bytes;
+    uint32_t descriptor_length{};
+    std::memcpy(&descriptor_length, descriptor_parcel, sizeof(descriptor_length));
+    constexpr std::u16string_view expected = u"android.app.IActivityClientController";
+    if (!(descriptor_reply.status == 0 && descriptor_reply.read_bytes == 72 &&
+        descriptor_length == expected.size() && descriptor_reply.payload_bytes >=
+            4 + expected.size() * sizeof(char16_t) &&
+        std::memcmp(descriptor_parcel + 4, expected.data(), expected.size() * sizeof(char16_t)) == 0))
+        return false;
+
+    std::vector<std::byte> set_task_description;
+    append_test_u32(set_task_description, 0);
+    append_test_u32(set_task_description, UINT32_MAX);
+    append_test_interface_token(set_task_description, expected);
+    const auto set_description = lease.Exchange(service_manager_transaction(
+        48, set_task_description, {}, controller_handle));
+    if (set_description.size() != sizeof(BinderTransportReply) + 72 + 4) return false;
+    BinderTransportReply set_description_reply{};
+    std::memcpy(&set_description_reply, set_description.data(), sizeof(set_description_reply));
+    uint32_t set_description_exception{};
+    std::memcpy(&set_description_exception, set_description.data() + sizeof(set_description_reply) +
+        set_description_reply.read_bytes, sizeof(set_description_exception));
+    if (set_description_reply.status != 0 || set_description_reply.read_bytes != 72 ||
+        set_description_reply.payload_bytes != 4 || set_description_exception != 0)
+        return false;
+
+    const auto one_way = lease.Exchange(service_manager_transaction(
+        48, set_task_description, {}, controller_handle, 1));
+    if (one_way.size() != sizeof(BinderTransportReply) + 4) {
+        BinderTransportReply debug{};
+        if (one_way.size() >= sizeof(debug)) std::memcpy(&debug, one_way.data(), sizeof(debug));
+        uint32_t first{}, second{};
+        if (one_way.size() >= sizeof(debug) + 4)
+            std::memcpy(&first, one_way.data() + sizeof(debug), sizeof(first));
+        if (one_way.size() >= sizeof(debug) + 8)
+            std::memcpy(&second, one_way.data() + sizeof(debug) + 4, sizeof(second));
+        std::wcerr << L"One-way Binder response size=" << one_way.size()
+                   << L" read=" << debug.read_bytes << L" payload=" << debug.payload_bytes
+                   << L" commands=0x" << std::hex << first << L",0x" << second << std::dec << L"\n";
+        return false;
+    }
+    BinderTransportReply one_way_reply{};
+    std::memcpy(&one_way_reply, one_way.data(), sizeof(one_way_reply));
+    uint32_t command{};
+    std::memcpy(&command, one_way.data() + sizeof(one_way_reply), sizeof(command));
+    const bool one_way_ok = one_way_reply.status == 0 && one_way_reply.read_bytes == 4 &&
+        one_way_reply.payload_bytes == 0 && command == 0x7206;
+    if (!one_way_ok)
+        std::wcerr << L"One-way Binder reply status=" << one_way_reply.status
+                   << L" read=" << one_way_reply.read_bytes
+                   << L" payload=" << one_way_reply.payload_bytes
+                   << L" command=0x" << std::hex << command << std::dec << L"\n";
+    return one_way_ok;
 }
 
 int run_remote_binder_service(const wchar_t* runtime, const wchar_t* broker,
@@ -908,6 +1119,8 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
     const bool service_registry = broker_registers_and_finds_a_local_service(first);
     const bool job_scheduler = broker_exposes_job_scheduler(first);
     const bool connectivity = broker_exposes_connectivity(first);
+    const bool package_manager = broker_exposes_package_manager(first);
+    const bool activity_client_controller = broker_exposes_activity_client_controller(first);
     const bool peer_transaction = broker_routes_a_sync_transaction_to_a_remote_service(
         installs.first(), broker, first);
     first = {};
@@ -947,11 +1160,15 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
     if (!service_registry) std::wcerr << L"Binder ServiceManager registration assertion failed\n";
     if (!job_scheduler) std::wcerr << L"Built-in JobScheduler Binder assertion failed\n";
     if (!connectivity) std::wcerr << L"Built-in Connectivity Binder assertion failed\n";
+    if (!package_manager) std::wcerr << L"Built-in PackageManager Binder assertion failed\n";
+    if (!activity_client_controller)
+        std::wcerr << L"Built-in ActivityClientController Binder assertion failed\n";
     if (!peer_transaction) std::wcerr << L"Binder cross-process transaction assertion failed\n";
     if (!idle_shutdown) std::wcerr << L"Idle broker shutdown assertion failed\n";
     if (!broker_restarted) std::wcerr << L"Broker restart after idle shutdown assertion failed\n";
     return isolated && shared && child_attached && first_exchange && second_exchange && binder_commands &&
-        service_registry && job_scheduler && connectivity && peer_transaction &&
+        service_registry && job_scheduler && connectivity && package_manager &&
+        activity_client_controller && peer_transaction &&
         idle_shutdown && broker_restarted;
 }
 

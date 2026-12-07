@@ -1,0 +1,83 @@
+#pragma once
+
+#include "winand/binder/aggregate.hpp"
+#include "winand/binder/aidl.hpp"
+
+#include <concepts>
+#include <cstdint>
+#include <span>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace winand::ipc::binder {
+
+template <typename Tuple>
+struct ReadParcelTuple;
+
+template <typename... Args>
+struct ReadParcelTuple<std::tuple<Args...>> {
+    static std::optional<std::tuple<Args...>> Read(ParcelReader& reader) {
+        return reader.template ReadTuple<Args...>();
+    }
+};
+
+template <typename Derived, FixedString Descriptor, typename... Methods>
+class AidlService {
+    static_assert(UniqueCodes<Methods...>(), "AIDL transaction codes must be unique");
+    static_assert(((Methods::descriptor.view() == Descriptor.view()) && ...),
+                  "AIDL method descriptor does not match its interface");
+
+public:
+    static constexpr uint32_t interface_transaction = UINT32_C(0x5f4e5446);
+    static constexpr uint32_t ping_transaction = UINT32_C(0x5f504e47);
+
+private:
+    template <typename Method>
+    static bool Invoke(ParcelReader& reader, ParcelWriter& writer) {
+        auto arguments = ReadParcelTuple<typename Method::args_type>::Read(reader);
+        if (!arguments) return false;
+
+        writer.WriteU32(0); // The AIDL no-exception header appears once per reply.
+        if constexpr (std::is_void_v<typename Method::return_type>) {
+            std::apply([](auto&&... args) {
+                Derived::Handle(Method{}, std::forward<decltype(args)>(args)...);
+            }, std::move(*arguments));
+        } else {
+            auto result = std::apply([](auto&&... args) {
+                return Derived::Handle(Method{}, std::forward<decltype(args)>(args)...);
+            }, std::move(*arguments));
+            WriteAidlValue(writer, result);
+        }
+        return true;
+    }
+
+public:
+    static bool Reply(uint32_t code, std::span<const std::byte> parcel,
+                      std::vector<std::byte>& result) {
+        result.clear();
+        ParcelWriter writer(result);
+        if (code == interface_transaction) {
+            writer.WriteString16(Descriptor.view());
+            return true;
+        }
+        if (code == ping_transaction) return true;
+
+        ParcelReader reader(parcel);
+        if (!reader.template VerifyInterfaceToken<Descriptor>()) return false;
+        bool code_matched = false;
+        bool dispatched = false;
+        static_cast<void>(((Methods::code == code
+            ? (code_matched = true, dispatched = Invoke<Methods>(reader, writer), true)
+            : false) || ...));
+        if (code_matched) return dispatched;
+        if constexpr (requires {
+            { Derived::HandleRaw(code, reader, writer) } -> std::same_as<bool>;
+        }) {
+            return Derived::HandleRaw(code, reader, writer);
+        }
+        return false;
+    }
+};
+
+} // namespace winand::ipc::binder

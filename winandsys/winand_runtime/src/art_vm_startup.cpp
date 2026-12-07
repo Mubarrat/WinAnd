@@ -242,6 +242,8 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     using NewObjectA = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
     using CallObjectA = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
     using CallStaticObjectA = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
+    using CallStaticBoolean = unsigned char (BIONIC_CALL *)(void*, void*, void*, const JValue*);
+    using CallStaticVoid = void (BIONIC_CALL *)(void*, void*, void*, const JValue*);
     using NewString = void* (BIONIC_CALL *)(void*, const std::uint16_t*, int);
     using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
@@ -252,6 +254,8 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     const auto new_object = reinterpret_cast<NewObjectA>(table[30]);
     const auto call_object = reinterpret_cast<CallObjectA>(table[36]);
     const auto call_static_object = reinterpret_cast<CallStaticObjectA>(table[116]);
+    const auto call_static_boolean = reinterpret_cast<CallStaticBoolean>(table[119]);
+    const auto call_static_void = reinterpret_cast<CallStaticVoid>(table[143]);
     const auto new_string = reinterpret_cast<NewString>(table[163]);
     const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
     const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
@@ -279,6 +283,39 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
         return refs.Keep(new_string(env, reinterpret_cast<const std::uint16_t*>(value.data()),
                                     static_cast<int>(value.size())));
     };
+
+    auto* features_cache_class = refs.Keep(find_class(env, "android/content/pm/SystemFeaturesCache"));
+    if (auto error = failed(L"Finding SystemFeaturesCache"); !error.empty()) return error;
+    auto* has_features_cache = features_cache_class
+        ? get_static_method(env, features_cache_class, "hasInstance", "()Z") : nullptr;
+    if (!has_features_cache || exception_check(env)) {
+        const auto detail = failed(L"Finding SystemFeaturesCache.hasInstance");
+        return detail.empty() ? L" SystemFeaturesCache.hasInstance is unavailable." : detail;
+    }
+    if (!call_static_boolean(env, features_cache_class, has_features_cache, nullptr)) {
+        auto* array_map_class = refs.Keep(find_class(env, "android/util/ArrayMap"));
+        auto* cache_constructor = features_cache_class
+            ? get_method(env, features_cache_class, "<init>", "(Landroid/util/ArrayMap;)V") : nullptr;
+        auto* map_constructor = array_map_class
+            ? get_method(env, array_map_class, "<init>", "()V") : nullptr;
+        auto* empty_features = map_constructor
+            ? refs.Keep(new_object(env, array_map_class, map_constructor, nullptr)) : nullptr;
+        JValue cache_arguments[1]{};
+        cache_arguments[0].value.l = empty_features;
+        auto* cache = cache_constructor && empty_features
+            ? refs.Keep(new_object(env, features_cache_class, cache_constructor, cache_arguments)) : nullptr;
+        auto* set_features_cache = features_cache_class
+            ? get_static_method(env, features_cache_class, "setInstance",
+                "(Landroid/content/pm/SystemFeaturesCache;)V") : nullptr;
+        if (auto error = failed(L"Constructing the empty SystemFeaturesCache"); !error.empty())
+            return error;
+        if (!cache || !set_features_cache)
+            return L" Could not construct Android's empty SystemFeaturesCache.";
+        JValue cache_instance[1]{};
+        cache_instance[0].value.l = cache;
+        call_static_void(env, features_cache_class, set_features_cache, cache_instance);
+        if (auto error = failed(L"Installing SystemFeaturesCache"); !error.empty()) return error;
+    }
 
     std::wstring reporter_error;
     if (!session.DisableDexClassLoaderReporter(reporter_error))
@@ -650,6 +687,30 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
                      initialized.size());
     }
 
+    auto* application_shared_memory_class = refs.Keep(
+        find_class(env, "com/android/internal/os/ApplicationSharedMemory"));
+    if (auto error = failed(L"Finding ApplicationSharedMemory"); !error.empty()) return error;
+    auto* create_application_shared_memory = application_shared_memory_class
+        ? get_static_method(env, application_shared_memory_class, "create",
+            "()Lcom/android/internal/os/ApplicationSharedMemory;") : nullptr;
+    auto* set_application_shared_memory = application_shared_memory_class
+        ? get_static_method(env, application_shared_memory_class, "setInstance",
+            "(Lcom/android/internal/os/ApplicationSharedMemory;)V") : nullptr;
+    if (!create_application_shared_memory || !set_application_shared_memory || exception_check(env)) {
+        const auto detail = failed(L"Resolving ApplicationSharedMemory bootstrap methods");
+        return detail.empty() ? L" ApplicationSharedMemory bootstrap methods are unavailable." : detail;
+    }
+    auto* application_shared_memory = refs.Keep(call_static_object(
+        env, application_shared_memory_class, create_application_shared_memory, nullptr));
+    if (auto error = failed(L"Creating ApplicationSharedMemory"); !error.empty()) return error;
+    if (!application_shared_memory)
+        return L" ApplicationSharedMemory.create() returned null.";
+    JValue shared_memory_argument[1]{};
+    shared_memory_argument[0].value.l = application_shared_memory;
+    call_static_void(env, application_shared_memory_class, set_application_shared_memory,
+                     shared_memory_argument);
+    if (auto error = failed(L"Installing ApplicationSharedMemory"); !error.empty()) return error;
+
     auto* application_on_create = get_method(env, instrumentation_class, "callApplicationOnCreate",
         "(Landroid/app/Application;)V");
     if (!application_on_create) return L" Instrumentation.callApplicationOnCreate is unavailable.";
@@ -706,10 +767,20 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
         ? refs.Keep(new_object(env, configuration_class, configuration_constructor, nullptr)) : nullptr;
     if (!configuration || !activity_info_title) return L" Activity launch configuration is unavailable.";
     constexpr const char* attach_signature =
-        "(Landroid/content/Context;Landroid/app/ActivityThread;Landroid/app/Instrumentation;Landroid/os/IBinder;ILandroid/app/Application;Landroid/content/Intent;Landroid/content/pm/ActivityInfo;Ljava/lang/CharSequence;Landroid/app/Activity;Ljava/lang/String;Landroid/app/Activity$NonConfigurationInstances;Landroid/content/res/Configuration;Ljava/lang/String;Lcom/android/internal/app/IVoiceInteractor;Landroid/view/Window;Landroid/app/Activity$ActivityConfigCallback;Landroid/os/IBinder;Landroid/os/IBinder;)V";
+        "(Landroid/content/Context;Landroid/app/ActivityThread;Landroid/app/Instrumentation;Landroid/os/IBinder;ILandroid/app/Application;Landroid/content/Intent;Landroid/content/pm/ActivityInfo;Ljava/lang/CharSequence;Landroid/app/Activity;Ljava/lang/String;Landroid/app/Activity$NonConfigurationInstances;Landroid/content/res/Configuration;Ljava/lang/String;Lcom/android/internal/app/IVoiceInteractor;Landroid/view/Window;Landroid/view/ViewRootImpl$ActivityConfigCallback;Landroid/os/IBinder;Landroid/os/IBinder;)V";
     auto* attach_activity = activity_class ? get_method(env, activity_class, "attach", attach_signature) : nullptr;
-    if (!attach_activity) return L" Activity.attach is unavailable.";
-    JValue attach_arguments[19]{};
+    const char* attach_call_signature = attach_signature;
+    if (!attach_activity && !exception_check(env)) {
+        attach_call_signature =
+            "(Landroid/content/Context;Landroid/app/ActivityThread;Landroid/app/Instrumentation;Landroid/os/IBinder;ILandroid/app/Application;Landroid/content/Intent;Landroid/content/pm/ActivityInfo;Ljava/lang/CharSequence;Landroid/app/Activity;Ljava/lang/String;Landroid/app/Activity$NonConfigurationInstances;Landroid/content/res/Configuration;Ljava/lang/String;Lcom/android/internal/app/IVoiceInteractor;Landroid/view/Window;Landroid/view/ViewRootImpl$ActivityConfigCallback;Landroid/os/IBinder;Landroid/os/IBinder;Landroid/os/IBinder;)V";
+        attach_activity = get_method(env, activity_class, "attach", attach_call_signature);
+    }
+    if (!attach_activity || exception_check(env)) {
+        const auto detail = exception_check(env) ? TakeJavaException(env) : std::wstring{};
+        return detail.empty() ? L" Activity.attach overloads are unavailable."
+                              : L" Activity.attach lookup failed: " + detail + L".";
+    }
+    JValue attach_arguments[20]{};
     attach_arguments[0].value.l = app_context;
     attach_arguments[1].value.l = session.activity_thread();
     attach_arguments[2].value.l = instrumentation;
