@@ -223,4 +223,77 @@ std::optional<RoutedPath> route_path(const Mounts& mounts, std::string_view dire
     return RoutedPath{PathKind::disk, std::move(guest), std::move(*host)};
 }
 
+std::optional<std::string> canonical_guest_path(const Mounts& mounts,
+                                                std::string_view original_guest_path,
+                                                std::wstring_view final_host_path) {
+    struct GuestMount {
+        std::string_view guest;
+        std::wstring host;
+    };
+    const GuestMount mappings[] = {
+        {"/data/user/0", mounts.data},
+        {"/data/data", mounts.data},
+        {"/storage/emulated/0", mounts.sdcard},
+        {"/sdcard", mounts.sdcard},
+        {"/apex", mounts.system.empty() ? L"" : mounts.system + LR"(\apex)"},
+        {"/system", mounts.system},
+        {"/data/local/tmp", mounts.temp},
+        {"/tmp", mounts.temp},
+    };
+
+    const GuestMount* selected = nullptr;
+    for (const auto& mapping : mappings) {
+        if (mapping.host.empty() || !is_at_or_below(original_guest_path, mapping.guest)) continue;
+        if (!selected || mapping.guest.size() > selected->guest.size()) selected = &mapping;
+    }
+    if (!selected) return std::nullopt;
+
+    const auto root_path = extended_host_path(selected->host, {});
+    if (!root_path) return std::nullopt;
+    HANDLE root = CreateFileW(root_path->c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS, nullptr);
+    if (root == INVALID_HANDLE_VALUE) return std::nullopt;
+
+    const DWORD required = GetFinalPathNameByHandleW(root, nullptr, 0, 0);
+    if (!required) {
+        CloseHandle(root);
+        return std::nullopt;
+    }
+    std::wstring canonical_root(required, L'\0');
+    const DWORD length = GetFinalPathNameByHandleW(root, canonical_root.data(), required, 0);
+    CloseHandle(root);
+    if (!length || length >= required) return std::nullopt;
+    canonical_root.resize(length);
+    while (canonical_root.size() > 7 && canonical_root.back() == L'\\')
+        canonical_root.pop_back();
+    const bool root_has_separator = canonical_root.back() == L'\\';
+
+    if (final_host_path.size() < canonical_root.size() ||
+        CompareStringOrdinal(canonical_root.data(), static_cast<int>(canonical_root.size()),
+                             final_host_path.data(), static_cast<int>(canonical_root.size()),
+                             TRUE) != CSTR_EQUAL ||
+        (!root_has_separator && final_host_path.size() > canonical_root.size() &&
+         final_host_path[canonical_root.size()] != L'\\')) return std::nullopt;
+
+    std::wstring_view suffix = final_host_path.substr(canonical_root.size());
+    if (suffix.empty()) return std::string(selected->guest);
+    std::wstring separated_suffix;
+    if (root_has_separator && suffix.front() != L'\\') {
+        separated_suffix.reserve(suffix.size() + 1);
+        separated_suffix.push_back(L'\\');
+        separated_suffix.append(suffix);
+        suffix = separated_suffix;
+    }
+    const int byte_count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+        suffix.data(), static_cast<int>(suffix.size()), nullptr, 0, nullptr, nullptr);
+    if (!byte_count) return std::nullopt;
+    std::string guest_suffix(static_cast<size_t>(byte_count), '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, suffix.data(),
+            static_cast<int>(suffix.size()), guest_suffix.data(), byte_count, nullptr, nullptr))
+        return std::nullopt;
+    std::ranges::replace(guest_suffix, '\\', '/');
+    return std::string(selected->guest) + guest_suffix;
+}
+
 } // namespace bionic::vfs

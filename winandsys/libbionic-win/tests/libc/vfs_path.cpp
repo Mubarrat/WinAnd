@@ -137,9 +137,51 @@ void android_package_cache_uses_private_data_mount() {
     // Act
     const auto cache = route_path(mounts, package, "cache/entry");
     const auto alias = route_path(mounts, "/", "/data/data/org.winand.fixture/cache/entry");
+    const auto database = route_path(mounts, package, "no_backup/androidx.work.workdb");
 
     // Assert
     require(cache && alias && cache->kind == PathKind::disk && cache->host == alias->host);
+    require(database && database->host ==
+        LR"(\\?\C:\local\WinAnd\data\org.winand.fixture\no_backup\androidx.work.workdb)");
+}
+
+void canonical_host_paths_stay_inside_the_android_data_mount() {
+    // Arrange
+    wchar_t temporary[MAX_PATH]{};
+    const DWORD temp_length = GetTempPathW(static_cast<DWORD>(std::size(temporary)), temporary);
+    require(temp_length && temp_length < std::size(temporary));
+    const auto test_root = std::filesystem::path(temporary) /
+        (L"winand-vfs-canonical-data-" + std::to_wstring(GetCurrentProcessId()));
+    const auto data_root = test_root / L"data";
+    const auto database = data_root / L"org.winand.fixture" / L"no_backup" / L"workdb";
+    std::error_code ec;
+    std::filesystem::create_directories(database.parent_path(), ec);
+    require(!ec);
+    HANDLE file = CreateFileW(database.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(file != INVALID_HANDLE_VALUE);
+    wchar_t canonical_host[32768]{};
+    const DWORD canonical_length = GetFinalPathNameByHandleW(
+        file, canonical_host, static_cast<DWORD>(std::size(canonical_host)), 0);
+    CloseHandle(file);
+    require(canonical_length && canonical_length < std::size(canonical_host));
+
+    auto configured = mounts;
+    configured.data = data_root.wstring();
+    constexpr std::string_view user_path =
+        "/data/user/0/org.winand.fixture/no_backup/workdb";
+    constexpr std::string_view legacy_path =
+        "/data/data/org.winand.fixture/no_backup/workdb";
+
+    // Act
+    const auto user_canonical = canonical_guest_path(configured, user_path, canonical_host);
+    const auto legacy_canonical = canonical_guest_path(configured, legacy_path, canonical_host);
+
+    // Assert
+    require(user_canonical && *user_canonical == user_path);
+    require(legacy_canonical && *legacy_canonical == legacy_path);
+    std::filesystem::remove_all(test_root, ec);
+    require(!ec);
 }
 
 void installed_system_mount_follows_bionic_dll() {
@@ -175,5 +217,6 @@ void run_vfs_path_tests() {
     host_path_syntax_cannot_bypass_mounts();
     mount_config_overrides_only_valid_entries();
     android_package_cache_uses_private_data_mount();
+    canonical_host_paths_stay_inside_the_android_data_mount();
     installed_system_mount_follows_bionic_dll();
 }

@@ -545,7 +545,7 @@ int open_path(int dirfd, const char* path, int flags, uint32_t mode) {
     if (!path) return fail(14);
     if (*path == '\0') return fail(2);
     constexpr int supported = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND |
-                              O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+                              O_LARGEFILE | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     if ((flags & O_ACCMODE) == O_ACCMODE || (flags & ~supported)) return fail(22);
 
     auto routed = resolve_path(dirfd, path);
@@ -2303,7 +2303,11 @@ char* realpath(const char* path, char* resolved) {
                 return nullptr;
             }
             final_path.resize(length);
-            if (CompareStringOrdinal(final_path.c_str(), -1, routed->host.c_str(), -1, TRUE) != CSTR_EQUAL) {
+            if (auto guest = bionic::vfs::canonical_guest_path(
+                    mounts(), routed->guest, final_path)) {
+                result = std::move(*guest);
+            } else if (CompareStringOrdinal(final_path.c_str(), -1,
+                                            routed->host.c_str(), -1, TRUE) != CSTR_EQUAL) {
                 if (!final_path.starts_with(LR"(\\?\)") || final_path.size() < 7 ||
                     final_path[5] != L':' || final_path[6] != L'\\') {
                     fail(95);
@@ -2912,7 +2916,8 @@ extern "C" BIONIC_CALL int bionic_fcntl_impl(int fd, int command, uintptr_t argu
             return descriptors().descriptor_flags(fd, command == F_SETFD, argument);
         case F_GETFL: {
             const auto file = descriptors().get(fd);
-            return file ? file->flags & (O_ACCMODE | O_APPEND | O_DIRECTORY | O_NONBLOCK) : fail(9);
+            return file ? file->flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_LARGEFILE |
+                                         O_DIRECTORY) : fail(9);
         }
         case F_SETFL: {
             const auto file = descriptors().get(fd);

@@ -37,6 +37,23 @@ waves with bounded workers, synchronized TLS/image registration, and sequential
 dependency-first constructors. A successful full ART launch and a comparative
 performance measurement remain to be verified.
 
+App startup creates package-private directories under the configured Bionic
+data mount and exposes `/data/user/0/<package>` to Android as
+`ApplicationInfo.dataDir`. Runtime app data resolves from the same host root as
+the Bionic `/data` mount: `WINAND_DATA`, or `%LOCALAPPDATA%\WinAnd\data` by
+default. It creates `no_backup` and `databases` before `Application.onCreate()`
+and fails startup if it cannot determine the mounted root. The Bionic VFS accepts
+x86-64 Android's automatically added `O_LARGEFILE` bit; SQLite record locks use
+Windows byte-range locks. `realpath()` now maps canonical host paths back into
+their original guest mount when they remain below that mount, avoiding leaked
+`/mnt/<drive>` paths for app data. DevTools no longer shows the duplicate
+`cache/mnt/C/...` lock-file tree, but the WorkManager database remains empty and
+SQLite initialization is not verified. AndroidX Startup skips the lazy
+`ProcessLifecycleInitializer` failure; process lifecycle callbacks are not
+installed. The latest DevTools run faults while finalizing
+`NativeDisplayEventReceiver` with a null pointer. Activity resume and a rendered
+frame remain unverified.
+
 ## Future Windows desktop integration
 
 WinAnd is intended to provide more than a Windows window containing an Android application. Its long-term desktop integration goal is to make Android applications behave naturally within the Windows environment while retaining their Android application semantics.

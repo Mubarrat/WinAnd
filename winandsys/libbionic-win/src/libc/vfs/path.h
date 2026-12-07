@@ -28,4 +28,10 @@ struct RoutedPath {
 std::optional<RoutedPath> route_path(const Mounts& mounts, std::string_view directory,
                                      std::string_view path);
 
+// Translate a resolved host path back into the guest mount namespace when it
+// remains inside the same mount that owned the original guest path.
+std::optional<std::string> canonical_guest_path(const Mounts& mounts,
+                                                std::string_view original_guest_path,
+                                                std::wstring_view final_host_path);
+
 } // namespace bionic::vfs

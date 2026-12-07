@@ -498,8 +498,7 @@ void SeedBuildProperties(const std::filesystem::path& system) {
     }
 }
 
-std::filesystem::path AppDataDirectory(std::wstring_view package_id,
-                                      const std::filesystem::path& fallback) {
+std::filesystem::path AppDataDirectory(std::wstring_view package_id) {
     if (package_id.empty() || package_id.size() > 255 || package_id.front() == L'.' ||
         package_id.back() == L'.')
         throw std::runtime_error("Invalid package ID for the Android app data directory");
@@ -528,7 +527,11 @@ std::filesystem::path AppDataDirectory(std::wstring_view package_id,
         auto local = read_environment(L"LOCALAPPDATA");
         if (!local.empty()) root = (std::filesystem::path(local) / L"WinAnd" / L"data").wstring();
     }
-    if (root.empty()) return fallback / L"data";
+    if (root.empty()) {
+        throw std::runtime_error(
+            "Cannot resolve Android app data: set WINAND_DATA or LOCALAPPDATA so the "
+            "runtime and Bionic VFS use the same data mount");
+    }
     return std::filesystem::path(root) / std::wstring(package_id);
 }
 
@@ -1653,8 +1656,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             if (!app_identity.package_id.empty() && !app_identity.launcher_activity.empty() &&
                 !runtime->app_libraries.apk_paths.empty()) {
                 const auto optimized = runtime->app_libraries.directory / L"dexopt";
-                const auto app_data = AppDataDirectory(app_identity.package_id,
-                    runtime->app_libraries.directory);
+                const auto app_data = AppDataDirectory(app_identity.package_id);
                 std::filesystem::create_directories(optimized);
                 app_startup.emplace(winand::runtime::AppStartup{
                     runtime->app_libraries.apk_paths, optimized, runtime->app_libraries.directory, app_data,

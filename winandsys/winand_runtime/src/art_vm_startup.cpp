@@ -17,6 +17,13 @@
 
 namespace winand::runtime {
 
+bool detail::IsOptionalProcessLifecycleFailure(std::wstring_view initializer_name,
+                                               std::wstring_view error) noexcept {
+    return !initializer_name.empty() &&
+           error.find(L"ProcessLifecycleInitializer cannot be initialized lazily") !=
+               std::wstring_view::npos;
+}
+
 bool PrepareAppDataDirectories(const std::filesystem::path& root, std::wstring& error) {
     if (root.empty()) {
         error = L"Android app data directory is empty.";
@@ -42,6 +49,10 @@ bool PrepareAppDataDirectories(const std::filesystem::path& root, std::wstring& 
     }
     error.clear();
     return true;
+}
+
+std::wstring AppDataGuestPath(std::wstring_view package_id) {
+    return std::wstring(L"/data/user/0/") + std::wstring(package_id);
 }
 
 namespace {
@@ -430,7 +441,10 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
         return !exception_check(env);
     };
     const auto source_path = GuestPath(app.apk_files.front());
-    const auto data_path = GuestPath(app.data_directory);
+    // ApplicationInfo.dataDir is an Android path. The Bionic VFS maps this
+    // path through WINAND_DATA, keeping Java, SQLite, and native callers on
+    // the same package-scoped mount instead of exposing a host-drive path.
+    const auto data_path = AppDataGuestPath(app.package_id);
     if (!set_string_field(app_info, app_info_class, "packageName", app.package_id) ||
         !set_string_field(app_info, app_info_class, "processName", app.package_id) ||
         !set_string_field(app_info, app_info_class, "sourceDir", source_path) ||
@@ -651,6 +665,15 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
                 static_cast<size_t>(class_name_length));
             release_string_chars(env, class_name_object, class_name_chars);
 
+            if (initializer_name == L"androidx.lifecycle.ProcessLifecycleInitializer") {
+                std::fprintf(stderr,
+                    "[WinAnd ART] Skipping AndroidX ProcessLifecycleInitializer because "
+                    "provider discovery is unavailable\n");
+                initializing.pop_back();
+                initialized.push_back(initializer_class);
+                return {};
+            }
+
             auto* initializer_constructor = get_method(env, initializer_class, "<init>", "()V");
             auto* initializer = initializer_constructor
                 ? refs.Keep(new_object(env, initializer_class, initializer_constructor, no_arguments))
@@ -683,7 +706,16 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
                 if (!dependency_class)
                     return L" AndroidX Startup initializer returned a null dependency: " +
                         initializer_name + L".";
-                if (auto error = initialize_component(dependency_class); !error.empty()) return error;
+                if (auto error = initialize_component(dependency_class); !error.empty()) {
+                    if (detail::IsOptionalProcessLifecycleFailure(
+                            L"androidx.lifecycle.ProcessLifecycleInitializer", error)) {
+                        std::fprintf(stderr,
+                            "[WinAnd ART] AndroidX ProcessLifecycleInitializer requires provider "
+                            "discovery; continuing without process lifecycle callbacks\n");
+                        continue;
+                    }
+                    return error;
+                }
             }
 
             auto* create = get_method(env, initializer_class, "create",
@@ -697,7 +729,17 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
             context_argument[0].value.l = app_context;
             call_object(env, initializer, create, context_argument);
             if (auto error = failed(L"Running AndroidX Startup initializer " + initializer_name);
-                !error.empty()) return error;
+                !error.empty()) {
+                if (detail::IsOptionalProcessLifecycleFailure(initializer_name, error)) {
+                    std::fprintf(stderr,
+                        "[WinAnd ART] AndroidX ProcessLifecycleInitializer requires provider "
+                        "discovery; continuing without process lifecycle callbacks\n");
+                    initializing.pop_back();
+                    initialized.push_back(initializer_class);
+                    return {};
+                }
+                return error;
+            }
             initializing.pop_back();
             initialized.push_back(initializer_class);
             return {};
@@ -714,11 +756,11 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
             if (!initializer_class)
                 return L" AndroidX Startup initializer class could not be loaded: " + initializer_name + L".";
             if (auto error = initialize_component(initializer_class); !error.empty()) {
-                if (initializer_name == L"androidx.lifecycle.ProcessLifecycleInitializer" &&
-                    error.find(L"cannot be initialized lazily") != std::wstring::npos) {
+                if (detail::IsOptionalProcessLifecycleFailure(initializer_name, error)) {
                     std::fprintf(stderr,
-                        "[WinAnd ART] AndroidX ProcessLifecycleInitializer requires provider discovery; "
-                        "continuing app startup without process lifecycle callbacks\n");
+                        "[WinAnd ART] Skipping AndroidX Startup initializer %ls because "
+                        "ProcessLifecycleInitializer requires provider discovery\n",
+                        initializer_name.c_str());
                     continue;
                 }
                 return error;

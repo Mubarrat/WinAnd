@@ -10,6 +10,11 @@
 
 namespace winand::runtime {
 
+namespace detail {
+bool IsOptionalProcessLifecycleFailure(std::wstring_view initializer_name,
+                                       std::wstring_view error) noexcept;
+}
+
 class JavaVmSession {
 public:
     using DestroyFunction = int (BIONIC_CALL *)(void*);
@@ -77,6 +82,7 @@ struct AppStartup {
 };
 
 bool PrepareAppDataDirectories(const std::filesystem::path& root, std::wstring& error);
+std::wstring AppDataGuestPath(std::wstring_view package_id);
 
 std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
                          void* register_framework, const AppStartup* app,

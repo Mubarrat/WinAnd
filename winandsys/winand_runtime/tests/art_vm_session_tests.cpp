@@ -243,6 +243,17 @@ void BIONIC_CALL ClearJavaException(void*) { java_exception = false; }
 int main() {
     static_assert(std::is_same_v<winand::runtime::JavaVmSession::DestroyFunction,
                                  int (BIONIC_CALL *)(void*)>);
+    Require(winand::runtime::detail::IsOptionalProcessLifecycleFailure(
+        L"androidx.emoji2.text.EmojiCompatInitializer",
+        L"Running initializer raised: ProcessLifecycleInitializer cannot be initialized lazily."));
+    Require(!winand::runtime::detail::IsOptionalProcessLifecycleFailure(
+        L"androidx.work.WorkManagerInitializer",
+        L"ProcessLifecycleInitializer was not registered."));
+    Require(!winand::runtime::detail::IsOptionalProcessLifecycleFailure(
+        L"androidx.lifecycle.ProcessLifecycleInitializer",
+        L"initializer failed for another reason"));
+    Require(winand::runtime::AppDataGuestPath(L"org.example.weather") ==
+            L"/data/user/0/org.example.weather");
     destroyed = 0;
     const auto app_data = std::filesystem::temp_directory_path() /
         (L"winand-app-data-" + std::to_wstring(GetCurrentProcessId()));

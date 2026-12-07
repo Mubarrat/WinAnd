@@ -22,8 +22,10 @@ void run_fcntl_lock_tests() {
     for (auto& value : guest)
         if (value == '\\') value = '/';
 
-    const int first = open(guest.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    const int first = open(guest.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC |
+                           O_NOFOLLOW | O_LARGEFILE, 0600);
     if (first < 0) std::abort();
+    if ((fcntl(first, F_GETFL) & O_LARGEFILE) == 0) std::abort();
 
     bionic_flock request{F_WRLCK, SEEK_SET, 0, 128, 0};
     if (fcntl(first, F_SETLK, &request) != 0) std::abort();
