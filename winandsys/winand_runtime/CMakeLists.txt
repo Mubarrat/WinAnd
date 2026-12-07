@@ -69,10 +69,10 @@ target_include_directories(winand_art_vm_session_tests PRIVATE
 target_link_libraries(winand_art_vm_session_tests PRIVATE libbionic-win winand_common)
 add_test(NAME winand_runtime.art_vm_session COMMAND winand_art_vm_session_tests)
 
-add_library(winand_art_bridge SHARED src/art_bridge.cpp src/guest_fips.cpp
+add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_software_renderer.cpp src/guest_fips.cpp
     src/art_runtime_properties.cpp src/art_vm_startup.cpp)
 winand_apply_defaults(winand_art_bridge)
-target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win bcrypt)
+target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win bcrypt version)
 add_dependencies(winand_runtime winand_art_bridge)
 
 add_executable(winand_native_prep tools/prepare_aot.cpp tools/aosp_symbol_archive.cpp

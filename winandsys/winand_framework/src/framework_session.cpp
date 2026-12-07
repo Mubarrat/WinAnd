@@ -80,8 +80,9 @@ void Session::Input(const WinAndInputV1& input) const {
     engine_->input(session_, &input);
 }
 
-int Session::Frame() const {
-    return engine_->frame(session_);
+int Session::Frame(WinAndFrameV1& frame) const {
+    frame = {};
+    return engine_->frame(session_, &frame);
 }
 
 } // namespace winand::framework

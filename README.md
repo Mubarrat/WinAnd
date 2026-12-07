@@ -43,7 +43,7 @@ Activity is the next milestone. Think of it as Wine for Android on Windows.
 | Windows launcher | Inspect and package APKs and bundles, select a runtime, and open the Win32 host. |
 | Android native code | ELF fixtures cover relocations, dynamic TLS, unwinding, guest GS translation, and inline Linux syscalls. Bionic coverage is partial and includes Windows-backed IPv4 and IPv6 interface enumeration. |
 | Stock ART | The packaged Breezy Weather launch resolves the staged ART and framework ELF dependency graphs, starts the interpreted Android 17 x86-64 VM, and retains it for the native window session. |
-| VM and app launch | Breezy Weather reaches framework JNI registration, main Looper setup, `ActivityThread` construction, and Android `ContextImpl` creation. The bridge retains ART, its mapped ELF graph, and global references until the window closes. APK class loading, application binding, Activity lifecycle, Android message dispatch, and frame presentation are still not implemented; the current window is not yet the app's Activity window. |
+| VM and app launch | The runtime creates the Android `Application` and launcher `Activity` from packaged APK metadata, attaches them, and invokes their startup lifecycle methods; this path is not yet verified on Breezy Weather. The ART bridge now draws the Activity `DecorView` into an Android software bitmap and passes BGRA pixels to the DXGI host. The real frame path is also not yet DevTools-verified. Android main-Looper message dispatch, system display/window services, live input delivery, and correct ongoing lifecycle behavior remain incomplete. |
 
 See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import checks, and DevTools launch setup.
 
@@ -132,16 +132,16 @@ registration and lookup, Android 17 kernel Parcel headers and `Service` typed
 return objects, `listServices`, synchronous transactions between Windows
 processes, Binder-object handle translation, and death notifications.
 The mmap area and Binder command set are still partial; file descriptors,
-complete reference semantics, Android framework services, and Activity startup
-are not implemented. See the
+complete reference semantics, Android framework services, and full Activity
+window lifecycle are not implemented. See the
 [NT namespace and Binder design](docs/design/2-nt-namespace-binder.md) for the
 supported protocol and remaining gaps.
 
 ## Next milestones
 
-1. Keep ART alive after system-context creation and load APK classes through an Android class loader.
-2. Bind the package and launch its declared Activity with the minimum display/window and lifecycle services.
-3. Present the Activity's first frame in the Windows host and verify that its UI responds to input.
+1. Verify the packaged APK class-loading, Application, and launcher Activity path with Breezy Weather.
+2. Implement Android main-Looper message dispatch, display/window services, and live input delivery.
+3. Verify the Activity's software-rendered first frame in the Windows host, then make redraws and lifecycle transitions work.
 
 See the [roadmap](docs/ROADMAP.md) for proposed desktop integration, diagnostics, and framework work.
 

@@ -15,6 +15,10 @@ enum class ExpansionScan;
 struct AppMetadata {
     std::wstring package_id;
     std::wstring launcher_activity;
+    std::wstring application_class;
+    std::uint32_t application_theme = 0;
+    std::uint32_t activity_theme = 0;
+    std::uint32_t target_sdk_version = 0;
     std::wstring title;
     std::wstring product_name;
     std::wstring company_name;

@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. The main build loads staged AOSP CI `libart.so` with the guest unwinder. Interpreted ART VM startup and system-context creation pass; ART remains alive during the native window session. Android Activity rendering remains open |
+| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. Interpreted ART startup and system-context creation pass. Source now constructs and resumes the packaged launcher Activity and renders its DecorView into a software bitmap for DXGI presentation; neither the real APK launch nor its first frame has been verified through DevTools. Looper dispatch, framework display/window services, and live input remain incomplete |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. APK native-library integration remains incomplete |
 
 ## Release CRT packaging
@@ -121,9 +121,16 @@ CMake stages `winand_native_prep.exe` and `llvm-objdump.exe` beside
 The build embeds the translated image and packed binary plans in the EXE.
 At packaged startup, the runtime verifies these records, stages supported
 application ELF libraries and plans, and loads them through the existing ELF
-loader before VM startup. Java class loading and application JNI loading are
-not implemented. `winand app run` does not prepare application libraries on
-demand.
+loader before VM startup. Packaged builds preserve the package ID and launcher
+Activity in the PE version resource; startup extracts APKs and attempts to
+load the launcher through `DexClassLoader`. Loading and application JNI
+initialization have not yet been verified on Breezy Weather. The bridge source
+constructs the Application and launcher Activity, invokes startup lifecycle
+callbacks, then draws the DecorView into an `ARGB_8888` bitmap and exposes
+BGRA pixels to the Windows swapchain. This path has not been verified through
+DevTools. Android Looper dispatch, real display/window services, and input
+delivery are still incomplete. `winand app run` does not prepare application
+libraries on demand.
 
 Keep the generated sidecars beside their original libraries and regenerate
 them when the libraries change. Fused syscalls use direct-call bridges;
@@ -393,9 +400,12 @@ framework services remain unsupported. A DevTools launch of Breezy Weather
 against this implementation completed ART initialization, ServiceManager
 lookup, and system `ContextImpl` creation. The ART VM, mapped ELF graph,
 extracted APK native libraries, and retained system-context references now
-live for the native window session. This is not the app's Activity window:
-APK class loading, application binding, Activity dispatch, Android Looper
-dispatch, and Android-to-DXGI surface rendering remain unimplemented.
+live for the native window session. Packaged builds also preserve the package
+ID and launcher Activity in the PE version resource; startup extracts APK
+files and attempts `DexClassLoader` plus `Instrumentation.newActivity`. That
+real APK path has not been DevTools-verified. Application binding, Activity
+attachment/lifecycle, Android Looper dispatch, and Android-to-DXGI surface
+rendering remain unimplemented, so this does not yet show the app window.
 See the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md)
 for the tested boundary and remaining work.
 The Binder observer reads a UUID from `/proc/sys/kernel/random/boot_id`.
@@ -409,7 +419,10 @@ structured import and startup events. In the latest Breezy Weather DAP launch,
 ART and framework ELF import resolution passed, the VM started, framework JNI
 registration returned 0, ServiceManager lookup completed, and Android's system
 `ContextImpl` was created. The bridge retains the VM for the native window
-session. APK class loading, application binding, Activity launch, Android
+session. Packaged startup now reads the package identity and launcher Activity
+from the PE version resource, extracts APK files, and attempts to load and
+instantiate the launcher class through ART. That path is not yet verified on
+Breezy Weather. Application binding, Activity attachment/lifecycle, Android
 message dispatch, and frame presentation remain unimplemented. Earlier
 captures showed a null ServiceManager result caused by
 an incorrectly encoded Android 17 `Service` AIDL typed-object envelope. The

@@ -52,11 +52,15 @@ target_link_libraries(winand PRIVATE
 add_executable(winand_cli_tests tests/cli_tests.cpp)
 winand_apply_defaults(winand_cli_tests)
 target_include_directories(winand_cli_tests PRIVATE "../tests/include")
-target_link_libraries(winand_cli_tests PRIVATE winand_common)
+target_link_libraries(winand_cli_tests PRIVATE winand_common version)
 add_dependencies(winand_cli_tests winand winand_stub_test_runtime)
 add_test(NAME winand.cli COMMAND winand_cli_tests
     "$<TARGET_FILE:winand>" "$<TARGET_FILE_DIR:winand_stub_test_runtime>" "${CMAKE_CURRENT_BINARY_DIR}/test-cli")
 set_tests_properties(winand.cli PROPERTIES TIMEOUT 90)
+add_test(NAME winand.app_launch_metadata COMMAND winand_cli_tests
+    "$<TARGET_FILE:winand>" "$<TARGET_FILE_DIR:winand_stub_test_runtime>"
+    "${CMAKE_CURRENT_BINARY_DIR}/test-app-metadata" --app-metadata)
+set_tests_properties(winand.app_launch_metadata PROPERTIES TIMEOUT 30)
 
 add_executable(winand_typed_cli_tests tests/cli.cpp)
 winand_apply_defaults(winand_typed_cli_tests)

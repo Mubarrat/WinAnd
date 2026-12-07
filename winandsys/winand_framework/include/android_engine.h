@@ -14,6 +14,19 @@ struct WinAndSurfaceV1 {
     std::uint32_t height;
 };
 
+enum class WinAndPixelFormatV1 : std::uint32_t { Bgra8 = 1 };
+
+// Borrowed for the duration of the frame callback. Pixels are owned by the
+// Android engine and described by row_bytes and byte_count.
+struct WinAndFrameV1 {
+    const void* pixels = nullptr;
+    std::uint64_t byte_count = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t row_bytes = 0;
+    WinAndPixelFormatV1 format = WinAndPixelFormatV1::Bgra8;
+};
+
 enum class WinAndInputKindV1 : std::uint32_t { PointerMove, PointerButton, Wheel, Key, Text };
 enum class WinAndActivityV1 : std::uint32_t { Resume, Pause };
 
@@ -40,7 +53,7 @@ struct WinAndAndroidEngineV1 {
     void (WINAPI* surface)(void* session, const WinAndSurfaceV1* surface);
     void (WINAPI* activity)(void* session, WinAndActivityV1 state);
     void (WINAPI* input)(void* session, const WinAndInputV1* event);
-    int (WINAPI* frame)(void* session);
+    int (WINAPI* frame)(void* session, WinAndFrameV1* frame);
     void (WINAPI* stop)(void* session);
 };
 

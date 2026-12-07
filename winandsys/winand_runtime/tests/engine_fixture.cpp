@@ -4,7 +4,9 @@
 #include "elf_image.h"
 #include <memory>
 #endif
+#include <cstdint>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -32,6 +34,10 @@ struct NativeGuest {
     winand::elf::Image image;
     bool has_window = false;
     bool preview = false;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::vector<std::uint32_t> pixels;
+    unsigned frames = 0;
 };
 #endif
 
@@ -45,7 +51,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t*, std::uint
             const bool preview = guest->argc == 1 && std::wstring_view(guest->argv[0]) == L"--preview";
             *session = new NativeGuest{winand::elf::Image(
                 {static_cast<const char*>(package.data), static_cast<size_t>(package.size)}, ResolveBionic),
-                false, preview};
+                false, preview, 0, 0, {}, 0};
             return 0;
         } catch (...) {
             return 94;
@@ -58,18 +64,31 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t*, std::uint
 
 void WINAPI Surface(void* session, const WinAndSurfaceV1* surface) {
 #ifdef WINAND_TEST_ELF_ENGINE
-    static_cast<NativeGuest*>(session)->has_window = surface && surface->window && surface->dxgi_swap_chain;
+    auto& guest = *static_cast<NativeGuest*>(session);
+    guest.has_window = surface && surface->window && surface->dxgi_swap_chain;
+    guest.width = guest.has_window ? surface->width : 0;
+    guest.height = guest.has_window ? surface->height : 0;
 #endif
 }
 void WINAPI Activity(void*, WinAndActivityV1) {}
 void WINAPI Input(void*, const WinAndInputV1*) {}
-int WINAPI Frame(void* session) {
+int WINAPI Frame(void* session, WinAndFrameV1* frame) {
+    if (frame) *frame = {};
 #ifdef WINAND_TEST_ELF_ENGINE
-    const auto& guest = *static_cast<NativeGuest*>(session);
+    auto& guest = *static_cast<NativeGuest*>(session);
     using Answer = int (__attribute__((sysv_abi)) *)(int, int);
     const auto answer = reinterpret_cast<Answer>(guest.image.FindFunction("fixture_answer"));
     if (!guest.has_window || !answer) return 95;
     const int result = answer(3, 5);
+    if (!guest.preview && guest.frames == 0 && frame && guest.width && guest.height) {
+        const auto pixel_count = static_cast<std::size_t>(guest.width) * guest.height;
+        guest.pixels.assign(pixel_count, 0xff386bd1U);
+        *frame = {guest.pixels.data(), pixel_count * sizeof(std::uint32_t),
+            guest.width, guest.height, guest.width * 4U,
+            WinAndPixelFormatV1::Bgra8};
+        ++guest.frames;
+        return 0;
+    }
     return guest.preview && result == 42 ? 0 : result;
 #else
     return 0;

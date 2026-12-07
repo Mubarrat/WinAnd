@@ -26,6 +26,13 @@ void MergeManifest(AppMetadata& metadata, const AndroidManifest& manifest) {
     CopyField(metadata.product_name, manifest.label);
     CopyField(metadata.package_id, manifest.package);
     CopyField(metadata.launcher_activity, manifest.launcher_activity);
+    CopyField(metadata.application_class, manifest.application_class);
+    if (!metadata.application_theme)
+        metadata.application_theme = manifest.application_theme;
+    if (!metadata.activity_theme)
+        metadata.activity_theme = manifest.activity_theme;
+    if (!metadata.target_sdk_version)
+        metadata.target_sdk_version = manifest.target_sdk_version;
     CopyField(metadata.company_name, manifest.publisher);
     CopyField(metadata.version, manifest.version_name);
     if (!metadata.version_code)

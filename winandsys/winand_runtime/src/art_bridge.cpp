@@ -1,5 +1,6 @@
 #include "android_engine.h"
 #include "art_vm_startup.h"
+#include "art_software_renderer.h"
 #include "art_runtime_properties.h"
 
 #include "elf_image.h"
@@ -34,6 +35,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include <winver.h>
 
 namespace {
 
@@ -999,7 +1001,6 @@ public:
         if (!guest.host_exe || !guest.packages || !guest.package_count) return;
         const winand::PackageFile host(guest.host_exe);
         const auto records = winand::expanded_packages(host.bytes());
-        if (records.empty()) return;
         const auto packages = winand::embedded_packages(host.bytes());
         if (packages.size() != guest.package_count)
             throw std::runtime_error("Embedded native libraries do not match the launch packages");
@@ -1010,6 +1011,19 @@ public:
                 std::memcmp(package.data, packages[index].bytes.data(), packages[index].bytes.size()) != 0)
                 throw std::runtime_error("Embedded native libraries do not match the launch packages");
         }
+        for (size_t index = 0; index < packages.size(); ++index) {
+            if (packages[index].bytes.size() > 1024ull * 1024 * 1024)
+                throw std::runtime_error("An embedded APK exceeds the 1 GiB launch limit");
+            if (directory.empty()) CreateDirectory();
+            const auto path = directory / (L"package-" + std::to_wstring(index) + L".apk");
+            Write(path, packages[index].bytes);
+            auto extension = std::filesystem::path(guest.packages[index].name).extension().wstring();
+            std::ranges::transform(extension, extension.begin(), [](wchar_t character) {
+                return character >= L'A' && character <= L'Z' ? character + (L'a' - L'A') : character;
+            });
+            if (extension == L".apk") apk_paths.push_back(path);
+        }
+        if (records.empty()) return;
         constexpr std::string_view prefix = "lib/x86_64/";
         using Key = std::tuple<size_t, std::string_view, std::string_view>;
         std::map<Key, std::span<const char>> artifacts;
@@ -1066,6 +1080,7 @@ public:
 
     std::filesystem::path directory;
     std::vector<std::filesystem::path> paths;
+    std::vector<std::filesystem::path> apk_paths;
 
 private:
     void CreateDirectory() {
@@ -1092,6 +1107,77 @@ private:
     }
 };
 
+struct AndroidPackageIdentity {
+    std::wstring package_id;
+    std::wstring launcher_activity;
+    std::wstring application_class;
+    std::uint32_t application_theme = 0;
+    std::uint32_t activity_theme = 0;
+    std::uint32_t target_sdk_version = 0;
+};
+
+std::wstring ReadVersionString(const std::filesystem::path& executable, const wchar_t* name);
+
+std::uint32_t ReadVersionNumber(const std::filesystem::path& executable, const wchar_t* name) {
+    const auto value = ReadVersionString(executable, name);
+    if (value.empty()) return 0;
+    std::uint32_t result = 0;
+    for (const auto character : value) {
+        const auto digit = static_cast<std::uint32_t>(character - L'0');
+        if (character < L'0' || character > L'9' || digit > 9 ||
+            result > (UINT32_MAX - digit) / 10)
+            return 0;
+        result = result * 10 + digit;
+    }
+    return result;
+}
+
+std::wstring ReadVersionString(const std::filesystem::path& executable, const wchar_t* name) {
+    DWORD ignored = 0;
+    const DWORD size = ::GetFileVersionInfoSizeW(executable.c_str(), &ignored);
+    if (!size) return {};
+    if (size > 1024 * 1024)
+        throw std::runtime_error("WinAnd executable version metadata exceeds 1 MiB");
+    std::vector<char> bytes(size);
+    if (!::GetFileVersionInfoW(executable.c_str(), 0, size, bytes.data()))
+        throw std::runtime_error("Cannot read WinAnd executable version metadata");
+    std::wstring query = L"\\StringFileInfo\\040904B0\\";
+    query += name;
+    wchar_t* value = nullptr;
+    UINT length = 0;
+    if (!::VerQueryValueW(bytes.data(), query.c_str(), reinterpret_cast<void**>(&value), &length) ||
+        !value || !length)
+        return {};
+    return std::wstring(value);
+}
+
+bool ValidAndroidIdentifier(std::wstring_view value, bool allow_dollar) {
+    if (value.empty() || value.size() > 1024) return false;
+    return std::ranges::all_of(value, [allow_dollar](wchar_t character) {
+        return (character >= L'a' && character <= L'z') ||
+            (character >= L'A' && character <= L'Z') ||
+            (character >= L'0' && character <= L'9') || character == L'_' ||
+            character == L'.' || (allow_dollar && character == L'$');
+    });
+}
+
+AndroidPackageIdentity ReadAndroidPackageIdentity(const wchar_t* executable) {
+    AndroidPackageIdentity identity;
+    if (!executable || !*executable) return identity;
+    const std::filesystem::path path(executable);
+    identity.package_id = ReadVersionString(path, L"PackageId");
+    identity.launcher_activity = ReadVersionString(path, L"LauncherActivity");
+    identity.application_class = ReadVersionString(path, L"ApplicationClass");
+    identity.application_theme = ReadVersionNumber(path, L"ApplicationTheme");
+    identity.activity_theme = ReadVersionNumber(path, L"ActivityTheme");
+    identity.target_sdk_version = ReadVersionNumber(path, L"TargetSdkVersion");
+    if ((!identity.package_id.empty() && !ValidAndroidIdentifier(identity.package_id, false)) ||
+        (!identity.launcher_activity.empty() && !ValidAndroidIdentifier(identity.launcher_activity, true)) ||
+        (!identity.application_class.empty() && !ValidAndroidIdentifier(identity.application_class, true)))
+        throw std::runtime_error("Invalid Android package identity in WinAnd executable metadata");
+    return identity;
+}
+
 struct ArtSession {
     std::filesystem::path system;
     std::vector<std::filesystem::path> library_dirs;
@@ -1099,6 +1185,8 @@ struct ArtSession {
     std::unique_ptr<ArtLibraries> libraries;
     std::unique_ptr<winand::runtime::JavaVmSession> vm;
     std::optional<WinAndSurfaceV1> surface;
+    std::unique_ptr<winand::runtime::ArtSoftwareRenderer> renderer;
+    bool frame_error_logged = false;
 };
 
 int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std::uint32_t capacity) {
@@ -1110,6 +1198,16 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
         auto runtime = std::make_unique<ArtSession>();
         runtime->system = std::filesystem::path(guest->runtime_folder).parent_path() / L"system";
         const auto& system = runtime->system;
+        const auto app_identity = ReadAndroidPackageIdentity(guest->host_exe);
+        if (!app_identity.package_id.empty() && !app_identity.launcher_activity.empty()) {
+            RecordDiagnostic(L"app.launch.metadata.loaded", L"app.launch.metadata", L"information",
+                L"Read package " + app_identity.package_id + L", launcher " +
+                app_identity.launcher_activity + L", application class " + app_identity.application_class +
+                L", and manifest runtime settings from the packaged EXE version resource.");
+        } else {
+            RecordDiagnostic(L"app.launch.metadata.missing", L"app.launch.metadata", L"warning",
+                L"The executable does not contain a package ID and launcher Activity; direct app-run metadata is not yet wired into the launch ABI.");
+        }
         const auto android = BridgeDirectory() / L"android";
         const auto staged = system / L"apex/com.android.art/lib64/libart.so";
         const auto bundled = android / L"libart.so";
@@ -1203,8 +1301,10 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     throw std::runtime_error("APK native library conflicts with a staged system library: " +
                                              path.filename().string());
             }
-            if (!runtime->app_libraries.paths.empty()) {
+            if (!runtime->app_libraries.directory.empty()) {
                 runtime->library_dirs.push_back(runtime->app_libraries.directory);
+            }
+            if (!runtime->app_libraries.paths.empty()) {
                 stage = L"app.native.startup";
                 for (const auto& path : runtime->app_libraries.paths) {
                     selected = path;
@@ -1214,16 +1314,35 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 }
                 stage = L"art.vm.startup";
             }
+            std::optional<winand::runtime::AppStartup> app_startup;
+            if (!app_identity.package_id.empty() && !app_identity.launcher_activity.empty() &&
+                !runtime->app_libraries.apk_paths.empty()) {
+                const auto optimized = runtime->app_libraries.directory / L"dexopt";
+                const auto app_data = runtime->app_libraries.directory / L"data";
+                std::filesystem::create_directories(optimized);
+                std::filesystem::create_directories(app_data);
+                app_startup.emplace(winand::runtime::AppStartup{
+                    runtime->app_libraries.apk_paths, optimized, runtime->app_libraries.directory,
+                    app_identity.package_id, app_identity.launcher_activity, app_identity.application_class,
+                    app_identity.application_theme, app_identity.activity_theme,
+                    app_identity.target_sdk_version});
+            }
             bool context_created = false;
+            bool activity_resumed = false;
             const auto result = winand::runtime::StartJavaVm(
-                system, create, register_framework, runtime->vm, context_created);
+                system, create, register_framework, app_startup ? &*app_startup : nullptr,
+                runtime->vm, context_created, activity_resumed);
             RecordDiagnostic(runtime->vm ? L"art.vm.created" : L"art.vm.failed", stage,
                              runtime->vm ? L"information" : L"error", result);
+            RecordDiagnostic(activity_resumed ? L"app.activity.resumed" : L"app.activity.unavailable",
+                L"activity.launch", activity_resumed ? L"information" : L"warning", result);
+            if (activity_resumed)
+                runtime->renderer = std::make_unique<winand::runtime::ArtSoftwareRenderer>();
             if (!runtime->vm || !context_created)
                 return Fail(error, capacity, result, ERROR_NOT_SUPPORTED);
             RecordDiagnostic(L"art.session.ready", L"art.vm.startup", L"information",
-                L"ART and the system ContextImpl are retained for the native window session. "
-                L"Application Activity dispatch and Android surface composition are not implemented yet.");
+                L"ART, the system ContextImpl, and any instantiated APK launcher Activity are retained "
+                L"for the native window session. Activity lifecycle dispatch and Android surface composition are not implemented yet.");
             *session = runtime.release();
             return 0;
         } catch (const std::exception& failure) {
@@ -1246,20 +1365,64 @@ void WINAPI Surface(void* opaque, const WinAndSurfaceV1* surface) {
 
 void WINAPI Activity(void*, WinAndActivityV1) {}
 void WINAPI Input(void*, const WinAndInputV1*) {}
-int WINAPI Frame(void* opaque) {
-    return opaque && static_cast<ArtSession*>(opaque)->surface ? 0 : ERROR_INVALID_STATE;
+int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
+    if (frame) *frame = {};
+    if (!opaque || !frame) return ERROR_INVALID_PARAMETER;
+    auto& runtime = *static_cast<ArtSession*>(opaque);
+    if (!runtime.surface || !runtime.vm || !runtime.renderer) return ERROR_INVALID_STATE;
+    const winand::GuestFsScope fs;
+    const winand::GuestGsTranslationScope gs;
+    if (!fs.active()) return ERROR_NOT_SUPPORTED;
+    winand::runtime::SoftwareFrame software_frame;
+    std::wstring render_error;
+    try {
+        if (!runtime.renderer->Render(*runtime.vm, runtime.surface->width,
+                                      runtime.surface->height, software_frame,
+                                      render_error)) {
+            if (!runtime.frame_error_logged) {
+                RecordDiagnostic(L"app.frame.failed", L"activity.render", L"error", render_error);
+                runtime.frame_error_logged = true;
+            }
+            return 0;
+        }
+    } catch (const std::exception& failure) {
+        if (!runtime.frame_error_logged) {
+            RecordDiagnostic(L"app.frame.failed", L"activity.render", L"error",
+                             winand::decode_text(failure.what()));
+            runtime.frame_error_logged = true;
+        }
+        return 0;
+    } catch (...) {
+        if (!runtime.frame_error_logged) {
+            RecordDiagnostic(L"app.frame.failed", L"activity.render", L"error",
+                             L"Unknown failure while rendering the Android Activity.");
+            runtime.frame_error_logged = true;
+        }
+        return 0;
+    }
+    frame->pixels = software_frame.pixels;
+    frame->byte_count = software_frame.byte_count;
+    frame->width = software_frame.width;
+    frame->height = software_frame.height;
+    frame->row_bytes = software_frame.row_bytes;
+    frame->format = WinAndPixelFormatV1::Bgra8;
+    runtime.frame_error_logged = false;
+    return 0;
 }
 
 void WINAPI Stop(void* opaque) {
     if (!opaque) return;
     std::unique_ptr<ArtSession> runtime(static_cast<ArtSession*>(opaque));
+    const winand::GuestFsScope fs;
+    const winand::GuestGsTranslationScope gs;
     if (runtime->vm) {
+        if (runtime->renderer)
+            runtime->renderer->Reset(*runtime->vm);
+        runtime->renderer.reset();
         const auto result = runtime->vm->Destroy();
         std::fprintf(stderr, "[WinAnd ART] DestroyJavaVM: %d\n", result);
         std::fflush(stderr);
     }
-    const winand::GuestFsScope fs;
-    const winand::GuestGsTranslationScope gs;
     if (fs.active()) winand_cleanup_guest_thread();
 }
 

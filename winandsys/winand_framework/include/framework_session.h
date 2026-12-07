@@ -23,7 +23,7 @@ public:
     void Surface(const WinAndSurfaceV1* surface) const;
     void Activity(WinAndActivityV1 state) const;
     void Input(const WinAndInputV1& input) const;
-    int Frame() const;
+    int Frame(WinAndFrameV1& frame) const;
     int RunWindow(const wchar_t* host_exe, std::wstring& error);
 
 private:

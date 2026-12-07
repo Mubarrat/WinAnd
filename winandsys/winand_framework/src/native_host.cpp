@@ -150,11 +150,40 @@ private:
 
     void OnTimer(CWnd, UINT_PTR id) {
         if (!attached_) return;
-        if (id == 1 && !minimized_ && (result_ = session_.Frame()) == 0) {
-            const auto presented = swap_chain_->Present(1, 0);
-            if (FAILED(presented)) result_ = presented;
+        if (id == 1 && !minimized_) {
+            WinAndFrameV1 frame{};
+            result_ = session_.Frame(frame);
+            if (!result_ && frame.pixels) result_ = Present(frame);
+            if (!result_) {
+                const auto presented = swap_chain_->Present(1, 0);
+                if (FAILED(presented)) result_ = presented;
+            }
         }
         if (result_) ::DestroyWindow(handle);
+    }
+
+    int Present(const WinAndFrameV1& frame) {
+        if (!frame.width || !frame.height || frame.format != WinAndPixelFormatV1::Bgra8 ||
+            frame.width != width_ || frame.height != height_ ||
+            frame.row_bytes < frame.width * 4ULL ||
+            frame.height > UINT_MAX / frame.row_bytes ||
+            frame.byte_count < static_cast<std::uint64_t>(frame.row_bytes) * frame.height)
+            return ERROR_INVALID_DATA;
+
+        ComPtr<ID3D11Texture2D> back_buffer;
+        const auto result = swap_chain_->GetBuffer(0, IID_PPV_ARGS(&back_buffer));
+        if (FAILED(result)) return result;
+        D3D11_TEXTURE2D_DESC description{};
+        back_buffer->GetDesc(&description);
+        if (description.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+            description.Width != frame.width || description.Height != frame.height)
+            return ERROR_INVALID_DATA;
+        ComPtr<ID3D11DeviceContext> context;
+        device_->GetImmediateContext(&context);
+        if (!context) return ERROR_INVALID_HANDLE;
+        context->UpdateSubresource(back_buffer.Get(), 0, nullptr, frame.pixels,
+                                   frame.row_bytes, 0);
+        return 0;
     }
 
     void SendInput(WinAndInputKindV1 kind, POINT point, int value, UINT flags) {

@@ -110,6 +110,12 @@ void WriteVersion(HANDLE resources, const fs::path& output, const AppMetadata& d
     const auto table = VersionBlock(L"040904B0", 1, 0, {}, {
         VersionString(L"FileDescription", title),
         VersionString(L"ProductName", product),
+        VersionString(L"PackageId", data.package_id),
+        VersionString(L"LauncherActivity", data.launcher_activity),
+        VersionString(L"ApplicationClass", data.application_class),
+        VersionString(L"ApplicationTheme", std::to_wstring(data.application_theme)),
+        VersionString(L"ActivityTheme", std::to_wstring(data.activity_theme)),
+        VersionString(L"TargetSdkVersion", std::to_wstring(data.target_sdk_version)),
         VersionString(L"CompanyName", data.company_name),
         VersionString(L"FileVersion", version),
         VersionString(L"ProductVersion", version),

@@ -87,6 +87,32 @@ std::wstring Attribute(const Attributes& values, std::wstring_view name) {
     return found == values.end() ? std::wstring{} : found->second;
 }
 
+std::uint32_t Unsigned(std::wstring_view value, unsigned base = 10) {
+    if (value.empty()) return 0;
+    std::uint32_t result = 0;
+    for (const wchar_t character : value) {
+        const unsigned digit = character >= L'0' && character <= L'9' ? character - L'0' :
+            character >= L'a' && character <= L'f' ? character - L'a' + 10 :
+            character >= L'A' && character <= L'F' ? character - L'A' + 10 : base;
+        if (digit >= base || result > (UINT32_MAX - digit) / base) return 0;
+        result = result * base + digit;
+    }
+    return result;
+}
+
+std::uint32_t ResourceId(std::wstring_view value) {
+    if (value.starts_with(L"@0x")) return Unsigned(value.substr(3), 16);
+    if (value.starts_with(L"@")) value.remove_prefix(1);
+    return Unsigned(value);
+}
+
+std::wstring ComponentName(std::wstring_view package, std::wstring value) {
+    if (value.empty()) return {};
+    if (value.front() == L'.') return std::wstring(package) + value;
+    if (value.find(L'.') == value.npos) return std::wstring(package) + L"." + value;
+    return value;
+}
+
 class Manifest {
 public:
     void Start(std::wstring_view name, const Attributes& attributes) {
@@ -96,8 +122,14 @@ public:
             const auto code = Attribute(attributes, L"versionCode");
             if (!code.empty() && code.size() < 11 && code.find_first_not_of(L"0123456789") == code.npos)
                 result.version_code = static_cast<std::uint32_t>(std::stoull(code));
+        } else if (name == L"uses-sdk") {
+            result.target_sdk_version = Unsigned(Attribute(attributes, L"targetSdkVersion"));
         } else if (name == L"application") {
             result.label = Attribute(attributes, L"label");
+            result.application_class = ComponentName(result.package, Attribute(attributes, L"name"));
+            result.application_theme = ResourceId(Attribute(attributes, L"theme$id"));
+            if (!result.application_theme)
+                result.application_theme = ResourceId(Attribute(attributes, L"theme"));
             result.icon = Attribute(attributes, L"icon");
             result.round_icon = Attribute(attributes, L"roundIcon");
             result.icon_id = Attribute(attributes, L"icon$id");
@@ -125,8 +157,19 @@ public:
             if (key == L"companyName" || key == L"publisher" || key == L"developer")
                 result.publisher = Attribute(attributes, L"value");
         } else if (name == L"activity" || name == L"activity-alias") {
-            if (Attribute(attributes, L"enabled") != L"false")
-                activity_ = Attribute(attributes, name == L"activity" ? L"name" : L"targetActivity");
+            if (Attribute(attributes, L"enabled") != L"false") {
+                is_alias_ = name == L"activity-alias";
+                declared_activity_ = ComponentName(result.package, Attribute(attributes, L"name"));
+                activity_ = is_alias_ ? ComponentName(result.package,
+                    Attribute(attributes, L"targetActivity")) : declared_activity_;
+                activity_theme_ = ResourceId(Attribute(attributes, L"theme$id"));
+                if (!activity_theme_)
+                    activity_theme_ = ResourceId(Attribute(attributes, L"theme"));
+                if (is_alias_ && !activity_theme_) {
+                    const auto found = activity_themes_.find(activity_);
+                    if (found != activity_themes_.end()) activity_theme_ = found->second;
+                }
+            }
         } else if (name == L"intent-filter") {
             main_ = false;
             launcher_ = false;
@@ -151,16 +194,19 @@ public:
     void End(std::wstring_view name) {
         if (name == L"vector")
             vector_ = false;
-        if (name == L"activity" || name == L"activity-alias") activity_.clear();
+        if (name == L"activity" || name == L"activity-alias") {
+            if (!is_alias_ && !activity_.empty() && activity_theme_)
+                activity_themes_.insert_or_assign(activity_, activity_theme_);
+            activity_.clear();
+            declared_activity_.clear();
+            activity_theme_ = 0;
+            is_alias_ = false;
+        }
         if (name != L"intent-filter")
             return;
         if (main_ && launcher_ && !activity_.empty() && result.launcher_activity.empty()) {
-            if (activity_.front() == L'.')
-                result.launcher_activity = result.package + activity_;
-            else if (activity_.find(L'.') == activity_.npos)
-                result.launcher_activity = result.package + L"." + activity_;
-            else
-                result.launcher_activity = activity_;
+            result.launcher_activity = activity_;
+            result.activity_theme = activity_theme_;
         }
         if (view_)
             for (const auto& extension : extensions_)
@@ -185,6 +231,10 @@ private:
     bool main_ = false;
     bool launcher_ = false;
     std::wstring activity_;
+    std::wstring declared_activity_;
+    std::map<std::wstring, std::uint32_t, std::less<>> activity_themes_;
+    std::uint32_t activity_theme_ = 0;
+    bool is_alias_ = false;
     std::vector<std::wstring> extensions_;
 };
 
@@ -223,7 +273,7 @@ void ParseBinary(Bytes bytes, const std::map<std::uint32_t, std::wstring>& resou
                     swprintf_s(reference, L"@0x%08x", data);
                     if (value.empty())
                         value = reference;
-                    if (key == L"icon" || key == L"roundIcon")
+                    if (key == L"icon" || key == L"roundIcon" || key == L"theme")
                         attributes.emplace(key + L"$id", reference);
                 } else if (kind >= 0x1c && kind <= 0x1f) {
                     wchar_t color[10]{};

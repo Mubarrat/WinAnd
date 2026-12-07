@@ -5,6 +5,8 @@
 
 #include <iostream>
 #include <shellapi.h>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -142,14 +144,16 @@ void WriteIconApk(const std::filesystem::path& path, bool oversized = false) {
     };
     const std::pair<std::string_view, std::string_view> files[] = {
         {"AndroidManifest.xml", R"(<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-            package="org.winand.icon"><application android:icon="@mipmap/pick">
+            package="org.winand.icon"><uses-sdk android:targetSdkVersion="35"/><application
+            android:name=".WeatherApp" android:theme="@0x7f010001" android:icon="@mipmap/pick">
                 <activity android:name=".Wrong"><intent-filter>
                     <action android:name="android.intent.action.MAIN"/>
                 </intent-filter><intent-filter>
                     <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter></activity>
                 <activity android:name=".Main"/>
-                <activity-alias android:name=".Launcher" android:targetActivity=".Main"><intent-filter>
+                <activity-alias android:name=".Launcher" android:targetActivity=".Main"
+                    android:theme="@0x7f010002"><intent-filter>
                     <action android:name="android.intent.action.MAIN"/>
                     <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter></activity-alias>
@@ -205,15 +209,39 @@ void WriteIconApk(const std::filesystem::path& path, bool oversized = false) {
 
 void TestLauncherActivity(const std::filesystem::path& cli, const std::filesystem::path& work) {
     // Arrange
+    std::filesystem::create_directories(work);
     const auto apk = work / L"launcher.apk";
+    const auto exe = work / L"launcher.exe";
     WriteIconApk(apk);
 
     // Act
     const auto result = Run(cli, {L"app", L"inspect", apk.wstring(), L"--json"}, work / L"launcher.log");
+    const auto built = Run(cli, {L"app", L"build", apk.wstring(), L"-o", exe.wstring()},
+                           work / L"launcher-build.log");
+    const DWORD version_size = GetFileVersionInfoSizeW(exe.c_str(), nullptr);
+    std::vector<char> version(version_size);
+    const bool version_read = version_size && GetFileVersionInfoW(exe.c_str(), 0, version_size, version.data());
+    const auto version_string = [&](const wchar_t* name) {
+        std::wstring query = L"\\StringFileInfo\\040904B0\\";
+        query += name;
+        wchar_t* value = nullptr;
+        UINT length = 0;
+        if (!version_read || !VerQueryValueW(version.data(), query.c_str(),
+                reinterpret_cast<void**>(&value), &length) || !value || !length)
+            return std::wstring{};
+        return std::wstring(value);
+    };
 
     // Assert
     Require(result.code == 0 && result.output.find("\"launcher_activity\":\"org.winand.icon.Main\"") !=
         std::string::npos, "Launcher alias target was not reported");
+    Require(built.code == 0 && version_string(L"PackageId") == L"org.winand.icon" &&
+        version_string(L"LauncherActivity") == L"org.winand.icon.Main" &&
+        version_string(L"ApplicationClass") == L"org.winand.icon.WeatherApp" &&
+        version_string(L"ApplicationTheme") == L"2130771969" &&
+        version_string(L"ActivityTheme") == L"2130771970" &&
+        version_string(L"TargetSdkVersion") == L"35",
+        "Packaged EXE did not retain the Android app bootstrap metadata");
 }
 
 void TestAdaptiveIcon(const std::filesystem::path& cli, const std::filesystem::path& work) {
@@ -252,12 +280,16 @@ void TestAdaptiveIcon(const std::filesystem::path& cli, const std::filesystem::p
 
 int wmain(int argc, wchar_t** argv) {
     try {
+        if (argc == 5 && std::wstring_view(argv[4]) == L"--app-metadata") {
+            TestLauncherActivity(argv[1], argv[3]);
+            return 0;
+        }
         Require(argc == 4, "Expected CLI, runtime directory, and fixture directory");
         TestCommands(argv[1], argv[2], argv[3]);
         TestStubUpdate(argv[1], argv[3]);
+        TestLauncherActivity(argv[1], argv[3]);
         TestJsonCommands(argv[1], argv[2], argv[3]);
         TestAdaptiveIcon(argv[1], argv[3]);
-        TestLauncherActivity(argv[1], argv[3]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

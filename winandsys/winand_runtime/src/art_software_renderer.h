@@ -1,0 +1,44 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace winand::runtime {
+
+class JavaVmSession;
+
+struct SoftwareFrame {
+    const std::uint32_t* pixels = nullptr;
+    std::uint64_t byte_count = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t row_bytes = 0;
+};
+
+class ArtSoftwareRenderer final {
+public:
+    ArtSoftwareRenderer() = default;
+    ~ArtSoftwareRenderer() = default;
+    ArtSoftwareRenderer(const ArtSoftwareRenderer&) = delete;
+    ArtSoftwareRenderer& operator=(const ArtSoftwareRenderer&) = delete;
+
+    bool Render(JavaVmSession& vm, std::uint32_t width, std::uint32_t height,
+                SoftwareFrame& frame, std::wstring& error);
+    void Reset(JavaVmSession& vm) noexcept;
+
+private:
+    bool CacheDecorView(JavaVmSession& vm, std::wstring& error);
+    bool Resize(JavaVmSession& vm, std::uint32_t width, std::uint32_t height,
+                std::wstring& error);
+
+    void* decor_view_ = nullptr;
+    void* bitmap_ = nullptr;
+    void* canvas_ = nullptr;
+    void* pixels_array_ = nullptr;
+    std::vector<std::uint32_t> pixels_;
+    std::uint32_t width_ = 0;
+    std::uint32_t height_ = 0;
+};
+
+} // namespace winand::runtime
