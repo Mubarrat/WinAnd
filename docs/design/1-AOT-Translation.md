@@ -29,7 +29,10 @@ shared across Debug and Release configurations. The extraction key includes
 the image, extraction sources and rules, notices, package reader, and external
 extraction tools, but excludes configuration-specific compiled helper binaries.
 Prepared AOT reuse follows source and preparation inputs, so switching between
-Debug and Release does not by itself invalidate the staged tree. Set
+Debug and Release does not by itself invalidate the staged tree. The persistent
+cache stores the complete prepared system tree with a per-file SHA-256
+manifest; clean builds validate and restore it without rerunning native
+preparation. Set
 `WINAND_FETCH_AOSP_PREBUILTS=OFF` for offline builds. The AOSP
 staging target runs `winand_native_prep aot-plan` on each x86-64
 shared object in the private extracted tree. It emits packed FS/GS thunk
@@ -38,6 +41,10 @@ same-size translated ELF. For `libcrypto.so`, staging then verifies the
 original BoringCrypto HMAC and emits a binary FIPS plan. If preparation fails,
 the existing published system tree stays in place. Convenience copies receive
 their matching binary sidecars. Unsupported decoded forms fail preparation.
+The Cygwin-based EROFS extractor is checked for its adjacent `cygwin1.dll`;
+Windows `STATUS_DLL_INIT_FAILED` (`0xc0000142`) is retried up to two times to
+recover from transient child-process startup failures on CI runners. Other
+EROFS errors stop staging with the child's captured output.
 The loader binds Windows TLS displacements at load time. See the
 [staging guide](../../winand/SUPPORT.md#offline-native-preparation) for tool
 and layout configuration.

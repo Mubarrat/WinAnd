@@ -19,10 +19,10 @@
                 "strategy": "external"
             },
             "environment": {
-                "PATH": "D:/Program Files/Microsoft Visual Studio/18/Insiders/VC/Tools/Llvm/x64/bin;$env{VCToolsInstallDir}/../../Llvm/x64/bin;$env{LLVMInstallDir}/bin;C:/Program Files/LLVM/bin;$penv{PATH}"
-            },
-            "cacheVariables": {
-                "CMAKE_RC_COMPILER": "llvm-rc.exe"
+                "PATH": "D:/Program Files/Microsoft Visual Studio/18/Insiders/VC/Tools/Llvm/x64/bin;$env{VCToolsInstallDir}/../../Llvm/x64/bin;$env{LLVMInstallDir}/bin;C:/Program Files/LLVM/bin;$penv{PATH}",
+                "CC": "clang-cl.exe",
+                "CXX": "clang-cl.exe",
+                "RC": "llvm-rc.exe"
             },
             "condition": {
                 "type": "equals",
@@ -37,8 +37,6 @@
             "inherits": "windows-base",
             "generator": "Ninja",
             "cacheVariables": {
-                "CMAKE_C_COMPILER": "clang-cl.exe",
-                "CMAKE_CXX_COMPILER": "clang-cl.exe",
                 "CMAKE_BUILD_TYPE": "Debug",
                 "WINAND_FETCH_AOSP_PREBUILTS": "ON"
             }
@@ -50,8 +48,6 @@
             "inherits": "windows-base",
             "generator": "Ninja",
             "cacheVariables": {
-                "CMAKE_C_COMPILER": "clang-cl.exe",
-                "CMAKE_CXX_COMPILER": "clang-cl.exe",
                 "CMAKE_BUILD_TYPE": "Release",
                 "WINAND_FETCH_AOSP_PREBUILTS": "ON"
             }

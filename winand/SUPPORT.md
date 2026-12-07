@@ -292,7 +292,10 @@ The raw extracted system tree has a content-keyed cache in
 and survives CMake clean. Its key tracks the source extraction rules, image,
 notices, package reader, and extraction tools; relinking the unpacker does not
 invalidate it. Prepared-library reuse is keyed to the native preparer sources
-and inputs, not the Debug or Release executable bytes.
+and inputs, not the Debug or Release executable bytes. The complete prepared
+system tree and its binary plans are also cached by that key, so a clean build
+can restore the plans without preparing all system libraries again. Cache
+entries are checked against a file-hash manifest before reuse.
 
 To use an existing local image instead, pass `WINAND_AOSP_SYSTEM_IMAGE`.
 WinAnd accepts raw ext4 and EROFS images and expands Android sparse images
@@ -316,7 +319,11 @@ cmake --preset ninja-clang-cl-debug -DWINAND_AOSP_SYSTEM_IMAGE=C:/aosp/system.im
 
 CMake verifies the downloaded extraction tools. The Windows staging step
 extracts the system filesystem and the ART, ICU, Conscrypt, tethering, and
-statsd APEX packages using those portable tools. The statsd APEX retains its
+statsd APEX packages using those portable tools. EROFS APEX extraction checks
+that `fsck.erofs.exe` and its `cygwin1.dll` runtime are staged together, and
+retries the Windows `0xc0000142` DLL-initialization failure up to two times.
+Other extraction errors fail immediately with the child process output. The
+statsd APEX retains its
 `lib64` shared libraries, including `libstats_jni.so` for framework `StatsLog`;
 `libstatspull.so` and `libstatssocket.so` continue to resolve through
 `libbionic-win.dll`.
@@ -326,7 +333,8 @@ file licenses separately.
 All Windows presets share `build/winand`. Reconfigure with the desired
 preset before switching between Debug, Release, and the Android-enabled build.
 Extraction tools and staged files live under `build/winand/winandsys`; the
-persistent raw AOSP extraction cache remains outside that build directory.
+persistent raw extraction and prepared-tree caches remain outside that build
+directory.
 The extracted system goes to `build/winand/winandsys/system`. The system
 framework stays under `framework/`. ART retains its APEX paths under
 `apex/com.android.art/`, including `lib64/libart.so` and
