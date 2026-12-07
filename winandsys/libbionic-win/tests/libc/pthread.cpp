@@ -900,6 +900,7 @@ void guest_signal_sets_cover_the_android_signal_number_range() {
 void run_string_tests();
 void run_vfs_path_tests();
 void run_vfs_io_tests();
+void run_fcntl_lock_tests();
 
 void guest_pthread_reports_and_validates_scheduling_policy() {
     const auto thread = pthread_self();
@@ -1240,5 +1241,6 @@ int main(int argc, char** argv) {
     clock_nanosleep_returns_status_without_changing_errno();
     run_string_tests();
     run_vfs_path_tests();
+    run_fcntl_lock_tests();
     run_vfs_io_tests();
 }

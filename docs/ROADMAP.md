@@ -503,8 +503,9 @@ component factory hook. The versioned ashmem path succeeds, and the broker
 answers notification channel deletion and creation transactions. Android
 linker namespace APIs now route through the runtime backend, including from
 ART worker threads. The latest adapter capture still reports a background
-`DeadSystemException` and an app database access failure. A resumed launcher
-Activity and rendered frame remain unverified. Full
+`DeadSystemException` in earlier output and now faults during
+`Instrumentation.callActivityOnCreate`. A resumed launcher Activity and
+rendered frame remain unverified. Full
 native-poll/Choreographer integration, window services, live input, and ongoing
 lifecycle behavior remain incomplete. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).

@@ -18,7 +18,7 @@
 
 #include "libc/errno.h"
 
-extern "C" BIONIC_CALL int bionic_fcntl_impl(int fd, int command, int argument);
+extern "C" BIONIC_CALL int bionic_fcntl_impl(int fd, int command, uintptr_t argument);
 
 struct MemoryStream {
     std::unique_ptr<char[]> owned;

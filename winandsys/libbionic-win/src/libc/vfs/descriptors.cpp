@@ -2824,7 +2824,83 @@ int dup3(int old_fd, int new_fd, int flags) {
 
 // The SysV x64 ABI places the optional integer argument in the third argument
 // register. The export alias keeps the public variadic declaration.
-extern "C" BIONIC_CALL int bionic_fcntl_impl(int fd, int command, int argument) {
+static_assert(sizeof(bionic_flock) == 32);
+
+namespace {
+
+int fcntl_lock(int fd, int command, uintptr_t argument) {
+    if (!argument) return fail(14);
+    auto* requested = reinterpret_cast<bionic_flock*>(argument);
+    if (requested->l_type != F_RDLCK && requested->l_type != F_WRLCK &&
+        requested->l_type != F_UNLCK) return fail(22);
+    if (requested->l_whence != SEEK_SET && requested->l_whence != SEEK_CUR &&
+        requested->l_whence != SEEK_END) return fail(22);
+    try {
+        const auto file = descriptors().get(fd);
+        if (!file) return fail(9);
+        if (file->kind != NodeKind::handle || file->directory ||
+            GetFileType(file->handle) != FILE_TYPE_DISK) return fail(95);
+
+        int64_t start = requested->l_start;
+        if (requested->l_whence == SEEK_CUR) {
+            std::lock_guard io_lock(file->io);
+            if ((start > 0 && file->position > INT64_MAX - start) ||
+                (start < 0 && file->position < INT64_MIN - start)) return fail(22);
+            start += file->position;
+        } else if (requested->l_whence == SEEK_END) {
+            LARGE_INTEGER size{};
+            if (!GetFileSizeEx(file->handle, &size)) return fail(windows_error(GetLastError()));
+            if ((start > 0 && size.QuadPart > INT64_MAX - start) ||
+                (start < 0 && size.QuadPart < INT64_MIN - start)) return fail(22);
+            start += size.QuadPart;
+        }
+        int64_t length = requested->l_len;
+        if (length < 0) {
+            if (length == INT64_MIN) return fail(22);
+            if (start < -length) return fail(22);
+            start += length;
+            length = -length;
+        }
+        if (start < 0 || (length > 0 && start > INT64_MAX - length)) return fail(22);
+
+        OVERLAPPED range{};
+        const uint64_t offset = static_cast<uint64_t>(start);
+        range.Offset = static_cast<DWORD>(offset);
+        range.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        const DWORD length_low = length == 0 ? MAXDWORD : static_cast<DWORD>(length);
+        const DWORD length_high = length == 0 ? MAXDWORD : static_cast<DWORD>(
+            static_cast<uint64_t>(length) >> 32);
+        if (command == F_GETLK) {
+            // LockFileEx does not expose the conflicting process or lock type;
+            // report no conflict rather than fabricating Linux l_pid metadata.
+            requested->l_type = F_UNLCK;
+            requested->l_pid = 0;
+            return 0;
+        }
+        if (requested->l_type == F_UNLCK) {
+            if (UnlockFileEx(file->handle, 0, length_low, length_high, &range)) return 0;
+            const DWORD error = GetLastError();
+            return error == ERROR_NOT_LOCKED ? 0 : fail(windows_error(error));
+        }
+        DWORD lock_flags = requested->l_type == F_WRLCK ? LOCKFILE_EXCLUSIVE_LOCK : 0;
+        if (command == F_SETLK) lock_flags |= LOCKFILE_FAIL_IMMEDIATELY;
+        if (LockFileEx(file->handle, lock_flags, 0, length_low, length_high, &range)) return 0;
+        const DWORD error = GetLastError();
+        if (error == ERROR_IO_PENDING && command == F_SETLKW) {
+            DWORD transferred{};
+            return GetOverlappedResult(file->handle, &range, &transferred, TRUE)
+                ? 0 : fail(windows_error(GetLastError()));
+        }
+        return fail(error == ERROR_LOCK_VIOLATION || error == ERROR_IO_PENDING
+            ? 11 : windows_error(error));
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+} // namespace
+
+extern "C" BIONIC_CALL int bionic_fcntl_impl(int fd, int command, uintptr_t argument) {
     try {
         switch (command) {
         case F_DUPFD:
@@ -2844,11 +2920,15 @@ extern "C" BIONIC_CALL int bionic_fcntl_impl(int fd, int command, int argument) 
             constexpr int mutable_flags = O_APPEND | O_NONBLOCK;
             int current = file->flags.load();
             do {
-                if (file->socket && ((current ^ argument) & O_NONBLOCK)) return fail(95);
+                if (file->socket && ((current ^ static_cast<int>(argument)) & O_NONBLOCK)) return fail(95);
             } while (!file->flags.compare_exchange_weak(
-                current, (current & ~mutable_flags) | (argument & mutable_flags)));
+                current, (current & ~mutable_flags) | (static_cast<int>(argument) & mutable_flags)));
             return 0;
         }
+        case F_GETLK:
+        case F_SETLK:
+        case F_SETLKW:
+            return fcntl_lock(fd, command, argument);
         default:
             return fail(descriptors().get(fd) ? 22 : 9);
         }

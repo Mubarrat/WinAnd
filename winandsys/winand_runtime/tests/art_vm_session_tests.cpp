@@ -1,9 +1,11 @@
 #include "art_vm_startup.h"
 
+#include <Windows.h>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <filesystem>
 #include <source_location>
 #include <string_view>
 #include <type_traits>
@@ -242,6 +244,17 @@ int main() {
     static_assert(std::is_same_v<winand::runtime::JavaVmSession::DestroyFunction,
                                  int (BIONIC_CALL *)(void*)>);
     destroyed = 0;
+    const auto app_data = std::filesystem::temp_directory_path() /
+        (L"winand-app-data-" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(app_data, cleanup_error);
+    std::wstring app_data_error;
+    Require(winand::runtime::PrepareAppDataDirectories(app_data, app_data_error));
+    for (const auto* child : {L"files", L"cache", L"code_cache", L"databases",
+                              L"no_backup", L"shared_prefs"})
+        Require(std::filesystem::is_directory(app_data / child));
+    Require(winand::runtime::PrepareAppDataDirectories(app_data, app_data_error));
+    std::filesystem::remove_all(app_data, cleanup_error);
     {
         void* old_env_table[256]{};
         void* current_env_table[256]{};

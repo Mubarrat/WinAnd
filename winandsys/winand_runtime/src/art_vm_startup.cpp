@@ -16,6 +16,34 @@
 #include <vector>
 
 namespace winand::runtime {
+
+bool PrepareAppDataDirectories(const std::filesystem::path& root, std::wstring& error) {
+    if (root.empty()) {
+        error = L"Android app data directory is empty.";
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    if (ec || !std::filesystem::is_directory(root, ec) || ec) {
+        error = L"Cannot create Android app data directory: " + root.wstring();
+        return false;
+    }
+    constexpr std::wstring_view children[] = {
+        L"files", L"cache", L"code_cache", L"databases", L"no_backup", L"shared_prefs"
+    };
+    for (const auto child : children) {
+        ec.clear();
+        const auto directory = root / child;
+        std::filesystem::create_directories(directory, ec);
+        if (ec || !std::filesystem::is_directory(directory, ec) || ec) {
+            error = L"Cannot create Android app data subdirectory: " + directory.wstring();
+            return false;
+        }
+    }
+    error.clear();
+    return true;
+}
+
 namespace {
 
 struct JavaVmOption {
@@ -402,7 +430,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
         return !exception_check(env);
     };
     const auto source_path = GuestPath(app.apk_files.front());
-    const auto data_path = GuestPath(app.native_library_directory / L"data");
+    const auto data_path = GuestPath(app.data_directory);
     if (!set_string_field(app_info, app_info_class, "packageName", app.package_id) ||
         !set_string_field(app_info, app_info_class, "processName", app.package_id) ||
         !set_string_field(app_info, app_info_class, "sourceDir", source_path) ||
@@ -1259,6 +1287,10 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
     session.reset();
     system_context_created = false;
     activity_resumed = false;
+    if (app) {
+        std::wstring directory_error;
+        if (!PrepareAppDataDirectories(app->data_directory, directory_error)) return directory_error;
+    }
     std::string boot = "-Xbootclasspath:";
     for (const wchar_t* jar : {L"apex/com.android.art/javalib/core-oj.jar",
                                L"apex/com.android.art/javalib/core-libart.jar",

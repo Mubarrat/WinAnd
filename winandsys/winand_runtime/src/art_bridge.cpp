@@ -498,6 +498,40 @@ void SeedBuildProperties(const std::filesystem::path& system) {
     }
 }
 
+std::filesystem::path AppDataDirectory(std::wstring_view package_id,
+                                      const std::filesystem::path& fallback) {
+    if (package_id.empty() || package_id.size() > 255 || package_id.front() == L'.' ||
+        package_id.back() == L'.')
+        throw std::runtime_error("Invalid package ID for the Android app data directory");
+    bool previous_dot = false;
+    for (const wchar_t value : package_id) {
+        const bool dot = value == L'.';
+        if (!dot && !((value >= L'a' && value <= L'z') || (value >= L'A' && value <= L'Z') ||
+                      (value >= L'0' && value <= L'9') || value == L'_'))
+            throw std::runtime_error("Invalid package ID for the Android app data directory");
+        if (dot && previous_dot)
+            throw std::runtime_error("Invalid package ID for the Android app data directory");
+        previous_dot = dot;
+    }
+
+    auto read_environment = [](const wchar_t* name) {
+        const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+        if (!required || required > 32768) return std::wstring{};
+        std::wstring value(required, L'\0');
+        const DWORD length = GetEnvironmentVariableW(name, value.data(), required);
+        if (!length || length >= required) return std::wstring{};
+        value.resize(length);
+        return value;
+    };
+    auto root = read_environment(L"WINAND_DATA");
+    if (root.empty()) {
+        auto local = read_environment(L"LOCALAPPDATA");
+        if (!local.empty()) root = (std::filesystem::path(local) / L"WinAnd" / L"data").wstring();
+    }
+    if (root.empty()) return fallback / L"data";
+    return std::filesystem::path(root) / std::wstring(package_id);
+}
+
 class ArtLibraries {
     struct NamespaceRecord {
         std::string name;
@@ -1619,11 +1653,11 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             if (!app_identity.package_id.empty() && !app_identity.launcher_activity.empty() &&
                 !runtime->app_libraries.apk_paths.empty()) {
                 const auto optimized = runtime->app_libraries.directory / L"dexopt";
-                const auto app_data = runtime->app_libraries.directory / L"data";
+                const auto app_data = AppDataDirectory(app_identity.package_id,
+                    runtime->app_libraries.directory);
                 std::filesystem::create_directories(optimized);
-                std::filesystem::create_directories(app_data);
                 app_startup.emplace(winand::runtime::AppStartup{
-                    runtime->app_libraries.apk_paths, optimized, runtime->app_libraries.directory,
+                    runtime->app_libraries.apk_paths, optimized, runtime->app_libraries.directory, app_data,
                     app_identity.package_id, app_identity.launcher_activity, app_identity.application_class,
                     app_identity.application_theme, app_identity.activity_theme,
                     app_identity.target_sdk_version, app_identity.startup_initializers});

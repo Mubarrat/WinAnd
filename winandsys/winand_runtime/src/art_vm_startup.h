@@ -66,6 +66,7 @@ struct AppStartup {
     std::vector<std::filesystem::path> apk_files;
     std::filesystem::path optimized_directory;
     std::filesystem::path native_library_directory;
+    std::filesystem::path data_directory;
     std::wstring package_id;
     std::wstring launcher_activity;
     std::wstring application_class;
@@ -74,6 +75,8 @@ struct AppStartup {
     std::uint32_t target_sdk_version = 0;
     std::vector<std::wstring> startup_initializers;
 };
+
+bool PrepareAppDataDirectories(const std::filesystem::path& root, std::wstring& error);
 
 std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
                          void* register_framework, const AppStartup* app,
