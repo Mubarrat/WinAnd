@@ -49,7 +49,28 @@ winand_apply_defaults(winand_guest_fast_path_tests)
 target_include_directories(winand_guest_fast_path_tests PRIVATE include "${PROJECT_SOURCE_DIR}/common/include")
 add_test(NAME winand_runtime.guest_fast_path COMMAND winand_guest_fast_path_tests)
 
-add_library(winand_art_bridge SHARED src/art_bridge.cpp src/guest_fips.cpp src/art_vm_startup.cpp)
+add_executable(winand_runtime_property_tests
+    tests/art_runtime_properties_tests.cpp
+    src/art_runtime_properties.cpp)
+winand_apply_defaults(winand_runtime_property_tests)
+target_include_directories(winand_runtime_property_tests PRIVATE
+    src "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include")
+target_link_libraries(winand_runtime_property_tests PRIVATE libbionic-win)
+add_test(NAME winand_runtime.broker_service_manager
+    COMMAND winand_runtime_property_tests)
+
+add_executable(winand_art_vm_session_tests
+    tests/art_vm_session_tests.cpp
+    src/art_vm_startup.cpp)
+winand_apply_defaults(winand_art_vm_session_tests)
+target_include_directories(winand_art_vm_session_tests PRIVATE
+    src "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include"
+    "${PROJECT_SOURCE_DIR}/common/include")
+target_link_libraries(winand_art_vm_session_tests PRIVATE libbionic-win winand_common)
+add_test(NAME winand_runtime.art_vm_session COMMAND winand_art_vm_session_tests)
+
+add_library(winand_art_bridge SHARED src/art_bridge.cpp src/guest_fips.cpp
+    src/art_runtime_properties.cpp src/art_vm_startup.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win bcrypt)
 add_dependencies(winand_runtime winand_art_bridge)

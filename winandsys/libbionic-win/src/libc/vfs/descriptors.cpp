@@ -1239,12 +1239,15 @@ int stat_path(int dirfd, const char* path, struct stat& result, int flags) {
     if (routed->kind == bionic::vfs::PathKind::device) {
         const bool is_null = routed->guest == "/dev/null";
         const bool is_ashmem = routed->guest == "/dev/ashmem";
+        const bool is_binder = routed->guest == "/dev/binder" ||
+            routed->guest == "/dev/hwbinder" || routed->guest == "/dev/vndbinder";
         if (!is_null && !is_ashmem && routed->guest != "/dev/random" &&
-            routed->guest != "/dev/urandom") {
+            routed->guest != "/dev/urandom" && !is_binder) {
             return fail(2);
         }
         if (must_be_directory) return fail(20);
-        return stat_virtual(routed->guest, is_ashmem ? NodeKind::ashmem :
+        return stat_virtual(routed->guest, is_binder ? NodeKind::binder :
+                            is_ashmem ? NodeKind::ashmem :
                             is_null ? NodeKind::null_device : NodeKind::random, result);
     }
 

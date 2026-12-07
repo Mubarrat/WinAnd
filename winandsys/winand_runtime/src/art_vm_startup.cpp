@@ -72,7 +72,9 @@ std::wstring TakeJavaException(void* env) {
     return detail;
 }
 
-std::wstring InitializeMainThread(void* env) {
+std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_created) {
+    void* env = session.env();
+    system_context_created = false;
     const auto* table = *static_cast<void***>(env);
     using FindClass = void* (BIONIC_CALL *)(void*, const char*);
     using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
@@ -125,14 +127,72 @@ std::wstring InitializeMainThread(void* env) {
                                  : L" System context creation failed: " + detail + L".";
         return result;
     }
-    return result + (context ? L" Android system ContextImpl created." : L" Android system context unavailable.");
+    if (!context) return result + L" Android system context unavailable.";
+    auto* retained_thread = session.NewGlobalReference(instance);
+    auto* retained_context = session.NewGlobalReference(context);
+    if (!retained_thread || !retained_context) {
+        session.DeleteGlobalReference(retained_thread);
+        session.DeleteGlobalReference(retained_context);
+        return result + L" Android system context could not be retained.";
+    }
+    session.SetActivityObjects(retained_thread, retained_context);
+    system_context_created = true;
+    return result + (system_context_created ? L" Android system ContextImpl created."
+                                             : L" Android system context unavailable.");
 }
 
 } // namespace
 
+JavaVmSession::JavaVmSession(void* vm, void* env, DestroyFunction destroy) noexcept
+    : vm_(vm), env_(env), destroy_(destroy) {}
+
+JavaVmSession::~JavaVmSession() {
+    Destroy();
+}
+
+void* JavaVmSession::NewGlobalReference(void* local_reference) const noexcept {
+    if (!env_ || !local_reference) return nullptr;
+    const auto* table = *static_cast<void***>(env_);
+    using NewGlobal = void* (BIONIC_CALL *)(void*, void*);
+    return reinterpret_cast<NewGlobal>(table[21])(env_, local_reference);
+}
+
+void JavaVmSession::DeleteGlobalReference(void* global_reference) const noexcept {
+    if (!env_ || !global_reference) return;
+    const auto* table = *static_cast<void***>(env_);
+    using DeleteGlobal = void (BIONIC_CALL *)(void*, void*);
+    reinterpret_cast<DeleteGlobal>(table[22])(env_, global_reference);
+}
+
+void JavaVmSession::SetActivityObjects(void* activity_thread, void* system_context) noexcept {
+    activity_thread_ = activity_thread;
+    system_context_ = system_context;
+}
+
+int JavaVmSession::Destroy() noexcept {
+    if (!vm_) return 0;
+    if (!destroy_) return ERROR_INVALID_FUNCTION;
+    const winand::GuestFsScope fs;
+    const winand::GuestGsTranslationScope gs;
+    if (!fs.active()) return ERROR_NOT_SUPPORTED;
+    DeleteGlobalReference(activity_thread_);
+    DeleteGlobalReference(system_context_);
+    activity_thread_ = nullptr;
+    system_context_ = nullptr;
+    const int result = destroy_(vm_);
+    if (result == 0) {
+        vm_ = nullptr;
+        env_ = nullptr;
+        destroy_ = nullptr;
+    }
+    return result;
+}
+
 std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
-                         void* register_framework, bool& vm_created) {
-    vm_created = false;
+                         void* register_framework, std::unique_ptr<JavaVmSession>& session,
+                         bool& system_context_created) {
+    session.reset();
+    system_context_created = false;
     std::string boot = "-Xbootclasspath:";
     for (const wchar_t* jar : {L"apex/com.android.art/javalib/core-oj.jar",
                                L"apex/com.android.art/javalib/core-libart.jar",
@@ -243,7 +303,9 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
     std::fflush(stderr);
     if (result != 0 || !vm || !env)
         return L"ART JNI_CreateJavaVM returned " + std::to_wstring(result) + L".";
-    vm_created = true;
+    const auto* functions = *static_cast<void***>(vm);
+    session = std::make_unique<JavaVmSession>(vm, env,
+        reinterpret_cast<JavaVmSession::DestroyFunction>(functions[3]));
     std::wstring registration_result;
     if (register_framework) {
         using Register = int (BIONIC_CALL *)(void*);
@@ -254,20 +316,12 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
         registration_result = L" registerFrameworkNatives returned " + std::to_wstring(registered) + L".";
         if (registered == 0) {
             const auto main_start = ::GetTickCount64();
-            registration_result += InitializeMainThread(env);
+            registration_result += InitializeMainThread(*session, system_context_created);
             std::fprintf(stderr, "[WinAnd ART] InitializeMainThread: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - main_start));
             std::fflush(stderr);
         }
     }
-    // The first three invocation slots are reserved by JNI.
-    using Destroy = int (BIONIC_CALL *)(void*);
-    const auto* functions = *static_cast<void***>(vm);
-    const auto destroy_start = ::GetTickCount64();
-    const int destroyed = reinterpret_cast<Destroy>(functions[3])(vm);
-    std::fprintf(stderr, "[WinAnd ART] DestroyJavaVM: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - destroy_start));
-    std::fflush(stderr);
-    return L"ART JNI_CreateJavaVM succeeded. DestroyJavaVM returned " +
-        std::to_wstring(destroyed) + L"." + registration_result + L" Android Activity startup is unavailable.";
+    return L"ART JNI_CreateJavaVM succeeded." + registration_result;
 }
 
 } // namespace winand::runtime

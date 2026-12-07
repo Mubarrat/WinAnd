@@ -501,14 +501,20 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                         const auto parcel = request.subspan(data_begin,
                             static_cast<size_t>(transaction.data_size));
                         size_t parcel_cursor = 0;
-                        if (parcel.size() < 2 * sizeof(uint32_t)) {
+                        constexpr uint32_t system_binder_header = 0x53595354; // B_PACK_CHARS('S','Y','S','T')
+                        if (parcel.size() < 3 * sizeof(uint32_t)) {
                             reply.status = 22;
                             break;
                         }
-                        uint32_t strict_mode{}, work_source{};
+                        uint32_t strict_mode{}, work_source{}, binder_header{};
                         std::memcpy(&strict_mode, parcel.data(), sizeof(strict_mode));
                         std::memcpy(&work_source, parcel.data() + sizeof(strict_mode), sizeof(work_source));
-                        parcel_cursor = 2 * sizeof(uint32_t);
+                        std::memcpy(&binder_header, parcel.data() + 2 * sizeof(uint32_t), sizeof(binder_header));
+                        if (binder_header != system_binder_header) {
+                            reply.status = 22;
+                            break;
+                        }
+                        parcel_cursor = 3 * sizeof(uint32_t);
                         std::u16string token;
                         std::u16string service_name;
                         if (!read_string16(parcel, parcel_cursor, token) ||
@@ -575,12 +581,13 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                             if (found != state.services.end()) {
                                 const auto& service = found->second;
                                 const bool modern = transaction_code == 2 || transaction_code == 4;
-                                const uint64_t object_position = modern ? 16 : 4;
+                                const uint64_t object_position = modern ? 20 : 4;
                                 const uint32_t object_type = service.owner_pid == caller_pid
                                     ? 0x73622a85 : 0x73682a85; // BINDER_TYPE_BINDER/HANDLE
                                 if (modern) {
                                     append_u32(payload_data, 0);  // AIDL no-exception marker
-                                    append_u32(payload_data, 0);  // Service union tag
+                                    append_u32(payload_data, 1);  // Service typed object present
+                                    append_u32(payload_data, 0);  // Service union: serviceWithMetadata
                                     append_u32(payload_data, 1);  // serviceWithMetadata present
                                     append_u32(payload_data, 32); // parcelable size
                                 } else {
@@ -592,12 +599,10 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                                     ? service.binder : state.handle_for(caller_pid, service.id));
                                 append_u64(payload_data, service.owner_pid == caller_pid ? service.cookie : 0);
                                 if (modern) {
-                                    append_u32(payload_data, 0); // Binder stability
                                     append_u32(payload_data, 0); // isLazyService
                                     data_size = 48;
                                 } else {
-                                    append_u32(payload_data, 0); // Binder stability
-                                    data_size = 32;
+                                    data_size = 28;
                                 }
                                 offsets_size = sizeof(uint64_t);
                                 offsets_offset = payload_data.size();
@@ -607,16 +612,19 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                         // return ServiceWithMetadata(null, false), represented
                         // as a null flat Binder object without an offset entry.
                         append_u32(payload_data, 0);   // AIDL no-exception marker
+                        append_u32(payload_data, 1);   // Service typed object present
                         append_u32(payload_data, 0);   // Service union: serviceWithMetadata
-                        append_u32(payload_data, 1);   // typed ServiceWithMetadata present
-                        append_u32(payload_data, 32);  // parcelable payload size
+                        append_u32(payload_data, 1);   // serviceWithMetadata present
+                        append_u32(payload_data, 32);  // parcelable size
                         append_u32(payload_data, 0x73622a85); // BINDER_TYPE_BINDER
                         append_u32(payload_data, 0);   // flat_binder_object flags
                         append_u64(payload_data, 0);   // null binder
                         append_u64(payload_data, 0);   // null cookie
-                        append_u32(payload_data, 0);   // Binder stability: undeclared
                         append_u32(payload_data, 0);   // isLazyService=false
                         data_size = 48;
+                        offsets_size = sizeof(uint64_t);
+                        offsets_offset = payload_data.size();
+                        append_u64(payload_data, 20); // ServiceWithMetadata.service binder object.
                             } else {
                         // Legacy getService/checkService return a nullable
                         // strong Binder directly.
@@ -625,8 +633,10 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                         append_u32(payload_data, 0);   // flat_binder_object flags
                         append_u64(payload_data, 0);   // null binder
                         append_u64(payload_data, 0);   // null cookie
-                        append_u32(payload_data, 0);   // Binder stability: undeclared
-                        data_size = 32;
+                        data_size = 28;
+                        offsets_size = sizeof(uint64_t);
+                        offsets_offset = payload_data.size();
+                        append_u64(payload_data, 4); // Nullable Binder object.
                             }
                         }
                     } else if (target_handle != 0) {

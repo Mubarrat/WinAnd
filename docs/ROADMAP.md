@@ -483,12 +483,15 @@ Applications also depend on Android framework APIs and services.
 WinAnd creates the per-runtime identity namespace lazily when guest code opens
 a Binder device. This starts or attaches to the per-runtime `winandsys.exe`
 broker and verifies its readiness record. The broker now implements a tested
-subset of ServiceManager registration and lookup, cross-process synchronous
-transactions, Binder object translation, and death notifications. Binder FDs,
-complete driver reference accounting, unimplemented ServiceManager methods,
-and Android framework services remain. A DevTools Breezy Weather launch reached
-Binder traffic but did not emit an exit event during a 90-second observation;
-system-context creation remains unverified. See the
+subset of ServiceManager registration and lookup, Android 17 kernel Parcel and
+typed `Service` return encoding, cross-process synchronous transactions, Binder
+object translation, and death notifications. Binder FDs, complete driver
+reference accounting, unimplemented ServiceManager methods, and Android
+framework services remain. A DevTools Breezy Weather launch creates the Android
+system `ContextImpl`; the bridge now retains the VM and mapped ELF graph for
+the native window session. APK class loading, application binding, Activity
+startup, Android Looper dispatch, and app-frame presentation are still
+unimplemented. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).
 
 After a successful VM boot, WinAnd needs to progressively implement the framework functionality required by real applications.

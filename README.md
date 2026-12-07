@@ -42,8 +42,8 @@ Activity is the next milestone. Think of it as Wine for Android on Windows.
 | --- | --- |
 | Windows launcher | Inspect and package APKs and bundles, select a runtime, and open the Win32 host. |
 | Android native code | ELF fixtures cover relocations, dynamic TLS, unwinding, guest GS translation, and inline Linux syscalls. Bionic coverage is partial and includes Windows-backed IPv4 and IPv6 interface enumeration. |
-| Stock ART | The packaged Breezy Weather launch resolved all strong imports in the staged ART and framework ELF dependency graphs and started and shut down the interpreted Android 17 x86-64 VM. |
-| VM and app launch | Breezy Weather reaches framework JNI registration, main Looper setup, and `ActivityThread` construction. After the Binder broker changes, a DevTools launch exercised handle-0 Binder traffic but remained active without an exit event for 90 seconds. System context creation and Activity startup are still unverified. |
+| Stock ART | The packaged Breezy Weather launch resolves the staged ART and framework ELF dependency graphs, starts the interpreted Android 17 x86-64 VM, and retains it for the native window session. |
+| VM and app launch | Breezy Weather reaches framework JNI registration, main Looper setup, `ActivityThread` construction, and Android `ContextImpl` creation. The bridge retains ART, its mapped ELF graph, and global references until the window closes. APK class loading, application binding, Activity lifecycle, Android message dispatch, and frame presentation are still not implemented; the current window is not yet the app's Activity window. |
 
 See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import checks, and DevTools launch setup.
 
@@ -56,7 +56,7 @@ preparation with a diagnostic naming the library and instruction address; a
 non-WRFSBASE fallback for those forms remains unimplemented.
 
 
-Packed TLS plans reduced translation-plan handling from **179.25 s to 25.89 s** across 296 library loads in a Breezy Weather Debug launch through DevTools. The loader still verifies the source ELF and prepared artifacts. TLS records now use inline fixed-size buffers and linear overlap validation; this change has not yet been measured in a full launch. The latest launch exercised Binder traffic but did not confirm system-context creation; see the Binder design for the remaining service implementation.
+Packed TLS plans reduced translation-plan handling from **179.25 s to 25.89 s** across 296 library loads in a Breezy Weather Debug launch through DevTools. The loader still verifies the source ELF and prepared artifacts. TLS records now use inline fixed-size buffers and linear overlap validation; this change has not yet been measured in a full launch. The latest launch created the system `ContextImpl` after fixing the Android 17 Service AIDL parcel envelope; it did not launch the app Activity. See the Binder design for the remaining service implementation.
 
 The ART bridge now discovers each ELF dependency graph before mapping. Independent libraries map and relocate in dependency-depth waves on a bounded worker pool; ELF initializers still run sequentially in dependency-first order. The loader emits an `elf.dependency_graph.mapped` event and `WINAND_PROFILE_ELF=1` reports mapping and initializer timings. The first adapter-driven Breezy Weather verification did not complete successfully, so the parallel path's runtime correctness and speedup remain unverified.
 
@@ -128,8 +128,9 @@ The [staging guide](winand/SUPPORT.md#aosp-image-staging) covers non-GMS x86-64 
 
 Guest Binder-device access lazily starts or attaches to the per-installation
 `winandsys.exe` broker. Its tested Binder subset includes ServiceManager
-registration and lookup, `listServices`, synchronous transactions between
-Windows processes, Binder-object handle translation, and death notifications.
+registration and lookup, Android 17 kernel Parcel headers and `Service` typed
+return objects, `listServices`, synchronous transactions between Windows
+processes, Binder-object handle translation, and death notifications.
 The mmap area and Binder command set are still partial; file descriptors,
 complete reference semantics, Android framework services, and Activity startup
 are not implemented. See the
@@ -138,9 +139,9 @@ supported protocol and remaining gaps.
 
 ## Next milestones
 
-1. Implement the framework services needed for Android system-context creation.
-2. Complete application binding and start the declared Activity in a real APK.
-3. Render the Activity in the Windows host and verify that its UI responds to input.
+1. Keep ART alive after system-context creation and load APK classes through an Android class loader.
+2. Bind the package and launch its declared Activity with the minimum display/window and lifecycle services.
+3. Present the Activity's first frame in the Windows host and verify that its UI responds to input.
 
 See the [roadmap](docs/ROADMAP.md) for proposed desktop integration, diagnostics, and framework work.
 

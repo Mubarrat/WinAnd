@@ -1,5 +1,6 @@
 #include "android_engine.h"
 #include "art_vm_startup.h"
+#include "art_runtime_properties.h"
 
 #include "elf_image.h"
 #include "guest_fips.h"
@@ -1091,13 +1092,24 @@ private:
     }
 };
 
+struct ArtSession {
+    std::filesystem::path system;
+    std::vector<std::filesystem::path> library_dirs;
+    StartupAppLibraries app_libraries;
+    std::unique_ptr<ArtLibraries> libraries;
+    std::unique_ptr<winand::runtime::JavaVmSession> vm;
+    std::optional<WinAndSurfaceV1> surface;
+};
+
 int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std::uint32_t capacity) {
     if (!guest || !guest->runtime_folder || !session)
         return Fail(error, capacity, L"Invalid ART bridge launch request.", ERROR_INVALID_PARAMETER);
     *session = nullptr;
 
     try {
-        const auto system = std::filesystem::path(guest->runtime_folder).parent_path() / L"system";
+        auto runtime = std::make_unique<ArtSession>();
+        runtime->system = std::filesystem::path(guest->runtime_folder).parent_path() / L"system";
+        const auto& system = runtime->system;
         const auto android = BridgeDirectory() / L"android";
         const auto staged = system / L"apex/com.android.art/lib64/libart.so";
         const auto bundled = android / L"libart.so";
@@ -1109,15 +1121,15 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
         auto selected = art;
         const wchar_t* stage = L"elf.loading";
         try {
-            std::vector<std::filesystem::path> library_dirs{
+            runtime->library_dirs = {
                 android, staged.parent_path(), system / L"lib64"};
             if (std::filesystem::is_directory(system / L"apex")) {
                 for (const auto& apex : std::filesystem::directory_iterator(system / L"apex")) {
                     if (apex.is_directory())
-                        library_dirs.push_back(apex.path() / L"lib64");
+                        runtime->library_dirs.push_back(apex.path() / L"lib64");
                 }
             }
-            std::sort(library_dirs.begin() + 3, library_dirs.end());
+            std::sort(runtime->library_dirs.begin() + 3, runtime->library_dirs.end());
             auto art_binary_plan = art;
             art_binary_plan += L".winand-tls.bin";
             const auto sanitizer = system / L"lib64/libclang_rt.ubsan_standalone-x86_64-android.so";
@@ -1131,23 +1143,20 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 RecordDiagnostic(L"art.translation.missing", L"art.vm.startup", L"error", message);
                 return Fail(error, capacity, message, ERROR_FILE_NOT_FOUND);
             }
-            StartupAppLibraries app_libraries;
-            app_libraries.Extract(*guest);
-            ArtLibraries libraries(system, library_dirs);
+            runtime->app_libraries.Extract(*guest);
+            runtime->libraries = std::make_unique<ArtLibraries>(system, runtime->library_dirs);
+            auto& libraries = *runtime->libraries;
             const bool fs_hardware = winand_guest_fs_hardware_available();
             RecordDiagnostic(L"runtime.fast_paths.selected", L"art.vm.startup", L"information",
                 std::wstring(L"fs_mode=") + (fs_hardware ? L"wrfsbase" : L"aot_thunk") +
                 L"; syscall_mode=fused_call+veh");
-            // This scope ends before the loader and its dependency graph.
-            struct GuestThreadCleanup {
-                ~GuestThreadCleanup() {
-                    const winand::GuestFsScope fs;
-                    const winand::GuestGsTranslationScope gs;
-                    if (fs.active()) winand_cleanup_guest_thread();
-                }
-            } cleanup;
             libraries.LoadGuestUnwinder();
             SeedBuildProperties(system);
+            std::wstring property_error;
+            if (!winand::runtime::ConfigureBrokerServiceManager(property_error))
+                throw std::runtime_error(winand::encode_text(property_error, winand::Encoding::Utf8));
+            RecordDiagnostic(L"runtime.service_manager.mode", L"art.vm.startup", L"information",
+                             L"servicemanager.installed=true; servicemanager.ready=true; Binder broker active");
             if (setenv("ANDROID_I18N_ROOT", "/apex/com.android.i18n", 0) != 0 ||
                              setenv("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata", 0) != 0)
                 throw std::runtime_error("Cannot initialize the guest ICU environment");
@@ -1189,15 +1198,15 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             stage = L"art.vm.startup";
             RecordDiagnostic(L"art.vm.started", stage, L"information", L"Calling JNI_CreateJavaVM");
             const winand::GuestGsTranslationScope gs;
-            for (const auto& path : app_libraries.paths) {
+            for (const auto& path : runtime->app_libraries.paths) {
                 if (!libraries.Find(path.filename().string()).empty())
                     throw std::runtime_error("APK native library conflicts with a staged system library: " +
                                              path.filename().string());
             }
-            if (!app_libraries.paths.empty()) {
-                library_dirs.push_back(app_libraries.directory);
+            if (!runtime->app_libraries.paths.empty()) {
+                runtime->library_dirs.push_back(runtime->app_libraries.directory);
                 stage = L"app.native.startup";
-                for (const auto& path : app_libraries.paths) {
+                for (const auto& path : runtime->app_libraries.paths) {
                     selected = path;
                     libraries.Load(path);
                     RecordDiagnostic(L"app.native.loaded", stage, L"information",
@@ -1205,13 +1214,18 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 }
                 stage = L"art.vm.startup";
             }
-            bool created = false;
-            const auto result = winand::runtime::StartJavaVm(system, create, register_framework, created);
-            RecordDiagnostic(created ? L"art.vm.created" : L"art.vm.failed", stage,
-                             created ? L"information" : L"error", result);
-            if (created)
-                RecordDiagnostic(L"activity.launch.unavailable", L"activity.launch", L"error", result);
-            return Fail(error, capacity, result, ERROR_NOT_SUPPORTED);
+            bool context_created = false;
+            const auto result = winand::runtime::StartJavaVm(
+                system, create, register_framework, runtime->vm, context_created);
+            RecordDiagnostic(runtime->vm ? L"art.vm.created" : L"art.vm.failed", stage,
+                             runtime->vm ? L"information" : L"error", result);
+            if (!runtime->vm || !context_created)
+                return Fail(error, capacity, result, ERROR_NOT_SUPPORTED);
+            RecordDiagnostic(L"art.session.ready", L"art.vm.startup", L"information",
+                L"ART and the system ContextImpl are retained for the native window session. "
+                L"Application Activity dispatch and Android surface composition are not implemented yet.");
+            *session = runtime.release();
+            return 0;
         } catch (const std::exception& failure) {
             RecordDiagnostic(L"android.library.load.failed", stage, L"error",
                              winand::decode_text(failure.what()), selected.filename().wstring());
@@ -1223,12 +1237,31 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
     }
 }
 
-// Start returns a failure until the bridge can create an ART session.
-void WINAPI Surface(void*, const WinAndSurfaceV1*) {}
+void WINAPI Surface(void* opaque, const WinAndSurfaceV1* surface) {
+    if (!opaque) return;
+    auto& runtime = *static_cast<ArtSession*>(opaque);
+    if (surface) runtime.surface = *surface;
+    else runtime.surface.reset();
+}
+
 void WINAPI Activity(void*, WinAndActivityV1) {}
 void WINAPI Input(void*, const WinAndInputV1*) {}
-int WINAPI Frame(void*) { return ERROR_NOT_SUPPORTED; }
-void WINAPI Stop(void*) {}
+int WINAPI Frame(void* opaque) {
+    return opaque && static_cast<ArtSession*>(opaque)->surface ? 0 : ERROR_INVALID_STATE;
+}
+
+void WINAPI Stop(void* opaque) {
+    if (!opaque) return;
+    std::unique_ptr<ArtSession> runtime(static_cast<ArtSession*>(opaque));
+    if (runtime->vm) {
+        const auto result = runtime->vm->Destroy();
+        std::fprintf(stderr, "[WinAnd ART] DestroyJavaVM: %d\n", result);
+        std::fflush(stderr);
+    }
+    const winand::GuestFsScope fs;
+    const winand::GuestGsTranslationScope gs;
+    if (fs.active()) winand_cleanup_guest_thread();
+}
 
 const WinAndAndroidEngineV1 engine{sizeof(engine), Start, Surface, Activity, Input, Frame, Stop};
 

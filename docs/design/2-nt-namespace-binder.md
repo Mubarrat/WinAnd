@@ -3,18 +3,20 @@
 ## Status
 
 **Partially implemented.** WinAndSys starts a user-mode broker lazily when
-guest code opens a Binder device. Windows tests cover ServiceManager
-registration and lookup, cross-process synchronous transactions with Binder
-object translation, process disconnect cleanup, and Binder death notices. The
-guest Binder mapping and protocol command set remain partial, and no Android
-framework services are implemented.
+guest code opens a Binder device. Windows tests cover Android 17 kernel Parcel
+headers and Service AIDL return objects, ServiceManager registration and
+lookup, cross-process synchronous transactions with Binder object translation,
+process disconnect cleanup, and Binder death notices. A DevTools launch now
+creates Android's system `ContextImpl`. The guest Binder mapping and protocol
+command set remain partial; Activity startup and Android display/window
+services are not implemented.
 
 | Area | Current state |
 | --- | --- |
 | Guest Binder device | `libbionic-win.dll` accepts the three Binder device paths, answers `BINDER_VERSION` and supported startup configuration ioctls, maps a read-only 1 MiB section, and sends bounded `BINDER_WRITE_READ` records to the broker. |
 | Binder command handling | The broker validates a supported subset of x86-64 `BC_*` command sizes and object offsets. Handle 0 supports descriptor and PING transactions plus `getService`, `checkService`, `getService2`, `checkService2`, `addService`, and `listServices`. Unknown services return null. Other handles route synchronous transactions to their owning Windows process; Binder and handle objects are translated at process boundaries. Registered death recipients receive `BR_DEAD_BINDER`, and failed peers return `BR_DEAD_REPLY`. |
 | Shared transport | Implemented as a versioned per-runtime control Section plus per-client Section and request/reply Events. Each client has a bounded request/reply slot; process disconnect or exit removes owned services and nodes, returns dead replies to pending callers, and notifies death recipients. The broker exits after five seconds without attached clients; a later client elects and starts a replacement broker. |
-| Observed startup blocker | A DevTools launch after the broker changes completed ART initialization and emitted handle-0 Binder traffic, then remained active without an exit event during a 90-second observation. System-context creation and Activity startup remain unverified; Binder transport does not itself provide display or other framework services. |
+| Observed startup blocker | A DevTools Breezy Weather launch completes ART initialization, framework JNI registration, main Looper setup, `ActivityThread` construction, ServiceManager lookup, and system `ContextImpl` creation. ART and its mapped ELF graph are retained for the native window session. App class loading, application binding, Activity lifecycle, Android Looper dispatch, and display/window services are not implemented. |
 | Runtime identity and private namespace | Implemented in the `winandsys_ipc` C++ support target: it resolves the directory path, derives the SHA-256 alias, creates/opens a user-SID private namespace, and writes/verifies RuntimeInfo. Namespace initialization is deferred until the guest first opens `/dev/binder`, `/dev/hwbinder`, or `/dev/vndbinder`. |
 | Out-of-process broker | Partially implemented. Release builds install `winandsys.exe`; Binder open starts or attaches to one broker for the selected runtime, registers a client slot, and uses bounded Section/Event request and reply records. Broker startup, per-runtime isolation, parent/child exchange, service registry, peer transaction, Binder object transfer, peer death, and death notifications have Windows tests. Crash recovery during broker initialization and concurrent Binder dispatch have not been verified. |
 | APK Activity launch | Not implemented end to end. Loading prepared application ELF libraries does not provide Java class loading, application JNI registration, Android services, or an Activity host. |

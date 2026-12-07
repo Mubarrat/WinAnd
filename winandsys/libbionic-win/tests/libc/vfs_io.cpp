@@ -133,6 +133,14 @@ void random_devices_fill_requested_buffers() {
     require(close(fd) == 0);
 }
 
+void binder_devices_are_visible_to_access_checks() {
+    for (const char* path : {"/dev/binder", "/dev/hwbinder", "/dev/vndbinder"}) {
+        struct stat info{};
+        require(access(path, R_OK) == 0);
+        require(stat(path, &info) == 0 && S_ISCHR(info.st_mode) && (info.st_mode & 0444) == 0444);
+    }
+}
+
 void proc_maps_describes_committed_memory() {
     // Arrange
     const auto path = "/proc/" + std::to_string(GetCurrentProcessId()) + "/maps";
@@ -1184,6 +1192,7 @@ void binder_descriptor_supports_driver_initialization() {
     };
     append_u32(0); // Strict-mode policy.
     append_u32(UINT32_MAX); // Work-source UID.
+    append_u32(0x53595354); // Android kernel-Binder Parcel header: "SYST".
     append_string16(u"android.os.IServiceManager");
     append_string16(u"not.registered");
     const uint64_t parcel_size = service_parcel.size();
@@ -1203,11 +1212,15 @@ void binder_descriptor_supports_driver_initialization() {
     std::memcpy(&reply_offsets_size, reply_bytes + 8 + 40, 8);
     std::memcpy(&reply_data_address, reply_bytes + 8 + 48, 8);
     std::memcpy(&reply_offsets_address, reply_bytes + 8 + 56, 8);
-    require(reply_data_size == 48 && reply_offsets_size == 0 && reply_data_address);
+    require(reply_data_size == 48 && reply_offsets_size == sizeof(uint64_t) && reply_data_address &&
+            reply_offsets_address == reply_data_address + reply_data_size);
+    uint64_t object_offset{};
+    std::memcpy(&object_offset, reinterpret_cast<const void*>(reply_offsets_address), sizeof(object_offset));
+    require(object_offset == 20);
     const auto* service_reply = reinterpret_cast<const uint32_t*>(reply_data_address);
-    require(service_reply[0] == 0 && service_reply[1] == 0 && service_reply[2] == 1 &&
-            service_reply[3] == 32 && service_reply[4] == 0x73622a85 &&
-            service_reply[10] == 0 && service_reply[11] == 0);
+    require(service_reply[0] == 0 && service_reply[1] == 1 && service_reply[2] == 0 &&
+            service_reply[3] == 1 && service_reply[4] == 32 && service_reply[5] == 0x73622a85 &&
+            service_reply[11] == 0);
     std::array<unsigned char, 12> free_buffer_command{};
     const uint32_t free_buffer = 0x40086303;
     std::memcpy(free_buffer_command.data(), &free_buffer, sizeof(free_buffer));
@@ -2911,6 +2924,7 @@ void run_vfs_io_tests() {
     duplicated_disk_descriptors_share_the_file_offset();
     null_device_discards_writes_and_returns_eof();
     random_devices_fill_requested_buffers();
+    binder_devices_are_visible_to_access_checks();
     proc_maps_describes_committed_memory();
     proc_cmdline_ends_with_nul();
     proc_exe_readlink_writes_only_target_bytes();
