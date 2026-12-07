@@ -1,5 +1,6 @@
 #include "app_run.h"
 
+#include "app_build.h"
 #include "encoding.h"
 #include "cli/cli.h"
 #include "internal/runtime_registry.h"
@@ -277,6 +278,14 @@ int RunApp(const fs::path& host, std::span<const fs::path> packages,
         storage.push_back(std::make_unique<PackageFile>(path, true));
         views.push_back({path.filename().wstring(), storage.back()->bytes()});
     }
+    const auto metadata = ReadEmbeddedAppMetadata(views);
+    const WinAndAppMetadataV1 launch_metadata{
+        metadata.package_id.empty() ? nullptr : metadata.package_id.c_str(),
+        metadata.launcher_activity.empty() ? nullptr : metadata.launcher_activity.c_str(),
+        metadata.application_class.empty() ? nullptr : metadata.application_class.c_str(),
+        metadata.application_theme,
+        metadata.activity_theme,
+        metadata.target_sdk_version};
     command.raw_args.reserve(args.size() + 1);
     command.raw_args.push_back(command.exe_path.wstring());
     for (const auto& argument : args)
@@ -284,7 +293,9 @@ int RunApp(const fs::path& host, std::span<const fs::path> packages,
     for (const auto& argument : command.raw_args)
         command.argv_ptrs.push_back(argument.c_str());
     command.exe_path = host;
-    return runtime->Launch(GetModuleHandleW(nullptr), command, views);
+    const auto has_launcher = !metadata.package_id.empty() && !metadata.launcher_activity.empty();
+    return runtime->Launch(GetModuleHandleW(nullptr), command, views,
+                           has_launcher ? &launch_metadata : nullptr);
 }
 
 } // namespace winand::cli

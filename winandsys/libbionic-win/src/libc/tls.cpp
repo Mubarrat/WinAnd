@@ -231,11 +231,11 @@ bool winand_guest_gs_translation_active() {
 }
 
 void winand_enter_guest_gs_translation() {
-    if (guest_gs_translation_depth++ == 0) guest_gs_base = 0;
+    ++guest_gs_translation_depth;
 }
 
 void winand_leave_guest_gs_translation() {
-    if (--guest_gs_translation_depth == 0) guest_gs_base = 0;
+    --guest_gs_translation_depth;
 }
 
 uintptr_t winand_guest_gs_base() {

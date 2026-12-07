@@ -35,12 +35,14 @@ public:
                                            bool packages = false);
 
     int Launch(HINSTANCE hInstance, const CommandLine& cmd,
-               std::span<const PackageView> packages = {}) const;
+               std::span<const PackageView> packages = {},
+               const WinAndAppMetadataV1* app_metadata = nullptr) const;
 
 private:
     HMODULE module_ = nullptr;
     LaunchFn launch_fn_ = nullptr;
     WinAndLaunchPackagesV1Fn package_fn_ = nullptr;
+    WinAndLaunchPackagesV2Fn package_fn_v2_ = nullptr;
     std::filesystem::path winandsys_dir_;
 };
 

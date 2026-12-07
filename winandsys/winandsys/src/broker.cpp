@@ -124,6 +124,9 @@ struct BinderServiceNode {
     uint32_t flags{};
     uint64_t binder{};
     uint64_t cookie{};
+    uint32_t stability{12}; // libbinder SYSTEM stability.
+    bool builtin_job_scheduler{};
+    bool builtin_connectivity{};
 };
 
 struct BinderDelivery {
@@ -162,7 +165,7 @@ struct BinderBrokerState {
     uint64_t next_transaction_id{1};
 
     const BinderServiceNode* local_node(uint32_t pid, uint64_t binder, uint64_t cookie,
-                                        uint32_t flags) {
+                                        uint32_t flags, uint32_t stability = 12) {
         const auto key = std::tuple{pid, binder, cookie};
         if (const auto found = local_nodes.find(key); found != local_nodes.end()) {
             const auto node = nodes.find(found->second);
@@ -170,6 +173,7 @@ struct BinderBrokerState {
         }
         if (!binder || next_node_id == UINT64_MAX) return nullptr;
         BinderServiceNode node{next_node_id++, pid, flags, binder, cookie};
+        node.stability = stability;
         nodes.insert_or_assign(node.id, node);
         local_nodes.insert_or_assign(key, node.id);
         return &nodes.find(node.id)->second;
@@ -197,6 +201,24 @@ struct BinderBrokerState {
             if (service.id == found->second) return &service;
         }
         return nullptr;
+    }
+
+    void register_job_scheduler() {
+        constexpr std::u16string_view name = u"jobscheduler";
+        if (services.contains(name)) return;
+        BinderServiceNode service{};
+        service.id = next_node_id++;
+        service.builtin_job_scheduler = true;
+        services.emplace(name, service);
+    }
+
+    void register_connectivity() {
+        constexpr std::u16string_view name = u"connectivity";
+        if (services.contains(name)) return;
+        BinderServiceNode service{};
+        service.id = next_node_id++;
+        service.builtin_connectivity = true;
+        services.emplace(name, service);
     }
 
     void remove_process(uint32_t pid) {
@@ -316,6 +338,82 @@ bool read_string16(std::span<const std::byte> parcel, size_t& cursor,
     cursor = (cursor + 3) & ~size_t{3};
     return cursor <= parcel.size();
 }
+
+class BuiltinJobScheduler final {
+public:
+    static constexpr std::u16string_view descriptor = u"android.app.job.IJobScheduler";
+    static constexpr uint32_t interface_transaction = 0x5f4e5446;
+    static constexpr uint32_t ping_transaction = 0x5f504e47;
+
+    static bool Reply(uint32_t code, std::span<const std::byte> parcel,
+                      std::vector<std::byte>& result) {
+        if (code == interface_transaction) {
+            append_string16(result, descriptor);
+            return true;
+        }
+        if (code == ping_transaction) return true;
+        if (parcel.size() < 3 * sizeof(uint32_t) ||
+            load_u32(parcel.data() + 2 * sizeof(uint32_t)) != 0x53595354)
+            return false;
+        size_t cursor = 3 * sizeof(uint32_t);
+        std::u16string token;
+        if (!read_string16(parcel, cursor, token) || token != descriptor) return false;
+
+        append_u32(result, 0); // AIDL no-exception result.
+        switch (code) {
+        case 1: // schedule
+        case 2: // enqueue
+        case 3: // scheduleAsPackage
+            append_u32(result, 0); // RESULT_FAILURE: no jobs are accepted yet.
+            return true;
+        case 4: // cancel
+        case 5: // cancelAll
+        case 6: // cancelAllInNamespace
+        case 18: // registerUserVisibleJobObserver
+        case 19: // unregisterUserVisibleJobObserver
+        case 20: // notePendingUserRequestedAppStop
+            return true;
+        case 7: // getAllPendingJobs: empty Map
+        case 13: // getPendingJobReasonStats: empty Map
+        case 12: // getPendingJobReasonsHistory: empty List
+        case 16: // getStartedJobs: empty List
+            append_u32(result, 0);
+            return true;
+        case 8: // getAllPendingJobsInNamespace: empty ParceledListSlice
+        case 17: // getAllJobSnapshots: empty ParceledListSlice
+            append_u32(result, 1); // Parcelable present.
+            append_u32(result, 0); // Empty list.
+            return true;
+        case 9: // getPendingJob: null JobInfo
+        case 14: // canRunUserInitiatedJobs: false
+        case 15: // hasRunUserInitiatedJobsPermission: false
+            append_u32(result, 0);
+            return true;
+        case 10: // getPendingJobReason: undefined
+            append_u32(result, 0);
+            return true;
+        case 11: // getPendingJobReasons: one undefined reason
+            append_u32(result, 1);
+            append_u32(result, 0);
+            return true;
+        default:
+            result.clear();
+            return false;
+        }
+    }
+};
+
+class BuiltinConnectivity final {
+public:
+    static constexpr std::u16string_view descriptor = u"android.net.IConnectivityManager";
+    static constexpr uint32_t interface_transaction = 0x5f4e5446;
+
+    static bool Reply(uint32_t code, std::vector<std::byte>& result) {
+        if (code != interface_transaction) return false;
+        append_string16(result, descriptor);
+        return true;
+    }
+};
 
 bool translate_binder_objects(BinderBrokerState& state, uint32_t source_pid,
                               uint32_t destination_pid,
@@ -483,6 +581,7 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                     const uint32_t flags = load_u32(command_payload + 20);
                     constexpr uint32_t one_way = 1;
                     const bool ping = target_handle == 0 && transaction_code == 0x5f504e47;
+                    bool builtin_ping = false;
                     uint64_t data_size = 0;
                     uint64_t offsets_size = 0;
                     uint64_t payload_offset = 0;
@@ -554,7 +653,8 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                             uint64_t object_position{};
                             std::memcpy(&object_position, request.data() + transaction.offsets,
                                         sizeof(object_position));
-                            if (object_position != parcel_cursor || object_position > transaction.data_size - 24) {
+                            if (object_position != parcel_cursor ||
+                                object_position > transaction.data_size - 24 - 4) {
                                 reply.status = 22;
                                 break;
                             }
@@ -567,8 +667,9 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                             uint64_t binder{}, cookie{};
                             std::memcpy(&binder, object + 8, sizeof(binder));
                             std::memcpy(&cookie, object + 16, sizeof(cookie));
+                            const uint32_t stability = load_u32(object + 24);
                             const auto* node = state.local_node(caller_pid, binder, cookie,
-                                                                load_u32(object + 4));
+                                                                load_u32(object + 4), stability);
                             if (!node) {
                                 reply.status = 22;
                                 break;
@@ -577,6 +678,8 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                             append_u32(payload_data, 0); // AIDL no-exception result
                             data_size = sizeof(uint32_t);
                         } else {
+                            if (service_name == u"jobscheduler") state.register_job_scheduler();
+                            if (service_name == u"connectivity") state.register_connectivity();
                             const auto found = state.services.find(service_name);
                             if (found != state.services.end()) {
                                 const auto& service = found->second;
@@ -589,7 +692,7 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                                     append_u32(payload_data, 1);  // Service typed object present
                                     append_u32(payload_data, 0);  // Service union: serviceWithMetadata
                                     append_u32(payload_data, 1);  // serviceWithMetadata present
-                                    append_u32(payload_data, 32); // parcelable size
+                                    append_u32(payload_data, 36); // parcelable size, including Binder stability.
                                 } else {
                                     append_u32(payload_data, 0); // AIDL no-exception marker
                                 }
@@ -598,11 +701,12 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                                 append_u64(payload_data, service.owner_pid == caller_pid
                                     ? service.binder : state.handle_for(caller_pid, service.id));
                                 append_u64(payload_data, service.owner_pid == caller_pid ? service.cookie : 0);
+                                append_u32(payload_data, service.stability);
                                 if (modern) {
                                     append_u32(payload_data, 0); // isLazyService
-                                    data_size = 48;
+                                    data_size = 52;
                                 } else {
-                                    data_size = 28;
+                                    data_size = 32;
                                 }
                                 offsets_size = sizeof(uint64_t);
                                 offsets_offset = payload_data.size();
@@ -615,13 +719,14 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                         append_u32(payload_data, 1);   // Service typed object present
                         append_u32(payload_data, 0);   // Service union: serviceWithMetadata
                         append_u32(payload_data, 1);   // serviceWithMetadata present
-                        append_u32(payload_data, 32);  // parcelable size
+                        append_u32(payload_data, 36);  // parcelable size
                         append_u32(payload_data, 0x73622a85); // BINDER_TYPE_BINDER
                         append_u32(payload_data, 0);   // flat_binder_object flags
                         append_u64(payload_data, 0);   // null binder
                         append_u64(payload_data, 0);   // null cookie
+                        append_u32(payload_data, 0);   // undeclared null Binder stability
                         append_u32(payload_data, 0);   // isLazyService=false
-                        data_size = 48;
+                        data_size = 52;
                         offsets_size = sizeof(uint64_t);
                         offsets_offset = payload_data.size();
                         append_u64(payload_data, 20); // ServiceWithMetadata.service binder object.
@@ -633,7 +738,8 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                         append_u32(payload_data, 0);   // flat_binder_object flags
                         append_u64(payload_data, 0);   // null binder
                         append_u64(payload_data, 0);   // null cookie
-                        data_size = 28;
+                        append_u32(payload_data, 0);   // undeclared null Binder stability
+                        data_size = 32;
                         offsets_size = sizeof(uint64_t);
                         offsets_offset = payload_data.size();
                         append_u64(payload_data, 4); // Nullable Binder object.
@@ -643,6 +749,21 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                         const auto* target = state.resolve_handle(caller_pid, target_handle);
                         if (!target) {
                             append_u32(commands, 0x7205); // BR_DEAD_REPLY
+                        } else if (target->builtin_job_scheduler) {
+                            const auto parcel = request.subspan(static_cast<size_t>(transaction.buffer),
+                                static_cast<size_t>(transaction.data_size));
+                            if (BuiltinJobScheduler::Reply(transaction_code, parcel, payload_data)) {
+                                data_size = payload_data.size();
+                                builtin_ping = transaction_code == BuiltinJobScheduler::ping_transaction;
+                            } else {
+                                append_u32(commands, 0x7211); // BR_FAILED_REPLY
+                            }
+                        } else if (target->builtin_connectivity) {
+                            if (BuiltinConnectivity::Reply(transaction_code, payload_data)) {
+                                data_size = payload_data.size();
+                            } else {
+                                append_u32(commands, 0x7211); // BR_FAILED_REPLY
+                            }
                         } else {
                             BinderDelivery delivery{};
                             delivery.command = 0x80407202; // BR_TRANSACTION
@@ -681,7 +802,7 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                     }
                     // A synchronous libbinder call waits for a reply even
                     // when the caller supplied no Parcel to receive it.
-                    if (data_size != 0 || (ping && (flags & one_way) == 0)) {
+                    if (data_size != 0 || ((ping || builtin_ping) && (flags & one_way) == 0)) {
                         append_u32(commands, 0x80407203); // BR_REPLY
                         BinderTransactionData64 transaction_reply{};
                         transaction_reply.code = transaction_code;

@@ -14,6 +14,7 @@ RuntimeHost::RuntimeHost(RuntimeHost&& other) noexcept
     : module_(std::exchange(other.module_, nullptr)),
       launch_fn_(std::exchange(other.launch_fn_, nullptr)),
       package_fn_(std::exchange(other.package_fn_, nullptr)),
+      package_fn_v2_(std::exchange(other.package_fn_v2_, nullptr)),
       winandsys_dir_(std::move(other.winandsys_dir_)) {}
 
 RuntimeHost& RuntimeHost::operator=(RuntimeHost&& other) noexcept {
@@ -22,6 +23,7 @@ RuntimeHost& RuntimeHost::operator=(RuntimeHost&& other) noexcept {
         module_ = std::exchange(other.module_, nullptr);
         launch_fn_ = std::exchange(other.launch_fn_, nullptr);
         package_fn_ = std::exchange(other.package_fn_, nullptr);
+        package_fn_v2_ = std::exchange(other.package_fn_v2_, nullptr);
         winandsys_dir_ = std::move(other.winandsys_dir_);
     }
     return *this;
@@ -46,6 +48,7 @@ std::optional<RuntimeHost> RuntimeHost::Load(const std::filesystem::path& winand
     }
 
     auto fn = reinterpret_cast<LaunchFn>(GetProcAddress(mod, "WinAndLaunch"));
+    auto package_fn_v2 = reinterpret_cast<WinAndLaunchPackagesV2Fn>(GetProcAddress(mod, "WinAndLaunchPackagesV2"));
     auto package_fn = reinterpret_cast<WinAndLaunchPackagesV1Fn>(GetProcAddress(mod, "WinAndLaunchPackagesV1"));
     if (!package_fn)
         package_fn = reinterpret_cast<WinAndLaunchPackagesV1Fn>(GetProcAddress(mod, "WinAndLaunchV1"));
@@ -60,16 +63,25 @@ std::optional<RuntimeHost> RuntimeHost::Load(const std::filesystem::path& winand
     host.module_ = mod;
     host.launch_fn_ = fn;
     host.package_fn_ = package_fn;
+    host.package_fn_v2_ = package_fn_v2;
     host.winandsys_dir_ = winandsys_dir;
     return host;
 }
 
-int RuntimeHost::Launch(HINSTANCE hInstance, const CommandLine& cmd, std::span<const PackageView> packages) const {
+int RuntimeHost::Launch(HINSTANCE hInstance, const CommandLine& cmd, std::span<const PackageView> packages,
+                        const WinAndAppMetadataV1* app_metadata) const {
     if (!packages.empty()) {
         std::vector<WinAndPackageV1> inputs;
         inputs.reserve(packages.size());
         for (const auto& package : packages)
             inputs.push_back({package.name.c_str(), package.bytes.data(), package.bytes.size()});
+        if (app_metadata) {
+            if (!package_fn_v2_)
+                return ERROR_REVISION_MISMATCH;
+            return package_fn_v2_(hInstance, cmd.exe_path.c_str(), winandsys_dir_.c_str(),
+                                  static_cast<std::uint32_t>(inputs.size()), inputs.data(), app_metadata,
+                                  static_cast<int>(cmd.argv_ptrs.size()), cmd.argv_ptrs.data());
+        }
         return package_fn_(hInstance, cmd.exe_path.c_str(), winandsys_dir_.c_str(),
                            static_cast<std::uint32_t>(inputs.size()), inputs.data(),
                            static_cast<int>(cmd.argv_ptrs.size()), cmd.argv_ptrs.data());

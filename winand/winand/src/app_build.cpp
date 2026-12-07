@@ -103,11 +103,13 @@ void Update(HANDLE resources, LPCWSTR type, WORD id, std::span<const char> bytes
 }
 
 void WriteVersion(HANDLE resources, const fs::path& output, const AppMetadata& data) {
+    if (data.startup_initializers.size() > 256)
+        throw std::runtime_error("Android package declares too many AndroidX Startup initializers");
     const auto version = data.version.empty() ? L"1.0.0.0" : data.version;
     const auto title = data.title.empty() ? output.stem().wstring() : data.title;
     const auto product = data.product_name.empty() ? title : data.product_name;
     const auto info = FixedVersion(version, data.version_code);
-    const auto table = VersionBlock(L"040904B0", 1, 0, {}, {
+    std::vector<Bytes> strings{
         VersionString(L"FileDescription", title),
         VersionString(L"ProductName", product),
         VersionString(L"PackageId", data.package_id),
@@ -116,11 +118,19 @@ void WriteVersion(HANDLE resources, const fs::path& output, const AppMetadata& d
         VersionString(L"ApplicationTheme", std::to_wstring(data.application_theme)),
         VersionString(L"ActivityTheme", std::to_wstring(data.activity_theme)),
         VersionString(L"TargetSdkVersion", std::to_wstring(data.target_sdk_version)),
+        VersionString(L"StartupInitializerCount", std::to_wstring(data.startup_initializers.size())),
         VersionString(L"CompanyName", data.company_name),
         VersionString(L"FileVersion", version),
         VersionString(L"ProductVersion", version),
         VersionString(L"OriginalFilename", output.filename().wstring()),
-    });
+    };
+    for (size_t index = 0; index < data.startup_initializers.size(); ++index) {
+        if (data.startup_initializers[index].empty() || data.startup_initializers[index].size() > 1024)
+            throw std::runtime_error("AndroidX Startup initializer class name is invalid");
+        strings.push_back(VersionString(L"StartupInitializer" + std::to_wstring(index),
+                                        data.startup_initializers[index]));
+    }
+    const auto table = VersionBlock(L"040904B0", 1, 0, {}, strings);
     const char translation[] = {0x09, 0x04, static_cast<char>(0xb0), 0x04};
     const auto root = VersionBlock(L"VS_VERSION_INFO", 0, sizeof(info),
         {reinterpret_cast<const char*>(&info), sizeof(info)}, {

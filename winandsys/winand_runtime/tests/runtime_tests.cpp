@@ -50,6 +50,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     const auto entry = reinterpret_cast<WinAndLaunchPackagesV1Fn>(GetProcAddress(module, "WinAndLaunchV1"));
+    const auto entry_v2 = reinterpret_cast<WinAndLaunchPackagesV2Fn>(GetProcAddress(module, "WinAndLaunchPackagesV2"));
     const bool compatible = GetProcAddress(module, "WinAndLaunchPackagesV1") != nullptr;
     const WinAndPackageV1 package{L"base.apk", "base", 4};
 
@@ -66,6 +67,13 @@ int wmain(int argc, wchar_t** argv) {
         return compatible && entry && code == 0 ? 0 : 1;
     }
     auto code = launch(package);
+    if (code == 42 && entry_v2) {
+        const WinAndAppMetadataV1 metadata{L"org.winand.fixture", L"org.winand.fixture.Main",
+            nullptr, 0, 0, 35};
+        const wchar_t* options[] = {L"--preview"};
+        code = entry_v2(GetModuleHandleW(nullptr), argv[0], folder.c_str(), 1, &package, &metadata,
+                        preview ? 1 : 0, preview ? options : nullptr);
+    }
     if (code == 42 && argc == 3) {
         const winand::PackageFile elf(argv[2]);
         code = launch({L"fixture.so", elf.bytes().data(), elf.bytes().size()});
@@ -73,7 +81,7 @@ int wmain(int argc, wchar_t** argv) {
     FreeLibrary(module);
 
     // Assert
-    if (!compatible || code != 42) {
+    if (!compatible || !entry_v2 || code != 43) {
         std::cerr << "Native runtime did not pass the package to the framework bridge: " << code << '\n';
         return 1;
     }

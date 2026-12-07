@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -27,6 +28,15 @@ struct JavaVmArguments {
     int count;
     JavaVmOption* options;
     unsigned char ignore_unrecognized;
+};
+
+struct JValue {
+    union {
+        unsigned char z;
+        int i;
+        std::int64_t j;
+        void* l;
+    } value{};
 };
 
 static_assert(sizeof(JavaVmOption) == 16 && sizeof(JavaVmArguments) == 24);
@@ -81,21 +91,23 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     const auto* table = *static_cast<void***>(env);
     using FindClass = void* (BIONIC_CALL *)(void*, const char*);
     using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using NewObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
     using CallVoid = void (BIONIC_CALL *)(void*, void*, void*, const void*);
     using CallObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
     using IsSameObject = unsigned char (BIONIC_CALL *)(void*, void*, void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
     using ExceptionAction = void (BIONIC_CALL *)(void*);
-    const auto get_method = reinterpret_cast<GetMethod>(table[113]);
+    const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
     const auto has_exception = reinterpret_cast<ExceptionCheck>(table[228]);
     auto* looper = reinterpret_cast<FindClass>(table[6])(env, "android/os/Looper");
-    auto* prepare = looper ? get_method(env, looper, "prepareMainLooper", "()V") : nullptr;
+    auto* prepare = looper ? get_static_method(env, looper, "prepareMainLooper", "()V") : nullptr;
     if (prepare) reinterpret_cast<CallVoid>(table[143])(env, looper, prepare, nullptr);
 
     constexpr auto signature = "()Landroid/os/Looper;";
     auto* get_main = prepare && !has_exception(env)
-        ? get_method(env, looper, "getMainLooper", signature) : nullptr;
-    auto* get_current = get_main ? get_method(env, looper, "myLooper", signature) : nullptr;
+        ? get_static_method(env, looper, "getMainLooper", signature) : nullptr;
+    auto* get_current = get_main ? get_static_method(env, looper, "myLooper", signature) : nullptr;
     const auto call = reinterpret_cast<CallObject>(table[116]);
     auto* main = get_current ? call(env, looper, get_main, nullptr) : nullptr;
     auto* current = main && !has_exception(env) ? call(env, looper, get_current, nullptr) : nullptr;
@@ -106,6 +118,43 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     }
     if (!current || !reinterpret_cast<IsSameObject>(table[24])(env, main, current))
         return L" Android main Looper is unavailable on the launch thread.";
+    auto* looper_class = looper;
+    auto* handler_class = reinterpret_cast<FindClass>(table[6])(env, "android/os/Handler");
+    auto* handler_constructor = handler_class
+        ? reinterpret_cast<GetMethod>(table[33])(env, handler_class, "<init>",
+            "(Landroid/os/Looper;)V") : nullptr;
+    const auto new_object = reinterpret_cast<NewObject>(table[30]);
+    JValue handler_arguments[1]{};
+    handler_arguments[0].value.l = main;
+    auto* handler = handler_constructor
+        ? new_object(env, handler_class, handler_constructor, handler_arguments) : nullptr;
+    auto* enqueue = handler_class && handler
+        ? reinterpret_cast<GetMethod>(table[33])(env, handler_class, "sendEmptyMessage", "(I)Z") : nullptr;
+    auto* dispatch = looper_class
+        ? reinterpret_cast<GetStaticMethod>(table[113])(env, looper_class, "loopOnce",
+            "(Landroid/os/Looper;JI)Z") : nullptr;
+    auto* threshold = looper_class
+        ? reinterpret_cast<GetStaticMethod>(table[113])(env, looper_class, "getThresholdOverride", "()I") : nullptr;
+    auto* binder_class = reinterpret_cast<FindClass>(table[6])(env, "android/os/Binder");
+    auto* clear_identity = binder_class
+        ? reinterpret_cast<GetStaticMethod>(table[113])(env, binder_class,
+            "clearCallingIdentity", "()J") : nullptr;
+    if (!handler || !enqueue || !dispatch || !threshold || !clear_identity || has_exception(env)) {
+        reinterpret_cast<ExceptionAction>(table[17])(env);
+        return L" Android main Looper cannot be integrated with the Windows message pump.";
+    }
+    using CallStaticLong = std::int64_t (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using CallStaticInt = int (BIONIC_CALL *)(void*, void*, void*, const void*);
+    const auto call_static_long = reinterpret_cast<CallStaticLong>(table[134]);
+    call_static_long(env, binder_class, clear_identity, nullptr);
+    const auto identity = call_static_long(env, binder_class, clear_identity, nullptr);
+    const auto threshold_override = reinterpret_cast<CallStaticInt>(table[131])(
+        env, looper_class, threshold, nullptr);
+    if (has_exception(env) || !session.SetMainLooperObjects(
+            main, handler, looper_class, dispatch, enqueue, identity, threshold_override)) {
+        reinterpret_cast<ExceptionAction>(table[17])(env);
+        return L" Android main Looper integration state could not be retained.";
+    }
     std::wstring result = L" Android main Looper prepared on the launch thread.";
     using NewObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
     const auto find_class = reinterpret_cast<FindClass>(table[6]);
@@ -120,6 +169,19 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
         return result + L" ActivityThread construction raised a Java exception.";
     }
     if (!instance) return result + L" ActivityThread construction failed.";
+    using GetStaticField = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using SetStaticObject = void (BIONIC_CALL *)(void*, void*, void*, void*);
+    auto* current_thread_field = reinterpret_cast<GetStaticField>(table[144])(
+        env, activity_thread, "sCurrentActivityThread", "Landroid/app/ActivityThread;");
+    if (!current_thread_field || has_exception(env)) {
+        if (has_exception(env)) reinterpret_cast<ExceptionAction>(table[17])(env);
+        return result + L" ActivityThread current-thread field is unavailable.";
+    }
+    reinterpret_cast<SetStaticObject>(table[154])(env, activity_thread, current_thread_field, instance);
+    if (has_exception(env)) {
+        reinterpret_cast<ExceptionAction>(table[17])(env);
+        return result + L" ActivityThread current-thread registration failed.";
+    }
     result += L" ActivityThread constructed.";
     auto* get_context = get_instance_method(env, activity_thread, "getSystemContext", "()Landroid/app/ContextImpl;");
     auto* context = get_context
@@ -143,14 +205,6 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     return result + (system_context_created ? L" Android system ContextImpl created."
                                              : L" Android system context unavailable.");
 }
-
-struct JValue {
-    union {
-        unsigned char z;
-        int i;
-        void* l;
-    } value{};
-};
 
 std::wstring GuestPath(const std::filesystem::path& path) {
     auto host = std::filesystem::absolute(path).generic_wstring();
@@ -226,6 +280,10 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
                                     static_cast<int>(value.size())));
     };
 
+    std::wstring reporter_error;
+    if (!session.DisableDexClassLoaderReporter(reporter_error))
+        return L" Disabling Android's optional dex-load reporter failed: " + reporter_error;
+
     auto* class_loader_class = refs.Keep(find_class(env, "java/lang/ClassLoader"));
     if (auto error = failed(L"Finding ClassLoader"); !error.empty()) return error;
     auto* system_loader_method = class_loader_class
@@ -258,18 +316,8 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     if (auto error = failed(L"Creating the APK DexClassLoader"); !error.empty()) return error;
     if (!app_loader) return L" APK DexClassLoader construction failed.";
 
-    auto* load_class = get_method(env, class_loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-    if (!load_class || exception_check(env)) {
-        const auto detail = failed(L"Finding ClassLoader.loadClass");
-        return detail.empty() ? L" ClassLoader.loadClass is unavailable." : detail;
-    }
     auto* class_name = make_string(app.launcher_activity);
     if (!class_name) return L" Cannot create the launcher Activity class name.";
-    JValue class_arguments[1]{};
-    class_arguments[0].value.l = class_name;
-    auto* activity_class = refs.Keep(call_object(env, app_loader, load_class, class_arguments));
-    if (auto error = failed(L"Loading the launcher Activity class"); !error.empty()) return error;
-    if (!activity_class) return L" The launcher Activity class was not found in the APK files.";
 
     auto* instrumentation_class = refs.Keep(find_class(env, "android/app/Instrumentation"));
     auto* instrumentation_constructor = instrumentation_class
@@ -306,6 +354,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     const auto source_path = GuestPath(app.apk_files.front());
     const auto data_path = GuestPath(app.native_library_directory / L"data");
     if (!set_string_field(app_info, app_info_class, "packageName", app.package_id) ||
+        !set_string_field(app_info, app_info_class, "processName", app.package_id) ||
         !set_string_field(app_info, app_info_class, "sourceDir", source_path) ||
         !set_string_field(app_info, app_info_class, "publicSourceDir", source_path) ||
         !set_string_field(app_info, app_info_class, "dataDir", data_path) ||
@@ -370,6 +419,57 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
                                              loaded_apk_arguments));
     if (auto error = failed(L"Constructing LoadedApk"); !error.empty()) return error;
     if (!loaded_apk) return L" LoadedApk construction failed.";
+    std::wstring process_error;
+    if (!session.BindProcess(app_info, loaded_apk, app.package_id, process_error))
+        return L" " + process_error;
+
+    // The prebuilt APK loader is already configured. Mark it as LoadedApk's
+    // default and app loader so getClassLoader() does not construct a second
+    // loader and install DexLoadReporter before a PackageManager exists.
+    auto* app_factory_field = get_field(env, loaded_apk_class, "mAppComponentFactory",
+                                        "Landroid/app/AppComponentFactory;");
+    auto* app_factory = app_factory_field
+        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, void*)>(table[95])(
+              env, loaded_apk, app_factory_field)
+        : nullptr;
+    if (!app_factory || exception_check(env)) {
+        const auto detail = failed(L"Reading the app component factory");
+        return detail.empty() ? L" LoadedApk's app component factory is unavailable." : detail;
+    }
+    auto* app_factory_class = refs.Keep(find_class(env, "android/app/AppComponentFactory"));
+    auto* instantiate_class_loader = app_factory_class
+        ? get_method(env, app_factory_class, "instantiateClassLoader",
+            "(Ljava/lang/ClassLoader;Landroid/content/pm/ApplicationInfo;)Ljava/lang/ClassLoader;")
+        : nullptr;
+    if (!instantiate_class_loader || exception_check(env)) {
+        const auto detail = failed(L"Resolving AppComponentFactory.instantiateClassLoader");
+        return detail.empty() ? L" AppComponentFactory.instantiateClassLoader is unavailable." : detail;
+    }
+    JValue loader_arguments[2]{};
+    loader_arguments[0].value.l = app_loader;
+    loader_arguments[1].value.l = app_info;
+    auto* effective_loader = refs.Keep(call_object(env, app_factory,
+        instantiate_class_loader, loader_arguments));
+    if (auto error = failed(L"Running AppComponentFactory.instantiateClassLoader"); !error.empty())
+        return error;
+    if (!effective_loader) return L" AppComponentFactory returned no application ClassLoader.";
+
+    std::wstring loaded_apk_error;
+    if (!session.SetLoadedApkClassLoaders(loaded_apk, app_loader, effective_loader,
+                                          loaded_apk_error))
+        return L" Initializing LoadedApk class loaders failed: " + loaded_apk_error;
+
+    auto* load_class = get_method(env, class_loader_class, "loadClass",
+        "(Ljava/lang/String;)Ljava/lang/Class;");
+    if (!load_class || exception_check(env)) {
+        const auto detail = failed(L"Finding ClassLoader.loadClass");
+        return detail.empty() ? L" ClassLoader.loadClass is unavailable." : detail;
+    }
+    JValue class_arguments[1]{};
+    class_arguments[0].value.l = class_name;
+    auto* activity_class = refs.Keep(call_object(env, effective_loader, load_class, class_arguments));
+    if (auto error = failed(L"Loading the launcher Activity class"); !error.empty()) return error;
+    if (!activity_class) return L" The launcher Activity class was not found in the APK files.";
 
     auto* context_impl_class = refs.Keep(find_class(env, "android/app/ContextImpl"));
     auto* create_context = context_impl_class ? get_static_method(env, context_impl_class, "createAppContext",
@@ -393,7 +493,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
         "(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;)Landroid/app/Application;");
     if (!new_application) return L" Instrumentation.newApplication is unavailable.";
     JValue application_arguments[3]{};
-    application_arguments[0].value.l = app_loader;
+    application_arguments[0].value.l = effective_loader;
     application_arguments[1].value.l = make_string(application_name);
     application_arguments[2].value.l = app_context;
     if (!application_arguments[1].value.l) return L" Cannot create the Application class name.";
@@ -411,6 +511,145 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
             env, session.activity_thread(), add_application, single_argument);
     }
     if (auto error = failed(L"Registering the Android Application"); !error.empty()) return error;
+    std::wstring bind_error;
+    if (!session.BindApplication(loaded_apk, app_context, application, bind_error))
+        return L" " + bind_error;
+
+    if (!app.startup_initializers.empty()) {
+        using CallIntA = int (BIONIC_CALL *)(void*, void*, void*, const void*);
+        using IsSameObject = unsigned char (BIONIC_CALL *)(void*, void*, void*);
+        const auto call_int = reinterpret_cast<CallIntA>(table[51]);
+        const auto is_same_object = reinterpret_cast<IsSameObject>(table[24]);
+        auto* class_class = refs.Keep(find_class(env, "java/lang/Class"));
+        auto* list_class = refs.Keep(find_class(env, "java/util/List"));
+        if (auto error = failed(L"Finding AndroidX Startup reflection types"); !error.empty())
+            return error;
+        if (!class_class || !list_class)
+            return L" AndroidX Startup reflection types are unavailable.";
+        auto* class_get_name = get_method(env, class_class, "getName", "()Ljava/lang/String;");
+        auto* list_size = get_method(env, list_class, "size", "()I");
+        auto* list_get = get_method(env, list_class, "get", "(I)Ljava/lang/Object;");
+        auto* string_class = refs.Keep(find_class(env, "java/lang/String"));
+        auto* string_length = string_class
+            ? get_method(env, string_class, "length", "()I") : nullptr;
+        using GetStringChars = const std::uint16_t* (BIONIC_CALL *)(void*, void*, unsigned char*);
+        using ReleaseStringChars = void (BIONIC_CALL *)(void*, void*, const std::uint16_t*);
+        const auto get_string_chars = reinterpret_cast<GetStringChars>(table[165]);
+        const auto release_string_chars = reinterpret_cast<ReleaseStringChars>(table[166]);
+        if (!class_get_name || !list_size || !list_get || !string_length || exception_check(env)) {
+            const auto detail = failed(L"Resolving AndroidX Startup reflection methods");
+            return detail.empty() ? L" AndroidX Startup reflection methods are unavailable." : detail;
+        }
+
+        std::vector<void*> initializing;
+        std::vector<void*> initialized;
+        const auto already_seen = [&](const std::vector<void*>& values, void* type) {
+            return std::ranges::any_of(values, [&](void* value) {
+                return is_same_object(env, value, type) != 0;
+            });
+        };
+        std::function<std::wstring(void*)> initialize_component;
+        initialize_component = [&](void* initializer_class) -> std::wstring {
+            if (already_seen(initialized, initializer_class)) return {};
+            if (already_seen(initializing, initializer_class))
+                return L" AndroidX Startup initializer dependency cycle detected.";
+            initializing.push_back(refs.Keep(initializer_class));
+
+            JValue no_arguments[1]{};
+            auto* class_name_object = refs.Keep(call_object(env, initializer_class,
+                                                             class_get_name, nullptr));
+            if (auto error = failed(L"Reading AndroidX Startup initializer name"); !error.empty())
+                return error;
+            if (!class_name_object) return L" AndroidX Startup initializer has no class name.";
+            const int class_name_length = call_int(env, class_name_object, string_length, nullptr);
+            if (auto error = failed(L"Reading AndroidX Startup initializer name"); !error.empty())
+                return error;
+            const std::uint16_t* class_name_chars = get_string_chars(env, class_name_object, nullptr);
+            if (auto error = failed(L"Reading AndroidX Startup initializer name"); !error.empty())
+                return error;
+            if (!class_name_chars) return L" AndroidX Startup initializer name could not be read.";
+            const std::wstring initializer_name(
+                reinterpret_cast<const wchar_t*>(class_name_chars),
+                static_cast<size_t>(class_name_length));
+            release_string_chars(env, class_name_object, class_name_chars);
+
+            auto* initializer_constructor = get_method(env, initializer_class, "<init>", "()V");
+            auto* initializer = initializer_constructor
+                ? refs.Keep(new_object(env, initializer_class, initializer_constructor, no_arguments))
+                : nullptr;
+            if (auto error = failed(L"Constructing AndroidX Startup initializer " + initializer_name);
+                !error.empty()) return error;
+            if (!initializer)
+                return L" AndroidX Startup initializer has no public default constructor: " +
+                    initializer_name + L".";
+
+            auto* dependencies_method = get_method(env, initializer_class, "dependencies",
+                "()Ljava/util/List;");
+            auto* dependencies = dependencies_method
+                ? refs.Keep(call_object(env, initializer, dependencies_method, nullptr)) : nullptr;
+            if (auto error = failed(L"Reading AndroidX Startup initializer dependencies " + initializer_name);
+                !error.empty()) return error;
+            if (!dependencies)
+                return L" AndroidX Startup initializer returned no dependency list: " +
+                    initializer_name + L".";
+            const int dependency_count = call_int(env, dependencies, list_size, nullptr);
+            if (auto error = failed(L"Counting AndroidX Startup initializer dependencies " + initializer_name);
+                !error.empty()) return error;
+            for (int index = 0; index < dependency_count; ++index) {
+                JValue index_argument[1]{};
+                index_argument[0].value.i = index;
+                auto* dependency_class = refs.Keep(call_object(env, dependencies, list_get,
+                                                                index_argument));
+                if (auto error = failed(L"Reading AndroidX Startup initializer dependency " + initializer_name);
+                    !error.empty()) return error;
+                if (!dependency_class)
+                    return L" AndroidX Startup initializer returned a null dependency: " +
+                        initializer_name + L".";
+                if (auto error = initialize_component(dependency_class); !error.empty()) return error;
+            }
+
+            auto* create = get_method(env, initializer_class, "create",
+                "(Landroid/content/Context;)Ljava/lang/Object;");
+            if (!create || exception_check(env)) {
+                const auto detail = failed(L"Resolving AndroidX Startup initializer create " + initializer_name);
+                return detail.empty() ? L" AndroidX Startup initializer create(Context) is unavailable: " +
+                    initializer_name + L"." : detail;
+            }
+            JValue context_argument[1]{};
+            context_argument[0].value.l = app_context;
+            call_object(env, initializer, create, context_argument);
+            if (auto error = failed(L"Running AndroidX Startup initializer " + initializer_name);
+                !error.empty()) return error;
+            initializing.pop_back();
+            initialized.push_back(initializer_class);
+            return {};
+        };
+
+        for (const auto& initializer_name : app.startup_initializers) {
+            auto* class_name = make_string(initializer_name);
+            JValue class_argument[1]{};
+            class_argument[0].value.l = class_name;
+            auto* initializer_class = class_name
+                ? refs.Keep(call_object(env, effective_loader, load_class, class_argument)) : nullptr;
+            if (auto error = failed(L"Loading AndroidX Startup initializer " + initializer_name);
+                !error.empty()) return error;
+            if (!initializer_class)
+                return L" AndroidX Startup initializer class could not be loaded: " + initializer_name + L".";
+            if (auto error = initialize_component(initializer_class); !error.empty()) {
+                if (initializer_name == L"androidx.lifecycle.ProcessLifecycleInitializer" &&
+                    error.find(L"cannot be initialized lazily") != std::wstring::npos) {
+                    std::fprintf(stderr,
+                        "[WinAnd ART] AndroidX ProcessLifecycleInitializer requires provider discovery; "
+                        "continuing app startup without process lifecycle callbacks\n");
+                    continue;
+                }
+                return error;
+            }
+        }
+        std::fprintf(stderr, "[WinAnd ART] AndroidX Startup initializers: %zu\n",
+                     initialized.size());
+    }
+
     auto* application_on_create = get_method(env, instrumentation_class, "callApplicationOnCreate",
         "(Landroid/app/Application;)V");
     if (!application_on_create) return L" Instrumentation.callApplicationOnCreate is unavailable.";
@@ -436,7 +675,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
         "(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Activity;");
     if (!new_activity) return L" Instrumentation.newActivity is unavailable.";
     JValue new_activity_arguments[3]{};
-    new_activity_arguments[0].value.l = app_loader;
+    new_activity_arguments[0].value.l = effective_loader;
     new_activity_arguments[1].value.l = class_name;
     new_activity_arguments[2].value.l = intent;
     auto* activity = refs.Keep(call_object(env, instrumentation, new_activity, new_activity_arguments));
@@ -508,7 +747,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
         env, instrumentation, call_resume, single_argument);
     if (auto error = failed(L"Running Activity.onResume"); !error.empty()) return error;
 
-    auto* retained_loader = session.NewGlobalReference(app_loader);
+    auto* retained_loader = session.NewGlobalReference(effective_loader);
     auto* retained_activity = session.NewGlobalReference(activity);
     if (!retained_loader || !retained_activity) {
         session.DeleteGlobalReference(retained_loader);
@@ -529,6 +768,229 @@ JavaVmSession::JavaVmSession(void* vm, void* env, DestroyFunction destroy) noexc
 
 JavaVmSession::~JavaVmSession() {
     Destroy();
+}
+
+bool JavaVmSession::DisableDexClassLoaderReporter(std::wstring& error) const {
+    error.clear();
+    if (!env_) {
+        error = L"ART has no JNI environment for app class-loader setup.";
+        return false;
+    }
+
+    const auto* table = *static_cast<void***>(env_);
+    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
+    using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using CallStaticVoid = void (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+    const auto find_class = reinterpret_cast<FindClass>(table[6]);
+    const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
+    const auto call_static_void = reinterpret_cast<CallStaticVoid>(table[143]);
+    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+    auto* loader = find_class(env_, "dalvik/system/BaseDexClassLoader");
+    if (exception_check(env_)) {
+        const auto detail = TakeJavaException(env_);
+        error = detail.empty() ? L"Could not load Android's BaseDexClassLoader."
+                               : L"Could not load Android's BaseDexClassLoader: " + detail + L".";
+        return false;
+    }
+    if (!loader) {
+        error = L"Android's BaseDexClassLoader is unavailable.";
+        return false;
+    }
+    auto* set_reporter = get_static_method(env_, loader, "setReporter",
+        "(Ldalvik/system/BaseDexClassLoader$Reporter;)V");
+    if (exception_check(env_)) {
+        const auto detail = TakeJavaException(env_);
+        error = detail.empty() ? L"Could not resolve Android's optional dex-load reporter."
+                               : L"Could not resolve Android's optional dex-load reporter: " + detail + L".";
+        return false;
+    }
+    if (!set_reporter) {
+        error = L"Android's optional dex-load reporter is unavailable.";
+        return false;
+    }
+
+    JValue arguments[1]{};
+    call_static_void(env_, loader, set_reporter, arguments);
+    if (exception_check(env_)) {
+        const auto detail = TakeJavaException(env_);
+        error = detail.empty() ? L"Could not disable Android's optional dex-load reporter."
+                               : L"Could not disable Android's optional dex-load reporter: " + detail + L".";
+        return false;
+    }
+    return true;
+}
+
+bool JavaVmSession::BindProcess(void* app_info, void* loaded_apk,
+                                std::wstring_view process_name, std::wstring& error) const {
+    error.clear();
+    if (!env_ || !activity_thread_ || !app_info || !loaded_apk ||
+        process_name.empty() || process_name.size() > INT_MAX) {
+        error = L"Android process binding inputs are unavailable.";
+        return false;
+    }
+
+    const auto* table = *static_cast<void***>(env_);
+    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
+    using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using GetField = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using NewObject = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
+    using NewString = void* (BIONIC_CALL *)(void*, const std::uint16_t*, int);
+    using SetObjectField = void (BIONIC_CALL *)(void*, void*, void*, void*);
+    using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+    const auto find_class = reinterpret_cast<FindClass>(table[6]);
+    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
+    const auto get_field = reinterpret_cast<GetField>(table[94]);
+    const auto new_object = reinterpret_cast<NewObject>(table[30]);
+    const auto new_string = reinterpret_cast<NewString>(table[163]);
+    const auto set_object_field = reinterpret_cast<SetObjectField>(table[104]);
+    const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
+    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+
+    auto* thread_type = find_class(env_, "android/app/ActivityThread");
+    auto* bind_type = thread_type && !exception_check(env_)
+        ? find_class(env_, "android/app/ActivityThread$AppBindData") : nullptr;
+    auto* constructor = bind_type && !exception_check(env_)
+        ? get_method(env_, bind_type, "<init>", "()V") : nullptr;
+    auto* binding = constructor && !exception_check(env_)
+        ? new_object(env_, bind_type, constructor, nullptr) : nullptr;
+    auto* name = binding && !exception_check(env_)
+        ? new_string(env_, reinterpret_cast<const std::uint16_t*>(process_name.data()),
+                     static_cast<int>(process_name.size())) : nullptr;
+    auto* process_field = name && !exception_check(env_)
+        ? get_field(env_, bind_type, "processName", "Ljava/lang/String;") : nullptr;
+    auto* app_info_field = process_field && !exception_check(env_)
+        ? get_field(env_, bind_type, "appInfo", "Landroid/content/pm/ApplicationInfo;") : nullptr;
+    auto* info_field = app_info_field && !exception_check(env_)
+        ? get_field(env_, bind_type, "info", "Landroid/app/LoadedApk;") : nullptr;
+    auto* bound_field = info_field && !exception_check(env_)
+        ? get_field(env_, thread_type, "mBoundApplication",
+                    "Landroid/app/ActivityThread$AppBindData;") : nullptr;
+    if (bound_field && !exception_check(env_)) {
+        set_object_field(env_, binding, process_field, name);
+        if (!exception_check(env_)) set_object_field(env_, binding, app_info_field, app_info);
+        if (!exception_check(env_)) set_object_field(env_, binding, info_field, loaded_apk);
+        if (!exception_check(env_)) set_object_field(env_, activity_thread_, bound_field, binding);
+    }
+    const bool failed = !bound_field || exception_check(env_);
+    const auto detail = exception_check(env_) ? TakeJavaException(env_) : std::wstring{};
+    if (name) delete_local(env_, name);
+    if (binding) delete_local(env_, binding);
+    if (bind_type) delete_local(env_, bind_type);
+    if (thread_type) delete_local(env_, thread_type);
+    if (failed) {
+        error = detail.empty() ? L"Android process binding fields are unavailable."
+                               : L"Android process binding failed: " + detail + L".";
+    }
+    return !failed;
+}
+
+bool JavaVmSession::BindApplication(void* loaded_apk, void* app_context,
+                                    void* application, std::wstring& error) const {
+    error.clear();
+    if (!env_ || !loaded_apk || !app_context || !application) {
+        error = L"Android application binding inputs are unavailable.";
+        return false;
+    }
+
+    const auto* table = *static_cast<void***>(env_);
+    using GetObjectClass = void* (BIONIC_CALL *)(void*, void*);
+    using GetField = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using SetObjectField = void (BIONIC_CALL *)(void*, void*, void*, void*);
+    using CallVoid = void (BIONIC_CALL *)(void*, void*, void*, const JValue*);
+    using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+    const auto get_object_class = reinterpret_cast<GetObjectClass>(table[31]);
+    const auto get_field = reinterpret_cast<GetField>(table[94]);
+    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
+    const auto set_object_field = reinterpret_cast<SetObjectField>(table[104]);
+    const auto call_void = reinterpret_cast<CallVoid>(table[63]);
+    const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
+    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+    auto* context_type = get_object_class(env_, app_context);
+    auto* loaded_apk_type = context_type && !exception_check(env_)
+        ? get_object_class(env_, loaded_apk) : nullptr;
+    auto* set_outer_context = loaded_apk_type && !exception_check(env_)
+        ? get_method(env_, context_type, "setOuterContext", "(Landroid/content/Context;)V") : nullptr;
+    auto* application_field = set_outer_context && !exception_check(env_)
+        ? get_field(env_, loaded_apk_type, "mApplication", "Landroid/app/Application;") : nullptr;
+    if (!application_field || exception_check(env_)) {
+        const auto detail = exception_check(env_) ? TakeJavaException(env_) : std::wstring{};
+        if (loaded_apk_type) delete_local(env_, loaded_apk_type);
+        if (context_type) delete_local(env_, context_type);
+        error = detail.empty() ? L"Android application context fields are unavailable."
+                               : L"Android application context fields are unavailable: " + detail + L".";
+        return false;
+    }
+
+    JValue arguments[1]{};
+    arguments[0].value.l = application;
+    call_void(env_, app_context, set_outer_context, arguments);
+    if (!exception_check(env_))
+        set_object_field(env_, loaded_apk, application_field, application);
+    const bool failed = exception_check(env_) != 0;
+    const auto detail = failed ? TakeJavaException(env_) : std::wstring{};
+    delete_local(env_, loaded_apk_type);
+    delete_local(env_, context_type);
+    if (failed) {
+        error = detail.empty() ? L"Could not bind the Android Application to its ContextImpl."
+                               : L"Could not bind the Android Application to its ContextImpl: " + detail + L".";
+    }
+    return !failed;
+}
+
+bool JavaVmSession::SetLoadedApkClassLoaders(void* loaded_apk, void* default_loader,
+                                            void* application_loader,
+                                            std::wstring& error) const {
+    error.clear();
+    if (!env_ || !loaded_apk || !default_loader || !application_loader) {
+        error = L"ART or the LoadedApk class-loader inputs are unavailable.";
+        return false;
+    }
+
+    const auto* table = *static_cast<void***>(env_);
+    using GetObjectClass = void* (BIONIC_CALL *)(void*, void*);
+    using GetField = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using SetObjectField = void (BIONIC_CALL *)(void*, void*, void*, void*);
+    using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+    const auto get_object_class = reinterpret_cast<GetObjectClass>(table[31]);
+    const auto get_field = reinterpret_cast<GetField>(table[94]);
+    const auto set_object_field = reinterpret_cast<SetObjectField>(table[104]);
+    const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
+    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+    auto* type = get_object_class(env_, loaded_apk);
+    if (!type || exception_check(env_)) {
+        const auto detail = TakeJavaException(env_);
+        error = detail.empty() ? L"Could not inspect LoadedApk fields."
+                               : L"Could not inspect LoadedApk fields: " + detail + L".";
+        return false;
+    }
+
+    auto* default_field = get_field(env_, type, "mDefaultClassLoader", "Ljava/lang/ClassLoader;");
+    auto* application_field = get_field(env_, type, "mClassLoader", "Ljava/lang/ClassLoader;");
+    if (!default_field || !application_field || exception_check(env_)) {
+        const auto detail = TakeJavaException(env_);
+        if (type) delete_local(env_, type);
+        error = detail.empty() ? L"LoadedApk class-loader fields are unavailable."
+                               : L"LoadedApk class-loader fields are unavailable: " + detail + L".";
+        return false;
+    }
+
+    set_object_field(env_, loaded_apk, default_field, default_loader);
+    if (!exception_check(env_))
+        set_object_field(env_, loaded_apk, application_field, application_loader);
+    const bool failed = exception_check(env_) != 0;
+    const auto detail = failed ? TakeJavaException(env_) : std::wstring{};
+    delete_local(env_, type);
+    if (failed) {
+        error = detail.empty() ? L"Could not initialize LoadedApk class loaders."
+                               : L"Could not initialize LoadedApk class loaders: " + detail + L".";
+        return false;
+    }
+    return true;
 }
 
 void* JavaVmSession::NewGlobalReference(void* local_reference) const noexcept {
@@ -555,27 +1017,124 @@ void JavaVmSession::SetAppObjects(void* class_loader, void* launcher_activity) n
     launcher_activity_ = launcher_activity;
 }
 
+bool JavaVmSession::SetMainLooperObjects(void* looper, void* handler, void* looper_class,
+                                         void* loop_once,
+                                         void* enqueue_message, std::int64_t identity,
+                                         int threshold_override) noexcept {
+    auto* retained_looper = NewGlobalReference(looper);
+    auto* retained_handler = NewGlobalReference(handler);
+    auto* retained_class = NewGlobalReference(looper_class);
+    if (!retained_looper || !retained_handler || !retained_class) {
+        DeleteGlobalReference(retained_looper);
+        DeleteGlobalReference(retained_handler);
+        DeleteGlobalReference(retained_class);
+        return false;
+    }
+    DeleteGlobalReference(main_looper_);
+    DeleteGlobalReference(main_handler_);
+    DeleteGlobalReference(looper_class_);
+    main_looper_ = retained_looper;
+    main_handler_ = retained_handler;
+    looper_class_ = retained_class;
+    loop_once_ = loop_once;
+    enqueue_message_ = enqueue_message;
+    looper_identity_ = identity;
+    looper_threshold_override_ = threshold_override;
+    return true;
+}
+
+bool JavaVmSession::PumpMainLooper(std::wstring& error) const {
+    error.clear();
+    if (!env_ || !main_looper_ || !main_handler_ || !looper_class_ || !loop_once_ || !enqueue_message_) {
+        error = L"Android main Looper integration is unavailable.";
+        return false;
+    }
+    const auto* table = *static_cast<void***>(env_);
+    using CallBoolean = unsigned char (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using CallStaticBoolean = unsigned char (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+    JValue message_arguments[1]{};
+    message_arguments[0].value.i = 0;
+    const bool queued = reinterpret_cast<CallBoolean>(table[39])(
+        env_, main_handler_, enqueue_message_, message_arguments) != 0;
+    if (reinterpret_cast<ExceptionCheck>(table[228])(env_)) {
+        const auto detail = TakeJavaException(env_);
+        error = detail.empty() ? L"Posting a main-Looper frame tick raised a Java exception." : detail;
+        return false;
+    }
+    if (!queued) {
+        error = L"Android's main MessageQueue rejected a frame tick.";
+        return false;
+    }
+    JValue loop_arguments[3]{};
+    loop_arguments[0].value.l = main_looper_;
+    loop_arguments[1].value.j = looper_identity_;
+    loop_arguments[2].value.i = looper_threshold_override_;
+    const bool keep_running = reinterpret_cast<CallStaticBoolean>(table[119])(
+        env_, looper_class_, loop_once_, loop_arguments) != 0;
+    if (reinterpret_cast<ExceptionCheck>(table[228])(env_)) {
+        const auto detail = TakeJavaException(env_);
+        error = detail.empty() ? L"Android main-Looper dispatch raised a Java exception." : detail;
+        return false;
+    }
+    if (!keep_running) error = L"Android's main Looper has quit.";
+    return keep_running;
+}
+
 int JavaVmSession::Destroy() noexcept {
-    if (!vm_) return 0;
+    if (!vm_ || destroy_attempted_) return destroy_result_;
     if (!destroy_) return ERROR_INVALID_FUNCTION;
     const winand::GuestFsScope fs;
     const winand::GuestGsTranslationScope gs;
     if (!fs.active()) return ERROR_NOT_SUPPORTED;
+
+    // JNIEnv is thread-local. The session is normally stopped on the thread
+    // that created ART, but the host window and engine callbacks can change
+    // which thread owns teardown. Always reacquire the current thread's
+    // environment before touching any retained references.
+    const auto* vm_table = *static_cast<void***>(vm_);
+    using GetEnv = int (BIONIC_CALL *)(void*, void**, int);
+    using AttachCurrentThread = int (BIONIC_CALL *)(void*, void**, void*);
+    constexpr int jni_version_1_6 = 0x00010006;
+    constexpr int jni_e_detached = -2;
+    void* current_env = nullptr;
+    const int env_status = reinterpret_cast<GetEnv>(vm_table[6])(
+        vm_, &current_env, jni_version_1_6);
+    if (env_status == jni_e_detached) {
+        const int attach_status = reinterpret_cast<AttachCurrentThread>(vm_table[4])(
+            vm_, &current_env, nullptr);
+        if (attach_status != 0 || !current_env) return attach_status ? attach_status : ERROR_INVALID_HANDLE;
+    } else if (env_status != 0 || !current_env) {
+        return env_status ? env_status : ERROR_INVALID_HANDLE;
+    }
+    env_ = current_env;
+
     DeleteGlobalReference(activity_thread_);
     DeleteGlobalReference(system_context_);
     DeleteGlobalReference(app_class_loader_);
     DeleteGlobalReference(launcher_activity_);
+    DeleteGlobalReference(main_looper_);
+    DeleteGlobalReference(main_handler_);
+    DeleteGlobalReference(looper_class_);
     activity_thread_ = nullptr;
     system_context_ = nullptr;
     app_class_loader_ = nullptr;
     launcher_activity_ = nullptr;
-    const int result = destroy_(vm_);
-    if (result == 0) {
+    main_looper_ = nullptr;
+    main_handler_ = nullptr;
+    looper_class_ = nullptr;
+    loop_once_ = nullptr;
+    enqueue_message_ = nullptr;
+    // DestroyJavaVM may have partially torn ART down even when it reports an
+    // error. Never call it a second time from the session destructor.
+    destroy_attempted_ = true;
+    destroy_result_ = destroy_(vm_);
+    if (destroy_result_ == 0) {
         vm_ = nullptr;
         env_ = nullptr;
         destroy_ = nullptr;
     }
-    return result;
+    return destroy_result_;
 }
 
 std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,

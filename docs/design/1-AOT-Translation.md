@@ -12,7 +12,8 @@ emits thunks for supported guest FS and GS instructions.
 Offline staging now uses a native C++ preparer for syscall, FS/GS TLS, and
 BoringCrypto records. Plans use packed binary formats; the ART loader has no
 JSON plan fallback. `winand app build` embeds syscall artifacts for APK
-libraries, but loading embedded application libraries is not connected yet.
+libraries, and packaged startup verifies and loads supported embedded
+application libraries through the ELF loader.
 The ART system-library path requires packed AOT TLS plans. BoringCrypto
 integrity adjustment remains an explicit compatibility mechanism.
 
@@ -55,8 +56,10 @@ survives, guest entry scopes bind the Bionic TLS block directly and the ELF
 loader leaves prepared FS instructions unchanged. Otherwise it installs the
 prepared FS thunk branches. `pthread_create` uses the same guest entry scope.
 GS always uses AOT thunks and VEH recovery; WinAnd never writes the Windows
-GS base. Fused syscalls use direct-call bridges and standalone sites retain
-`ud2` plus VEH dispatch. Startup diagnostics and `winand doctor --json` report
+GS base. The translated guest GS base is stored per guest thread and survives
+entry-scope boundaries, while new threads start with a zero base. Fused
+syscalls use direct-call bridges and standalone sites retain `ud2` plus VEH
+dispatch. Startup diagnostics and `winand doctor --json` report
 `fs_mode=wrfsbase|aot_thunk` and `syscall_mode=fused_call+veh`.
 
 ## Performance findings and proposed work
@@ -241,10 +244,11 @@ creating the VM. App dependencies are searched after system directories.
 Rebuild older packages that contain native libraries without TLS plans.
 Java class loading, JNI registration through ART, and APK FIPS preparation
 remain unimplemented.
-`winand app run` does not prepare application libraries on demand. The former
-standalone APK preparation tool has been removed. The package build and
-packaged-startup preparation path are implemented; on-demand preparation for
-`winand app run` remains planned.
+`winand app run` forwards manifest launch metadata using the V2 runtime ABI
+and stages the APK bytes, but does not yet prepare or load application-native
+libraries on demand. The former standalone APK preparation tool has been
+removed. Packaged-startup preparation is implemented; direct-run native
+preparation remains planned.
 
 ## BoringCrypto expected integrity hash
 

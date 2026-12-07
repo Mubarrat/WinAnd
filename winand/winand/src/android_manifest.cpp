@@ -134,6 +134,10 @@ public:
             result.round_icon = Attribute(attributes, L"roundIcon");
             result.icon_id = Attribute(attributes, L"icon$id");
             result.round_icon_id = Attribute(attributes, L"roundIcon$id");
+        } else if (name == L"provider") {
+            provider_enabled_ = Attribute(attributes, L"enabled") != L"false";
+            provider_name_ = provider_enabled_
+                ? ComponentName(result.package, Attribute(attributes, L"name")) : std::wstring{};
         } else if (name == L"foreground") {
             result.foreground = Attribute(attributes, L"drawable");
         } else if (name == L"background") {
@@ -154,8 +158,15 @@ public:
             result.unsupported_vector = true;
         } else if (name == L"meta-data") {
             const auto key = Attribute(attributes, L"name");
-            if (key == L"companyName" || key == L"publisher" || key == L"developer")
+            if (!provider_name_.empty() && Attribute(attributes, L"value") == L"androidx.startup" &&
+                !key.empty()) {
+                const auto initializer = ComponentName(result.package, key);
+                if (std::ranges::find(result.startup_initializers, initializer) ==
+                    result.startup_initializers.end())
+                    result.startup_initializers.push_back(initializer);
+            } else if (key == L"companyName" || key == L"publisher" || key == L"developer") {
                 result.publisher = Attribute(attributes, L"value");
+            }
         } else if (name == L"activity" || name == L"activity-alias") {
             if (Attribute(attributes, L"enabled") != L"false") {
                 is_alias_ = name == L"activity-alias";
@@ -194,6 +205,10 @@ public:
     void End(std::wstring_view name) {
         if (name == L"vector")
             vector_ = false;
+        if (name == L"provider") {
+            provider_name_.clear();
+            provider_enabled_ = true;
+        }
         if (name == L"activity" || name == L"activity-alias") {
             if (!is_alias_ && !activity_.empty() && activity_theme_)
                 activity_themes_.insert_or_assign(activity_, activity_theme_);
@@ -235,6 +250,8 @@ private:
     std::map<std::wstring, std::uint32_t, std::less<>> activity_themes_;
     std::uint32_t activity_theme_ = 0;
     bool is_alias_ = false;
+    bool provider_enabled_ = true;
+    std::wstring provider_name_;
     std::vector<std::wstring> extensions_;
 };
 

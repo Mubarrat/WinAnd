@@ -44,6 +44,11 @@ struct NativeGuest {
 int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t*, std::uint32_t) {
     if (guest->package_count != 1)
         return 91;
+    if (guest->app_metadata && guest->app_metadata->package_id &&
+        std::wstring_view(guest->app_metadata->package_id) == L"org.winand.fixture" &&
+        guest->app_metadata->launcher_activity &&
+        std::wstring_view(guest->app_metadata->launcher_activity) == L"org.winand.fixture.Main")
+        return 43;
     const auto& package = guest->packages[0];
 #ifdef WINAND_TEST_ELF_ENGINE
     if (std::wstring_view(package.name) == L"fixture.so") {

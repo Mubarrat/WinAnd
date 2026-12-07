@@ -20,6 +20,7 @@ struct AndroidManifest {
     std::wstring package;
     std::wstring launcher_activity;
     std::wstring application_class;
+    std::vector<std::wstring> startup_initializers;
     std::uint32_t application_theme = 0;
     std::uint32_t activity_theme = 0;
     std::uint32_t target_sdk_version = 0;

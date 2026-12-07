@@ -33,6 +33,11 @@ void MergeManifest(AppMetadata& metadata, const AndroidManifest& manifest) {
         metadata.activity_theme = manifest.activity_theme;
     if (!metadata.target_sdk_version)
         metadata.target_sdk_version = manifest.target_sdk_version;
+    for (const auto& initializer : manifest.startup_initializers) {
+        if (std::ranges::find(metadata.startup_initializers, initializer) ==
+            metadata.startup_initializers.end())
+            metadata.startup_initializers.push_back(initializer);
+    }
     CopyField(metadata.company_name, manifest.publisher);
     CopyField(metadata.version, manifest.version_name);
     if (!metadata.version_code)

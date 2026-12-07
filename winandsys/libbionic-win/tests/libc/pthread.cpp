@@ -1102,6 +1102,26 @@ void translated_guest_gs_keeps_windows_teb() {
     require(syscall(158, 0x1004, &base) == -1 && errno == 95);
 }
 
+void translated_guest_gs_base_survives_scope_boundaries() {
+    using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
+    const auto syscall = reinterpret_cast<Syscall>(
+        GetProcAddress(GetModuleHandleW(L"libbionic-win.dll"), "syscall"));
+    require(syscall != nullptr);
+
+    uintptr_t base = 0x12345000;
+    uintptr_t observed = 0;
+    {
+        const winand::GuestGsTranslationScope translated;
+        require(syscall(158, 0x1001, base) == 0);
+    }
+    {
+        const winand::GuestGsTranslationScope translated;
+        require(syscall(158, 0x1004, &observed) == 0);
+        require(observed == base);
+        require(syscall(158, 0x1001, uintptr_t{0}) == 0);
+    }
+}
+
 void guest_mprotect_can_install_a_guard_below_the_windows_stack_guard() {
     pthread_attr_t attr{};
     require(pthread_getattr_np(pthread_self(), &attr) == 0);
@@ -1194,6 +1214,7 @@ int main(int argc, char** argv) {
     guest_sigqueue_preserves_realtime_payload_order();
     guest_arch_prctl_reports_managed_fs_and_rejects_windows_gs();
     translated_guest_gs_keeps_windows_teb();
+    translated_guest_gs_base_survives_scope_boundaries();
     translated_gs_threads_start_with_an_independent_base();
     guest_mprotect_can_install_a_guard_below_the_windows_stack_guard();
     guest_assert_exits_without_a_dialog();

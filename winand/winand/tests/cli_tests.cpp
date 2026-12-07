@@ -146,6 +146,11 @@ void WriteIconApk(const std::filesystem::path& path, bool oversized = false) {
         {"AndroidManifest.xml", R"(<manifest xmlns:android="http://schemas.android.com/apk/res/android"
             package="org.winand.icon"><uses-sdk android:targetSdkVersion="35"/><application
             android:name=".WeatherApp" android:theme="@0x7f010001" android:icon="@mipmap/pick">
+                <provider android:name="androidx.startup.InitializationProvider"
+                    android:authorities="org.winand.icon.androidx-startup" android:exported="false">
+                    <meta-data android:name="androidx.work.WorkManagerInitializer"
+                        android:value="androidx.startup"/>
+                </provider>
                 <activity android:name=".Wrong"><intent-filter>
                     <action android:name="android.intent.action.MAIN"/>
                 </intent-filter><intent-filter>
@@ -240,7 +245,9 @@ void TestLauncherActivity(const std::filesystem::path& cli, const std::filesyste
         version_string(L"ApplicationClass") == L"org.winand.icon.WeatherApp" &&
         version_string(L"ApplicationTheme") == L"2130771969" &&
         version_string(L"ActivityTheme") == L"2130771970" &&
-        version_string(L"TargetSdkVersion") == L"35",
+        version_string(L"TargetSdkVersion") == L"35" &&
+        version_string(L"StartupInitializerCount") == L"1" &&
+        version_string(L"StartupInitializer0") == L"androidx.work.WorkManagerInitializer",
         "Packaged EXE did not retain the Android app bootstrap metadata");
 }
 

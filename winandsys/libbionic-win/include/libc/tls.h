@@ -36,7 +36,7 @@ BIONIC_API void winand_leave_guest_gs_translation(void);
 
 namespace winand {
 
-// Enter only when guest GS operands are translated to use winand_guest_gs_base.
+// Enable translated guest GS operands without changing this thread's guest GS base.
 class GuestGsTranslationScope {
 public:
     explicit GuestGsTranslationScope(bool active = true) : active_(active) {

@@ -1,7 +1,9 @@
 #include "android_engine.h"
 #include "art_vm_startup.h"
 #include "art_software_renderer.h"
+#include "art_input_dispatcher.h"
 #include "art_runtime_properties.h"
+#include "app_dex_file.h"
 
 #include "elf_image.h"
 #include "guest_fips.h"
@@ -992,6 +994,8 @@ int Fail(wchar_t* error, std::uint32_t capacity, std::wstring_view message, int 
 class StartupAppLibraries {
 public:
     ~StartupAppLibraries() {
+        for (const auto& apk : apk_paths)
+            winand::runtime::ClearDexSourceReadOnly(apk);
         if (directory.empty()) return;
         std::error_code ignored;
         std::filesystem::remove_all(directory, ignored);
@@ -1001,15 +1005,26 @@ public:
         if (!guest.host_exe || !guest.packages || !guest.package_count) return;
         const winand::PackageFile host(guest.host_exe);
         const auto records = winand::expanded_packages(host.bytes());
-        const auto packages = winand::embedded_packages(host.bytes());
-        if (packages.size() != guest.package_count)
-            throw std::runtime_error("Embedded native libraries do not match the launch packages");
-        for (size_t index = 0; index < packages.size(); ++index) {
-            const auto& package = guest.packages[index];
-            if (!package.name || package.name != packages[index].name ||
-                package.size != packages[index].bytes.size() || !package.data ||
-                std::memcmp(package.data, packages[index].bytes.data(), packages[index].bytes.size()) != 0)
+        auto packages = winand::embedded_packages(host.bytes());
+        if (packages.empty()) {
+            packages.reserve(guest.package_count);
+            for (std::uint32_t index = 0; index < guest.package_count; ++index) {
+                const auto& package = guest.packages[index];
+                if (!package.name || !package.data || !package.size)
+                    throw std::runtime_error("A directly launched Android package is empty or unavailable");
+                packages.push_back({package.name, {static_cast<const char*>(package.data),
+                                                   static_cast<size_t>(package.size)}});
+            }
+        } else {
+            if (packages.size() != guest.package_count)
                 throw std::runtime_error("Embedded native libraries do not match the launch packages");
+            for (size_t index = 0; index < packages.size(); ++index) {
+                const auto& package = guest.packages[index];
+                if (!package.name || package.name != packages[index].name ||
+                    package.size != packages[index].bytes.size() || !package.data ||
+                    std::memcmp(package.data, packages[index].bytes.data(), packages[index].bytes.size()) != 0)
+                    throw std::runtime_error("Embedded native libraries do not match the launch packages");
+            }
         }
         for (size_t index = 0; index < packages.size(); ++index) {
             if (packages[index].bytes.size() > 1024ull * 1024 * 1024)
@@ -1021,7 +1036,10 @@ public:
             std::ranges::transform(extension, extension.begin(), [](wchar_t character) {
                 return character >= L'A' && character <= L'Z' ? character + (L'a' - L'A') : character;
             });
-            if (extension == L".apk") apk_paths.push_back(path);
+            if (extension == L".apk") {
+                winand::runtime::MarkDexSourceReadOnly(path);
+                apk_paths.push_back(path);
+            }
         }
         if (records.empty()) return;
         constexpr std::string_view prefix = "lib/x86_64/";
@@ -1114,6 +1132,7 @@ struct AndroidPackageIdentity {
     std::uint32_t application_theme = 0;
     std::uint32_t activity_theme = 0;
     std::uint32_t target_sdk_version = 0;
+    std::vector<std::wstring> startup_initializers;
 };
 
 std::wstring ReadVersionString(const std::filesystem::path& executable, const wchar_t* name);
@@ -1161,16 +1180,42 @@ bool ValidAndroidIdentifier(std::wstring_view value, bool allow_dollar) {
     });
 }
 
-AndroidPackageIdentity ReadAndroidPackageIdentity(const wchar_t* executable) {
+AndroidPackageIdentity ReadAndroidPackageIdentity(const wchar_t* executable,
+                                                   const WinAndAppMetadataV1* supplied) {
     AndroidPackageIdentity identity;
-    if (!executable || !*executable) return identity;
-    const std::filesystem::path path(executable);
-    identity.package_id = ReadVersionString(path, L"PackageId");
-    identity.launcher_activity = ReadVersionString(path, L"LauncherActivity");
-    identity.application_class = ReadVersionString(path, L"ApplicationClass");
-    identity.application_theme = ReadVersionNumber(path, L"ApplicationTheme");
-    identity.activity_theme = ReadVersionNumber(path, L"ActivityTheme");
-    identity.target_sdk_version = ReadVersionNumber(path, L"TargetSdkVersion");
+    if (executable && *executable) {
+        const std::filesystem::path path(executable);
+        identity.package_id = ReadVersionString(path, L"PackageId");
+        identity.launcher_activity = ReadVersionString(path, L"LauncherActivity");
+        identity.application_class = ReadVersionString(path, L"ApplicationClass");
+        identity.application_theme = ReadVersionNumber(path, L"ApplicationTheme");
+        identity.activity_theme = ReadVersionNumber(path, L"ActivityTheme");
+        identity.target_sdk_version = ReadVersionNumber(path, L"TargetSdkVersion");
+        const auto initializer_count = ReadVersionNumber(path, L"StartupInitializerCount");
+        if (initializer_count > 256)
+            throw std::runtime_error("WinAnd executable declares too many AndroidX Startup initializers");
+        for (std::uint32_t index = 0; index < initializer_count; ++index) {
+            auto name = ReadVersionString(path, (L"StartupInitializer" + std::to_wstring(index)).c_str());
+            if (!ValidAndroidIdentifier(name, true))
+                throw std::runtime_error("Invalid AndroidX Startup initializer in WinAnd executable metadata");
+            identity.startup_initializers.push_back(std::move(name));
+        }
+    }
+    if (supplied) {
+        const auto copy = [](const wchar_t* value) {
+            if (!value) return std::wstring{};
+            const auto length = ::wcsnlen(value, 1025);
+            if (length > 1024)
+                throw std::runtime_error("Android package metadata string exceeds 1024 characters");
+            return std::wstring(value, length);
+        };
+        if (const auto value = copy(supplied->package_id); !value.empty()) identity.package_id = value;
+        if (const auto value = copy(supplied->launcher_activity); !value.empty()) identity.launcher_activity = value;
+        if (const auto value = copy(supplied->application_class); !value.empty()) identity.application_class = value;
+        if (supplied->application_theme) identity.application_theme = supplied->application_theme;
+        if (supplied->activity_theme) identity.activity_theme = supplied->activity_theme;
+        if (supplied->target_sdk_version) identity.target_sdk_version = supplied->target_sdk_version;
+    }
     if ((!identity.package_id.empty() && !ValidAndroidIdentifier(identity.package_id, false)) ||
         (!identity.launcher_activity.empty() && !ValidAndroidIdentifier(identity.launcher_activity, true)) ||
         (!identity.application_class.empty() && !ValidAndroidIdentifier(identity.application_class, true)))
@@ -1186,7 +1231,11 @@ struct ArtSession {
     std::unique_ptr<winand::runtime::JavaVmSession> vm;
     std::optional<WinAndSurfaceV1> surface;
     std::unique_ptr<winand::runtime::ArtSoftwareRenderer> renderer;
+    std::unique_ptr<winand::runtime::ArtInputDispatcher> input_dispatcher;
     bool frame_error_logged = false;
+    bool first_frame_logged = false;
+    bool looper_error_logged = false;
+    bool input_error_logged = false;
 };
 
 int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std::uint32_t capacity) {
@@ -1198,15 +1247,17 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
         auto runtime = std::make_unique<ArtSession>();
         runtime->system = std::filesystem::path(guest->runtime_folder).parent_path() / L"system";
         const auto& system = runtime->system;
-        const auto app_identity = ReadAndroidPackageIdentity(guest->host_exe);
+        const auto app_identity = ReadAndroidPackageIdentity(guest->host_exe, guest->app_metadata);
         if (!app_identity.package_id.empty() && !app_identity.launcher_activity.empty()) {
             RecordDiagnostic(L"app.launch.metadata.loaded", L"app.launch.metadata", L"information",
                 L"Read package " + app_identity.package_id + L", launcher " +
                 app_identity.launcher_activity + L", application class " + app_identity.application_class +
-                L", and manifest runtime settings from the packaged EXE version resource.");
+                (guest->app_metadata
+                    ? L", and Android manifest settings supplied by the direct package launch."
+                    : L", and manifest runtime settings from the packaged EXE version resource."));
         } else {
             RecordDiagnostic(L"app.launch.metadata.missing", L"app.launch.metadata", L"warning",
-                L"The executable does not contain a package ID and launcher Activity; direct app-run metadata is not yet wired into the launch ABI.");
+                L"Neither the package launch metadata nor the executable version resource supplies a package ID and launcher Activity.");
         }
         const auto android = BridgeDirectory() / L"android";
         const auto staged = system / L"apex/com.android.art/lib64/libart.so";
@@ -1325,7 +1376,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     runtime->app_libraries.apk_paths, optimized, runtime->app_libraries.directory,
                     app_identity.package_id, app_identity.launcher_activity, app_identity.application_class,
                     app_identity.application_theme, app_identity.activity_theme,
-                    app_identity.target_sdk_version});
+                    app_identity.target_sdk_version, app_identity.startup_initializers});
             }
             bool context_created = false;
             bool activity_resumed = false;
@@ -1336,8 +1387,10 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                              runtime->vm ? L"information" : L"error", result);
             RecordDiagnostic(activity_resumed ? L"app.activity.resumed" : L"app.activity.unavailable",
                 L"activity.launch", activity_resumed ? L"information" : L"warning", result);
-            if (activity_resumed)
+            if (activity_resumed) {
                 runtime->renderer = std::make_unique<winand::runtime::ArtSoftwareRenderer>();
+                runtime->input_dispatcher = std::make_unique<winand::runtime::ArtInputDispatcher>();
+            }
             if (!runtime->vm || !context_created)
                 return Fail(error, capacity, result, ERROR_NOT_SUPPORTED);
             RecordDiagnostic(L"art.session.ready", L"art.vm.startup", L"information",
@@ -1364,7 +1417,37 @@ void WINAPI Surface(void* opaque, const WinAndSurfaceV1* surface) {
 }
 
 void WINAPI Activity(void*, WinAndActivityV1) {}
-void WINAPI Input(void*, const WinAndInputV1*) {}
+void WINAPI Input(void* opaque, const WinAndInputV1* input) {
+    if (!opaque || !input) return;
+    auto& runtime = *static_cast<ArtSession*>(opaque);
+    if (!runtime.vm || !runtime.input_dispatcher) return;
+    const winand::GuestFsScope fs;
+    const winand::GuestGsTranslationScope gs;
+    if (!fs.active()) return;
+    std::wstring error;
+    try {
+        if (!runtime.input_dispatcher->Dispatch(*runtime.vm, *input, error)) {
+            if (!runtime.input_error_logged) {
+                RecordDiagnostic(L"app.input.failed", L"activity.input", L"warning", error);
+                runtime.input_error_logged = true;
+            }
+            return;
+        }
+        runtime.input_error_logged = false;
+    } catch (const std::exception& failure) {
+        if (!runtime.input_error_logged) {
+            RecordDiagnostic(L"app.input.failed", L"activity.input", L"error",
+                             winand::decode_text(failure.what()));
+            runtime.input_error_logged = true;
+        }
+    } catch (...) {
+        if (!runtime.input_error_logged) {
+            RecordDiagnostic(L"app.input.failed", L"activity.input", L"error",
+                             L"Unknown failure while dispatching Android input.");
+            runtime.input_error_logged = true;
+        }
+    }
+}
 int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
     if (frame) *frame = {};
     if (!opaque || !frame) return ERROR_INVALID_PARAMETER;
@@ -1376,6 +1459,16 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
     winand::runtime::SoftwareFrame software_frame;
     std::wstring render_error;
     try {
+        if (!runtime.vm->PumpMainLooper(render_error)) {
+            if (!runtime.looper_error_logged) {
+                RecordDiagnostic(L"app.main_looper.dispatch.failed", L"activity.lifecycle", L"error",
+                    render_error.empty()
+                        ? L"Android's main Looper stopped or raised an exception while dispatching a frame tick."
+                        : render_error);
+                runtime.looper_error_logged = true;
+            }
+        }
+        render_error.clear();
         if (!runtime.renderer->Render(*runtime.vm, runtime.surface->width,
                                       runtime.surface->height, software_frame,
                                       render_error)) {
@@ -1406,6 +1499,17 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
     frame->height = software_frame.height;
     frame->row_bytes = software_frame.row_bytes;
     frame->format = WinAndPixelFormatV1::Bgra8;
+    if (!runtime.first_frame_logged) {
+        const auto pixel_count = static_cast<std::uint64_t>(frame->width) * frame->height;
+        std::uint64_t nontransparent = 0;
+        const auto* pixels = static_cast<const std::uint32_t*>(frame->pixels);
+        for (std::uint64_t index = 0; index < pixel_count; ++index)
+            nontransparent += (pixels[index] >> 24) != 0;
+        RecordDiagnostic(L"app.frame.rendered", L"activity.render", L"information",
+            L"Rendered the first Android Activity frame at " + std::to_wstring(frame->width) + L"x" +
+            std::to_wstring(frame->height) + L"; nontransparent_pixels=" + std::to_wstring(nontransparent));
+        runtime.first_frame_logged = true;
+    }
     runtime.frame_error_logged = false;
     return 0;
 }

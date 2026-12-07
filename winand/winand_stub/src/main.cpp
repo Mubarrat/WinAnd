@@ -1,5 +1,8 @@
 #include <crtdbg.h>
 #include <stdlib.h>
+#include <algorithm>
+#include <string>
+#include <string_view>
 #include "stub/app_info.h"
 #include "stub/args.h"
 #include "stub/locator.h"
@@ -15,6 +18,29 @@
 #include <objbase.h>
 
 namespace winand::stub {
+
+void ReportError(std::wstring_view message) {
+    const auto stream = GetStdHandle(STD_ERROR_HANDLE);
+    if (stream && stream != INVALID_HANDLE_VALUE) {
+        std::wstring text(message);
+        text += L'\n';
+        const auto utf8 = encode_text(text, Encoding::Utf8);
+        size_t offset = 0;
+        while (offset < utf8.size()) {
+            DWORD written = 0;
+            if (!WriteFile(stream, utf8.data() + offset,
+                           static_cast<DWORD>(std::min<size_t>(utf8.size() - offset, MAXDWORD)),
+                           &written, nullptr) || !written)
+                break;
+            offset += written;
+        }
+        if (offset == utf8.size())
+            return;
+    }
+    const auto debug_text = std::wstring(message) + L"\n";
+    OutputDebugStringW(debug_text.c_str());
+}
+
 namespace {
 
 bool ConfirmRuntime(const std::filesystem::path& exe, const std::wstring& title,
@@ -97,7 +123,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         result = winand::stub::Launch(instance);
     } catch (const std::exception& error) {
         const auto message = winand::decode_text(error.what());
-        MessageBoxW(nullptr, message.c_str(), L"WinAnd", MB_OK | MB_ICONERROR);
+        winand::stub::ReportError(message);
     }
     if (SUCCEEDED(com))
         CoUninitialize();

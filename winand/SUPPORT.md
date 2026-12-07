@@ -11,11 +11,11 @@ when you need a separate trust boundary.
 | --- | --- |
 | Windows host | x64 Windows Debug and Release builds using clang-cl and Ninja; Release app-local CRT install verified |
 | Package handling | Builds preserve original inputs. Smoke tests cover raw files and split input, and previous fixtures cover APK, XAPK, and AAB metadata |
-| Runtime integration | Legacy WinAnd launch and package launch ABI V1. CTest uses a fixture DLL for package launch |
+| Runtime integration | Legacy WinAnd launch and package launch ABI V1/V2. V2 carries direct-run Android manifest launch metadata. CTest uses a fixture DLL for package launch |
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. Interpreted ART startup and system-context creation pass. Source now constructs and resumes the packaged launcher Activity and renders its DecorView into a software bitmap for DXGI presentation; neither the real APK launch nor its first frame has been verified through DevTools. Looper dispatch, framework display/window services, and live input remain incomplete |
+| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. Interpreted ART startup and system-context creation pass. DevTools verifies app class-loader and app-context construction. Breezy Weather throws in Application.onCreate because WorkManager is not initialized; launcher Activity construction and first-frame presentation have not been reached. Native Looper polling/Choreographer, framework display/window services, and live input remain incomplete |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. APK native-library integration remains incomplete |
 
 ## Release CRT packaging
@@ -122,15 +122,26 @@ The build embeds the translated image and packed binary plans in the EXE.
 At packaged startup, the runtime verifies these records, stages supported
 application ELF libraries and plans, and loads them through the existing ELF
 loader before VM startup. Packaged builds preserve the package ID and launcher
-Activity in the PE version resource; startup extracts APKs and attempts to
-load the launcher through `DexClassLoader`. Loading and application JNI
-initialization have not yet been verified on Breezy Weather. The bridge source
-constructs the Application and launcher Activity, invokes startup lifecycle
-callbacks, then draws the DecorView into an `ARGB_8888` bitmap and exposes
-BGRA pixels to the Windows swapchain. This path has not been verified through
-DevTools. Android Looper dispatch, real display/window services, and input
-delivery are still incomplete. `winand app run` does not prepare application
-libraries on demand.
+Activity in the PE version resource; startup extracts APKs and loads the
+launcher class through `DexClassLoader`. The bridge creates `LoadedApk`,
+invokes its `AppComponentFactory.instantiateClassLoader` hook, and seeds
+its class-loader fields with the resulting loaders so app-context creation
+does not recreate a loader and invoke the unavailable dex-load PackageManager
+reporter. DevTools confirms creation of the app `ContextImpl` and
+Application; Breezy Weather then throws in Application.onCreate because
+WorkManager is not initialized. Its launcher Activity and application JNI
+initialization have not yet been reached. The frame callback can dispatch one
+Android main-Looper message per Windows tick, but app lifecycle completion and
+a real APK frame are unverified. Native poll integration, Choreographer/vsync,
+real display/window services, and input delivery remain incomplete.
+`winand app run` forwards package ID and
+launcher metadata through the V2 runtime ABI and stages APK bytes directly;
+APK native-library AOT plans are still prepared only by `winand app build`.
+
+Runtime launch failures are written to inherited standard error when it is
+available and otherwise sent to the Windows debugger output stream. They do
+not open a modal error dialog; use DevTools or a debugger to inspect failures
+from GUI-subsystem packaged executables.
 
 Keep the generated sidecars beside their original libraries and regenerate
 them when the libraries change. Fused syscalls use direct-call bridges;
@@ -397,15 +408,17 @@ handle objects across processes, and reports service death to registered
 recipients. This is not a complete Android Binder driver: Binder FDs, full
 reference accounting, all driver commands and ServiceManager methods, and real
 framework services remain unsupported. A DevTools launch of Breezy Weather
-against this implementation completed ART initialization, ServiceManager
-lookup, and system `ContextImpl` creation. The ART VM, mapped ELF graph,
-extracted APK native libraries, and retained system-context references now
-live for the native window session. Packaged builds also preserve the package
-ID and launcher Activity in the PE version resource; startup extracts APK
-files and attempts `DexClassLoader` plus `Instrumentation.newActivity`. That
-real APK path has not been DevTools-verified. Application binding, Activity
-attachment/lifecycle, Android Looper dispatch, and Android-to-DXGI surface
-rendering remain unimplemented, so this does not yet show the app window.
+completes ART initialization, ServiceManager lookup, and system and app
+`ContextImpl` creation. `LoadedApk` uses the APK class loader and invokes the
+app component factory hook. The Application object is created, but Breezy
+Weather's Application.onCreate throws because WorkManager is not initialized.
+The launcher Activity and real APK frame have not been reached. In the latest
+run `DestroyJavaVM` returned 0 and the process exited with
+`ERROR_INVALID_STATE`; the reported teardown access violation did not
+reproduce against the current build. Native MessageQueue polling,
+Choreographer/vsync integration, full ActivityThread binding/lifecycle,
+display/window services, and a DevTools-verified Android-to-DXGI frame remain
+incomplete.
 See the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md)
 for the tested boundary and remaining work.
 The Binder observer reads a UUID from `/proc/sys/kernel/random/boot_id`.
@@ -416,15 +429,15 @@ WinAnd uses one UUID for the lifetime of each guest process.
 The packaged EXE attempts interpreted ART startup when validated guest GS
 translation plans are staged. Use the DevTools adapter to read the
 structured import and startup events. In the latest Breezy Weather DAP launch,
-ART and framework ELF import resolution passed, the VM started, framework JNI
-registration returned 0, ServiceManager lookup completed, and Android's system
-`ContextImpl` was created. The bridge retains the VM for the native window
-session. Packaged startup now reads the package identity and launcher Activity
-from the PE version resource, extracts APK files, and attempts to load and
-instantiate the launcher class through ART. That path is not yet verified on
-Breezy Weather. Application binding, Activity attachment/lifecycle, Android
-message dispatch, and frame presentation remain unimplemented. Earlier
-captures showed a null ServiceManager result caused by
+ART and framework ELF import resolution passed, framework JNI registration
+returned 0, ServiceManager lookup completed, and system and app `ContextImpl`
+objects were created. `LoadedApk` uses the APK class loader and invokes the
+app component factory hook. The Application object is created, but its onCreate
+throws because WorkManager is not initialized; launcher Activity startup and
+frame presentation remain open. The latest teardown returned
+`DestroyJavaVM: 0` and exit status `ERROR_INVALID_STATE`, without reproducing
+the previously reported access violation. Earlier captures showed a null
+ServiceManager result caused by
 an incorrectly encoded Android 17 `Service` AIDL typed-object envelope. The
 statsd APEX staging includes
 `libstats_jni.so` and its packed AOT plan, so the earlier missing-library

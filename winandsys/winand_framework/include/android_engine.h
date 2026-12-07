@@ -45,6 +45,7 @@ struct WinAndGuestV1 {
     const WinAndPackageV1* packages;
     int argc;
     const wchar_t* const* argv;
+    const WinAndAppMetadataV1* app_metadata;
 };
 
 struct WinAndAndroidEngineV1 {

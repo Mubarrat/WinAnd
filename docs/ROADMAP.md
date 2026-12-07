@@ -14,8 +14,10 @@ thread-switch round-trip pass, with AOT thunks as fallback. `%gs` always uses
 AOT thunks and VEH recovery. Fused syscalls use direct-call bridges; standalone
 sites retain VEH dispatch. BoringCrypto preparation verifies protected ranges
 and emits mode-specific binary integrity hashes. APK-to-EXE builds embed syscall
-artifacts. Remaining work includes broader TLS instruction coverage, loading
-embedded APK artifacts, and on-demand translation for direct `winand app run`.
+artifacts. Remaining work includes broader TLS instruction coverage and
+on-demand native-library preparation for direct `winand app run`. That path now
+forwards package ID and launcher metadata through the versioned runtime ABI and
+stages supplied APK bytes; it does not yet prepare or load APK native libraries.
 
 Raw AOSP extraction is content-keyed in a persistent cache under
 `%LOCALAPPDATA%/WinAnd/aosp-cache` by default. The cache survives CMake clean
@@ -487,14 +489,16 @@ subset of ServiceManager registration and lookup, Android 17 kernel Parcel and
 typed `Service` return encoding, cross-process synchronous transactions, Binder
 object translation, and death notifications. Binder FDs, complete driver
 reference accounting, unimplemented ServiceManager methods, and Android
-framework services remain. A DevTools Breezy Weather launch creates the Android
-system `ContextImpl`; the bridge now retains the VM and mapped ELF graph for
-the native window session. Packaged builds carry launcher metadata; source
-constructs the Application and launcher Activity and invokes startup lifecycle
-callbacks, but that path is not DevTools-verified. A software DecorView to
-bitmap to BGRA frame path is wired to the DXGI host, but has not been verified
-with a real APK. Android main-Looper dispatch, display/window services, live
-input, and ongoing lifecycle behavior remain incomplete. See the
+framework services remain. A DevTools Breezy Weather launch creates Android's
+system and app `ContextImpl` objects; `LoadedApk` uses the APK class loader and
+the app component factory hook. The Application object is created, but its
+onCreate currently throws because WorkManager is not initialized, before
+launcher Activity creation. The latest teardown returned `DestroyJavaVM: 0`;
+the previously reported teardown access violation did not reproduce. The frame
+callback can dispatch one queued message on the prepared main Looper per
+Windows tick, but a real APK frame is not verified. Full native-poll/Choreographer
+integration, display/window services, live input, and ongoing lifecycle behavior
+remain incomplete. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).
 
 After a successful VM boot, WinAnd needs to progressively implement the framework functionality required by real applications.

@@ -4,6 +4,7 @@
 #include "package_file.h"
 
 #include <cstdio>
+#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -14,13 +15,20 @@ void Report(std::wstring_view error) {
     const auto stream = GetStdHandle(STD_ERROR_HANDLE);
     if (stream && stream != INVALID_HANDLE_VALUE) {
         const auto text = winand::encode_text(std::wstring(error) + L'\n', winand::Encoding::Utf8);
-        DWORD written = 0;
-        if (WriteFile(stream, text.data(), static_cast<DWORD>(text.size()), &written, nullptr))
+        size_t offset = 0;
+        while (offset < text.size()) {
+            DWORD written = 0;
+            if (!WriteFile(stream, text.data() + offset,
+                           static_cast<DWORD>(std::min<size_t>(text.size() - offset, MAXDWORD)),
+                           &written, nullptr) || !written)
+                break;
+            offset += written;
+        }
+        if (offset == text.size())
             return;
     }
-    DWORD session = 0;
-    if (ProcessIdToSessionId(GetCurrentProcessId(), &session) && session != 0)
-        MessageBoxW(nullptr, std::wstring(error).c_str(), L"WinAnd", MB_OK | MB_ICONERROR);
+    const auto debug_text = std::wstring(error) + L'\n';
+    OutputDebugStringW(debug_text.c_str());
 }
 
 } // namespace winand::runtime
@@ -62,7 +70,7 @@ extern "C" __declspec(dllexport) int WINAPI WinAndLaunchV1(
     HINSTANCE, const wchar_t* host, const wchar_t* folder, std::uint32_t count,
     const WinAndPackageV1* packages, int argc, const wchar_t* const* argv) {
     try {
-        return Launch({host, folder, count, packages, argc, argv});
+        return Launch({host, folder, count, packages, argc, argv, nullptr});
     } catch (const std::exception& error) {
         Report(winand::decode_text(error.what()));
         return ERROR_INVALID_DATA;
@@ -73,6 +81,18 @@ extern "C" __declspec(dllexport) int WINAPI WinAndLaunchPackagesV1(
     HINSTANCE instance, const wchar_t* host, const wchar_t* folder, std::uint32_t count,
     const WinAndPackageV1* packages, int argc, const wchar_t* const* argv) {
     return WinAndLaunchV1(instance, host, folder, count, packages, argc, argv);
+}
+
+extern "C" __declspec(dllexport) int WINAPI WinAndLaunchPackagesV2(
+    HINSTANCE, const wchar_t* host, const wchar_t* folder, std::uint32_t count,
+    const WinAndPackageV1* packages, const WinAndAppMetadataV1* app_metadata,
+    int argc, const wchar_t* const* argv) {
+    try {
+        return Launch({host, folder, count, packages, argc, argv, app_metadata});
+    } catch (const std::exception& error) {
+        Report(winand::decode_text(error.what()));
+        return ERROR_INVALID_DATA;
+    }
 }
 
 extern "C" __declspec(dllexport) int WINAPI WinAndLaunch(

@@ -261,7 +261,8 @@ void append_test_interface_token(std::vector<std::byte>& data, std::u16string_vi
 
 std::vector<std::byte> service_manager_transaction(uint32_t code,
                                                     std::span<const std::byte> parcel,
-                                                    std::span<const uint64_t> offsets) {
+                                                    std::span<const uint64_t> offsets,
+                                                    uint32_t target_handle = 0) {
     using namespace winand::ipc;
     constexpr uint32_t bc_transaction = 0x40406300;
     BinderTransportRequest header{binder_transport_magic, binder_transport_version,
@@ -270,10 +271,11 @@ std::vector<std::byte> service_manager_transaction(uint32_t code,
     std::memcpy(request.data(), &header, sizeof(header));
     std::memcpy(request.data() + sizeof(header), &bc_transaction, sizeof(bc_transaction));
     auto* transaction = request.data() + sizeof(header) + sizeof(bc_transaction);
+    std::memcpy(transaction, &target_handle, sizeof(target_handle));
     std::memcpy(transaction + 16, &code, sizeof(code));
     const uint64_t data_size = parcel.size();
     const uint64_t offsets_size = offsets.size_bytes();
-    const uint64_t data_offset = request.size();
+    const uint64_t data_offset = parcel.empty() ? 0 : request.size();
     const uint64_t offsets_offset = offsets_size ? data_offset + data_size : 0;
     std::memcpy(transaction + 32, &data_size, sizeof(data_size));
     std::memcpy(transaction + 40, &offsets_size, sizeof(offsets_size));
@@ -301,7 +303,7 @@ bool broker_registers_and_finds_a_local_service(const winand::ipc::BrokerLease& 
     append_test_u32(registration, 0); // flags
     append_test_u64(registration, local_binder);
     append_test_u64(registration, local_cookie);
-    append_test_u32(registration, 0); // Binder stability
+    append_test_u32(registration, 12); // SYSTEM Binder stability
     append_test_u32(registration, 0); // allowIsolated
     append_test_u32(registration, 8); // dump priority
     const std::array<uint64_t, 1> registration_offsets{binder_offset};
@@ -350,7 +352,7 @@ bool broker_registers_and_finds_a_local_service(const winand::ipc::BrokerLease& 
     append_test_interface_token(lookup, service_manager_descriptor);
     append_test_string16(lookup, service_name);
     const auto found = lease.Exchange(service_manager_transaction(4, lookup, {}));
-    if (found.size() != sizeof(BinderTransportReply) + 72 + 56) {
+    if (found.size() != sizeof(BinderTransportReply) + 72 + 60) {
         BinderTransportReply failure{};
         if (found.size() >= sizeof(failure)) std::memcpy(&failure, found.data(), sizeof(failure));
         std::cerr << "ServiceManager lookup response size=" << found.size()
@@ -359,7 +361,7 @@ bool broker_registers_and_finds_a_local_service(const winand::ipc::BrokerLease& 
     }
     BinderTransportReply find_reply{};
     std::memcpy(&find_reply, found.data(), sizeof(find_reply));
-    if (find_reply.status || find_reply.read_bytes != 72 || find_reply.payload_bytes != 56) {
+    if (find_reply.status || find_reply.read_bytes != 72 || find_reply.payload_bytes != 60) {
         std::cerr << "ServiceManager lookup status=" << find_reply.status << " read=" << find_reply.read_bytes
                   << " payload=" << find_reply.payload_bytes << '\n';
         return false;
@@ -371,7 +373,8 @@ bool broker_registers_and_finds_a_local_service(const winand::ipc::BrokerLease& 
         return value;
     };
     if (parcel_u32(0) != 0 || parcel_u32(4) != 1 || parcel_u32(8) != 0 ||
-        parcel_u32(12) != 1 || parcel_u32(16) != 32) {
+        parcel_u32(12) != 1 || parcel_u32(16) != 36 ||
+        parcel_u32(44) != 12 || parcel_u32(48) != 0) {
         std::cerr << "ServiceManager getService2 returned an invalid AIDL envelope\n";
         return false;
     }
@@ -394,13 +397,13 @@ bool broker_registers_and_finds_a_local_service(const winand::ipc::BrokerLease& 
     append_test_interface_token(missing_lookup, service_manager_descriptor);
     append_test_string16(missing_lookup, u"display");
     const auto missing = lease.Exchange(service_manager_transaction(4, missing_lookup, {}));
-    if (missing.size() != sizeof(BinderTransportReply) + 72 + 56) {
+    if (missing.size() != sizeof(BinderTransportReply) + 72 + 60) {
         std::cerr << "ServiceManager missing-service response size=" << missing.size() << '\n';
         return false;
     }
     BinderTransportReply missing_reply{};
     std::memcpy(&missing_reply, missing.data(), sizeof(missing_reply));
-    if (missing_reply.status || missing_reply.read_bytes != 72 || missing_reply.payload_bytes != 56) {
+    if (missing_reply.status || missing_reply.read_bytes != 72 || missing_reply.payload_bytes != 60) {
         std::cerr << "ServiceManager missing-service status=" << missing_reply.status
                   << " read=" << missing_reply.read_bytes
                   << " payload=" << missing_reply.payload_bytes << '\n';
@@ -413,19 +416,120 @@ bool broker_registers_and_finds_a_local_service(const winand::ipc::BrokerLease& 
                     sizeof(uint32_t));
     }
     uint64_t missing_binder{}, missing_cookie{};
+    uint32_t missing_stability{}, missing_lazy{};
     std::memcpy(&missing_binder, missing.data() + missing_offset + 28, sizeof(missing_binder));
     std::memcpy(&missing_cookie, missing.data() + missing_offset + 36, sizeof(missing_cookie));
+    std::memcpy(&missing_stability, missing.data() + missing_offset + 44, sizeof(missing_stability));
+    std::memcpy(&missing_lazy, missing.data() + missing_offset + 48, sizeof(missing_lazy));
     uint64_t missing_object_offset{}, missing_offsets_size{};
-    std::memcpy(&missing_object_offset, missing.data() + missing_offset + 48, sizeof(missing_object_offset));
+    std::memcpy(&missing_object_offset, missing.data() + missing_offset + 52, sizeof(missing_object_offset));
     std::memcpy(&missing_offsets_size, missing.data() + sizeof(missing_reply) + 8 + 40,
                 sizeof(missing_offsets_size));
     if (missing_words[0] != 0 || missing_words[1] != 1 || missing_words[2] != 0 ||
-        missing_words[3] != 1 || missing_words[4] != 32 || missing_binder || missing_cookie ||
+        missing_words[3] != 1 || missing_words[4] != 36 || missing_binder || missing_cookie ||
+        missing_stability || missing_lazy ||
         missing_offsets_size != sizeof(uint64_t) || missing_object_offset != 20) {
         std::cerr << "ServiceManager missing-service result is not a null ServiceWithMetadata\n";
         return false;
     }
     return true;
+}
+
+bool broker_exposes_job_scheduler(const winand::ipc::BrokerLease& lease) {
+    using namespace winand::ipc;
+    std::vector<std::byte> lookup;
+    append_test_u32(lookup, 0);
+    append_test_u32(lookup, UINT32_MAX);
+    append_test_interface_token(lookup, u"android.os.IServiceManager");
+    append_test_string16(lookup, u"jobscheduler");
+    const auto found = lease.Exchange(service_manager_transaction(4, lookup, {}));
+    if (found.size() < sizeof(BinderTransportReply) + 72 + 60) return false;
+    BinderTransportReply found_reply{};
+    std::memcpy(&found_reply, found.data(), sizeof(found_reply));
+    if (found_reply.status || found_reply.read_bytes != 72 || found_reply.payload_bytes != 60)
+        return false;
+    const auto* found_parcel = found.data() + sizeof(found_reply) + found_reply.read_bytes;
+    uint32_t object_type{};
+    uint32_t handle{};
+    std::memcpy(&object_type, found_parcel + 20, sizeof(object_type));
+    std::memcpy(&handle, found_parcel + 28, sizeof(handle));
+    uint32_t stability{};
+    std::memcpy(&stability, found_parcel + 44, sizeof(stability));
+    if (object_type != 0x73682a85 || !handle || stability != 12) return false;
+
+    constexpr std::u16string_view descriptor = u"android.app.job.IJobScheduler";
+    const auto queried = lease.Exchange(service_manager_transaction(0x5f4e5446, {}, {}, handle));
+    if (queried.size() < sizeof(BinderTransportReply) + 72 + 4 + descriptor.size() * 2)
+        return false;
+    BinderTransportReply query_reply{};
+    std::memcpy(&query_reply, queried.data(), sizeof(query_reply));
+    const auto* query_parcel = queried.data() + sizeof(query_reply) + query_reply.read_bytes;
+    uint32_t descriptor_length{};
+    std::memcpy(&descriptor_length, query_parcel, sizeof(descriptor_length));
+    if (query_reply.status || query_reply.read_bytes != 72 ||
+        descriptor_length != descriptor.size() ||
+        std::memcmp(query_parcel + 4, descriptor.data(), descriptor.size() * 2))
+        return false;
+
+    std::vector<std::byte> request;
+    append_test_u32(request, 0);
+    append_test_u32(request, UINT32_MAX);
+    append_test_interface_token(request, descriptor);
+    const auto scheduled = lease.Exchange(service_manager_transaction(1, request, {}, handle));
+    if (scheduled.size() != sizeof(BinderTransportReply) + 72 + 8) return false;
+    BinderTransportReply schedule_reply{};
+    std::memcpy(&schedule_reply, scheduled.data(), sizeof(schedule_reply));
+    const auto* schedule_parcel = scheduled.data() + sizeof(schedule_reply) + schedule_reply.read_bytes;
+    uint32_t result[2]{};
+    std::memcpy(result, schedule_parcel, sizeof(result));
+    if (schedule_reply.status || schedule_reply.read_bytes != 72 ||
+        schedule_reply.payload_bytes != 8 || result[0] != 0 || result[1] != 0)
+        return false;
+
+    const auto pending = lease.Exchange(service_manager_transaction(8, request, {}, handle));
+    if (pending.size() != sizeof(BinderTransportReply) + 72 + 12) return false;
+    BinderTransportReply pending_reply{};
+    std::memcpy(&pending_reply, pending.data(), sizeof(pending_reply));
+    const auto* pending_parcel = pending.data() + sizeof(pending_reply) + pending_reply.read_bytes;
+    uint32_t pending_result[3]{};
+    std::memcpy(pending_result, pending_parcel, sizeof(pending_result));
+    return pending_reply.status == 0 && pending_reply.read_bytes == 72 &&
+        pending_reply.payload_bytes == 12 && pending_result[0] == 0 &&
+        pending_result[1] == 1 && pending_result[2] == 0;
+}
+
+bool broker_exposes_connectivity(const winand::ipc::BrokerLease& lease) {
+    using namespace winand::ipc;
+    std::vector<std::byte> lookup;
+    append_test_u32(lookup, 0);
+    append_test_u32(lookup, UINT32_MAX);
+    append_test_interface_token(lookup, u"android.os.IServiceManager");
+    append_test_string16(lookup, u"connectivity");
+    const auto found = lease.Exchange(service_manager_transaction(4, lookup, {}));
+    if (found.size() != sizeof(BinderTransportReply) + 72 + 60) return false;
+    BinderTransportReply found_reply{};
+    std::memcpy(&found_reply, found.data(), sizeof(found_reply));
+    if (found_reply.status || found_reply.read_bytes != 72 || found_reply.payload_bytes != 60)
+        return false;
+    const auto* found_parcel = found.data() + sizeof(found_reply) + found_reply.read_bytes;
+    uint32_t object_type{}, handle{}, stability{};
+    std::memcpy(&object_type, found_parcel + 20, sizeof(object_type));
+    std::memcpy(&handle, found_parcel + 28, sizeof(handle));
+    std::memcpy(&stability, found_parcel + 44, sizeof(stability));
+    if (object_type != 0x73682a85 || !handle || stability != 12) return false;
+
+    constexpr std::u16string_view descriptor = u"android.net.IConnectivityManager";
+    const auto queried = lease.Exchange(service_manager_transaction(0x5f4e5446, {}, {}, handle));
+    if (queried.size() < sizeof(BinderTransportReply) + 72 + 4 + descriptor.size() * 2)
+        return false;
+    BinderTransportReply query_reply{};
+    std::memcpy(&query_reply, queried.data(), sizeof(query_reply));
+    const auto* query_parcel = queried.data() + sizeof(query_reply) + query_reply.read_bytes;
+    uint32_t descriptor_length{};
+    std::memcpy(&descriptor_length, query_parcel, sizeof(descriptor_length));
+    return query_reply.status == 0 && query_reply.read_bytes == 72 &&
+        descriptor_length == descriptor.size() &&
+        std::memcmp(query_parcel + 4, descriptor.data(), descriptor.size() * 2) == 0;
 }
 
 int run_remote_binder_service(const wchar_t* runtime, const wchar_t* broker,
@@ -445,7 +549,7 @@ int run_remote_binder_service(const wchar_t* runtime, const wchar_t* broker,
     append_test_u32(registration, 0);
     append_test_u64(registration, 0x11223344);
     append_test_u64(registration, 0x55667788);
-    append_test_u32(registration, 0); // Stability
+    append_test_u32(registration, 12); // SYSTEM Binder stability
     append_test_u32(registration, 0); // allowIsolated
     append_test_u32(registration, 8); // dump priority
     const std::array<uint64_t, 1> offsets{binder_offset};
@@ -802,6 +906,8 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
     const bool second_exchange = transport_echoes_across_processes(second);
     const bool binder_commands = broker_decodes_binder_commands(first);
     const bool service_registry = broker_registers_and_finds_a_local_service(first);
+    const bool job_scheduler = broker_exposes_job_scheduler(first);
+    const bool connectivity = broker_exposes_connectivity(first);
     const bool peer_transaction = broker_routes_a_sync_transaction_to_a_remote_service(
         installs.first(), broker, first);
     first = {};
@@ -839,11 +945,13 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
     if (!second_exchange) std::wcerr << L"Second client exchange failed\n";
     if (!binder_commands) std::wcerr << L"Binder command decoding assertion failed\n";
     if (!service_registry) std::wcerr << L"Binder ServiceManager registration assertion failed\n";
+    if (!job_scheduler) std::wcerr << L"Built-in JobScheduler Binder assertion failed\n";
+    if (!connectivity) std::wcerr << L"Built-in Connectivity Binder assertion failed\n";
     if (!peer_transaction) std::wcerr << L"Binder cross-process transaction assertion failed\n";
     if (!idle_shutdown) std::wcerr << L"Idle broker shutdown assertion failed\n";
     if (!broker_restarted) std::wcerr << L"Broker restart after idle shutdown assertion failed\n";
     return isolated && shared && child_attached && first_exchange && second_exchange && binder_commands &&
-        service_registry && peer_transaction &&
+        service_registry && job_scheduler && connectivity && peer_transaction &&
         idle_shutdown && broker_restarted;
 }
 
