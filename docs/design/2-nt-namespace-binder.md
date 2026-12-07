@@ -243,10 +243,22 @@ itself does not implement Android services or windows.
 The broker's built-in services use a small C++20 Binder engine split
 across `include/winand/binder/`: `FixedString` and AIDL method/interface
 descriptors, compile-time duplicate transaction checks, a sorted compile-time
-service-name map, bounds-checked Parcel reading, reply writing, and CRTP
-`AidlService` dispatch. The dispatcher verifies the interface token, reads
+service-name map and transaction dispatch table, bounds-checked Parcel
+reading, reply writing, and CRTP `AidlService` dispatch. The dispatcher verifies
+the interface token, reads
 declared argument tuples, emits the AIDL no-exception word, invokes typed
 handlers, and serializes the declared result type.
+
+The broker has one compile-time `BuiltinServiceRegistry` mapping service names
+to reply function pointers. A service lookup installs that handler in the
+runtime's broker state, and transaction dispatch calls it through one common
+path; adding a built-in does not add another per-service node flag or dispatch
+branch. The shared `commands.hpp` defines the supported x86-64 Binder ioctl,
+`BC_*`, and `BR_*` values with consteval Linux `_IOC` field packing, typed
+payload layouts, and compile-time size/value checks. FourCC object tags and the
+`SYST` Parcel token are likewise named constants. Broker and Bionic transport
+parsers derive command payload lengths from the encoded values and reject
+unknown commands before consuming their payload.
 
 Reply serialization supports wire primitives, strings, optionals, vectors,
 semantic null markers, and aggregates with an explicit `ForEachField`

@@ -52,6 +52,7 @@
 #include "libc/vfs/volume.h"
 #include "winand/runtime_namespace.h"
 #include "winand/binder_transport.h"
+#include "winand/binder/commands.hpp"
 
 struct DIR {
     std::mutex mutex;
@@ -100,16 +101,7 @@ bool is_ashmem_device(std::string_view path) noexcept {
     return true;
 }
 
-struct BinderWriteRead64 {
-    uint64_t write_size;
-    uint64_t write_consumed;
-    uint64_t write_buffer;
-    uint64_t read_size;
-    uint64_t read_consumed;
-    uint64_t read_buffer;
-};
-
-static_assert(sizeof(BinderWriteRead64) == 48);
+using BinderWriteRead64 = winand::ipc::binder::kernel::BinderWriteRead64;
 
 int windows_error(DWORD error) {
     switch (error) {
@@ -311,9 +303,7 @@ void release_binder_buffers(const std::shared_ptr<FileDescription>& file,
         uint32_t command{};
         std::memcpy(&command, commands.data() + cursor, sizeof(command));
         cursor += sizeof(command);
-        size_t payload = 0;
-        switch (command) {
-        case 0x40086303: { // BC_FREE_BUFFER
+        if (command == winand::ipc::binder::kernel::bc_free_buffer) {
             if (commands.size() - cursor < sizeof(uint64_t)) return;
             uintptr_t address{};
             std::memcpy(&address, commands.data() + cursor, sizeof(address));
@@ -325,38 +315,11 @@ void release_binder_buffers(const std::shared_ptr<FileDescription>& file,
                     file->binder_buffers.erase(entry);
                 }
             }
-            payload = sizeof(uint64_t);
-            break;
+            cursor += winand::ipc::binder::kernel::PayloadSize(command);
+            continue;
         }
-        case 0x40406300: // BC_TRANSACTION
-        case 0x40406301: // BC_REPLY
-            payload = 64;
-            break;
-        case 0x40046304: // BC_INCREFS
-        case 0x40046305: // BC_ACQUIRE
-        case 0x40046306: // BC_RELEASE
-        case 0x40046307: // BC_DECREFS
-            payload = 4;
-            break;
-        case 0x40106308: // BC_INCREFS_DONE
-        case 0x40106309: // BC_ACQUIRE_DONE
-            payload = 16;
-            break;
-        case 0x4008630a: // BC_ATTEMPT_ACQUIRE
-        case 0x40086310: // BC_DEAD_BINDER_DONE
-            payload = 8;
-            break;
-        case 0x400c630e: // BC_REQUEST_DEATH_NOTIFICATION
-        case 0x400c630f: // BC_CLEAR_DEATH_NOTIFICATION
-            payload = 12;
-            break;
-        case 0x630b: // BC_REGISTER_LOOPER
-        case 0x630c: // BC_ENTER_LOOPER
-        case 0x630d: // BC_EXIT_LOOPER
-            break;
-        default:
-            return;
-        }
+        if (!winand::ipc::binder::kernel::IsWriteCommand(command)) return;
+        const size_t payload = winand::ipc::binder::kernel::PayloadSize(command);
         if (payload > commands.size() - cursor) return;
         cursor += payload;
     }
@@ -2902,7 +2865,7 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
         if (file->kind == NodeKind::binder) {
             // Linux x86-64 Binder UAPI. Transactions need a Binder service backend.
             switch (static_cast<unsigned>(request)) {
-            case 0xc0046209: { // BINDER_VERSION
+            case winand::ipc::binder::kernel::binder_version: {
                 if (!argument) return fail(14);
                 constexpr int32_t protocol = 8;
                 SIZE_T written{};
@@ -2911,10 +2874,10 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                     return fail(14);
                 return 0;
             }
-            case 0x40046205: // BINDER_SET_MAX_THREADS
-            case 0x40046210: // BINDER_ENABLE_ONEWAY_SPAM_DETECTION
+            case winand::ipc::binder::kernel::binder_set_max_threads:
+            case winand::ipc::binder::kernel::binder_enable_oneway_spam_detection:
                 return argument ? 0 : fail(14);
-            case 0xc0306201: { // BINDER_WRITE_READ
+            case winand::ipc::binder::kernel::binder_write_read: {
                 if (!argument || !file->broker_lease) return fail(14);
                 BinderWriteRead64 write_read{};
                 SIZE_T copied{};
@@ -2949,13 +2912,19 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                     if (command_end - cursor < sizeof(command)) return fail(22);
                     std::memcpy(&command, packet.data() + cursor, sizeof(command));
                     cursor += sizeof(command);
-                    const size_t command_size = (command >> 16) & 0x3fff;
+                    if (!winand::ipc::binder::kernel::IsWriteCommand(command)) return fail(22);
+                    const size_t command_size = winand::ipc::binder::kernel::PayloadSize(command);
                     if (command_size > command_end - cursor) return fail(22);
-                    if (command == 0x40406300 || command == 0x40406301) {
+                    if (command == winand::ipc::binder::kernel::bc_transaction ||
+                        command == winand::ipc::binder::kernel::bc_reply) {
                         // Flatten the two guest buffers into the broker envelope.
                         for (size_t field = 0; field < 2; ++field) {
-                            const size_t size_field = cursor + 32 + field * 8;
-                            const size_t address_field = cursor + 48 + field * 8;
+                            const size_t size_field = cursor + offsetof(
+                                winand::ipc::binder::kernel::BinderTransactionData64, data_size) +
+                                field * sizeof(uint64_t);
+                            const size_t address_field = cursor + offsetof(
+                                winand::ipc::binder::kernel::BinderTransactionData64, buffer) +
+                                field * sizeof(uint64_t);
                             uint64_t length{}, address{};
                             std::memcpy(&length, packet.data() + size_field, sizeof(length));
                             std::memcpy(&address, packet.data() + address_field, sizeof(address));
@@ -2976,7 +2945,8 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                 }
 #if !defined(NDEBUG)
                 if (write_read.write_size >= 68 &&
-                    *reinterpret_cast<const uint32_t*>(packet.data() + sizeof(header)) == 0x40406300) {
+                    *reinterpret_cast<const uint32_t*>(packet.data() + sizeof(header)) ==
+                        winand::ipc::binder::kernel::bc_transaction) {
                     const auto* transaction = packet.data() + sizeof(header) + sizeof(uint32_t);
                     char diagnostic[160]{};
                     std::snprintf(diagnostic, sizeof(diagnostic),
@@ -3044,8 +3014,17 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                         std::memcpy(&command, response.data() + sizeof(result) + cursor,
                                     sizeof(command));
                         cursor += sizeof(command);
-                        if (command == 0x80407203 || command == 0x80407202) { // BR_REPLY / BR_TRANSACTION
-                            if (registered || result.read_bytes - cursor < 64) {
+                        if (!winand::ipc::binder::kernel::IsReadCommand(command)) {
+                            HeapFree(GetProcessHeap(), 0, reply_allocation);
+                            return fail(5);
+                        }
+                        const size_t command_size =
+                            winand::ipc::binder::kernel::PayloadSize(command);
+                        if (command == winand::ipc::binder::kernel::br_reply ||
+                            command == winand::ipc::binder::kernel::br_transaction) {
+                            if (registered || command_size != sizeof(
+                                    winand::ipc::binder::kernel::BinderTransactionData64) ||
+                                result.read_bytes - cursor < command_size) {
                                 HeapFree(GetProcessHeap(), 0, reply_allocation);
                                 return fail(5);
                             }
@@ -3080,13 +3059,13 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                                 }
                                 registered = true;
                             }
-                            cursor += 64;
-                        } else if (command == 0x7206 || command == 0x7205 ||
-                                   command == 0x7211 || command == 0x720c) {
-                            continue;
+                            cursor += command_size;
                         } else {
-                            HeapFree(GetProcessHeap(), 0, reply_allocation);
-                            return fail(5);
+                            if (command_size > result.read_bytes - cursor) {
+                                HeapFree(GetProcessHeap(), 0, reply_allocation);
+                                return fail(5);
+                            }
+                            cursor += command_size;
                         }
                     }
                     if (!registered) {

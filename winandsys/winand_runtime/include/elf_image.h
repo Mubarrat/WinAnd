@@ -70,6 +70,8 @@ public:
     void PublishDebugMapping(std::string_view host_path) noexcept;
     void* FindSymbol(std::string_view name) const;
     std::optional<TlsSymbol> FindTlsSymbol(std::string_view name) const;
+    void* MappingBase() const noexcept { return memory_; }
+    std::uint64_t MappingSize() const noexcept { return memory_size_; }
     struct AddressInfo {
         const char* path;
         void* base;
@@ -86,6 +88,7 @@ private:
         std::uint64_t size;
     };
     void* memory_ = nullptr;
+    std::uint64_t memory_size_ = 0;
     std::uint64_t tls_module_ = 0;
     std::uint64_t tls_size_ = 0;
     std::vector<std::pair<std::string, std::uint64_t>> tls_symbols_;

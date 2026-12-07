@@ -1,6 +1,7 @@
 #pragma once
 
 #include "winand/binder/fixed_string.hpp"
+#include "winand/binder/commands.hpp"
 
 #include <array>
 #include <bit>
@@ -120,7 +121,7 @@ public:
         const auto marker = ReadU32();
         const auto descriptor = ReadString16();
         if (!strict_mode || !work_source || !marker || !descriptor ||
-            *marker.value != UINT32_C(0x53595354)) return false;
+            *marker.value != kernel::system_interface_token) return false;
         constexpr auto expected = Descriptor.view();
         if (descriptor.value->size() != expected.size()) return false;
         for (size_t index = 0; index < expected.size(); ++index) {
@@ -179,6 +180,10 @@ public:
                 values.push_back(std::move(*value.value));
             }
             return {std::move(values), ParcelError::none};
+        } else if constexpr (requires(ParcelReader& reader) {
+            { T::ReadParcel(reader) } -> std::same_as<ParcelResult<T>>;
+        }) {
+            return T::ReadParcel(*this);
         } else {
             static_assert(!sizeof(T), "Unsupported AIDL Parcel argument type");
         }

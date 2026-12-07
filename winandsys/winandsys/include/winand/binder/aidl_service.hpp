@@ -3,6 +3,8 @@
 #include "winand/binder/aggregate.hpp"
 #include "winand/binder/aidl.hpp"
 
+#include <algorithm>
+#include <array>
 #include <concepts>
 #include <cstdint>
 #include <span>
@@ -29,10 +31,15 @@ class AidlService {
                   "AIDL method descriptor does not match its interface");
 
 public:
-    static constexpr uint32_t interface_transaction = UINT32_C(0x5f4e5446);
-    static constexpr uint32_t ping_transaction = UINT32_C(0x5f504e47);
+    static constexpr uint32_t interface_transaction = binder::interface_transaction;
+    static constexpr uint32_t ping_transaction = binder::ping_transaction;
 
 private:
+    struct DispatchEntry {
+        uint32_t code;
+        bool (*invoke)(ParcelReader&, ParcelWriter&);
+    };
+
     template <typename Method>
     static bool Invoke(ParcelReader& reader, ParcelWriter& writer) {
         auto arguments = ReadParcelTuple<typename Method::args_type>::Read(reader);
@@ -52,6 +59,17 @@ private:
         return true;
     }
 
+    static consteval auto BuildDispatchTable() {
+        std::array<DispatchEntry, sizeof...(Methods)> entries{{
+            DispatchEntry{Methods::code, &Invoke<Methods>}...}};
+        std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) {
+            return left.code < right.code;
+        });
+        return entries;
+    }
+
+    inline static constexpr auto dispatch_table = BuildDispatchTable();
+
 public:
     static bool Reply(uint32_t code, std::span<const std::byte> parcel,
                       std::vector<std::byte>& result) {
@@ -65,12 +83,12 @@ public:
 
         ParcelReader reader(parcel);
         if (!reader.template VerifyInterfaceToken<Descriptor>()) return false;
-        bool code_matched = false;
-        bool dispatched = false;
-        static_cast<void>(((Methods::code == code
-            ? (code_matched = true, dispatched = Invoke<Methods>(reader, writer), true)
-            : false) || ...));
-        if (code_matched) return dispatched;
+        const auto method = std::lower_bound(dispatch_table.begin(), dispatch_table.end(), code,
+            [](const DispatchEntry& entry, uint32_t requested) {
+                return entry.code < requested;
+            });
+        if (method != dispatch_table.end() && method->code == code)
+            return method->invoke(reader, writer);
         if constexpr (requires {
             { Derived::HandleRaw(code, reader, writer) } -> std::same_as<bool>;
         }) {

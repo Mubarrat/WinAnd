@@ -1,6 +1,7 @@
 #pragma once
 
 #include "winand/binder/fixed_string.hpp"
+#include "winand/binder/commands.hpp"
 #include "winand/binder/parcel.hpp"
 
 #include <algorithm>
@@ -9,8 +10,16 @@
 #include <optional>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 
 namespace winand::ipc::binder {
+
+inline constexpr uint32_t interface_transaction = kernel::FourCC<'_', 'N', 'T', 'F'>();
+inline constexpr uint32_t ping_transaction = kernel::FourCC<'_', 'P', 'N', 'G'>();
+
+static_assert(interface_transaction == UINT32_C(0x5f4e5446));
+static_assert(ping_transaction == UINT32_C(0x5f504e47));
 
 template <FixedString Descriptor, uint32_t Code, typename Reply, typename... Args>
 struct AidlMethod {
@@ -54,11 +63,11 @@ struct ServiceEntry {
 template <typename... Entries>
 class ServiceMap final {
     static constexpr size_t size_ = sizeof...(Entries);
-    using EntryArray = std::array<std::pair<std::string_view, uint32_t>, size_>;
+    using Value = std::common_type_t<decltype(Entries::value)...>;
+    using EntryArray = std::array<std::pair<std::string_view, Value>, size_>;
 
     static consteval EntryArray MakeEntries() {
-        EntryArray entries{{std::pair{Entries::name.view(),
-                                      static_cast<uint32_t>(Entries::value)}...}};
+        EntryArray entries{{std::pair{Entries::name.view(), Entries::value}...}};
         std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) {
             return left.first < right.first;
         });
@@ -72,14 +81,14 @@ class ServiceMap final {
 public:
     static constexpr auto entries = MakeEntries();
 
-    static constexpr std::optional<uint32_t> Find(std::string_view name) noexcept {
+    static constexpr std::optional<Value> Find(std::string_view name) noexcept {
         const auto found = std::lower_bound(entries.begin(), entries.end(), name,
             [](const auto& entry, std::string_view key) { return entry.first < key; });
         if (found == entries.end() || found->first != name) return std::nullopt;
         return found->second;
     }
 
-    static constexpr std::optional<uint32_t> Find(std::u16string_view name) noexcept {
+    static constexpr std::optional<Value> Find(std::u16string_view name) noexcept {
         const auto less = [](std::string_view left, std::u16string_view right) {
             const size_t common = std::min(left.size(), right.size());
             for (size_t index = 0; index < common; ++index) {

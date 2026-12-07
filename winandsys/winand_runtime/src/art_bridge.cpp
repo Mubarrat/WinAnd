@@ -699,6 +699,16 @@ public:
             std::to_wstring(maximum_workers) + L"; mapping took " +
             std::to_wstring(mapping_elapsed) + L" microseconds",
             path.filename().wstring());
+        for (const auto& [image_path, node] : graph) {
+            static_cast<void>(node);
+            const auto image = images_.find(image_path);
+            if (image == images_.end() || !image->second) continue;
+            RecordDiagnostic(L"elf.image.mapping", L"elf.loading", L"information",
+                L"base=" + std::to_wstring(reinterpret_cast<std::uintptr_t>(
+                    image->second->MappingBase())) + L"; size=" +
+                    std::to_wstring(image->second->MappingSize()),
+                image_path.filename().wstring());
+        }
 
         const auto initialization_started = std::chrono::steady_clock::now();
         for (size_t index = 0; index < initialization_order.size(); ++index) {

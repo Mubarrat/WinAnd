@@ -489,7 +489,10 @@ subset of ServiceManager registration and lookup, Android 17 kernel Parcel and
 typed `Service` return encoding, cross-process synchronous transactions, Binder
 object translation, and death notifications. Built-in service implementations
 are split into nested service files and use the C++20 AIDL dispatch engine for
-typed methods and validated raw fallbacks. They cover a partial
+typed methods and validated raw fallbacks. A compile-time service registry
+selects built-in reply handlers, and shared consteval Binder command
+definitions keep ioctl layouts and command payload sizes consistent between
+the broker and Bionic client. They cover a partial
 `IDisplayManager`, notification channel operations, and existing PackageManager,
 ActivityTaskManager, ActivityClientController, JobScheduler, and Connectivity
 subsets. Binder FDs, complete driver reference accounting, unimplemented

@@ -374,6 +374,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!memory_)
         throw std::runtime_error("Cannot allocate ELF module memory");
+    memory_size_ = allocation_size;
 
     try {
         auto* base = static_cast<char*>(memory_);
@@ -1113,6 +1114,8 @@ void Image::Release() noexcept {
     if (registered_) winand_unregister_image(memory_);
     if (tls_module_) winand_tls_unregister(tls_module_);
     VirtualFree(memory_, 0, MEM_RELEASE);
+    memory_ = nullptr;
+    memory_size_ = 0;
 }
 
 void* Image::FindFunction(std::string_view name) const {
