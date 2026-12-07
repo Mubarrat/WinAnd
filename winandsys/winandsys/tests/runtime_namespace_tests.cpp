@@ -236,6 +236,473 @@ bool broker_decodes_binder_commands(const winand::ipc::BrokerLease& lease) {
         malformed_reply.read_bytes == 0;
 }
 
+void append_test_u32(std::vector<std::byte>& data, uint32_t value) {
+    const auto* bytes = reinterpret_cast<const std::byte*>(&value);
+    data.insert(data.end(), bytes, bytes + sizeof(value));
+}
+
+void append_test_u64(std::vector<std::byte>& data, uint64_t value) {
+    const auto* bytes = reinterpret_cast<const std::byte*>(&value);
+    data.insert(data.end(), bytes, bytes + sizeof(value));
+}
+
+void append_test_string16(std::vector<std::byte>& data, std::u16string_view value) {
+    append_test_u32(data, static_cast<uint32_t>(value.size()));
+    const auto* bytes = reinterpret_cast<const std::byte*>(value.data());
+    data.insert(data.end(), bytes, bytes + value.size() * sizeof(char16_t));
+    append_test_u32(data, 0);
+    while (data.size() % 4) data.push_back(std::byte{0});
+}
+
+std::vector<std::byte> service_manager_transaction(uint32_t code,
+                                                    std::span<const std::byte> parcel,
+                                                    std::span<const uint64_t> offsets) {
+    using namespace winand::ipc;
+    constexpr uint32_t bc_transaction = 0x40406300;
+    BinderTransportRequest header{binder_transport_magic, binder_transport_version,
+        binder_transport_write_read, 68, 512};
+    std::vector<std::byte> request(sizeof(header) + header.write_bytes);
+    std::memcpy(request.data(), &header, sizeof(header));
+    std::memcpy(request.data() + sizeof(header), &bc_transaction, sizeof(bc_transaction));
+    auto* transaction = request.data() + sizeof(header) + sizeof(bc_transaction);
+    std::memcpy(transaction + 16, &code, sizeof(code));
+    const uint64_t data_size = parcel.size();
+    const uint64_t offsets_size = offsets.size_bytes();
+    const uint64_t data_offset = request.size();
+    const uint64_t offsets_offset = offsets_size ? data_offset + data_size : 0;
+    std::memcpy(transaction + 32, &data_size, sizeof(data_size));
+    std::memcpy(transaction + 40, &offsets_size, sizeof(offsets_size));
+    std::memcpy(transaction + 48, &data_offset, sizeof(data_offset));
+    std::memcpy(transaction + 56, &offsets_offset, sizeof(offsets_offset));
+    request.insert(request.end(), parcel.begin(), parcel.end());
+    const auto* offset_bytes = reinterpret_cast<const std::byte*>(offsets.data());
+    request.insert(request.end(), offset_bytes, offset_bytes + offsets_size);
+    return request;
+}
+
+bool broker_registers_and_finds_a_local_service(const winand::ipc::BrokerLease& lease) {
+    using namespace winand::ipc;
+    constexpr std::u16string_view service_manager_descriptor = u"android.os.IServiceManager";
+    constexpr std::u16string_view service_name = u"test.winand.echo";
+    constexpr uint64_t local_binder = 0x12345678;
+    constexpr uint64_t local_cookie = 0x87654321;
+    std::vector<std::byte> registration;
+    append_test_u32(registration, 0); // strict-mode policy
+    append_test_u32(registration, UINT32_MAX); // work-source UID
+    append_test_string16(registration, service_manager_descriptor);
+    append_test_string16(registration, service_name);
+    const uint64_t binder_offset = registration.size();
+    append_test_u32(registration, 0x73622a85); // BINDER_TYPE_BINDER
+    append_test_u32(registration, 0); // flags
+    append_test_u64(registration, local_binder);
+    append_test_u64(registration, local_cookie);
+    append_test_u32(registration, 0); // Binder stability
+    append_test_u32(registration, 0); // allowIsolated
+    append_test_u32(registration, 8); // dump priority
+    const std::array<uint64_t, 1> registration_offsets{binder_offset};
+    const auto added = lease.Exchange(service_manager_transaction(5, registration,
+                                                                   registration_offsets));
+    if (added.size() != sizeof(BinderTransportReply) + 72 + 4) {
+        std::cerr << "ServiceManager add response size=" << added.size() << '\n';
+        return false;
+    }
+    BinderTransportReply add_reply{};
+    std::memcpy(&add_reply, added.data(), sizeof(add_reply));
+    uint32_t add_status = UINT32_MAX;
+    std::memcpy(&add_status, added.data() + sizeof(add_reply) + add_reply.read_bytes,
+                sizeof(add_status));
+    if (add_reply.status || add_reply.read_bytes != 72 || add_reply.payload_bytes != 4 ||
+        add_status != 0) {
+        std::cerr << "ServiceManager add status=" << add_reply.status << " read=" << add_reply.read_bytes
+                  << " payload=" << add_reply.payload_bytes << " result=" << add_status << '\n';
+        return false;
+    }
+
+    std::vector<std::byte> list_request;
+    append_test_u32(list_request, 0);
+    append_test_u32(list_request, UINT32_MAX);
+    append_test_string16(list_request, service_manager_descriptor);
+    append_test_u32(list_request, 15); // DUMP_FLAG_PRIORITY_ALL
+    const auto listed = lease.Exchange(service_manager_transaction(6, list_request, {}));
+    if (listed.size() < sizeof(BinderTransportReply) + 72 + 12) {
+        std::cerr << "ServiceManager list response size=" << listed.size() << '\n';
+        return false;
+    }
+    BinderTransportReply list_reply{};
+    std::memcpy(&list_reply, listed.data(), sizeof(list_reply));
+    if (list_reply.status || list_reply.read_bytes != 72) return false;
+    const size_t list_offset = sizeof(list_reply) + list_reply.read_bytes;
+    uint32_t listed_count{}, listed_name_length{};
+    std::memcpy(&listed_count, listed.data() + list_offset + 4, sizeof(listed_count));
+    std::memcpy(&listed_name_length, listed.data() + list_offset + 8, sizeof(listed_name_length));
+    if (listed_count != 1 || listed_name_length != service_name.size() ||
+        std::memcmp(listed.data() + list_offset + 12, service_name.data(),
+                    service_name.size() * sizeof(char16_t)) != 0) return false;
+
+    std::vector<std::byte> lookup;
+    append_test_u32(lookup, 0);
+    append_test_u32(lookup, UINT32_MAX);
+    append_test_string16(lookup, service_manager_descriptor);
+    append_test_string16(lookup, service_name);
+    const auto found = lease.Exchange(service_manager_transaction(4, lookup, {}));
+    if (found.size() != sizeof(BinderTransportReply) + 72 + 56) {
+        BinderTransportReply failure{};
+        if (found.size() >= sizeof(failure)) std::memcpy(&failure, found.data(), sizeof(failure));
+        std::cerr << "ServiceManager lookup response size=" << found.size()
+                  << " status=" << failure.status << " consumed=" << failure.write_consumed << '\n';
+        return false;
+    }
+    BinderTransportReply find_reply{};
+    std::memcpy(&find_reply, found.data(), sizeof(find_reply));
+    if (find_reply.status || find_reply.read_bytes != 72 || find_reply.payload_bytes != 56) {
+        std::cerr << "ServiceManager lookup status=" << find_reply.status << " read=" << find_reply.read_bytes
+                  << " payload=" << find_reply.payload_bytes << '\n';
+        return false;
+    }
+    const size_t parcel_offset = sizeof(find_reply) + find_reply.read_bytes;
+    uint32_t object_type = 0;
+    uint64_t found_binder = 0;
+    uint64_t found_cookie = 0;
+    std::memcpy(&object_type, found.data() + parcel_offset + 16, sizeof(object_type));
+    std::memcpy(&found_binder, found.data() + parcel_offset + 24, sizeof(found_binder));
+    std::memcpy(&found_cookie, found.data() + parcel_offset + 32, sizeof(found_cookie));
+    const bool found_object = object_type == 0x73622a85 && found_binder == local_binder &&
+        found_cookie == local_cookie;
+    if (!found_object)
+        std::cerr << "ServiceManager object type=" << std::hex << object_type << " binder=" << found_binder
+                  << " cookie=" << found_cookie << std::dec << '\n';
+    return found_object;
+}
+
+int run_remote_binder_service(const wchar_t* runtime, const wchar_t* broker,
+                              const wchar_t* ready_name, const wchar_t* stop_name) {
+    using namespace winand::ipc;
+    HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_name);
+    HANDLE stop = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, stop_name);
+    if (!ready || !stop) return 2;
+    const auto lease = BrokerLease::Connect(runtime, broker);
+    std::vector<std::byte> registration;
+    append_test_u32(registration, 0);
+    append_test_u32(registration, UINT32_MAX);
+    append_test_string16(registration, u"android.os.IServiceManager");
+    append_test_string16(registration, u"test.winand.remote");
+    const uint64_t binder_offset = registration.size();
+    append_test_u32(registration, 0x73622a85);
+    append_test_u32(registration, 0);
+    append_test_u64(registration, 0x11223344);
+    append_test_u64(registration, 0x55667788);
+    append_test_u32(registration, 0); // Stability
+    append_test_u32(registration, 0); // allowIsolated
+    append_test_u32(registration, 8); // dump priority
+    const std::array<uint64_t, 1> offsets{binder_offset};
+    const auto added = lease.Exchange(service_manager_transaction(5, registration, offsets));
+    if (added.size() != sizeof(BinderTransportReply) + 76) return 3;
+    SetEvent(ready);
+
+    BinderTransportRequest read_header{binder_transport_magic, binder_transport_version,
+        binder_transport_write_read, 0, 512};
+    std::vector<std::byte> read_request(sizeof(read_header));
+    std::memcpy(read_request.data(), &read_header, sizeof(read_header));
+    const ULONGLONG deadline = GetTickCount64() + 10000;
+    while (GetTickCount64() < deadline && WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
+        const auto incoming = lease.Exchange(read_request);
+        if (incoming.size() < sizeof(BinderTransportReply)) return 4;
+        BinderTransportReply response{};
+        std::memcpy(&response, incoming.data(), sizeof(response));
+        if (response.status) return 5;
+        if (response.read_bytes < 4) {
+            Sleep(10);
+            continue;
+        }
+        uint32_t command{};
+        std::memcpy(&command, incoming.data() + sizeof(response), sizeof(command));
+        if (command == 0x720c) {
+            Sleep(10);
+            continue;
+        }
+        if (command != 0x80407202 || response.read_bytes < 68)
+            return 6;
+        uint32_t code{};
+        uint64_t data_size{}, offsets_size{};
+        std::memcpy(&code, incoming.data() + sizeof(response) + 4 + 16, sizeof(code));
+        std::memcpy(&data_size, incoming.data() + sizeof(response) + 4 + 32, sizeof(data_size));
+        std::memcpy(&offsets_size, incoming.data() + sizeof(response) + 4 + 40, sizeof(offsets_size));
+        const size_t payload_offset = sizeof(response) + response.read_bytes;
+        uint32_t message{};
+        uint32_t object_type{}, object_handle{};
+        if (code == 0x46 && data_size == sizeof(uint32_t) && offsets_size == 0 &&
+            response.payload_bytes == sizeof(uint32_t)) {
+            SetEvent(stop);
+            return 0;
+        }
+        if (code != 0x45 || data_size != 32 || offsets_size != 8 || response.payload_bytes != 40)
+            return 7;
+        std::memcpy(&message, incoming.data() + payload_offset, sizeof(message));
+        std::memcpy(&object_type, incoming.data() + payload_offset + 4, sizeof(object_type));
+        std::memcpy(&object_handle, incoming.data() + payload_offset + 12, sizeof(object_handle));
+        if (message != 0x50494e47 || object_type != 0x73682a85 || object_handle == 0) return 8;
+
+        const uint32_t bc_reply = 0x40406301;
+        const uint32_t reply_message = 0x504f4e47;
+        BinderTransportRequest reply_header{binder_transport_magic, binder_transport_version,
+            binder_transport_write_read, 68, 512};
+        std::vector<std::byte> reply_data;
+        append_test_u32(reply_data, reply_message);
+        append_test_u32(reply_data, 0x73622a85);
+        append_test_u32(reply_data, 0);
+        append_test_u64(reply_data, 0xaabbccdd);
+        append_test_u64(reply_data, 0xddeeffaa);
+        append_test_u32(reply_data, 0); // Binder stability.
+        const uint64_t reply_object_offset = sizeof(reply_message);
+        const uint64_t reply_offsets_offset = sizeof(reply_header) + reply_header.write_bytes + reply_data.size();
+        std::vector<std::byte> reply_request(sizeof(reply_header) + reply_header.write_bytes +
+            reply_data.size() + sizeof(reply_object_offset));
+        std::memcpy(reply_request.data(), &reply_header, sizeof(reply_header));
+        auto* transaction = reply_request.data() + sizeof(reply_header) + sizeof(bc_reply);
+        std::memcpy(reply_request.data() + sizeof(reply_header), &bc_reply, sizeof(bc_reply));
+        std::memcpy(transaction + 16, &code, sizeof(code));
+        const uint64_t reply_size = reply_data.size();
+        const uint64_t reply_offsets_size = sizeof(reply_object_offset);
+        const uint64_t reply_offset = sizeof(reply_header) + reply_header.write_bytes;
+        std::memcpy(transaction + 32, &reply_size, sizeof(reply_size));
+        std::memcpy(transaction + 40, &reply_offsets_size, sizeof(reply_offsets_size));
+        std::memcpy(transaction + 48, &reply_offset, sizeof(reply_offset));
+        std::memcpy(transaction + 56, &reply_offsets_offset, sizeof(reply_offsets_offset));
+        std::memcpy(reply_request.data() + reply_offset, reply_data.data(), reply_data.size());
+        std::memcpy(reply_request.data() + reply_offsets_offset, &reply_object_offset,
+                    sizeof(reply_object_offset));
+        const auto replied = lease.Exchange(reply_request);
+        if (replied.size() < sizeof(BinderTransportReply)) return 9;
+    }
+    return 10;
+}
+
+bool broker_routes_a_sync_transaction_to_a_remote_service(
+    const std::filesystem::path& runtime, const std::filesystem::path& broker,
+    const winand::ipc::BrokerLease& lease) {
+    using namespace winand::ipc;
+    const std::wstring stem = L"Local\\WinAndBinderPeer_" +
+        std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+    const std::wstring ready_name = stem + L"_Ready";
+    const std::wstring stop_name = stem + L"_Stop";
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, ready_name.c_str());
+    HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, stop_name.c_str());
+    if (!ready || !stop) return false;
+    wchar_t executable[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
+    if (!length || length >= MAX_PATH) return false;
+    std::wstring command = quote_argument(executable) + L" --binder-service " +
+        quote_argument(runtime.wstring()) + L" " + quote_argument(broker.wstring()) + L" " +
+        quote_argument(ready_name) + L" " + quote_argument(stop_name);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) return false;
+    CloseHandle(process.hThread);
+    HANDLE startup_waits[]{ready, process.hProcess};
+    const DWORD startup_wait = WaitForMultipleObjects(2, startup_waits, FALSE, 10000);
+    const bool ready_signaled = startup_wait == WAIT_OBJECT_0;
+    if (startup_wait == WAIT_OBJECT_0 + 1) {
+        DWORD early_exit{};
+        GetExitCodeProcess(process.hProcess, &early_exit);
+        std::cerr << "Binder peer child exited during registration: " << early_exit << '\n';
+    }
+    if (!ready_signaled) std::cerr << "Binder peer did not register before timeout\n";
+    bool routed = false;
+    bool death_registered = false;
+    bool death_notified = false;
+    uint32_t remote_handle{};
+    if (ready_signaled) {
+        std::vector<std::byte> lookup;
+        append_test_u32(lookup, 0);
+        append_test_u32(lookup, UINT32_MAX);
+        append_test_string16(lookup, u"android.os.IServiceManager");
+        append_test_string16(lookup, u"test.winand.remote");
+        const auto found = lease.Exchange(service_manager_transaction(4, lookup, {}));
+        if (found.size() >= sizeof(BinderTransportReply) + 128) {
+            BinderTransportReply manager_reply{};
+            std::memcpy(&manager_reply, found.data(), sizeof(manager_reply));
+            const size_t parcel_offset = sizeof(manager_reply) + manager_reply.read_bytes;
+            uint32_t object_type{}, handle{};
+            std::memcpy(&object_type, found.data() + parcel_offset + 16, sizeof(object_type));
+            std::memcpy(&handle, found.data() + parcel_offset + 24, sizeof(handle));
+            remote_handle = handle;
+            if (!manager_reply.status && object_type == 0x73682a85 && handle != 0) {
+                const uint32_t ping = 0x50494e47;
+                std::vector<std::byte> message_with_object;
+                append_test_u32(message_with_object, ping);
+                append_test_u32(message_with_object, 0x73622a85);
+                append_test_u32(message_with_object, 0);
+                append_test_u64(message_with_object, 0x12344321);
+                append_test_u64(message_with_object, 0x98761234);
+                append_test_u32(message_with_object, 0); // Binder stability.
+                const std::array<uint64_t, 1> object_offsets{sizeof(uint32_t)};
+                auto request = service_manager_transaction(0x45, message_with_object, object_offsets);
+                auto* transaction = request.data() + sizeof(BinderTransportRequest) + 4;
+                std::memcpy(transaction, &handle, sizeof(handle));
+                const auto sent = lease.Exchange(request);
+                BinderTransportReply sent_reply{};
+                if (sent.size() >= sizeof(sent_reply))
+                    std::memcpy(&sent_reply, sent.data(), sizeof(sent_reply));
+                if (!sent_reply.status && sent_reply.read_bytes == 4) {
+                    BinderTransportRequest read_header{binder_transport_magic,
+                        binder_transport_version, binder_transport_write_read, 0, 512};
+                    std::vector<std::byte> read_request(sizeof(read_header));
+                    std::memcpy(read_request.data(), &read_header, sizeof(read_header));
+                    const ULONGLONG deadline = GetTickCount64() + 10000;
+                    while (GetTickCount64() < deadline) {
+                        const auto reply = lease.Exchange(read_request);
+                        if (reply.size() < sizeof(BinderTransportReply)) break;
+                        BinderTransportReply transaction_reply{};
+                        std::memcpy(&transaction_reply, reply.data(), sizeof(transaction_reply));
+                        if (transaction_reply.status) break;
+                        if (transaction_reply.read_bytes >= 68) {
+                            uint32_t reply_command{}, reply_code{}, data_size{};
+                            std::memcpy(&reply_command, reply.data() + sizeof(transaction_reply), 4);
+                            std::memcpy(&reply_code, reply.data() + sizeof(transaction_reply) + 4 + 16, 4);
+                            std::memcpy(&data_size, reply.data() + sizeof(transaction_reply) + 4 + 32, 4);
+                            uint64_t reply_offsets_size{};
+                            std::memcpy(&reply_offsets_size, reply.data() + sizeof(transaction_reply) +
+                                4 + 40, sizeof(reply_offsets_size));
+                            if (reply_command == 0x80407203 && reply_code == 0x45 && data_size == 32 &&
+                                reply_offsets_size == sizeof(uint64_t) && transaction_reply.payload_bytes == 40) {
+                                uint32_t pong{};
+                                uint32_t object_type{}, reply_handle{};
+                                std::memcpy(&pong, reply.data() + sizeof(transaction_reply) +
+                                    transaction_reply.read_bytes, sizeof(pong));
+                                const size_t payload = sizeof(transaction_reply) + transaction_reply.read_bytes;
+                                std::memcpy(&object_type, reply.data() + payload + 4, sizeof(object_type));
+                                std::memcpy(&reply_handle, reply.data() + payload + 12, sizeof(reply_handle));
+                                routed = pong == 0x504f4e47 && object_type == 0x73682a85 && reply_handle != 0;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    uint32_t first_command{}, second_command{};
+                    if (sent_reply.read_bytes >= 4)
+                        std::memcpy(&first_command, sent.data() + sizeof(sent_reply), 4);
+                    if (sent_reply.read_bytes >= 8)
+                        std::memcpy(&second_command, sent.data() + sizeof(sent_reply) + 4, 4);
+                    std::cerr << "Binder peer send status=" << sent_reply.status
+                              << " read=" << sent_reply.read_bytes << " bytes=" << sent.size()
+                              << " commands=0x" << std::hex << first_command << ",0x" << second_command
+                              << std::dec << '\n';
+                }
+                if (routed) {
+                    constexpr uint32_t request_death_notification = 0x400c630e;
+                    constexpr uint64_t death_cookie = 0xdecafbad12345678;
+                    BinderTransportRequest death_header{binder_transport_magic,
+                        binder_transport_version, binder_transport_write_read, 16, 512};
+                    std::vector<std::byte> death_request(sizeof(death_header));
+                    std::memcpy(death_request.data(), &death_header, sizeof(death_header));
+                    append_test_u32(death_request, request_death_notification);
+                    append_test_u32(death_request, handle);
+                    append_test_u64(death_request, death_cookie);
+                    const auto registered = lease.Exchange(death_request);
+                    BinderTransportReply death_reply{};
+                    if (registered.size() >= sizeof(death_reply))
+                        std::memcpy(&death_reply, registered.data(), sizeof(death_reply));
+                    death_registered = death_reply.status == 0;
+                }
+            } else {
+                std::cerr << "Binder peer lookup status=" << manager_reply.status
+                          << " type=0x" << std::hex << object_type << " handle=" << handle << std::dec << '\n';
+            }
+        } else {
+            std::cerr << "Binder peer lookup response bytes=" << found.size() << '\n';
+        }
+    }
+    bool pending_call_sent = false;
+    if (death_registered) {
+        std::vector<std::byte> pending_payload;
+        append_test_u32(pending_payload, 0x12345678);
+        auto pending_request = service_manager_transaction(0x46, pending_payload, {});
+        auto* pending_transaction = pending_request.data() + sizeof(BinderTransportRequest) + 4;
+        std::memcpy(pending_transaction, &remote_handle, sizeof(remote_handle));
+        const auto sent_pending = lease.Exchange(pending_request);
+        if (sent_pending.size() >= sizeof(BinderTransportReply)) {
+            BinderTransportReply response{};
+            std::memcpy(&response, sent_pending.data(), sizeof(response));
+            pending_call_sent = response.status == 0 && response.read_bytes == 4;
+        }
+    } else {
+        SetEvent(stop);
+    }
+    const DWORD waited = WaitForSingleObject(process.hProcess, 12000);
+    DWORD exit_code = 1;
+    if (waited == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &exit_code);
+    else TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+    bool service_removed = false;
+    if (death_registered && pending_call_sent && waited == WAIT_OBJECT_0) {
+        const ULONGLONG removal_deadline = GetTickCount64() + 5000;
+        while (GetTickCount64() < removal_deadline && !service_removed) {
+            std::vector<std::byte> lookup_after_exit;
+            append_test_u32(lookup_after_exit, 0);
+            append_test_u32(lookup_after_exit, UINT32_MAX);
+            append_test_string16(lookup_after_exit, u"android.os.IServiceManager");
+            append_test_string16(lookup_after_exit, u"test.winand.remote");
+            const auto removed = lease.Exchange(service_manager_transaction(4, lookup_after_exit, {}));
+            if (removed.size() >= sizeof(BinderTransportReply) + 48) {
+                BinderTransportReply response{};
+                std::memcpy(&response, removed.data(), sizeof(response));
+                const size_t parcel = sizeof(response) + response.read_bytes;
+                uint32_t object_type{};
+                uint64_t binder{};
+                std::memcpy(&object_type, removed.data() + parcel + 16, sizeof(object_type));
+                std::memcpy(&binder, removed.data() + parcel + 24, sizeof(binder));
+                service_removed = response.status == 0 && object_type == 0x73622a85 && binder == 0;
+            }
+            if (!service_removed) Sleep(25);
+        }
+    }
+    bool pending_call_failed = false;
+    if (death_registered && service_removed && waited == WAIT_OBJECT_0) {
+        BinderTransportRequest read_header{binder_transport_magic,
+            binder_transport_version, binder_transport_write_read, 12, 512};
+        std::vector<std::byte> read_request(sizeof(read_header));
+        std::memcpy(read_request.data(), &read_header, sizeof(read_header));
+        append_test_u32(read_request, 0x40086303); // BC_FREE_BUFFER is a nonblocking poll here.
+        append_test_u64(read_request, 0);
+        const ULONGLONG death_deadline = GetTickCount64() + 5000;
+        while (GetTickCount64() < death_deadline) {
+            const auto reply = lease.Exchange(read_request);
+            if (reply.size() < sizeof(BinderTransportReply)) break;
+            BinderTransportReply response{};
+            std::memcpy(&response, reply.data(), sizeof(response));
+            if (response.status) break;
+            if (response.read_bytes >= 12) {
+                uint32_t command{};
+                uint64_t cookie{};
+                std::memcpy(&command, reply.data() + sizeof(response), sizeof(command));
+                std::memcpy(&cookie, reply.data() + sizeof(response) + sizeof(command), sizeof(cookie));
+                death_notified = command == 0x8008720f && cookie == 0xdecafbad12345678;
+            }
+            if (response.read_bytes == 4) {
+                uint32_t command{};
+                std::memcpy(&command, reply.data() + sizeof(response), sizeof(command));
+                pending_call_failed = command == 0x7205;
+            }
+            if (death_notified && pending_call_failed) break;
+            Sleep(10);
+        }
+    }
+    CloseHandle(process.hProcess);
+    CloseHandle(ready);
+    CloseHandle(stop);
+    if (!routed || !death_registered || !pending_call_sent || !service_removed ||
+        !death_notified || !pending_call_failed ||
+        waited != WAIT_OBJECT_0 || exit_code != 0)
+        std::cerr << "Binder peer result routed=" << routed << " wait=" << waited
+                  << " child_exit=" << exit_code << " death_registered=" << death_registered
+                  << " pending_call_sent=" << pending_call_sent << " service_removed=" << service_removed
+                  << " death_notified=" << death_notified << " pending_call_failed=" << pending_call_failed << '\n';
+    return routed && death_registered && pending_call_sent && service_removed && death_notified &&
+        pending_call_failed &&
+        waited == WAIT_OBJECT_0 && exit_code == 0;
+}
+
 bool namespace_and_runtime_info_are_shared_by_same_runtime() {
     TemporaryInstallations installs;
     if (!installs.valid()) return false;
@@ -280,6 +747,9 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
     const bool first_exchange = transport_echoes_across_processes(first);
     const bool second_exchange = transport_echoes_across_processes(second);
     const bool binder_commands = broker_decodes_binder_commands(first);
+    const bool service_registry = broker_registers_and_finds_a_local_service(first);
+    const bool peer_transaction = broker_routes_a_sync_transaction_to_a_remote_service(
+        installs.first(), broker, first);
     first = {};
     second = {};
     other = {};
@@ -314,9 +784,12 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
     if (!first_exchange) std::wcerr << L"First client exchange failed\n";
     if (!second_exchange) std::wcerr << L"Second client exchange failed\n";
     if (!binder_commands) std::wcerr << L"Binder command decoding assertion failed\n";
+    if (!service_registry) std::wcerr << L"Binder ServiceManager registration assertion failed\n";
+    if (!peer_transaction) std::wcerr << L"Binder cross-process transaction assertion failed\n";
     if (!idle_shutdown) std::wcerr << L"Idle broker shutdown assertion failed\n";
     if (!broker_restarted) std::wcerr << L"Broker restart after idle shutdown assertion failed\n";
     return isolated && shared && child_attached && first_exchange && second_exchange && binder_commands &&
+        service_registry && peer_transaction &&
         idle_shutdown && broker_restarted;
 }
 
@@ -328,6 +801,8 @@ int wmain(int argc, wchar_t** argv) {
             const auto lease = winand::ipc::BrokerLease::Connect(argv[2], argv[3]);
             return lease.process_id() && transport_echoes_across_processes(lease) ? 0 : 1;
         }
+        if (argc == 6 && std::wstring_view(argv[1]) == L"--binder-service")
+            return run_remote_binder_service(argv[2], argv[3], argv[4], argv[5]);
         if (argc == 3 && std::wstring_view(argv[1]) == L"--join") {
             const auto identity = winand::ipc::ResolveRuntimeIdentity(argv[2]);
             auto name_space = winand::ipc::PrivateNamespace::OpenOrCreate(identity);

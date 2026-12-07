@@ -14,8 +14,8 @@ Prepared syscall images retain original ELF addresses and debug mapping paths.
 Disassembly of a loaded prepared syscall shows `ud2` where the original ELF
 contains `syscall`. Only registered guest addresses are dispatched by the
 runtime. See the [native translation design](../docs/design/1-AOT-Translation.md).
-The current Binder transaction limitation and proposed broker are documented
-in the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md).
+The supported Binder transport subset and remaining broker limitations are
+documented in the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md).
 
 ## VS Code
 

@@ -3022,7 +3022,7 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                         std::memcpy(&command, response.data() + sizeof(result) + cursor,
                                     sizeof(command));
                         cursor += sizeof(command);
-                        if (command == 0x80407203) { // BR_REPLY
+                        if (command == 0x80407203 || command == 0x80407202) { // BR_REPLY / BR_TRANSACTION
                             if (registered || result.read_bytes - cursor < 64) {
                                 HeapFree(GetProcessHeap(), 0, reply_allocation);
                                 return fail(5);

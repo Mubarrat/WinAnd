@@ -59,8 +59,10 @@
 #include <cstring>
 #include <source_location>
 #include <string>
+#include <string_view>
 #include <atomic>
 #include <thread>
+#include <vector>
 #include "libc/errno.h"
 
 namespace {
@@ -1168,6 +1170,28 @@ void binder_descriptor_supports_driver_initialization() {
     const uint32_t check_service2_transaction = 4;
     std::memcpy(write_commands.data() + sizeof(transaction_command) + 16,
                 &check_service2_transaction, sizeof(check_service2_transaction));
+    std::vector<std::byte> service_parcel;
+    const auto append_u32 = [&service_parcel](uint32_t value) {
+        const auto* bytes = reinterpret_cast<const std::byte*>(&value);
+        service_parcel.insert(service_parcel.end(), bytes, bytes + sizeof(value));
+    };
+    const auto append_string16 = [&append_u32, &service_parcel](std::u16string_view value) {
+        append_u32(static_cast<uint32_t>(value.size()));
+        const auto* bytes = reinterpret_cast<const std::byte*>(value.data());
+        service_parcel.insert(service_parcel.end(), bytes, bytes + value.size() * sizeof(char16_t));
+        append_u32(0);
+        while (service_parcel.size() % 4) service_parcel.push_back(std::byte{0});
+    };
+    append_u32(0); // Strict-mode policy.
+    append_u32(UINT32_MAX); // Work-source UID.
+    append_string16(u"android.os.IServiceManager");
+    append_string16(u"not.registered");
+    const uint64_t parcel_size = service_parcel.size();
+    const uint64_t parcel_address = reinterpret_cast<uintptr_t>(service_parcel.data());
+    std::memcpy(write_commands.data() + sizeof(transaction_command) + 32,
+                &parcel_size, sizeof(parcel_size));
+    std::memcpy(write_commands.data() + sizeof(transaction_command) + 48,
+                &parcel_address, sizeof(parcel_address));
     write_read.write_consumed = 0;
     write_read.read_consumed = 0;
     read_commands.fill(0);

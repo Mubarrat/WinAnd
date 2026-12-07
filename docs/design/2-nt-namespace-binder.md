@@ -3,21 +3,20 @@
 ## Status
 
 **Partially implemented.** WinAndSys starts a user-mode broker lazily when
-guest code opens a Binder device. The broker now registers bounded per-client
-Section/Event channels and validates a subset of the x86-64 Binder command
-stream. Handle 0 answers the liveness probe and reports the
-`android.os.IServiceManager` interface descriptor. It returns null results
-for the supported legacy and Android 17 ServiceManager lookup calls. It does
-not route transactions to peer processes or provide Android services.
+guest code opens a Binder device. Windows tests cover ServiceManager
+registration and lookup, cross-process synchronous transactions with Binder
+object translation, process disconnect cleanup, and Binder death notices. The
+guest Binder mapping and protocol command set remain partial, and no Android
+framework services are implemented.
 
 | Area | Current state |
 | --- | --- |
 | Guest Binder device | `libbionic-win.dll` accepts the three Binder device paths, answers `BINDER_VERSION` and supported startup configuration ioctls, maps a read-only 1 MiB section, and sends bounded `BINDER_WRITE_READ` records to the broker. |
-| Binder command handling | The broker validates known x86-64 `BC_*` command sizes. Synchronous handle-0 PING receives `BR_TRANSACTION_COMPLETE` and an empty `BR_REPLY`; `getService`, `checkService`, `getService2`, and `checkService2` receive a null service reply. Other targets receive `BR_DEAD_REPLY`. Peer nodes, service registration, death notifications, and real Android services are not implemented. |
-| Shared transport | Implemented as a versioned per-runtime control Section plus per-client Section and request/reply Events. Each client has a bounded request/reply slot; the broker checks client process liveness and exits after five seconds without attached clients. A later client safely elects and starts a replacement broker. This is transport plumbing, not complete Binder IPC. |
-| Observed startup blocker | The latest Breezy Weather trace reports a null `IServiceManager` proxy when `DisplayManagerGlobal` calls `getService2`. The broker’s current handle-0 null-service reply does not yet provide the display service required for system-context creation. |
+| Binder command handling | The broker validates a supported subset of x86-64 `BC_*` command sizes and object offsets. Handle 0 supports descriptor and PING transactions plus `getService`, `checkService`, `getService2`, `checkService2`, `addService`, and `listServices`. Unknown services return null. Other handles route synchronous transactions to their owning Windows process; Binder and handle objects are translated at process boundaries. Registered death recipients receive `BR_DEAD_BINDER`, and failed peers return `BR_DEAD_REPLY`. |
+| Shared transport | Implemented as a versioned per-runtime control Section plus per-client Section and request/reply Events. Each client has a bounded request/reply slot; process disconnect or exit removes owned services and nodes, returns dead replies to pending callers, and notifies death recipients. The broker exits after five seconds without attached clients; a later client elects and starts a replacement broker. |
+| Observed startup blocker | A DevTools launch after the broker changes completed ART initialization and emitted handle-0 Binder traffic, then remained active without an exit event during a 90-second observation. System-context creation and Activity startup remain unverified; Binder transport does not itself provide display or other framework services. |
 | Runtime identity and private namespace | Implemented in the `winandsys_ipc` C++ support target: it resolves the directory path, derives the SHA-256 alias, creates/opens a user-SID private namespace, and writes/verifies RuntimeInfo. Namespace initialization is deferred until the guest first opens `/dev/binder`, `/dev/hwbinder`, or `/dev/vndbinder`. |
-| Out-of-process broker | Partially implemented. Release builds install `winandsys.exe`; Binder open starts or attaches to one broker for the selected runtime, registers a client slot, and uses bounded Section/Event request and reply records. Broker startup, per-runtime isolation, parent/child exchange, and Binder command decoding have Windows tests. Crash recovery and full multi-thread Binder dispatch are not implemented. |
+| Out-of-process broker | Partially implemented. Release builds install `winandsys.exe`; Binder open starts or attaches to one broker for the selected runtime, registers a client slot, and uses bounded Section/Event request and reply records. Broker startup, per-runtime isolation, parent/child exchange, service registry, peer transaction, Binder object transfer, peer death, and death notifications have Windows tests. Crash recovery during broker initialization and concurrent Binder dispatch have not been verified. |
 | APK Activity launch | Not implemented end to end. Loading prepared application ELF libraries does not provide Java class loading, application JNI registration, Android services, or an Activity host. |
 
 The design is driven by the observed service lookup and by the requirement for
@@ -196,37 +195,42 @@ signals cannot lose messages.
 ## Binder driver backend
 
 Transport version 2 copies the Parcel bytes and object-offset table for
-`BC_TRANSACTION` and `BC_REPLY` into the request Section. The broker checks
-their ranges before processing the command. Binder object translation and
-dispatch to the process that owns a service are still pending.
+`BC_TRANSACTION` and `BC_REPLY` into the request Section. The broker validates
+their ranges and object positions, translates `BINDER_TYPE_BINDER` and
+`BINDER_TYPE_HANDLE` records for the destination process, and dispatches
+transactions to the owning process. The service registry and transaction
+queues live in volatile broker memory.
 
 `libbionic-win.dll` continues to expose the Android `/dev/binder` descriptor
 API. Its descriptor is a client endpoint to the broker, not the broker itself.
-The current Section/Event protocol validates and transports command records;
-it does not yet implement the shared Binder object namespace or forward
-transactions between app processes.
+The broker acts as ServiceManager handle 0 and routes supported peer calls;
+the interface is not a complete Linux Binder driver emulation.
 
-The broker is intended to own the ServiceManager registry represented by
-Binder handle 0. It still needs to implement the Android x86-64 Binder wire protocol, including
-validated `BINDER_WRITE_READ` buffers, command parsing, transaction data and
-object offsets, node/reference ownership, replies, death notifications, and
-thread wakeups. Required driver behavior includes:
+The broker implements this currently tested command subset:
 
 - `BINDER_VERSION`: report the supported 64-bit Binder protocol version.
 - Driver configuration ioctls: accept supported options and return an
   explicit unsupported error for unknown options.
-- `BINDER_WRITE_READ`: currently consumes a bounded subset of write commands
-  and returns `BR_TRANSACTION_COMPLETE` plus `BR_DEAD_REPLY` for unregistered
-  transactions. It does not yet produce `BR_REPLY`, `BR_TRANSACTION`, or
-  `BR_DEAD_BINDER` for live nodes.
-- Binder mmap: provide the guest's Binder command/reply area with validated
-  size and lifetime. Keep it separate from inter-process transport Sections
-  unless the wire protocol and ownership model prove direct sharing safe.
+- `BINDER_WRITE_READ`: bounded command parsing, ServiceManager handle 0,
+  synchronous `BR_TRANSACTION`/`BR_REPLY` routing, null lookup results,
+  `BR_DEAD_REPLY`, and death notification request/clear/done events.
+- Binder objects: translate local Binder and remote handle records and their
+  offsets between process-local namespaces. Binder file descriptors and other
+  object types are rejected; complete refcount/acquire/release semantics are
+  not implemented.
+- Broker mappings: the guest receives a read-only 1 MiB mapping for the
+  expected driver setup, while transaction transport uses the broker's bounded
+  Section/Event records. This is not the kernel Binder mmap ring buffer, and
+  the guest mapping does not yet implement kernel buffer allocation/free
+  semantics.
+- Unsupported ioctl and command values return an explicit error. The broker
+  consumes several looper and reference commands as compatibility no-ops;
+  this must not be interpreted as full driver semantics.
 
-The first vertical slice should support ServiceManager registration and
-lookup (`getService`, `checkService`, and the necessary reply semantics) and
-route a transaction from one guest process to another. Unknown services must
-produce a defined null/error result rather than a permanent wait. Reaching
+The implemented ServiceManager slice handles legacy and Android 17 lookup,
+registration, and listing. It does not implement every Android
+`IServiceManager` method, lazy-service behavior, notifications, dump-priority
+filtering, or authorization policy. Reaching
 `ActivityThread.getSystemContext()` additionally requires the display service
 behavior used by `DisplayManagerGlobal`; a functioning Binder transport by
 itself does not implement that Android service.
@@ -242,8 +246,10 @@ registered mappings rather than copied as trusted host pointers.
 
 - Broker records contain process IDs plus process handles opened with
   `SYNCHRONIZE`; a reused numeric PID must not be treated as the old process.
-- The broker detects client exit, retires its nodes and references, signals
-  waiting peers, and emits `BR_DEAD_BINDER` for registered death recipients.
+- The broker detects client disconnect or exit, retires its registered
+  services and nodes, responds to pending callers with `BR_DEAD_REPLY`, and
+  emits `BR_DEAD_BINDER` for registered recipients. Full reference counting and
+  `linkToDeath` race equivalence with the Linux kernel driver remain open.
 - Client disconnect, broker shutdown, and crash recovery are explicit protocol
   transitions. Waits are cancellable and bounded; no loader thread should hang
   forever because a service is absent.
@@ -277,11 +283,12 @@ Implement in reviewable steps:
    diagnostics remain.
 3. **Intent endpoint:** bounded Section/Event queue, package endpoint
    registration, warm relaunch handoff, and a Windows client API.
-4. **Binder transport:** per-process endpoints, validated command/reply
-   handling, Binder handle and death semantics, and peer-to-peer transactions.
-5. **Framework milestone:** ServiceManager lookup plus the minimal display
-   service behavior needed for system context, followed by app-specific
-   service work driven by traces.
+4. **Binder transport:** partially implemented and covered for the supported
+   command subset. Remaining work includes file-descriptor object transfer,
+   complete reference accounting, missing driver commands and ioctls, and
+   multithread dispatch stress coverage.
+5. **Framework milestone:** implement the minimal display-service behavior
+   needed for system context, then add app-specific services driven by traces.
 
 Each stage retains explicit partial status until its tests pass on Windows.
 

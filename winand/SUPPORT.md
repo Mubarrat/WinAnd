@@ -379,16 +379,22 @@ Packaged runtime startup leaves IPC uninitialized. The first guest open of a
 Binder device resolves the selected WinAndSys directory, opens its SID-scoped
 private namespace and validated RuntimeInfo section, and starts or attaches to
 `winandsys/bin/winandsys.exe` through a versioned readiness Section and Event.
-The broker creates a bounded per-client Section and request/reply Events; it
-retires disconnected processes and exits after 30 idle seconds. The guest
-Binder device supports the driver version query, startup configuration, a
-read-only mapping, and a bounded subset of `BINDER_WRITE_READ`. The broker
-validates command framing but returns `BR_DEAD_REPLY` for transactions because
-peer-node routing and the ServiceManager are not implemented. The latest
-captured Breezy Weather startup reached
-`ActivityThread` construction and then waited in `ServiceManager.getService()`
-while `DisplayManagerGlobal` initialized. The proposed cross-process transport
-is described in the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md).
+The broker creates a bounded per-client Section and request/reply Events,
+retires Binder state when a client disconnects or exits, and exits after five
+idle seconds. The guest Binder device supports the version query, startup
+configuration, a read-only 1 MiB mapping, and a bounded subset of
+`BINDER_WRITE_READ`. The broker implements the ServiceManager calls
+`getService`, `checkService`, `getService2`, `checkService2`, `addService`, and
+`listServices`; it routes synchronous peer transactions, translates Binder and
+handle objects across processes, and reports service death to registered
+recipients. This is not a complete Android Binder driver: Binder FDs, full
+reference accounting, all driver commands and ServiceManager methods, and real
+framework services remain unsupported. A DevTools launch of Breezy Weather
+against this implementation completed ART initialization and emitted Binder
+handle-0 traffic, then remained active without an exit event during a 90-second
+observation. System-context creation and Activity startup were not confirmed.
+See the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md)
+for the tested boundary and remaining work.
 The Binder observer reads a UUID from `/proc/sys/kernel/random/boot_id`.
 WinAnd uses one UUID for the lifetime of each guest process.
 
@@ -396,12 +402,12 @@ WinAnd uses one UUID for the lifetime of each guest process.
 
 The packaged EXE attempts interpreted ART startup when validated guest GS
 translation plans are staged. Use the DevTools adapter to read the
-structured import and startup events. In the latest captured Breezy Weather
-run, ART and framework ELF import resolution passed, the VM started,
-framework JNI registration returned 0, and the main Looper was prepared.
-The trace then reached `ActivityThread` construction and blocked in the native
-ServiceManager lookup used by `DisplayManagerGlobal`; system context creation
-and Activity startup remain unverified. The statsd APEX staging includes
+structured import and startup events. In the latest Breezy Weather DAP launch,
+ART and framework ELF import resolution passed, the VM started, framework JNI
+registration returned 0, and Binder handle-0 traffic was emitted. The process
+remained active without an exit event for 90 seconds; system context creation
+and Activity startup remain unverified. Earlier captures showed a null
+ServiceManager proxy during `DisplayManagerGlobal` initialization. The statsd APEX staging includes
 `libstats_jni.so` and its packed AOT plan, so the earlier missing-library
 failure is no longer the current observed blocker.
 
