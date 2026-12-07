@@ -9,19 +9,23 @@ lookup, cross-process synchronous transactions with Binder object translation,
 process disconnect cleanup, and Binder death notices. A DevTools launch has
 reached system and app `ContextImpl` creation. AOSP's versioned
 `/dev/ashmem<boot_id>` path now opens, and notification channel deletion and
-creation transactions receive successful replies. The latest capture then
-stopped on a native SIGSEGV before Activity/window verification. Binder
-transport and Android display/window support remain partial.
+creation transactions receive successful replies. The latest adapter run
+completed ART VM creation, framework JNI registration, main-thread
+initialization, and APK native-library mapping, but still reported a background
+`DeadSystemException` and an app database access failure. Activity resume and
+first-frame rendering remain unverified. Binder transport and Android
+display/window support remain partial.
 
 | Area | Current state |
 | --- | --- |
 | Guest Binder device | `libbionic-win.dll` accepts the three Binder device paths, answers `BINDER_VERSION` and supported startup configuration ioctls, maps a read-only 1 MiB section, and sends bounded `BINDER_WRITE_READ` records to the broker. |
 | Binder command handling | The broker validates a supported subset of x86-64 `BC_*` command sizes and object offsets. Handle 0 supports descriptor and PING transactions plus `getService`, `checkService`, `getService2`, `checkService2`, `addService`, and `listServices`. Unknown services return null. Other handles route synchronous transactions to their owning Windows process; Binder and handle objects are translated at process boundaries. Registered death recipients receive `BR_DEAD_BINDER`, and failed peers return `BR_DEAD_REPLY`. |
 | Shared transport | Implemented as a versioned per-runtime control Section plus per-client Section and request/reply Events. Each client has a bounded request/reply slot; process disconnect or exit removes owned services and nodes, returns dead replies to pending callers, and notifies death recipients. The broker exits after five seconds without attached clients; a later client elects and starts a replacement broker. |
-| Observed startup blocker | DevTools verifies ART initialization, framework JNI registration, main Looper setup, `ActivityThread` construction, ServiceManager lookup, and system and app `ContextImpl` creation. The versioned ashmem path succeeds, and the broker answers notification channel deletion and creation calls. The latest adapter capture then reports a native SIGSEGV; launcher Activity construction and a real APK frame remain unverified. Native Looper polling, Choreographer/vsync, window management, and live input remain incomplete. |
+| Android native linker namespaces | Partially implemented in `libbionic-win.dll` and the ART bridge. Namespace creation/linking and `android_dlopen_ext` are routed through the active runtime backend; isolated namespace search roots translate guest `/mnt/<drive>/...` paths to host paths, exported system/APEX namespaces are supported, and linked SONAMEs are restricted to declared links. Backend registration is process-wide so ART worker threads can use it, while `dlerror()` state remains thread-local. Other Android namespace flags and permitted absolute paths beyond the supported guest-drive mapping are not fully implemented. |
+| Observed startup blocker | DevTools verifies ART initialization, framework JNI registration, main-thread setup, ServiceManager lookup, and system/app initialization steps. The versioned ashmem path succeeds, and the broker answers notification channel deletion and creation calls. The latest adapter run completed ART VM initialization and APK native-library mapping, but still reported a background `DeadSystemException` and an app database access failure. Activity resume and a real APK frame remain unverified. Native Looper polling, Choreographer/vsync, window management, and live input remain incomplete. |
 | Runtime identity and private namespace | Implemented in the `winandsys_ipc` C++ support target: it resolves the directory path, derives the SHA-256 alias, creates/opens a user-SID private namespace, and writes/verifies RuntimeInfo. Namespace initialization is deferred until the guest first opens `/dev/binder`, `/dev/hwbinder`, or `/dev/vndbinder`. |
 | Out-of-process broker | Partially implemented. Release builds install `winandsys.exe`; Binder open starts or attaches to one broker for the selected runtime, registers a client slot, and uses bounded Section/Event request and reply records. Broker startup, per-runtime isolation, parent/child exchange, service registry, peer transaction, Binder object transfer, peer death, and death notifications have Windows tests. Crash recovery during broker initialization and concurrent Binder dispatch have not been verified. |
-| APK Activity launch | Partially implemented in source, not verified end to end. Packaged builds retain package ID and launcher Activity metadata; startup extracts APKs, creates the app class loader, invokes the app component factory hook, and creates an app `ContextImpl` and Application object. App startup proceeds through the observed notification channel calls, then the latest capture stops on a native SIGSEGV before Activity/window and frame verification. |
+| APK Activity launch | Partially implemented in source, not verified end to end. Packaged builds retain package ID and launcher Activity metadata; startup extracts APKs, creates the app class loader, invokes the app component factory hook, and creates an app `ContextImpl` and Application object. The latest adapter run proceeds through ART and APK native-library initialization, but a background `DeadSystemException` and app database access failure remain; Activity resume and first-frame rendering are unverified. |
 
 The design is driven by the observed service lookup and by the requirement for
 IPC between Android apps running in separate Windows processes. It also allows
@@ -267,11 +271,23 @@ reflection; `DisplayInfo` and `OverlayProperties` currently have adapters, so
 an arbitrary aggregate is not automatically serializable without one.
 `IDisplayManager` implements the subset observed during context startup,
 including display info and IDs, UID presence, preferred color/mode, HDR output
-types, and overlay support. `INotificationManager` handles deletion and
-creation of notification channels/groups; `IPackageManager`,
-`IActivityClientController`, `IJobScheduler`, and `IConnectivityManager` have
-their current built-in subsets in separate service files. Methods with opaque
-Parcelable or Binder-object arguments use the narrow raw compatibility hook.
+types, and overlay support. `IPackageManager` decodes typed `ComponentName`
+arguments for activity-info, service-info, and component-enabled-state
+lookups. Its component-enabled-settings list still uses the raw compatibility
+hook because the current Parcel reader does not decode that Parcelable list.
+`INotificationManager` handles deletion and creation of notification
+channels/groups; `IPackageManager`, `IActivityClientController`,
+`IJobScheduler`, and `IConnectivityManager` have their current built-in
+subsets in separate service files. `IJobScheduler` cancellation and the
+primitive pending-job queries use typed descriptors. Empty map, list, and
+`ParceledListSlice` replies also use typed methods and explicit wire types.
+`ParcelWriter` writes UTF-16 terminators at the Android Parcel width and aligns
+subsequent values correctly, including consecutive strings. The JobScheduler
+raw hook is limited to `JobInfo`/`JobWorkItem` Parcelable inputs and observer
+Binder objects. Other service raw hooks remain for opaque Parcelable or
+Binder-object arguments not yet modeled by the typed Parcel reader. These are
+partial compatibility handlers, not complete or fully validated AIDL
+implementations.
 `IActivityTaskManager.getActivityClientController` retains a specialized reply
 path because the returned Binder handle requires an object-offset table. These
 services are partial; they do not implement the full Android service or window

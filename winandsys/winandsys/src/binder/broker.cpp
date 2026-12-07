@@ -10,6 +10,8 @@
 #include "winand/binder/services/job_scheduler.hpp"
 #include "winand/binder/services/notification_manager.hpp"
 #include "winand/binder/services/package_manager.hpp"
+#include "winand/binder/services/window_manager.hpp"
+#include "winand/binder/services/user_manager.hpp"
 
 #include <windows.h>
 
@@ -160,7 +162,11 @@ using BuiltinServiceRegistry = binder::ServiceMap<
     binder::ServiceEntry<"notification", BuiltinServiceDefinition{
         &ReplyBuiltinService<binder::BuiltinNotificationManager>, nullptr}>,
     binder::ServiceEntry<"package", BuiltinServiceDefinition{
-        &ReplyBuiltinService<binder::BuiltinPackageManager>, nullptr}>>;
+        &ReplyBuiltinService<binder::BuiltinPackageManager>, nullptr}>,
+    binder::ServiceEntry<"window", BuiltinServiceDefinition{
+        &ReplyBuiltinService<binder::BuiltinWindowManager>, nullptr}>,
+    binder::ServiceEntry<"user", BuiltinServiceDefinition{
+        &ReplyBuiltinService<binder::BuiltinUserManager>, nullptr}>>;
 
 static_assert(BuiltinServiceRegistry::Find("display")->reply ==
               &ReplyBuiltinService<binder::BuiltinDisplayManager>);

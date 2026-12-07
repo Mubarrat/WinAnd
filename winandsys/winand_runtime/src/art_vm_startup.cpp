@@ -364,6 +364,19 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     if (auto error = failed(L"Creating Instrumentation"); !error.empty()) return error;
     if (!instrumentation) return L" Instrumentation construction failed.";
 
+    // ActivityThread's normal bindApplication path calls basicInit() before it
+    // uses Instrumentation for lifecycle dispatch. This startup path creates
+    // ActivityThread directly, so establish the same relationship explicitly.
+    auto* initialize_instrumentation = get_method(env, instrumentation_class, "basicInit",
+        "(Landroid/app/ActivityThread;)V");
+    if (!initialize_instrumentation)
+        return L" Instrumentation.basicInit(ActivityThread) is unavailable.";
+    JValue instrumentation_init_arguments[1]{};
+    instrumentation_init_arguments[0].value.l = session.activity_thread();
+    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+        env, instrumentation, initialize_instrumentation, instrumentation_init_arguments);
+    if (auto error = failed(L"Initializing Instrumentation"); !error.empty()) return error;
+
     auto* app_info_class = refs.Keep(find_class(env, "android/content/pm/ApplicationInfo"));
     auto* app_info_constructor = app_info_class ? get_method(env, app_info_class, "<init>", "()V") : nullptr;
     auto* app_info = app_info_constructor
@@ -793,6 +806,37 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
         env, activity, attach_activity, attach_arguments);
     if (auto error = failed(L"Attaching the launcher Activity"); !error.empty()) return error;
+
+    // Keep the Activity and ActivityThread lifecycle controllers consistent.
+    // The field is set by attach(), but verify it here because the runtime
+    // invokes ActivityThread internals outside the framework's usual launch
+    // transaction path.
+    auto* activity_instrumentation_field = get_field(env, activity_class,
+        "mInstrumentation", "Landroid/app/Instrumentation;");
+    if (!activity_instrumentation_field || exception_check(env)) {
+        const auto detail = failed(L"Resolving Activity.mInstrumentation");
+        return detail.empty() ? L" Activity instrumentation field is unavailable." : detail;
+    }
+    using GetObjectField = void* (BIONIC_CALL *)(void*, void*, void*);
+    using IsSameObject = unsigned char (BIONIC_CALL *)(void*, void*, void*);
+    const auto get_object_field = reinterpret_cast<GetObjectField>(table[95]);
+    const auto is_same_object = reinterpret_cast<IsSameObject>(table[24]);
+    auto* attached_instrumentation = get_object_field(
+        env, activity, activity_instrumentation_field);
+    if (exception_check(env)) {
+        const auto detail = failed(L"Reading Activity.mInstrumentation");
+        return detail.empty() ? L" Reading Activity instrumentation raised a Java exception." : detail;
+    }
+    if (!attached_instrumentation) {
+        set_object_field(env, activity, activity_instrumentation_field, instrumentation);
+        if (auto error = failed(L"Installing Activity.mInstrumentation"); !error.empty()) return error;
+        attached_instrumentation = get_object_field(env, activity, activity_instrumentation_field);
+    }
+    if (exception_check(env) || !attached_instrumentation ||
+        !is_same_object(env, attached_instrumentation, instrumentation)) {
+        const auto detail = failed(L"Verifying Activity.mInstrumentation");
+        return detail.empty() ? L" Activity.attach did not retain the active Instrumentation." : detail;
+    }
     auto* set_theme = get_method(env, activity_class, "setTheme", "(I)V");
     if (set_theme) {
         JValue theme_argument[1]{};

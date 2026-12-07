@@ -9,6 +9,13 @@ void BuiltinNotificationManager::Handle(DeleteNotificationChannel,
     static_cast<void>(channel_id);
 }
 
+void BuiltinNotificationManager::Handle(DeleteNotificationChannelGroup,
+                                         std::u16string_view package_name,
+                                         std::u16string_view group_id) {
+    static_cast<void>(package_name);
+    static_cast<void>(group_id);
+}
+
 bool BuiltinNotificationManager::HandleRaw(uint32_t code, ParcelReader& reader,
                                            ParcelWriter& writer) {
     static_cast<void>(reader);

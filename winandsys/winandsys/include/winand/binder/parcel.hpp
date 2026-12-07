@@ -245,7 +245,7 @@ public:
     void WriteString16(std::u16string_view value) {
         WriteU32(static_cast<uint32_t>(value.size()));
         AppendBytes(value.data(), value.size() * sizeof(char16_t));
-        WriteU32(0);
+        Append(char16_t{});
         Align4();
     }
 
@@ -255,7 +255,7 @@ public:
             const char16_t code_unit = static_cast<unsigned char>(character);
             Append(code_unit);
         }
-        WriteU32(0);
+        Append(char16_t{});
         Align4();
     }
 

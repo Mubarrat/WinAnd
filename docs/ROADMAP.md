@@ -500,9 +500,11 @@ ServiceManager methods, and Android framework services remain.
 A DevTools Breezy Weather launch has created Android's system and app
 `ContextImpl` objects; `LoadedApk` uses the APK class loader and the app
 component factory hook. The versioned ashmem path succeeds, and the broker
-answers notification channel deletion and creation transactions. The latest
-adapter capture then stops on a native SIGSEGV. A real launcher Activity and
-frame remain unverified. Full
+answers notification channel deletion and creation transactions. Android
+linker namespace APIs now route through the runtime backend, including from
+ART worker threads. The latest adapter capture still reports a background
+`DeadSystemException` and an app database access failure. A resumed launcher
+Activity and rendered frame remain unverified. Full
 native-poll/Choreographer integration, window services, live input, and ongoing
 lifecycle behavior remain incomplete. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).

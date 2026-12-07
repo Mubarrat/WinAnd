@@ -9,7 +9,7 @@
 
 namespace {
 
-thread_local const WinAndDlBackend* backend;
+std::atomic<const WinAndDlBackend*> backend;
 thread_local char error_buffer[512];
 thread_local bool error_pending;
 std::atomic<int> target_sdk{INT_MAX};
@@ -23,9 +23,7 @@ void set_error(const char* operation, const char* detail) {
 } // namespace
 
 const WinAndDlBackend* winand_set_dl_backend(const WinAndDlBackend* next) {
-    const auto* previous = backend;
-    backend = next;
-    return previous;
+    return backend.exchange(next, std::memory_order_acq_rel);
 }
 
 void* dlopen(const char* filename, int flags) {
@@ -33,28 +31,31 @@ void* dlopen(const char* filename, int flags) {
         set_error("dlopen failed", "invalid flags");
         return nullptr;
     }
-    if (!backend) {
-        set_error("dlopen failed", "no guest linker on this thread");
+    const auto* active = backend.load(std::memory_order_acquire);
+    if (!active) {
+        set_error("dlopen failed", "no active guest linker");
         return nullptr;
     }
-    auto* handle = backend->open(backend->context, filename, flags);
+    auto* handle = active->open(active->context, filename, flags);
     if (!handle) set_error("dlopen failed", filename ? filename : "main program");
     return handle;
 }
 
 void* dlsym(void* handle, const char* symbol) {
-    if (!backend || !symbol) {
-        set_error("dlsym failed", backend ? "null symbol name" : "no guest linker on this thread");
+    const auto* active = backend.load(std::memory_order_acquire);
+    if (!active || !symbol) {
+        set_error("dlsym failed", active ? "null symbol name" : "no active guest linker");
         return nullptr;
     }
-    auto* address = backend->symbol(backend->context, handle, symbol);
+    auto* address = active->symbol(active->context, handle, symbol);
     if (!address) set_error("dlsym failed", symbol);
     return address;
 }
 
 int dlclose(void* handle) {
-    if (backend && handle && backend->close(backend->context, handle) == 0) return 0;
-    set_error("dlclose failed", backend ? "invalid handle" : "no guest linker on this thread");
+    const auto* active = backend.load(std::memory_order_acquire);
+    if (active && handle && active->close(active->context, handle) == 0) return 0;
+    set_error("dlclose failed", active ? "invalid handle" : "no active guest linker");
     return -1;
 }
 
@@ -65,8 +66,9 @@ char* dlerror() {
 }
 
 int dladdr(const void* address, Dl_info* info) {
-    if (!backend || !backend->address || !address || !info) return 0;
-    return backend->address(backend->context, address, info);
+    const auto* active = backend.load(std::memory_order_acquire);
+    if (!active || !active->address || !address || !info) return 0;
+    return active->address(active->context, address, info);
 }
 
 void* android_dlopen_ext(const char* filename, int flags, const android_dlextinfo* info) {
@@ -74,23 +76,16 @@ void* android_dlopen_ext(const char* filename, int flags, const android_dlextinf
         set_error("android_dlopen_ext failed", "invalid extension flags");
         return nullptr;
     }
-    if (info && info->flags == ANDROID_DLEXT_USE_NAMESPACE) {
-        decltype(WinAndDlBackend::open_system) open = nullptr;
-        if (backend && info->library_namespace) {
-            if (info->library_namespace == reinterpret_cast<const android_namespace_t*>(&backend->open_system))
-                open = backend->open_system;
-            else if (info->library_namespace == reinterpret_cast<const android_namespace_t*>(&backend->open_art))
-                open = backend->open_art;
-            else if (info->library_namespace == reinterpret_cast<const android_namespace_t*>(&backend->open_conscrypt))
-                open = backend->open_conscrypt;
-            else if (info->library_namespace == reinterpret_cast<const android_namespace_t*>(&backend->open_statsd))
-                open = backend->open_statsd;
-        }
-        if (!open || !filename || (flags & ~supported_open_flags)) {
+    if (info && (info->flags & ANDROID_DLEXT_USE_NAMESPACE)) {
+        const auto* active = backend.load(std::memory_order_acquire);
+        if (!active || !active->open_namespace || !info->library_namespace || !filename ||
+            (info->flags & ~static_cast<uint64_t>(ANDROID_DLEXT_USE_NAMESPACE)) ||
+            (flags & ~supported_open_flags)) {
             set_error("android_dlopen_ext failed", "invalid namespace request");
             return nullptr;
         }
-        auto* handle = open(backend->context, filename, flags);
+        auto* handle = active->open_namespace(
+            active->context, info->library_namespace, filename, flags);
         if (!handle) set_error("android_dlopen_ext failed", filename);
         return handle;
     }
@@ -124,8 +119,9 @@ void android_set_16kb_appcompat_mode(bool) {
 }
 
 android_namespace_t* android_get_exported_namespace(const char* name) {
-    if (!backend || !name) return nullptr;
-    auto* active = const_cast<WinAndDlBackend*>(backend);
+    const auto* current = backend.load(std::memory_order_acquire);
+    if (!current || !name) return nullptr;
+    auto* active = const_cast<WinAndDlBackend*>(current);
     if (active->open_system && std::strcmp(name, "system") == 0)
         return reinterpret_cast<android_namespace_t*>(&active->open_system);
     if (active->open_art && std::strcmp(name, "com_android_art") == 0)
@@ -137,13 +133,29 @@ android_namespace_t* android_get_exported_namespace(const char* name) {
     return nullptr;
 }
 
-android_namespace_t* android_create_namespace(const char*, const char*, const char*,
-                                              uint64_t, const char*, android_namespace_t*) {
-    set_error("android_create_namespace failed", "guest linker namespaces are unsupported");
-    return nullptr;
+android_namespace_t* android_create_namespace(const char* name, const char* library_path,
+                                              const char* default_path, uint64_t type,
+                                              const char* permitted_path,
+                                              android_namespace_t* parent) {
+    const auto* active = backend.load(std::memory_order_acquire);
+    if (!active || !active->create_namespace || !name || !*name) {
+        set_error("android_create_namespace failed", "invalid namespace arguments");
+        return nullptr;
+    }
+    auto* result = active->create_namespace(active->context, name, library_path,
+        default_path, type, permitted_path, parent);
+    if (!result) set_error("android_create_namespace failed", name);
+    return result;
 }
 
-bool android_link_namespaces(android_namespace_t*, android_namespace_t*, const char*) {
-    set_error("android_link_namespaces failed", "guest linker namespaces are unsupported");
+bool android_link_namespaces(android_namespace_t* from, android_namespace_t* to,
+                             const char* sonames) {
+    const auto* active = backend.load(std::memory_order_acquire);
+    if (!active || !active->link_namespaces || !from || !to || !sonames || !*sonames) {
+        set_error("android_link_namespaces failed", "invalid namespace link");
+        return false;
+    }
+    if (active->link_namespaces(active->context, from, to, sonames)) return true;
+    set_error("android_link_namespaces failed", sonames);
     return false;
 }

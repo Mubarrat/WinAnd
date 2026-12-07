@@ -11,6 +11,7 @@
 #include "package_file.h"
 #include "json.h"
 #include "libdl/dlfcn.h"
+#include "libc/android/dlext.h"
 #include "libc/sys/system_properties.h"
 #include "libc/stdlib.h"
 #include "libc/tls.h"
@@ -498,6 +499,15 @@ void SeedBuildProperties(const std::filesystem::path& system) {
 }
 
 class ArtLibraries {
+    struct NamespaceRecord {
+        std::string name;
+        std::vector<std::filesystem::path> search_paths;
+        std::string permitted_paths;
+        std::uint64_t type{};
+        android_namespace_t* parent{};
+        std::map<std::string, android_namespace_t*, std::less<>> links;
+    };
+
     struct Dependency {
         std::string name;
         std::filesystem::path path;
@@ -886,6 +896,24 @@ private:
         return Open(context, name, flags, Namespace::Statsd);
     }
 
+    static android_namespace_t* CreateNamespace(void* context, const char* name,
+        const char* library_path, const char* default_path, std::uint64_t type,
+        const char* permitted_path, android_namespace_t* parent) noexcept {
+        return static_cast<ArtLibraries*>(context)->CreateNamespace(
+            name, library_path, default_path, type, permitted_path, parent);
+    }
+
+    static bool LinkNamespaces(void* context, android_namespace_t* from,
+        android_namespace_t* to, const char* sonames) noexcept {
+        return static_cast<ArtLibraries*>(context)->LinkNamespaces(from, to, sonames);
+    }
+
+    static void* OpenNamespace(void* context, android_namespace_t* library_namespace,
+        const char* name, int flags) noexcept {
+        return static_cast<ArtLibraries*>(context)->OpenNamespace(
+            library_namespace, name, flags);
+    }
+
     static void* Open(void* context, const char* name, int flags, Namespace library_namespace) noexcept {
         auto& libraries = *static_cast<ArtLibraries*>(context);
         const std::lock_guard loader_lock(libraries.load_mutex_);
@@ -932,6 +960,216 @@ private:
             return handle;
         } catch (const std::exception& failure) {
             std::fprintf(stderr, "ART dlopen(%s): %s\n", name ? name : "(null)", failure.what());
+            return nullptr;
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
+    static bool AppendPathList(const char* guest_paths,
+                               std::vector<std::filesystem::path>& result) {
+        if (!guest_paths || !*guest_paths) return true;
+        std::string_view remaining(guest_paths);
+        while (!remaining.empty()) {
+            const size_t separator = remaining.find(':');
+            const auto entry = remaining.substr(0, separator);
+            if (entry.empty()) return false;
+            const auto host = GuestPathToHost(entry);
+            if (!host) return false;
+            if (std::ranges::find(result, *host) == result.end()) result.push_back(*host);
+            if (separator == remaining.npos) break;
+            remaining.remove_prefix(separator + 1);
+        }
+        return true;
+    }
+
+    static std::optional<std::filesystem::path> GuestPathToHost(std::string_view guest_path) {
+        if (!guest_path.starts_with("/mnt/") || guest_path.size() < 8 ||
+            !((guest_path[5] >= 'A' && guest_path[5] <= 'Z') ||
+              (guest_path[5] >= 'a' && guest_path[5] <= 'z')) || guest_path[6] != '/')
+            return std::nullopt;
+        const auto wide_guest = winand::decode_text(guest_path);
+        std::wstring host;
+        host.reserve(wide_guest.size());
+        host.push_back(wide_guest[5]);
+        host += L":\\";
+        host.append(wide_guest.begin() + 7, wide_guest.end());
+        std::replace(host.begin() + 2, host.end(), L'/', L'\\');
+        const std::filesystem::path result(host);
+        for (const auto& component : result) {
+            if (component == L"..") return std::nullopt;
+        }
+        return result.lexically_normal();
+    }
+
+    static bool IsWithin(const std::filesystem::path& candidate,
+                         const std::filesystem::path& root) {
+        const auto relative = candidate.lexically_normal().lexically_relative(root.lexically_normal());
+        if (relative.empty()) return candidate.lexically_normal() == root.lexically_normal();
+        if (relative.is_absolute()) return false;
+        const auto first = *relative.begin();
+        return first != L"..";
+    }
+
+    static bool ValidSoname(std::string_view soname) noexcept {
+        return !soname.empty() && soname != "." && soname != ".." &&
+            soname.find_first_of("/\\") == soname.npos && soname.ends_with(".so") &&
+            soname.find_first_not_of(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+.-") == soname.npos;
+    }
+
+    android_namespace_t* ExportedNamespace(std::string_view name) noexcept {
+        if (name == "system" && backend_.open_system)
+            return reinterpret_cast<android_namespace_t*>(&backend_.open_system);
+        if (name == "com_android_art" && backend_.open_art)
+            return reinterpret_cast<android_namespace_t*>(&backend_.open_art);
+        if (name == "com_android_conscrypt" && backend_.open_conscrypt)
+            return reinterpret_cast<android_namespace_t*>(&backend_.open_conscrypt);
+        if (name == "com_android_os_statsd" && backend_.open_statsd)
+            return reinterpret_cast<android_namespace_t*>(&backend_.open_statsd);
+        return nullptr;
+    }
+
+    NamespaceRecord* FindNamespace(android_namespace_t* raw) noexcept {
+        if (!raw) return nullptr;
+        for (const auto& entry : namespaces_) {
+            if (reinterpret_cast<android_namespace_t*>(entry.get()) == raw) return entry.get();
+        }
+        return nullptr;
+    }
+
+    android_namespace_t* CreateNamespace(const char* name, const char* library_path,
+        const char* default_path, std::uint64_t type, const char* permitted_path,
+        android_namespace_t* parent) noexcept {
+        try {
+            constexpr std::uint64_t supported_type = 1u | 2u | UINT64_C(0x08000000) |
+                UINT64_C(0x10000000);
+            if (!name || !*name || std::strlen(name) > 255 || (type & ~supported_type) ||
+                !(type & 1u) || (library_path && std::strlen(library_path) > 32768) ||
+                (default_path && std::strlen(default_path) > 32768) ||
+                (permitted_path && std::strlen(permitted_path) > 32768)) return nullptr;
+
+            std::lock_guard lock(load_mutex_);
+            if (!parent) parent = ExportedNamespace("system");
+            if (!parent || (!FindNamespace(parent) &&
+                parent != ExportedNamespace("system") && parent != ExportedNamespace("com_android_art") &&
+                parent != ExportedNamespace("com_android_conscrypt") &&
+                parent != ExportedNamespace("com_android_os_statsd"))) return nullptr;
+
+            auto record = std::make_unique<NamespaceRecord>();
+            record->name = name;
+            record->type = type;
+            record->parent = parent;
+            if (permitted_path) record->permitted_paths = permitted_path;
+            if (!AppendPathList(library_path, record->search_paths) ||
+                !AppendPathList(default_path, record->search_paths) ||
+                record->search_paths.empty()) return nullptr;
+            const auto* raw = reinterpret_cast<android_namespace_t*>(record.get());
+            namespaces_.push_back(std::move(record));
+            std::fprintf(stderr, "[WinAnd ELF] linker namespace created: %s paths=%zu isolated=%u\n",
+                name, namespaces_.back()->search_paths.size(), static_cast<unsigned>(type & 1u));
+            return const_cast<android_namespace_t*>(raw);
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
+    bool LinkNamespaces(android_namespace_t* from, android_namespace_t* to,
+                        const char* sonames) noexcept {
+        try {
+            if (!sonames || !*sonames) return false;
+            std::lock_guard lock(load_mutex_);
+            auto* source = FindNamespace(from);
+            if (!source || (!FindNamespace(to) &&
+                to != ExportedNamespace("system") && to != ExportedNamespace("com_android_art") &&
+                to != ExportedNamespace("com_android_conscrypt") &&
+                to != ExportedNamespace("com_android_os_statsd"))) return false;
+
+            std::string_view remaining(sonames);
+            std::vector<std::string_view> names;
+            while (!remaining.empty()) {
+                const size_t separator = remaining.find(':');
+                const auto soname = remaining.substr(0, separator);
+                if (!ValidSoname(soname)) return false;
+                names.push_back(soname);
+                if (separator == remaining.npos) break;
+                remaining.remove_prefix(separator + 1);
+            }
+            for (const auto soname : names) {
+                const auto [entry, inserted] = source->links.emplace(std::string(soname), to);
+                if (!inserted && entry->second != to) return false;
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void* OpenNamespace(android_namespace_t* raw, const char* name, int flags) noexcept {
+        try {
+            constexpr int supported_flags = RTLD_LAZY | RTLD_NOW | RTLD_NOLOAD |
+                RTLD_GLOBAL | RTLD_NODELETE;
+            if (!raw || !name || !*name || (flags & ~supported_flags)) return nullptr;
+            if (raw == ExportedNamespace("system")) return OpenSystemLibrary(this, name, flags);
+            if (raw == ExportedNamespace("com_android_art")) return OpenArtLibrary(this, name, flags);
+            if (raw == ExportedNamespace("com_android_conscrypt")) return OpenConscryptLibrary(this, name, flags);
+            if (raw == ExportedNamespace("com_android_os_statsd")) return OpenStatsdLibrary(this, name, flags);
+
+            const std::string requested_name(name);
+            const std::filesystem::path requested(winand::decode_text(requested_name));
+            std::filesystem::path path;
+            android_namespace_t* linked_namespace = nullptr;
+            {
+                std::lock_guard lock(load_mutex_);
+                auto* record = FindNamespace(raw);
+                if (!record) return nullptr;
+                const auto guest_absolute = GuestPathToHost(requested_name);
+                if (guest_absolute) {
+                    for (const auto& root : record->search_paths) {
+                        if (IsWithin(*guest_absolute, root) &&
+                            std::filesystem::is_regular_file(*guest_absolute)) {
+                            path = *guest_absolute;
+                            break;
+                        }
+                    }
+                } else if (requested.is_absolute()) {
+                    const auto normalized = requested.lexically_normal();
+                    for (const auto& root : record->search_paths) {
+                        if (IsWithin(normalized, root) && std::filesystem::is_regular_file(normalized)) {
+                            path = normalized;
+                            break;
+                        }
+                    }
+                } else {
+                    if (requested.empty() || requested != requested.filename() ||
+                        requested == L"." || requested == L"..") return nullptr;
+                    for (const auto& root : record->search_paths) {
+                        const auto candidate = (root / requested).lexically_normal();
+                        if (IsWithin(candidate, root) && std::filesystem::is_regular_file(candidate)) {
+                            path = candidate;
+                            break;
+                        }
+                    }
+                }
+
+                if (path.empty()) {
+                    const auto soname = std::filesystem::path(requested_name).filename().string();
+                    const auto link = record->links.find(soname);
+                    if (link != record->links.end() && !requested.has_parent_path())
+                        linked_namespace = link->second;
+                    else return nullptr;
+                } else {
+                    if ((flags & RTLD_NOLOAD) && !images_.contains(path)) return nullptr;
+                    auto* handle = const_cast<winand::elf::Image*>(&Load(path));
+                    ++handles_[handle];
+                    return handle;
+                }
+            }
+            return linked_namespace
+                ? OpenNamespace(linked_namespace, std::filesystem::path(requested_name).filename().string().c_str(), flags)
+                : nullptr;
+        } catch (const std::exception& failure) {
+            std::fprintf(stderr, "[WinAnd ELF] namespace dlopen(%s): %s\n", name, failure.what());
             return nullptr;
         } catch (...) {
             return nullptr;
@@ -987,8 +1225,10 @@ private:
     HMODULE bionic_ = GetModuleHandleW(L"libbionic-win.dll");
     std::map<std::filesystem::path, std::unique_ptr<winand::elf::Image>> images_;
     std::map<void*, size_t> handles_;
-    const WinAndDlBackend backend_{this, OpenLibrary, FindSymbol, CloseLibrary, FindAddress,
-                                  OpenSystemLibrary, OpenArtLibrary, OpenConscryptLibrary, OpenStatsdLibrary};
+    std::vector<std::unique_ptr<NamespaceRecord>> namespaces_;
+    WinAndDlBackend backend_{this, OpenLibrary, FindSymbol, CloseLibrary, FindAddress,
+        OpenSystemLibrary, OpenArtLibrary, OpenConscryptLibrary, OpenStatsdLibrary,
+        CreateNamespace, LinkNamespaces, OpenNamespace};
     const WinAndDlBackend* previous_backend_;
 };
 

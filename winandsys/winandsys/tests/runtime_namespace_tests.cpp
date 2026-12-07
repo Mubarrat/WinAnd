@@ -1,12 +1,18 @@
 #include "winand/runtime_namespace.h"
 #include "winand/binder_transport.h"
+#include "winand/binder/services/job_scheduler.hpp"
+#include "winand/binder/services/notification_manager.hpp"
+#include "winand/binder/services/window_manager.hpp"
+#include "winand/binder/services/user_manager.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -250,13 +256,98 @@ void append_test_string16(std::vector<std::byte>& data, std::u16string_view valu
     append_test_u32(data, static_cast<uint32_t>(value.size()));
     const auto* bytes = reinterpret_cast<const std::byte*>(value.data());
     data.insert(data.end(), bytes, bytes + value.size() * sizeof(char16_t));
-    append_test_u32(data, 0);
+    const char16_t terminator{};
+    const auto* terminator_bytes = reinterpret_cast<const std::byte*>(&terminator);
+    data.insert(data.end(), terminator_bytes, terminator_bytes + sizeof(terminator));
     while (data.size() % 4) data.push_back(std::byte{0});
 }
 
 void append_test_interface_token(std::vector<std::byte>& data, std::u16string_view value) {
     append_test_u32(data, 0x53595354); // Android kernel-Binder Parcel header: "SYST".
     append_test_string16(data, value);
+}
+
+bool typed_service_replies_match_aidl_wire_layout() {
+    using namespace winand::ipc::binder;
+    constexpr std::u16string_view jobs_descriptor = u"android.app.job.IJobScheduler";
+    const auto request_for = [](std::u16string_view descriptor) {
+        std::vector<std::byte> request;
+        append_test_u32(request, 0);
+        append_test_u32(request, UINT32_MAX);
+        append_test_interface_token(request, descriptor);
+        return request;
+    };
+    const auto check_reply = [](uint32_t code, std::vector<std::byte> request,
+                                std::initializer_list<uint32_t> expected) {
+        std::vector<std::byte> reply;
+        if (!BuiltinJobScheduler::Reply(code, request, reply) ||
+            reply.size() != expected.size() * sizeof(uint32_t)) {
+            std::cerr << "Typed JobScheduler reply failed for transaction " << code
+                      << ", bytes=" << reply.size() << '\n';
+            return false;
+        }
+        size_t index = 0;
+        for (const uint32_t word : expected) {
+            uint32_t actual{};
+            std::memcpy(&actual, reply.data() + index++ * sizeof(actual), sizeof(actual));
+            if (actual != word) {
+                std::cerr << "Typed JobScheduler transaction " << code << " word "
+                          << index - 1 << " was " << actual << ", expected " << word << '\n';
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (!check_reply(7, request_for(jobs_descriptor), {0, 0})) return false;
+    auto namespace_request = request_for(jobs_descriptor);
+    ParcelWriter namespace_writer(namespace_request);
+    namespace_writer.WriteString16(u"default");
+    if (!check_reply(8, namespace_request, {0, 1, 0})) return false;
+    for (const uint32_t code : {12u, 13u}) {
+        auto request = request_for(jobs_descriptor);
+        ParcelWriter writer(request);
+        writer.WriteString16(u"default");
+        writer.WriteU32(42);
+        if (!check_reply(code, std::move(request), {0, 0})) return false;
+    }
+    if (!check_reply(16, request_for(jobs_descriptor), {0, 0}) ||
+        !check_reply(17, request_for(jobs_descriptor), {0, 1, 0})) return false;
+
+    auto notification_request = request_for(u"android.app.INotificationManager");
+    ParcelWriter notification_writer(notification_request);
+    notification_writer.WriteString16(u"example.app");
+    notification_writer.WriteString16(u"news");
+    std::vector<std::byte> notification_reply;
+    if (!BuiltinNotificationManager::Reply(55, notification_request, notification_reply) ||
+        notification_reply.size() != sizeof(uint32_t)) return false;
+    uint32_t notification_status{};
+    std::memcpy(&notification_status, notification_reply.data(), sizeof(notification_status));
+    if (notification_status != 0) return false;
+
+    auto window_request = request_for(u"android.view.IWindowManager");
+    ParcelWriter window_writer(window_request);
+    window_writer.WriteU32(0);
+    std::vector<std::byte> window_reply;
+    if (!BuiltinWindowManager::Reply(78, window_request, window_reply) ||
+        window_reply.size() != 2 * sizeof(uint32_t)) return false;
+    uint32_t exception_marker{}, has_navigation_bar{};
+    std::memcpy(&exception_marker, window_reply.data(), sizeof(exception_marker));
+    std::memcpy(&has_navigation_bar, window_reply.data() + sizeof(exception_marker),
+                sizeof(has_navigation_bar));
+    if (exception_marker != 0 || has_navigation_bar != 0) return false;
+
+    auto user_request = request_for(u"android.os.IUserManager");
+    ParcelWriter user_writer(user_request);
+    user_writer.WriteU32(0);
+    std::vector<std::byte> user_reply;
+    if (!BuiltinUserManager::Reply(90, user_request, user_reply) ||
+        user_reply.size() != 2 * sizeof(uint32_t)) return false;
+    uint32_t user_exception_marker{}, user_unlocked{};
+    std::memcpy(&user_exception_marker, user_reply.data(), sizeof(user_exception_marker));
+    std::memcpy(&user_unlocked, user_reply.data() + sizeof(user_exception_marker),
+                sizeof(user_unlocked));
+    return user_exception_marker == 0 && user_unlocked == 1;
 }
 
 std::vector<std::byte> service_manager_transaction(uint32_t code,
@@ -397,7 +488,7 @@ bool broker_registers_and_finds_a_local_service(const winand::ipc::BrokerLease& 
     append_test_u32(missing_lookup, 0);
     append_test_u32(missing_lookup, UINT32_MAX);
     append_test_interface_token(missing_lookup, service_manager_descriptor);
-    append_test_string16(missing_lookup, u"display");
+    append_test_string16(missing_lookup, u"missing.winand");
     const auto missing = lease.Exchange(service_manager_transaction(4, missing_lookup, {}));
     if (missing.size() != sizeof(BinderTransportReply) + 72 + 60) {
         std::cerr << "ServiceManager missing-service response size=" << missing.size() << '\n';
@@ -431,7 +522,12 @@ bool broker_registers_and_finds_a_local_service(const winand::ipc::BrokerLease& 
         missing_words[3] != 1 || missing_words[4] != 36 || missing_binder || missing_cookie ||
         missing_stability || missing_lazy ||
         missing_offsets_size != sizeof(uint64_t) || missing_object_offset != 20) {
-        std::cerr << "ServiceManager missing-service result is not a null ServiceWithMetadata\n";
+        std::cerr << "ServiceManager missing-service words=" << missing_words[0] << ','
+                  << missing_words[1] << ',' << missing_words[2] << ',' << missing_words[3]
+                  << ',' << missing_words[4] << " binder=" << missing_binder
+                  << " cookie=" << missing_cookie << " stability=" << missing_stability
+                  << " lazy=" << missing_lazy << " offset=" << missing_object_offset
+                  << " offsets=" << missing_offsets_size << '\n';
         return false;
     }
     return true;
@@ -488,13 +584,108 @@ bool broker_exposes_job_scheduler(const winand::ipc::BrokerLease& lease) {
         schedule_reply.payload_bytes != 8 || result[0] != 0 || result[1] != 0)
         return false;
 
-    const auto pending = lease.Exchange(service_manager_transaction(8, request, {}, handle));
-    if (pending.size() != sizeof(BinderTransportReply) + 72 + 12) return false;
+    std::vector<std::byte> pending_request;
+    append_test_u32(pending_request, 0);
+    append_test_u32(pending_request, UINT32_MAX);
+    append_test_interface_token(pending_request, descriptor);
+    append_test_string16(pending_request, u"default");
+    const auto pending = lease.Exchange(
+        service_manager_transaction(8, pending_request, {}, handle));
+    if (pending.size() != sizeof(BinderTransportReply) + 72 + 12) {
+        std::cerr << "JobScheduler namespace pending reply size=" << pending.size() << '\n';
+        return false;
+    }
     BinderTransportReply pending_reply{};
     std::memcpy(&pending_reply, pending.data(), sizeof(pending_reply));
     const auto* pending_parcel = pending.data() + sizeof(pending_reply) + pending_reply.read_bytes;
     uint32_t pending_result[3]{};
     std::memcpy(pending_result, pending_parcel, sizeof(pending_result));
+    if (pending_reply.status != 0 || pending_reply.read_bytes != 72 ||
+        pending_reply.payload_bytes != 12 || pending_result[0] != 0 ||
+        pending_result[1] != 1 || pending_result[2] != 0) {
+        std::cerr << "JobScheduler namespace pending status=" << pending_reply.status
+                  << " read=" << pending_reply.read_bytes << " payload=" << pending_reply.payload_bytes
+                  << " result=" << pending_result[0] << ',' << pending_result[1] << ','
+                  << pending_result[2] << '\n';
+        return false;
+    }
+
+    std::vector<std::byte> empty_list_request;
+    append_test_u32(empty_list_request, 0);
+    append_test_u32(empty_list_request, UINT32_MAX);
+    append_test_interface_token(empty_list_request, descriptor);
+    append_test_string16(empty_list_request, u"default");
+    append_test_u32(empty_list_request, 42);
+    for (const uint32_t code : {12u, 13u}) {
+        const auto response = lease.Exchange(
+            service_manager_transaction(code, empty_list_request, {}, handle));
+        if (response.size() != sizeof(BinderTransportReply) + 72 + 8) {
+            std::cerr << "JobScheduler empty result code " << code
+                      << " response size=" << response.size() << '\n';
+            return false;
+        }
+        BinderTransportReply reply{};
+        std::memcpy(&reply, response.data(), sizeof(reply));
+        uint32_t body[2]{};
+        std::memcpy(body, response.data() + sizeof(reply) + reply.read_bytes, sizeof(body));
+        if (reply.status || reply.read_bytes != 72 || reply.payload_bytes != 8 ||
+            body[0] != 0 || body[1] != 0) {
+            std::cerr << "JobScheduler empty result code " << code << " status=" << reply.status
+                      << " read=" << reply.read_bytes << " payload=" << reply.payload_bytes
+                      << " body=" << body[0] << ',' << body[1] << '\n';
+            return false;
+        }
+    }
+
+    const auto all_pending = lease.Exchange(
+        service_manager_transaction(7, request, {}, handle));
+    if (all_pending.size() != sizeof(BinderTransportReply) + 72 + 8) {
+        std::cerr << "JobScheduler all-pending response size=" << all_pending.size() << '\n';
+        return false;
+    }
+    BinderTransportReply map_reply{};
+    std::memcpy(&map_reply, all_pending.data(), sizeof(map_reply));
+    uint32_t empty_map[2]{};
+    std::memcpy(empty_map, all_pending.data() + sizeof(map_reply) + map_reply.read_bytes,
+                sizeof(empty_map));
+    if (map_reply.status || map_reply.payload_bytes != 8 || empty_map[0] || empty_map[1])
+    {
+        std::cerr << "JobScheduler all-pending status=" << map_reply.status
+                  << " read=" << map_reply.read_bytes << " payload=" << map_reply.payload_bytes
+                  << " body=" << empty_map[0] << ',' << empty_map[1] << '\n';
+        return false;
+    }
+
+    for (const uint32_t code : {16u, 17u}) {
+        const auto response = lease.Exchange(service_manager_transaction(code, request, {}, handle));
+        const size_t expected_payload = code == 17 ? 12 : 8;
+        if (response.size() != sizeof(BinderTransportReply) + 72 + expected_payload) {
+            std::cerr << "JobScheduler empty no-arg code " << code
+                      << " response size=" << response.size();
+            if (response.size() >= sizeof(BinderTransportReply)) {
+                BinderTransportReply failure{};
+                std::memcpy(&failure, response.data(), sizeof(failure));
+                std::cerr << " status=" << failure.status << " read=" << failure.read_bytes
+                          << " payload=" << failure.payload_bytes;
+            }
+            std::cerr << '\n';
+            return false;
+        }
+        BinderTransportReply reply{};
+        std::memcpy(&reply, response.data(), sizeof(reply));
+        uint32_t body[3]{};
+        std::memcpy(body, response.data() + sizeof(reply) + reply.read_bytes, sizeof(body));
+        const bool body_valid = code == 16
+            ? body[0] == 0 && body[1] == 0
+            : body[0] == 0 && body[1] == 1 && body[2] == 0;
+        if (reply.status || reply.payload_bytes != expected_payload || !body_valid) {
+            std::cerr << "JobScheduler empty no-arg code " << code << " status=" << reply.status
+                      << " read=" << reply.read_bytes << " payload=" << reply.payload_bytes
+                      << " body=" << body[0] << ',' << body[1] << '\n';
+            return false;
+        }
+    }
+
     return pending_reply.status == 0 && pending_reply.read_bytes == 72 &&
         pending_reply.payload_bytes == 12 && pending_result[0] == 0 &&
         pending_result[1] == 1 && pending_result[2] == 0;
@@ -568,11 +759,19 @@ bool broker_exposes_package_manager(const winand::ipc::BrokerLease& lease) {
         std::memcmp(query_parcel + 4, descriptor.data(), descriptor.size() * 2))
         return false;
 
-    std::vector<std::byte> request;
-    append_test_u32(request, 0);
-    append_test_u32(request, UINT32_MAX);
-    append_test_interface_token(request, descriptor);
-    const auto activity_info = lease.Exchange(service_manager_transaction(11, request, {}, handle));
+    const auto component_arguments = [&](uint32_t code) {
+        std::vector<std::byte> request;
+        append_test_u32(request, 0);
+        append_test_u32(request, UINT32_MAX);
+        append_test_interface_token(request, descriptor);
+        append_test_u32(request, 1); // ComponentName parcelable present.
+        append_test_string16(request, u"org.breezyweather");
+        append_test_string16(request, u"org.breezyweather.MainActivity");
+        append_test_u64(request, 0); // PackageManager flags.
+        append_test_u32(request, 0); // userId.
+        return lease.Exchange(service_manager_transaction(code, request, {}, handle));
+    };
+    const auto activity_info = component_arguments(11);
     if (activity_info.size() != sizeof(BinderTransportReply) + 72 + 8) return false;
     BinderTransportReply activity_reply{};
     std::memcpy(&activity_reply, activity_info.data(), sizeof(activity_reply));
@@ -583,7 +782,15 @@ bool broker_exposes_package_manager(const winand::ipc::BrokerLease& lease) {
         activity_reply.payload_bytes != 8 || activity_result[0] != 0 || activity_result[1] != 0)
         return false;
 
-    const auto package_info = lease.Exchange(service_manager_transaction(3, request, {}, handle));
+    std::vector<std::byte> package_info_request;
+    append_test_u32(package_info_request, 0);
+    append_test_u32(package_info_request, UINT32_MAX);
+    append_test_interface_token(package_info_request, descriptor);
+    append_test_string16(package_info_request, u"org.breezyweather");
+    append_test_u64(package_info_request, 0); // PackageManager flags.
+    append_test_u32(package_info_request, 0); // userId.
+    const auto package_info = lease.Exchange(
+        service_manager_transaction(3, package_info_request, {}, handle));
     if (package_info.size() != sizeof(BinderTransportReply) + 72 + 8) return false;
     BinderTransportReply package_reply{};
     std::memcpy(&package_reply, package_info.data(), sizeof(package_reply));
@@ -594,7 +801,7 @@ bool broker_exposes_package_manager(const winand::ipc::BrokerLease& lease) {
         package_reply.payload_bytes != 8 || package_result[0] != 0 || package_result[1] != 0)
         return false;
 
-    const auto service_info = lease.Exchange(service_manager_transaction(14, request, {}, handle));
+    const auto service_info = component_arguments(14);
     if (service_info.size() != sizeof(BinderTransportReply) + 72 + 8) return false;
     BinderTransportReply info_reply{};
     std::memcpy(&info_reply, service_info.data(), sizeof(info_reply));
@@ -625,7 +832,9 @@ bool broker_exposes_package_manager(const winand::ipc::BrokerLease& lease) {
     append_test_u32(component_request, 0);
     append_test_u32(component_request, UINT32_MAX);
     append_test_interface_token(component_request, descriptor);
-    append_test_string16(component_request, u"org.breezyweather/.MainActivity");
+    append_test_u32(component_request, 1); // ComponentName parcelable present.
+    append_test_string16(component_request, u"org.breezyweather");
+    append_test_string16(component_request, u"org.breezyweather.MainActivity");
     append_test_u32(component_request, 0); // userId
     const auto component_state = lease.Exchange(
         service_manager_transaction(92, component_request, {}, handle));
@@ -1176,6 +1385,8 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
 
 int wmain(int argc, wchar_t** argv) {
     try {
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--binder-unit")
+            return typed_service_replies_match_aidl_wire_layout() ? 0 : 1;
         if (argc == 4 && std::wstring_view(argv[1]) == L"--join-broker") {
             const auto lease = winand::ipc::BrokerLease::Connect(argv[2], argv[3]);
             return lease.process_id() && transport_echoes_across_processes(lease) ? 0 : 1;

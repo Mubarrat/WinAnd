@@ -105,24 +105,75 @@ static void check_parallel_image_mapping(const winand::PackageFile& dependency) 
 }
 
 static void check_android_system_namespace() {
-    int calls = 0;
+    struct NamespaceCalls {
+        int exported_opens{};
+        int child_opens{};
+        int creates{};
+        int links{};
+        android_namespace_t* system{};
+        android_namespace_t* art{};
+        android_namespace_t* statsd{};
+        android_namespace_t* child{};
+    } calls;
     const WinAndDlBackend backend{&calls, nullptr, nullptr, nullptr, nullptr,
         [](void* context, const char* name, int flags) noexcept -> void* {
             if (std::string_view(name) != "libandroid.so" || flags != RTLD_NOW) return nullptr;
-            ++*static_cast<int*>(context);
+            ++static_cast<NamespaceCalls*>(context)->exported_opens;
             return context;
         },
         [](void* context, const char* name, int flags) noexcept -> void* {
             if (std::string_view(name) != "libopenjdk.so" || flags != RTLD_NOW) return nullptr;
-            ++*static_cast<int*>(context);
+            ++static_cast<NamespaceCalls*>(context)->exported_opens;
             return context;
         }, nullptr,
         [](void* context, const char* name, int flags) noexcept -> void* {
             if (std::string_view(name) != "libstats-fixture.so" || flags != RTLD_NOW) return nullptr;
-            ++*static_cast<int*>(context);
+            ++static_cast<NamespaceCalls*>(context)->exported_opens;
             return context;
+        },
+        [](void* context, const char* name, const char* library_path,
+           const char* default_path, uint64_t type, const char* permitted_path,
+           android_namespace_t* parent) noexcept -> android_namespace_t* {
+            auto& state = *static_cast<NamespaceCalls*>(context);
+            if (std::string_view(name) != "clns-test" || library_path ||
+                std::string_view(default_path) != "/mnt/C/app/lib" || type != 1 ||
+                std::string_view(permitted_path) != "/data:/mnt/expand" || parent != state.system)
+                return nullptr;
+            ++state.creates;
+            state.child = reinterpret_cast<android_namespace_t*>(&state.child);
+            return state.child;
+        },
+        [](void* context, android_namespace_t* from, android_namespace_t* to,
+           const char* sonames) noexcept {
+            auto& state = *static_cast<NamespaceCalls*>(context);
+            if (from != state.child || to != state.system ||
+                std::string_view(sonames) != "libandroid.so:liblog.so") return false;
+            ++state.links;
+            return true;
+        },
+        [](void* context, android_namespace_t* library_namespace, const char* name,
+           int flags) noexcept -> void* {
+            auto& state = *static_cast<NamespaceCalls*>(context);
+            if (flags != RTLD_NOW) return nullptr;
+            if (library_namespace == state.child && std::string_view(name) == "libapp.so") {
+                ++state.child_opens;
+                return context;
+            }
+            if ((library_namespace == state.system && std::string_view(name) == "libandroid.so") ||
+                (library_namespace == state.art && std::string_view(name) == "libopenjdk.so") ||
+                (library_namespace == state.statsd && std::string_view(name) == "libstats-fixture.so")) {
+                ++state.exported_opens;
+                return context;
+            }
+            return nullptr;
         }};
     const auto* previous = winand_set_dl_backend(&backend);
+    calls.system = android_get_exported_namespace("system");
+    calls.art = android_get_exported_namespace("com_android_art");
+    calls.statsd = android_get_exported_namespace("com_android_os_statsd");
+    android_namespace_t* worker_namespace{};
+    std::thread worker([&] { worker_namespace = android_get_exported_namespace("system"); });
+    worker.join();
     android_dlextinfo options{};
     options.flags = ANDROID_DLEXT_USE_NAMESPACE;
     options.library_namespace = android_get_exported_namespace("system");
@@ -138,13 +189,27 @@ static void check_android_system_namespace() {
     const bool statsd_distinct = options.library_namespace && options.library_namespace != system_namespace &&
         options.library_namespace != art_namespace;
     const auto* statsd = android_dlopen_ext("libstats-fixture.so", RTLD_NOW, &options);
+    auto* child = android_create_namespace("clns-test", nullptr, "/mnt/C/app/lib", 1,
+        "/data:/mnt/expand", calls.system);
+    const bool created = child && child == calls.child;
+    const bool linked = android_link_namespaces(child, calls.system,
+        "libandroid.so:liblog.so");
+    options.library_namespace = child;
+    const auto* app_library = android_dlopen_ext("libapp.so", RTLD_NOW, &options);
     options.library_namespace = nullptr;
     const auto* invalid_namespace = android_dlopen_ext("libandroid.so", RTLD_NOW, &options);
     dlerror();
     winand_set_dl_backend(previous);
-    if (unknown || opened != &calls || invalid_flags || !distinct || art != &calls ||
-        !statsd_distinct || statsd != &calls || invalid_namespace || calls != 3)
-        throw std::runtime_error("Guest namespaces did not validate or dispatch their opens");
+    if (unknown || opened != &calls || invalid_flags || worker_namespace != calls.system ||
+        !distinct || art != &calls ||
+        !statsd_distinct || statsd != &calls || !created || !linked || app_library != &calls ||
+        invalid_namespace || calls.exported_opens != 3 || calls.creates != 1 ||
+        calls.links != 1 || calls.child_opens != 1) {
+        throw std::runtime_error("Guest namespaces did not validate or dispatch their opens: " +
+            std::to_string(calls.exported_opens) + "," + std::to_string(calls.creates) + "," +
+            std::to_string(calls.links) + "," + std::to_string(calls.child_opens) + "," +
+            std::to_string(created) + "," + std::to_string(linked));
+    }
 }
 
 static void check_android_dlopen_ext() {
