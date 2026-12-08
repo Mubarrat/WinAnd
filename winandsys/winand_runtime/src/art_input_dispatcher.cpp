@@ -11,13 +11,16 @@ namespace {
 
 struct JValue {
     union {
+        void* l = nullptr;
         unsigned char z;
         int i;
         float f;
         long long j;
-        void* l;
-    } value{};
+    } value;
 };
+
+static_assert(sizeof(JValue) == sizeof(void*));
+static_assert(JValue{}.value.l == nullptr);
 
 class LocalFrame final {
 public:

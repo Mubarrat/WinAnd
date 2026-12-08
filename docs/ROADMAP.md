@@ -51,13 +51,12 @@ Breezy Weather database initialization pass the earlier SQLite lock failure.
 ART also reaches AndroidX startup after the Bionic CFI dispatcher was aligned
 with AOSP's behavior for DSOs without `__cfi_check`. The optional
 `ProcessLifecycleInitializer` is skipped because APK provider discovery is
-unavailable; the remaining four Startup initializers complete. The latest
-DevTools run then hits an access violation in
-`ArtMethod::ThrowInvocationTimeError`: its `this` pointer points into
-`libart.so` executable code (`+0x21ce60`) rather than an `ArtMethod` object,
-and the following read faults at `0x56415779`. The previous
-`NativeDisplayEventReceiver` null-VM failure no longer reproduces. Activity
-resume and a rendered frame remain unverified.
+unavailable; the remaining four Startup initializers complete. A later
+DevTools run creates, attaches, and resumes Breezy Weather's launcher
+Activity. The software renderer is still being validated at the View
+measure/layout/draw boundary, and no Windows frame has been verified. The
+previous `NativeDisplayEventReceiver` null-VM and `ArtMethod` failures no longer
+reproduce in the latest launch path.
 
 ## Future Windows desktop integration
 
@@ -516,9 +515,12 @@ typed methods and validated raw fallbacks. A compile-time service registry
 selects built-in reply handlers, and shared consteval Binder command
 definitions keep ioctl layouts and command payload sizes consistent between
 the broker and Bionic client. They cover a partial
-`IDisplayManager`, notification channel operations, and existing PackageManager,
+`IDisplayManager`, `ILocaleManager`, `ISensorServer`, and `IActivityManager`
+subsets, notification channel operations, and existing PackageManager,
 ActivityTaskManager, ActivityClientController, JobScheduler, and Connectivity
-subsets. Binder FD support currently handles the SurfaceComposer BitTube
+subsets. `ILocaleManager` returns empty app-specific locales and the Windows
+user's system locale; locale writes are not persisted. Binder FD support
+currently handles the SurfaceComposer BitTube
 transfer; complete driver reference accounting and most remaining ServiceManager
 methods remain. A DevTools Breezy Weather launch has created Android's system and app
 `ContextImpl` objects; `LoadedApk` uses the APK class loader and the app
@@ -534,10 +536,10 @@ confirms both descriptors import and the guest sends `requestNextVsync`. With
 a writable `WINAND_DATA` mount, Breezy Weather reaches SQLite initialization
 and initializes its databases. AndroidX Startup skips the optional
 `ProcessLifecycleInitializer` when provider discovery is unavailable and
-completes four other initializers. The latest launch then hits an access
-violation in `ArtMethod::ThrowInvocationTimeError` after receiving a code
-address where an `ArtMethod` object is expected. Activity resume, VSync
-reception, and a rendered frame remain unverified. Full
+completes four other initializers. A later DevTools launch creates, attaches,
+and resumes Breezy Weather's launcher Activity. The current software renderer
+is still being validated at the View measure/layout/draw boundary; no presented
+Windows frame has been verified. Full
 native-poll/Choreographer integration, window services, live input, and
 ongoing lifecycle behavior remain incomplete. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).

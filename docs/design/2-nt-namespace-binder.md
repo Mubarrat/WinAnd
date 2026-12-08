@@ -18,12 +18,10 @@ passes the earlier SQLite lock failure. A later launch passes the CFI
 dispatcher for a library without `__cfi_check`, matching AOSP's unchecked
 library behavior. The optional AndroidX `ProcessLifecycleInitializer` is
 skipped because provider discovery is unavailable; the remaining four Startup
-initializers complete. Startup then hits an access violation in
-`ArtMethod::ThrowInvocationTimeError`. DevTools captured its `this` pointer as
-`libart.so+0x21ce60`, an address in executable code rather than an `ArtMethod`
-object; the following dereference faults at `0x56415779`. Activity resume and
-first-frame rendering remain unverified. Binder transport and Android
-display/window support remain partial.
+initializers complete. A later DevTools run creates, attaches, and resumes the
+launcher Activity. The software renderer is still being validated at the View
+measure/layout/draw boundary, and no Windows frame has been verified. Binder
+transport and Android display/window support remain partial.
 
 | Area | Current state |
 | --- | --- |
@@ -32,10 +30,10 @@ display/window support remain partial.
 | Shared transport | Implemented as a versioned per-runtime control Section plus per-client Section and request/reply Events. Each client has a bounded request/reply slot; process disconnect or exit removes owned services and nodes, returns dead replies to pending callers, and notifies death recipients. The broker exits after five seconds without attached clients; a later client elects and starts a replacement broker. |
 | Android native linker namespaces | Partially implemented in `libbionic-win.dll` and the ART bridge. Namespace creation/linking and `android_dlopen_ext` are routed through the active runtime backend; isolated namespace search roots translate guest `/mnt/<drive>/...` paths to host paths, exported system/APEX namespaces are supported, and linked SONAMEs are restricted to declared links. Backend registration is process-wide so ART worker threads can use it, while `dlerror()` state remains thread-local. Other Android namespace flags and permitted absolute paths beyond the supported guest-drive mapping are not fully implemented. |
 | App data and SQLite file locks | App data is package-scoped under `%LOCALAPPDATA%\\WinAnd\\data\\<package>` by default, or under `WINAND_DATA\\<package>` when set. Startup creates `files`, `cache`, `code_cache`, `databases`, `no_backup`, and `shared_prefs` before building the app context. `ApplicationInfo.dataDir` is `/data/user/0/<package>`, and the VFS maps it through the configured data mount. `realpath()` translates canonical host paths back to their guest mount when the target remains within that mount, preventing host `/mnt/<drive>` aliases from leaking into app data paths. Bionic `open` accepts `O_LARGEFILE`, `O_NOFOLLOW`, `O_CLOEXEC`, and `O_DIRECTORY`; `F_SETLK`/`F_SETLKW` use process-scoped Windows byte-range locks. `F_GETLK` currently reports no conflict because Windows does not expose the conflicting Linux lock owner/type through this backend. DevTools confirms WorkManager and Breezy Weather database initialization pass the previous lock failure. |
-| Observed startup blocker | DevTools verifies ART initialization, framework JNI registration, main-thread setup, and system/app initialization steps. Because WinAnd creates ART directly, it installs the VM pointer into the exported AOSP `AndroidRuntime::mJavaVM` slot before framework calls; the previous null dereference in `NativeDisplayEventReceiver` cleanup no longer reproduces. The versioned ashmem path and notification channel operations succeed. The SurfaceComposer connection transfers correctly typed Binder FD objects; the runtime imports both sockets and the guest sends `requestNextVsync`. Bionic's CFI dispatcher now matches AOSP for loaded libraries without `__cfi_check`. AndroidX `ProcessLifecycleInitializer` is skipped when provider discovery is unavailable; the remaining four Startup initializers complete. DevTools then stops in `ArtMethod::ThrowInvocationTimeError` with `this` pointing into `libart.so` executable code (`+0x21ce60`) rather than ART method metadata; dereferencing it faults at `0x56415779`. VSync reception, Activity resume, and a frame remain unverified. Native Looper polling, window management, and live input remain incomplete. |
+| Observed startup blocker | DevTools verifies ART initialization, framework JNI registration, main-thread setup, and system/app initialization steps. The previous `NativeDisplayEventReceiver` null-VM failure and earlier `ArtMethod` failure no longer reproduce in the latest launch path. The versioned ashmem path and notification channel operations succeed. The SurfaceComposer connection transfers correctly typed Binder FD objects; the runtime imports both sockets and the guest sends `requestNextVsync`. AndroidX skips `ProcessLifecycleInitializer` when provider discovery is unavailable; the remaining four initializers complete. A later capture verifies launcher Activity creation, attachment, and resume. The software renderer is being debugged at View measurement/layout/draw; a presented frame, VSync reception, native Looper polling, window management, and live input remain unverified. |
 | Runtime identity and private namespace | Implemented in the `winandsys_ipc` C++ support target: it resolves the directory path, derives the SHA-256 alias, creates/opens a user-SID private namespace, and writes/verifies RuntimeInfo. Namespace initialization is deferred until the guest first opens `/dev/binder`, `/dev/hwbinder`, or `/dev/vndbinder`. |
 | Out-of-process broker | Partially implemented. Release builds install `winandsys.exe`; Binder open starts or attaches to one broker for the selected runtime, registers a client slot, and uses bounded Section/Event request and reply records. Broker startup, per-runtime isolation, parent/child exchange, service registry, peer transaction, Binder object transfer, peer death, and death notifications have Windows tests. Crash recovery during broker initialization and concurrent Binder dispatch have not been verified. |
-| APK Activity launch | Partially implemented in source, not verified end to end. Packaged builds retain package ID, launcher Activity, and AndroidX Startup initializer names; startup extracts APKs, creates the app class loader, invokes the app component factory hook, creates package-scoped app data directories, and creates an app `ContextImpl` and Application object. AndroidX Startup completes four initializers after skipping `ProcessLifecycleInitializer`; the latest adapter run then stops when ART receives a code address where an `ArtMethod` object is expected, before Activity resume and first-frame rendering. |
+| APK Activity launch | Partially implemented and DevTools-verified through Activity resume. Packaged builds retain package ID, launcher Activity, and AndroidX Startup initializer names; startup extracts APKs, creates the app class loader, invokes the app component factory hook, creates package-scoped app data directories, and creates an app `ContextImpl` and Application object. AndroidX Startup completes four initializers after skipping `ProcessLifecycleInitializer`. Activity creation, attachment, and resume are verified; first-frame rendering is not. |
 
 The design is driven by the observed service lookup and by the requirement for
 IPC between Android apps running in separate Windows processes. It also allows
@@ -285,6 +283,14 @@ types, and overlay support. `IPackageManager` decodes typed `ComponentName`
 arguments for activity-info, service-info, and component-enabled-state
 lookups. Its component-enabled-settings list still uses the raw compatibility
 hook because the current Parcel reader does not decode that Parcelable list.
+The AOSP `ILocaleManager` read subset returns an empty app locale list and the
+Windows user's system locale using the AOSP `LocaleList` Parcelable encoding;
+locale mutations and override configurations are unsupported. `ISensorServer`
+reports empty sensor lists, matching a host with no Android sensor devices.
+The `IActivityManager` subset covers the observed ContentProvider, IntentSender,
+and permission-check transactions; its null provider/sender and denied
+permission results are explicit because WinAnd has no provider registry,
+PendingIntent registry, or Android permission database yet.
 `INotificationManager` handles deletion and creation of notification
 channels/groups; `IPackageManager`, `IActivityClientController`,
 `IJobScheduler`, and `IConnectivityManager` have their current built-in

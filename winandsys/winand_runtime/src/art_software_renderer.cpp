@@ -2,20 +2,26 @@
 
 #include "art_software_renderer.h"
 #include "art_vm_startup.h"
+#include "encoding.h"
 
 #include <bit>
 #include <limits>
+#include <string>
+#include <string_view>
 
 namespace winand::runtime {
 namespace {
 
 struct JValue {
     union {
+        void* l = nullptr;
         unsigned char z;
         int i;
-        void* l;
-    } value{};
+    } value;
 };
+
+static_assert(sizeof(JValue) == sizeof(void*));
+static_assert(JValue{}.value.l == nullptr);
 
 class LocalFrame final {
 public:
@@ -49,6 +55,68 @@ void ClearException(void* env) {
     const auto* table = *static_cast<void***>(env);
     using Clear = void (BIONIC_CALL *)(void*);
     reinterpret_cast<Clear>(table[17])(env);
+}
+
+std::wstring TakeJavaException(void* env) {
+    const auto* table = *static_cast<void***>(env);
+    using GetException = void* (BIONIC_CALL *)(void*);
+    using Clear = void (BIONIC_CALL *)(void*);
+    using GetClass = void* (BIONIC_CALL *)(void*, void*);
+    using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using CallObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using GetChars = const char* (BIONIC_CALL *)(void*, void*, unsigned char*);
+    using ReleaseChars = void (BIONIC_CALL *)(void*, void*, const char*);
+    using DeleteReference = void (BIONIC_CALL *)(void*, void*);
+
+    const auto clear = reinterpret_cast<Clear>(table[17]);
+    const auto delete_reference = reinterpret_cast<DeleteReference>(table[23]);
+    auto* exception = reinterpret_cast<GetException>(table[15])(env);
+    clear(env);
+    if (!exception) return {};
+
+    const auto get_class = reinterpret_cast<GetClass>(table[31]);
+    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
+    const auto call_object = reinterpret_cast<CallObject>(table[36]);
+    std::wstring detail;
+    for (unsigned depth = 0; exception && depth < 8; ++depth) {
+        auto* type = get_class(env, exception);
+        auto* to_string = type
+            ? get_method(env, type, "toString", "()Ljava/lang/String;") : nullptr;
+        auto* text = to_string ? call_object(env, exception, to_string, nullptr) : nullptr;
+        const auto* chars = text
+            ? reinterpret_cast<GetChars>(table[169])(env, text, nullptr) : nullptr;
+        if (chars) {
+            if (!detail.empty()) detail += L"; caused by ";
+            detail += winand::decode_text(chars);
+            reinterpret_cast<ReleaseChars>(table[170])(env, text, chars);
+        }
+        clear(env);
+        if (text) delete_reference(env, text);
+
+        auto* get_cause = type
+            ? get_method(env, type, "getCause", "()Ljava/lang/Throwable;") : nullptr;
+        auto* cause = get_cause ? call_object(env, exception, get_cause, nullptr) : nullptr;
+        clear(env);
+        if (type) delete_reference(env, type);
+        delete_reference(env, exception);
+        exception = cause;
+    }
+    if (exception) delete_reference(env, exception);
+    return detail;
+}
+
+bool FailOnJavaException(void* env, std::wstring_view operation,
+                         std::wstring& error) {
+    if (!HasException(env)) return false;
+    error.assign(L"Android ");
+    error.append(operation);
+    error.append(L" raised a Java exception during software rendering.");
+    const auto detail = TakeJavaException(env);
+    if (!detail.empty()) {
+        error.append(L" ");
+        error.append(detail);
+    }
+    return true;
 }
 
 void* FindClass(void* env, const char* name) {
@@ -242,30 +310,37 @@ bool ArtSoftwareRenderer::Render(JavaVmSession& vm, std::uint32_t width,
     const auto call_static_int = reinterpret_cast<CallStaticInt>(table[131]);
     const int width_spec = make_spec
         ? call_static_int(env, measure_spec, make_spec, measure_arguments) : 0;
+    if (FailOnJavaException(env, L"View.MeasureSpec.makeMeasureSpec(width)", error))
+        return false;
     measure_arguments[0].value.i = static_cast<int>(height);
     measure_arguments[1].value.i = exact_mode;
     const int height_spec = make_spec
         ? call_static_int(env, measure_spec, make_spec, measure_arguments) : 0;
+    if (FailOnJavaException(env, L"View.MeasureSpec.makeMeasureSpec(height)", error))
+        return false;
     JValue measure_call[2]{};
     measure_call[0].value.i = width_spec;
     measure_call[1].value.i = height_spec;
     if (measure) CallVoid(env, decor_view_, measure, measure_call);
+    if (FailOnJavaException(env, L"View.measure", error)) return false;
     JValue layout_call[4]{};
     layout_call[2].value.i = static_cast<int>(width);
     layout_call[3].value.i = static_cast<int>(height);
     if (layout) CallVoid(env, decor_view_, layout, layout_call);
+    if (FailOnJavaException(env, L"View.layout", error)) return false;
     JValue draw_call[1]{};
     draw_call[0].value.l = canvas_;
     if (draw) CallVoid(env, decor_view_, draw, draw_call);
+    if (FailOnJavaException(env, L"View.draw", error)) return false;
     JValue pixel_arguments[7]{};
     pixel_arguments[0].value.l = pixels_array_;
     pixel_arguments[2].value.i = static_cast<int>(width);
     pixel_arguments[5].value.i = static_cast<int>(width);
     pixel_arguments[6].value.i = static_cast<int>(height);
     if (get_pixels) CallVoid(env, bitmap_, get_pixels, pixel_arguments);
-    if (HasException(env) || !make_spec || !measure || !layout || !draw || !get_pixels) {
-        if (HasException(env)) ClearException(env);
-        error = L"Android View measure, layout, or draw raised an exception or is unavailable.";
+    if (FailOnJavaException(env, L"Bitmap.getPixels", error)) return false;
+    if (!make_spec || !measure || !layout || !draw || !get_pixels) {
+        error = L"Android View rendering is missing a required framework method.";
         return false;
     }
     reinterpret_cast<GetIntArrayRegion>(table[203])(env, pixels_array_, 0,

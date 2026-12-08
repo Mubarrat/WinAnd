@@ -3185,6 +3185,45 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                         static_cast<unsigned long long>(write_read.write_size));
                     std::fprintf(stderr, "%s", diagnostic);
                     std::fflush(stderr);
+                    if (*reinterpret_cast<const uint32_t*>(transaction) == 0 &&
+                        *reinterpret_cast<const uint32_t*>(transaction + 16) == 4) {
+                        uint64_t data_size{};
+                        uint64_t data_offset{};
+                        std::memcpy(&data_size, transaction + offsetof(
+                            winand::ipc::binder::kernel::BinderTransactionData64, data_size),
+                            sizeof(data_size));
+                        std::memcpy(&data_offset, transaction + offsetof(
+                            winand::ipc::binder::kernel::BinderTransactionData64, buffer),
+                            sizeof(data_offset));
+                        if (data_offset <= packet.size() && data_size <= packet.size() - data_offset) {
+                            const auto parcel = std::span<const std::byte>(packet).subspan(
+                                static_cast<size_t>(data_offset), static_cast<size_t>(data_size));
+                            size_t offset = 3 * sizeof(uint32_t);
+                            auto print_string = [&](bool label) {
+                                uint32_t length{};
+                                if (offset > parcel.size() || parcel.size() - offset < sizeof(length))
+                                    return false;
+                                std::memcpy(&length, parcel.data() + offset, sizeof(length));
+                                offset += sizeof(length);
+                                if (length > (parcel.size() - offset) / sizeof(char16_t)) return false;
+                                if (label) std::fprintf(stderr, "[WinAnd Binder] lookup service=");
+                                for (uint32_t i = 0; i < length; ++i) {
+                                    char16_t character{};
+                                    std::memcpy(&character, parcel.data() + offset + i * sizeof(character),
+                                                sizeof(character));
+                                    if (label) std::fputc(character >= 0x20 && character <= 0x7e
+                                        ? static_cast<int>(character) : '?', stderr);
+                                }
+                                offset += (static_cast<size_t>(length) + 1) * sizeof(char16_t);
+                                offset = (offset + 3) & ~size_t{3};
+                                return offset <= parcel.size();
+                            };
+                            if (print_string(false) && print_string(true)) {
+                                std::fputc('\n', stderr);
+                                std::fflush(stderr);
+                            }
+                        }
+                    }
                 }
 #endif
 

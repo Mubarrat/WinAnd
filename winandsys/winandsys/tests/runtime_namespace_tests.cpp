@@ -6,6 +6,9 @@
 #include "winand/binder/services/notification_manager.hpp"
 #include "winand/binder/services/window_manager.hpp"
 #include "winand/binder/services/user_manager.hpp"
+#include "winand/binder/services/sensor_server.hpp"
+#include "winand/binder/services/activity_manager.hpp"
+#include "winand/binder/services/locale_manager.hpp"
 
 #include <array>
 #include <cstddef>
@@ -491,6 +494,68 @@ bool typed_service_replies_match_aidl_wire_layout() {
                 sizeof(has_navigation_bar));
     if (exception_marker != 0 || has_navigation_bar != 0) return false;
 
+    auto open_session_request = request_for(u"android.view.IWindowManager");
+    ParcelWriter open_session_writer(open_session_request);
+    open_session_writer.WriteU32(kernel::binder_object_type);
+    open_session_writer.WriteU32(0);
+    open_session_writer.WriteU64(0x1234);
+    open_session_writer.WriteU64(0x5678);
+    open_session_writer.WriteU32(12);
+    std::vector<std::byte> open_session_reply;
+    uint64_t open_session_data_size{}, open_session_offsets_size{}, open_session_offsets_offset{};
+    if (!BuiltinWindowManager::ReplyWithController(4, open_session_request, 0x42,
+            open_session_reply, open_session_data_size, open_session_offsets_size,
+            open_session_offsets_offset)) {
+        std::cerr << "WindowManager.openSession reply failed\n";
+        return false;
+    }
+    uint32_t open_session_exception{}, session_object_type{}, session_object_flags{}, session_handle{};
+    uint64_t session_target{}, session_cookie{}, session_object_offset{};
+    uint32_t session_object_stability{};
+    std::memcpy(&open_session_exception, open_session_reply.data(), sizeof(uint32_t));
+    std::memcpy(&session_object_type, open_session_reply.data() + 4, sizeof(uint32_t));
+    std::memcpy(&session_object_flags, open_session_reply.data() + 8, sizeof(uint32_t));
+    std::memcpy(&session_target, open_session_reply.data() + 12, sizeof(uint64_t));
+    std::memcpy(&session_handle, &session_target, sizeof(uint32_t));
+    std::memcpy(&session_cookie, open_session_reply.data() + 20, sizeof(uint64_t));
+    std::memcpy(&session_object_stability, open_session_reply.data() + 28, sizeof(uint32_t));
+    std::memcpy(&session_object_offset, open_session_reply.data() + 32, sizeof(uint64_t));
+    if (open_session_exception != 0 ||
+        session_object_type != kernel::handle_object_type ||
+        session_object_flags != 0 || session_handle != 0x42 || session_cookie != 0 ||
+        session_object_stability != 12 || open_session_data_size != 32 ||
+        open_session_offsets_size != sizeof(uint64_t) ||
+        open_session_offsets_offset != 32 || session_object_offset != 4 ||
+        open_session_reply.size() != 40) {
+        std::cerr << "WindowManager.openSession Binder object has an invalid wire layout\n";
+        return false;
+    }
+
+    auto add_window_request = request_for(u"android.view.IWindowSession");
+    ParcelWriter add_window_writer(add_window_request);
+    for (uint32_t index = 0; index < 96; ++index)
+        add_window_writer.WriteU32(index == 0 ? kernel::binder_object_type : 0);
+    std::vector<std::byte> add_window_reply;
+    if (!BuiltinWindowSession::Reply(2, add_window_request, add_window_reply)) {
+        std::cerr << "WindowSession.addToDisplayAsUser reply failed\n";
+        return false;
+    }
+    ParcelReader add_window_reader(add_window_reply);
+    const auto add_window_exception = add_window_reader.ReadU32();
+    const auto add_window_result = add_window_reader.ReadU32();
+    const auto input_channel_initialized = add_window_reader.ReadU32();
+    if (!add_window_exception || *add_window_exception.value != 0 ||
+        !add_window_result || *add_window_result.value != 0 ||
+        !input_channel_initialized || *input_channel_initialized.value != 0) {
+        std::cerr << "WindowSession.addToDisplayAsUser reply has an invalid status layout\n";
+        return false;
+    }
+    auto malformed_add_window_request = request_for(u"android.view.IWindowSession");
+    if (BuiltinWindowSession::Reply(2, malformed_add_window_request, add_window_reply)) {
+        std::cerr << "WindowSession accepted a truncated addToDisplayAsUser request\n";
+        return false;
+    }
+
     auto user_request = request_for(u"android.os.IUserManager");
     ParcelWriter user_writer(user_request);
     user_writer.WriteU32(0);
@@ -501,7 +566,177 @@ bool typed_service_replies_match_aidl_wire_layout() {
     std::memcpy(&user_exception_marker, user_reply.data(), sizeof(user_exception_marker));
     std::memcpy(&user_unlocked, user_reply.data() + sizeof(user_exception_marker),
                 sizeof(user_unlocked));
-    return user_exception_marker == 0 && user_unlocked == 1;
+    if (user_exception_marker != 0 || user_unlocked != 1) return false;
+
+    auto headless_request = request_for(u"android.os.IUserManager");
+    std::vector<std::byte> headless_reply;
+    if (!BuiltinUserManager::Reply(34, headless_request, headless_reply) ||
+        headless_reply.size() != 2 * sizeof(uint32_t)) {
+        std::cerr << "UserManager headless-mode reply failed\n";
+        return false;
+    }
+    uint32_t headless_exception_marker{}, headless_mode{};
+    std::memcpy(&headless_exception_marker, headless_reply.data(), sizeof(uint32_t));
+    std::memcpy(&headless_mode, headless_reply.data() + sizeof(uint32_t), sizeof(uint32_t));
+    if (headless_exception_marker != 0 || headless_mode != 0) {
+        std::cerr << "UserManager headless-mode reply fields are invalid\n";
+        return false;
+    }
+
+    auto profile_request = request_for(u"android.os.IUserManager");
+    ParcelWriter profile_writer(profile_request);
+    profile_writer.WriteU32(0);
+    std::vector<std::byte> profile_reply;
+    if (!BuiltinUserManager::Reply(74, profile_request, profile_reply) ||
+        profile_reply.size() != 12) {
+        std::cerr << "UserManager profile-type reply failed: bytes=" << profile_reply.size() << '\n';
+        return false;
+    }
+    uint32_t profile_exception_marker{}, profile_length{};
+    std::memcpy(&profile_exception_marker, profile_reply.data(), sizeof(uint32_t));
+    std::memcpy(&profile_length, profile_reply.data() + sizeof(uint32_t), sizeof(uint32_t));
+    if (profile_exception_marker != 0 || profile_length != 0) {
+        std::cerr << "UserManager profile-type reply fields are invalid\n";
+        return false;
+    }
+
+    auto app_locales_request = request_for(u"android.app.ILocaleManager");
+    ParcelWriter app_locales_writer(app_locales_request);
+    app_locales_writer.WriteString16(u"org.breezyweather");
+    app_locales_writer.WriteU32(0);
+    std::vector<std::byte> app_locales_reply;
+    if (!BuiltinLocaleManager::Reply(2, app_locales_request, app_locales_reply)) {
+        std::cerr << "LocaleManager getApplicationLocales reply failed\n";
+        return false;
+    }
+    ParcelReader app_locales_reader(app_locales_reply);
+    const auto app_locales_exception = app_locales_reader.ReadU32();
+    const auto app_locales_present = app_locales_reader.ReadU32();
+    const auto app_locales_tags = app_locales_reader.ReadString8();
+    if (!app_locales_exception || *app_locales_exception.value != 0 ||
+        !app_locales_present || *app_locales_present.value != 1 ||
+        !app_locales_tags || !app_locales_tags.value->empty()) {
+        std::cerr << "LocaleManager app locale Parcelable has an invalid wire layout\n";
+        return false;
+    }
+
+    const auto system_locales_request = request_for(u"android.app.ILocaleManager");
+    std::vector<std::byte> system_locales_reply;
+    if (!BuiltinLocaleManager::Reply(3, system_locales_request, system_locales_reply)) {
+        std::cerr << "LocaleManager getSystemLocales reply failed\n";
+        return false;
+    }
+    ParcelReader system_locales_reader(system_locales_reply);
+    const auto system_locales_exception = system_locales_reader.ReadU32();
+    const auto system_locales_present = system_locales_reader.ReadU32();
+    const auto system_locales_tags = system_locales_reader.ReadString8();
+    if (!system_locales_exception || *system_locales_exception.value != 0 ||
+        !system_locales_present || *system_locales_present.value != 1 ||
+        !system_locales_tags || system_locales_tags.value->empty()) {
+        std::cerr << "LocaleManager system locale Parcelable has an invalid wire layout\n";
+        return false;
+    }
+
+    auto sensor_request = request_for(u"android.gui.SensorServer");
+    ParcelWriter sensor_request_writer(sensor_request);
+    sensor_request_writer.WriteString16(u"org.breezyweather");
+    std::vector<std::byte> sensor_reply;
+    if (!BuiltinSensorServer::Reply(1, sensor_request, sensor_reply) ||
+        sensor_reply.size() != sizeof(uint32_t)) {
+        std::cerr << "SensorServer empty sensor-list reply failed\n";
+        return false;
+    }
+    uint32_t sensor_count = UINT32_MAX;
+    std::memcpy(&sensor_count, sensor_reply.data(), sizeof(sensor_count));
+    if (sensor_count != 0) {
+        std::cerr << "SensorServer reported a nonempty sensor list\n";
+        return false;
+    }
+
+    auto runtime_sensor_request = request_for(u"android.gui.SensorServer");
+    ParcelWriter runtime_sensor_writer(runtime_sensor_request);
+    runtime_sensor_writer.WriteString16(u"org.breezyweather");
+    runtime_sensor_writer.WriteU32(0);
+    std::vector<std::byte> runtime_sensor_reply;
+    if (!BuiltinSensorServer::Reply(7, runtime_sensor_request, runtime_sensor_reply) ||
+        runtime_sensor_reply.size() != sizeof(uint32_t)) {
+        std::cerr << "SensorServer runtime sensor-list reply failed\n";
+        return false;
+    }
+    std::memcpy(&sensor_count, runtime_sensor_reply.data(), sizeof(sensor_count));
+    if (sensor_count != 0) {
+        std::cerr << "SensorServer reported a runtime sensor\n";
+        return false;
+    }
+
+    auto malformed_sensor_request = request_for(u"android.gui.NotSensorServer");
+    if (BuiltinSensorServer::Reply(1, malformed_sensor_request, sensor_reply)) {
+        std::cerr << "SensorServer accepted a mismatched descriptor\n";
+        return false;
+    }
+
+    auto content_provider_request = request_for(u"android.app.IActivityManager");
+    append_test_u32(content_provider_request, 0x73622a85); // IApplicationThread Binder.
+    append_test_u32(content_provider_request, 0);
+    append_test_u64(content_provider_request, 0);
+    append_test_u64(content_provider_request, 0);
+    append_test_u32(content_provider_request, 12); // Binder SYSTEM stability.
+    append_test_string16(content_provider_request, u"org.breezyweather");
+    append_test_string16(content_provider_request, u"androidx.startup.InitializationProvider");
+    append_test_u32(content_provider_request, 0);
+    append_test_u32(content_provider_request, 1);
+    std::vector<std::byte> content_provider_reply;
+    uint64_t data_size{}, offsets_size{}, offsets_offset{};
+    if (!BuiltinActivityManager::ReplyWithController(35, content_provider_request, 0,
+            content_provider_reply, data_size, offsets_size, offsets_offset) ||
+        data_size != 8 || offsets_size != 0 || content_provider_reply.size() != 8) {
+        std::cerr << "ActivityManager getContentProvider wire reply failed: data="
+                  << data_size << " offsets=" << offsets_size << " bytes="
+                  << content_provider_reply.size() << '\n';
+        return false;
+    }
+    uint32_t provider_exception{}, provider_present{};
+    std::memcpy(&provider_exception, content_provider_reply.data(), sizeof(uint32_t));
+    std::memcpy(&provider_present, content_provider_reply.data() + sizeof(uint32_t), sizeof(uint32_t));
+    if (provider_exception != 0 || provider_present != 0) {
+        std::cerr << "ActivityManager null provider markers are invalid\n";
+        return false;
+    }
+
+    auto intent_sender_request = request_for(u"android.app.IActivityManager");
+    std::vector<std::byte> intent_sender_reply;
+    if (!BuiltinActivityManager::ReplyWithController(71, intent_sender_request, 0,
+            intent_sender_reply, data_size, offsets_size, offsets_offset) ||
+        data_size != 32 || offsets_size != sizeof(uint64_t) ||
+        offsets_offset != data_size || intent_sender_reply.size() != data_size + offsets_size) {
+        std::cerr << "ActivityManager null IntentSender wire reply failed: data="
+                  << data_size << " offsets=" << offsets_size << " offset="
+                  << offsets_offset << " bytes=" << intent_sender_reply.size() << '\n';
+        return false;
+    }
+    uint32_t binder_type{}, binder_stability{};
+    std::memcpy(&binder_type, intent_sender_reply.data() + 4, sizeof(uint32_t));
+    std::memcpy(&binder_stability, intent_sender_reply.data() + 28, sizeof(uint32_t));
+    if (binder_type != 0x73622a85 || binder_stability != 0) {
+        std::cerr << "ActivityManager null IntentSender object is invalid\n";
+        return false;
+    }
+
+    auto permission_request = request_for(u"android.app.IActivityManager");
+    ParcelWriter permission_writer(permission_request);
+    permission_writer.WriteString16(u"android.permission.CAMERA");
+    permission_writer.WriteU32(1234);
+    permission_writer.WriteU32(10123);
+    permission_writer.WriteU32(0);
+    std::vector<std::byte> permission_reply;
+    if (!BuiltinActivityManager::ReplyWithController(264, permission_request, 0,
+            permission_reply, data_size, offsets_size, offsets_offset) ||
+        data_size != 8 || offsets_size != 0 || permission_reply.size() != 8)
+        return false;
+    uint32_t permission_exception{}, permission_result{};
+    std::memcpy(&permission_exception, permission_reply.data(), sizeof(uint32_t));
+    std::memcpy(&permission_result, permission_reply.data() + sizeof(uint32_t), sizeof(uint32_t));
+    return permission_exception == 0 && permission_result == UINT32_MAX;
 }
 
 std::vector<std::byte> service_manager_transaction(uint32_t code,
@@ -1105,6 +1340,57 @@ bool broker_exposes_package_manager(const winand::ipc::BrokerLease& lease) {
         component_result[1] == 0;
 }
 
+bool broker_exposes_sensor_server(const winand::ipc::BrokerLease& lease) {
+    using namespace winand::ipc;
+    std::vector<std::byte> lookup;
+    append_test_u32(lookup, 0);
+    append_test_u32(lookup, UINT32_MAX);
+    append_test_interface_token(lookup, u"android.os.IServiceManager");
+    append_test_string16(lookup, u"sensorservice");
+    const auto found = lease.Exchange(service_manager_transaction(4, lookup, {}));
+    if (found.size() != sizeof(BinderTransportReply) + 72 + 60) return false;
+
+    BinderTransportReply found_reply{};
+    std::memcpy(&found_reply, found.data(), sizeof(found_reply));
+    const auto* found_parcel = found.data() + sizeof(found_reply) + found_reply.read_bytes;
+    uint32_t object_type{}, handle{};
+    std::memcpy(&object_type, found_parcel + 20, sizeof(object_type));
+    std::memcpy(&handle, found_parcel + 28, sizeof(handle));
+    if (found_reply.status || found_reply.read_bytes != 72 || !handle ||
+        object_type != 0x73682a85) return false;
+
+    const auto descriptor = lease.Exchange(
+        service_manager_transaction(0x5f4e5446, {}, {}, handle));
+    if (descriptor.size() < sizeof(BinderTransportReply) + 72 + 4) return false;
+    BinderTransportReply descriptor_reply{};
+    std::memcpy(&descriptor_reply, descriptor.data(), sizeof(descriptor_reply));
+    const auto* descriptor_parcel = descriptor.data() + sizeof(descriptor_reply) +
+        descriptor_reply.read_bytes;
+    constexpr std::u16string_view expected_descriptor = u"android.gui.SensorServer";
+    uint32_t descriptor_length{};
+    std::memcpy(&descriptor_length, descriptor_parcel, sizeof(descriptor_length));
+    if (descriptor_reply.status || descriptor_length != expected_descriptor.size() ||
+        std::memcmp(descriptor_parcel + 4, expected_descriptor.data(),
+                    expected_descriptor.size() * sizeof(char16_t)) != 0) return false;
+
+    std::vector<std::byte> sensor_request;
+    append_test_u32(sensor_request, 0);
+    append_test_u32(sensor_request, UINT32_MAX);
+    append_test_interface_token(sensor_request, expected_descriptor);
+    append_test_string16(sensor_request, u"org.breezyweather");
+    const auto sensors = lease.Exchange(
+        service_manager_transaction(1, sensor_request, {}, handle));
+    if (sensors.size() != sizeof(BinderTransportReply) + 72 + sizeof(uint32_t))
+        return false;
+    BinderTransportReply sensor_reply{};
+    std::memcpy(&sensor_reply, sensors.data(), sizeof(sensor_reply));
+    uint32_t sensor_count = UINT32_MAX;
+    std::memcpy(&sensor_count, sensors.data() + sizeof(sensor_reply) + sensor_reply.read_bytes,
+                sizeof(sensor_count));
+    return sensor_reply.status == 0 && sensor_reply.read_bytes == 72 &&
+        sensor_reply.payload_bytes == sizeof(uint32_t) && sensor_count == 0;
+}
+
 bool broker_exposes_activity_client_controller(const winand::ipc::BrokerLease& lease) {
     using namespace winand::ipc;
     std::vector<std::byte> lookup;
@@ -1584,6 +1870,7 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
     const bool job_scheduler = broker_exposes_job_scheduler(first);
     const bool connectivity = broker_exposes_connectivity(first);
     const bool package_manager = broker_exposes_package_manager(first);
+    const bool sensor_server = broker_exposes_sensor_server(first);
     const bool activity_client_controller = broker_exposes_activity_client_controller(first);
     const bool surface_composer = broker_provides_surface_composer_event_channel(first);
     const bool peer_transaction = broker_routes_a_sync_transaction_to_a_remote_service(
@@ -1626,6 +1913,7 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
     if (!job_scheduler) std::wcerr << L"Built-in JobScheduler Binder assertion failed\n";
     if (!connectivity) std::wcerr << L"Built-in Connectivity Binder assertion failed\n";
     if (!package_manager) std::wcerr << L"Built-in PackageManager Binder assertion failed\n";
+    if (!sensor_server) std::wcerr << L"Built-in SensorServer Binder assertion failed\n";
     if (!activity_client_controller)
         std::wcerr << L"Built-in ActivityClientController Binder assertion failed\n";
     if (!surface_composer)
@@ -1634,7 +1922,7 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
     if (!idle_shutdown) std::wcerr << L"Idle broker shutdown assertion failed\n";
     if (!broker_restarted) std::wcerr << L"Broker restart after idle shutdown assertion failed\n";
     return isolated && shared && child_attached && first_exchange && second_exchange && binder_commands &&
-        service_registry && job_scheduler && connectivity && package_manager &&
+        service_registry && job_scheduler && connectivity && package_manager && sensor_server &&
         activity_client_controller && surface_composer && peer_transaction &&
         idle_shutdown && broker_restarted;
 }

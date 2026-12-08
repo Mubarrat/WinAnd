@@ -13,6 +13,9 @@
 #include "winand/binder/services/window_manager.hpp"
 #include "winand/binder/services/user_manager.hpp"
 #include "winand/binder/services/surface_composer.hpp"
+#include "winand/binder/services/sensor_server.hpp"
+#include "winand/binder/services/activity_manager.hpp"
+#include "winand/binder/services/locale_manager.hpp"
 
 #include <winsock2.h>
 #include <afunix.h>
@@ -21,7 +24,6 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstdio>
 #include <cwchar>
 #include <cstring>
 #include <deque>
@@ -158,6 +160,8 @@ bool ReplyBuiltinService(binder::BuiltinReplyContext& context, uint32_t caller_p
 }
 
 using BuiltinServiceRegistry = binder::ServiceMap<
+    binder::ServiceEntry<"activity", BuiltinServiceDefinition{
+        &ReplyBuiltinService<binder::BuiltinActivityManager>, nullptr}>,
     binder::ServiceEntry<"activity_task", BuiltinServiceDefinition{
         &ReplyBuiltinService<binder::BuiltinActivityTaskManager>,
         &ReplyBuiltinService<binder::BuiltinActivityClientController>}>,
@@ -170,12 +174,17 @@ using BuiltinServiceRegistry = binder::ServiceMap<
         &ReplyBuiltinService<binder::BuiltinDisplayEventConnection>}>,
     binder::ServiceEntry<"jobscheduler", BuiltinServiceDefinition{
         &ReplyBuiltinService<binder::BuiltinJobScheduler>, nullptr}>,
+    binder::ServiceEntry<"locale", BuiltinServiceDefinition{
+        &ReplyBuiltinService<binder::BuiltinLocaleManager>, nullptr}>,
     binder::ServiceEntry<"notification", BuiltinServiceDefinition{
         &ReplyBuiltinService<binder::BuiltinNotificationManager>, nullptr}>,
     binder::ServiceEntry<"package", BuiltinServiceDefinition{
         &ReplyBuiltinService<binder::BuiltinPackageManager>, nullptr}>,
+    binder::ServiceEntry<"sensorservice", BuiltinServiceDefinition{
+        &ReplyBuiltinService<binder::BuiltinSensorServer>, nullptr}>,
     binder::ServiceEntry<"window", BuiltinServiceDefinition{
-        &ReplyBuiltinService<binder::BuiltinWindowManager>, nullptr}>,
+        &ReplyBuiltinService<binder::BuiltinWindowManager>,
+        &ReplyBuiltinService<binder::BuiltinWindowSession>}>,
     binder::ServiceEntry<"user", BuiltinServiceDefinition{
         &ReplyBuiltinService<binder::BuiltinUserManager>, nullptr}>>;
 
@@ -249,7 +258,6 @@ struct BinderBrokerState : binder::BuiltinReplyContext {
     std::vector<std::shared_ptr<BinderDisplayEventChannel>> display_event_channels;
     uint64_t next_node_id{1};
     uint64_t next_transaction_id{1};
-    uint32_t missing_service_diagnostics{};
 
     bool CreateDisplayEventChannel(uint32_t caller_pid,
         std::vector<std::byte>& parcel, BuiltinReplyMetadata& metadata) override;
@@ -959,16 +967,6 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                             if (const auto builtin = BuiltinServiceRegistry::Find(service_name))
                                 state.register_builtin_service(service_name, *builtin);
                             const auto found = state.services.find(service_name);
-                            if (found == state.services.end() && transaction_code == 4 &&
-                                state.missing_service_diagnostics < 16) {
-                                ++state.missing_service_diagnostics;
-                                std::fprintf(stderr, "[WinAnd Binder] missing service code=4 name=");
-                                for (const char16_t character : service_name) {
-                                    std::fputc(character >= 0x20 && character <= 0x7e
-                                        ? static_cast<int>(character) : '?', stderr);
-                                }
-                                std::fputc('\n', stderr);
-                            }
                             if (found != state.services.end()) {
                                 const auto& service = found->second;
                                 const bool modern = transaction_code == 2 || transaction_code == 4;

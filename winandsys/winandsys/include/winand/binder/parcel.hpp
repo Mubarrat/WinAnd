@@ -210,6 +210,11 @@ public:
     size_t Remaining() const noexcept {
         return offset_ <= bytes_.size() ? bytes_.size() - offset_ : 0;
     }
+    bool Skip(size_t size) noexcept {
+        if (size > Remaining()) return false;
+        offset_ += size;
+        return true;
+    }
 
 private:
     template <typename T>
