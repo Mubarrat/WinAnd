@@ -386,6 +386,41 @@ bool broker_registers_and_finds_a_local_service(const winand::ipc::BrokerLease& 
     constexpr std::u16string_view service_name = u"test.winand.echo";
     constexpr uint64_t local_binder = 0x12345678;
     constexpr uint64_t local_cookie = 0x87654321;
+
+    std::vector<std::byte> notification;
+    append_test_u32(notification, 0);
+    append_test_u32(notification, UINT32_MAX);
+    append_test_interface_token(notification, service_manager_descriptor);
+    append_test_string16(notification, service_name);
+    const uint64_t callback_offset = notification.size();
+    append_test_u32(notification, 0x73622a85); // BINDER_TYPE_BINDER
+    append_test_u32(notification, 0);
+    append_test_u64(notification, 0x11112222);
+    append_test_u64(notification, 0x33334444);
+    append_test_u32(notification, 12);
+    const std::array<uint64_t, 1> notification_offsets{callback_offset};
+    const auto registered = lease.Exchange(service_manager_transaction(
+        7, notification, notification_offsets));
+    if (registered.size() != sizeof(BinderTransportReply) + 72 + sizeof(uint32_t)) {
+        std::cerr << "ServiceManager registerForNotifications response size="
+                  << registered.size() << '\n';
+        return false;
+    }
+    BinderTransportReply notification_reply{};
+    std::memcpy(&notification_reply, registered.data(), sizeof(notification_reply));
+    uint32_t notification_exception{};
+    std::memcpy(&notification_exception,
+                registered.data() + sizeof(notification_reply) + notification_reply.read_bytes,
+                sizeof(notification_exception));
+    if (notification_reply.status || notification_reply.read_bytes != 72 ||
+        notification_reply.payload_bytes != sizeof(uint32_t) || notification_exception != 0) {
+        std::cerr << "ServiceManager registerForNotifications status=" << notification_reply.status
+                  << " read=" << notification_reply.read_bytes
+                  << " payload=" << notification_reply.payload_bytes
+                  << " exception=" << notification_exception << '\n';
+        return false;
+    }
+
     std::vector<std::byte> registration;
     append_test_u32(registration, 0); // strict-mode policy
     append_test_u32(registration, UINT32_MAX); // work-source UID
@@ -417,6 +452,72 @@ bool broker_registers_and_finds_a_local_service(const winand::ipc::BrokerLease& 
                   << " payload=" << add_reply.payload_bytes << " result=" << add_status << '\n';
         return false;
     }
+
+    std::vector<std::byte> declared_request;
+    append_test_u32(declared_request, 0);
+    append_test_u32(declared_request, UINT32_MAX);
+    append_test_interface_token(declared_request, service_manager_descriptor);
+    append_test_string16(declared_request, service_name);
+    const auto declared = lease.Exchange(service_manager_transaction(9, declared_request, {}));
+    if (declared.size() != sizeof(BinderTransportReply) + 72 + 2 * sizeof(uint32_t))
+        return false;
+    BinderTransportReply declared_reply{};
+    std::memcpy(&declared_reply, declared.data(), sizeof(declared_reply));
+    uint32_t declaration_value{};
+    std::memcpy(&declaration_value,
+        declared.data() + sizeof(declared_reply) + declared_reply.read_bytes + sizeof(uint32_t),
+        sizeof(declaration_value));
+    if (declared_reply.status || declared_reply.read_bytes != 72 ||
+        declared_reply.payload_bytes != 2 * sizeof(uint32_t) || declaration_value != 1)
+        return false;
+
+    BinderTransportRequest callback_request{binder_transport_magic, binder_transport_version,
+        binder_transport_write_read, 0, 512};
+    const auto* callback_request_bytes = reinterpret_cast<const std::byte*>(&callback_request);
+    const auto callback = lease.Exchange({callback_request_bytes, sizeof(callback_request)});
+    if (callback.size() < sizeof(BinderTransportReply) + 68 + 4 + 8) {
+        std::cerr << "ServiceManager notification callback response size=" << callback.size() << '\n';
+        return false;
+    }
+    BinderTransportReply callback_reply{};
+    std::memcpy(&callback_reply, callback.data(), sizeof(callback_reply));
+    uint32_t callback_command{}, callback_code{};
+    std::memcpy(&callback_command, callback.data() + sizeof(callback_reply), sizeof(callback_command));
+    std::memcpy(&callback_code, callback.data() + sizeof(callback_reply) + 4 + 16,
+                sizeof(callback_code));
+    if (callback_reply.status || callback_reply.read_bytes != 68 ||
+        callback_command != 0x80407202 || callback_code != 1) {
+        std::cerr << "ServiceManager notification callback status=" << callback_reply.status
+                  << " read=" << callback_reply.read_bytes << " command=0x" << std::hex
+                  << callback_command << " code=" << callback_code << std::dec << '\n';
+        return false;
+    }
+
+    std::vector<std::byte> unregistration;
+    append_test_u32(unregistration, 0);
+    append_test_u32(unregistration, UINT32_MAX);
+    append_test_interface_token(unregistration, service_manager_descriptor);
+    append_test_string16(unregistration, service_name);
+    const uint64_t unregistration_callback_offset = unregistration.size();
+    append_test_u32(unregistration, 0x73622a85);
+    append_test_u32(unregistration, 0);
+    append_test_u64(unregistration, 0x11112222);
+    append_test_u64(unregistration, 0x33334444);
+    append_test_u32(unregistration, 12);
+    const std::array<uint64_t, 1> unregistration_offsets{unregistration_callback_offset};
+    const auto unregistered = lease.Exchange(service_manager_transaction(
+        8, unregistration, unregistration_offsets));
+    if (unregistered.size() != sizeof(BinderTransportReply) + 72 + sizeof(uint32_t))
+        return false;
+    BinderTransportReply unregistration_reply{};
+    std::memcpy(&unregistration_reply, unregistered.data(), sizeof(unregistration_reply));
+    uint32_t unregistration_exception{};
+    std::memcpy(&unregistration_exception,
+        unregistered.data() + sizeof(unregistration_reply) + unregistration_reply.read_bytes,
+        sizeof(unregistration_exception));
+    if (unregistration_reply.status || unregistration_reply.read_bytes != 72 ||
+        unregistration_reply.payload_bytes != sizeof(uint32_t) || unregistration_exception != 0)
+        return false;
 
     std::vector<std::byte> list_request;
     append_test_u32(list_request, 0);

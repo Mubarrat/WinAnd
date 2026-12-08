@@ -204,6 +204,11 @@ struct BinderDeathRegistration {
     uint64_t cookie{};
 };
 
+struct BinderServiceNotification {
+    uint32_t pid{};
+    uint64_t callback_node_id{};
+};
+
 struct BinderBrokerState {
     std::map<std::u16string, BinderServiceNode, std::less<>> services;
     std::map<uint64_t, BinderServiceNode> nodes;
@@ -211,6 +216,7 @@ struct BinderBrokerState {
     std::map<std::pair<uint32_t, uint64_t>, uint32_t> node_handles;
     std::map<std::pair<uint32_t, uint32_t>, uint64_t> handles;
     std::map<std::pair<uint32_t, uint32_t>, BinderDeathRegistration> death_notifications;
+    std::map<std::u16string, std::vector<BinderServiceNotification>, std::less<>> notifications;
     std::map<uint32_t, uint32_t> next_handle;
     std::map<uint32_t, std::deque<BinderDelivery>> incoming;
     std::map<std::pair<uint32_t, uint32_t>, std::vector<BinderPendingCall>> pending_calls;
@@ -270,7 +276,46 @@ struct BinderBrokerState {
             nodes.emplace(related.id, related);
             service.related_node_id = related.id;
         }
-        services.emplace(std::u16string(name), service);
+        const auto [entry, inserted] = services.emplace(std::u16string(name), service);
+        if (inserted) notify_service(entry->first, entry->second);
+    }
+
+    void notify_service(std::u16string_view name, const BinderServiceNode& service) {
+        const auto found = notifications.find(name);
+        if (found == notifications.end()) return;
+
+        for (const auto& registration : found->second) {
+            const auto callback = nodes.find(registration.callback_node_id);
+            if (callback == nodes.end()) continue;
+
+            BinderDelivery delivery{};
+            delivery.command = binder::kernel::br_transaction;
+            delivery.transaction.target_handle = callback->second.binder;
+            delivery.transaction.code = 1; // IServiceCallback.onRegistration
+            delivery.transaction.flags = 1; // One-way callback.
+            delivery.transaction.sender_pid = GetCurrentProcessId();
+            append_u32(delivery.payload, 0); // Strict-mode policy.
+            append_u32(delivery.payload, UINT32_MAX); // Work-source UID.
+            append_u32(delivery.payload, binder::kernel::system_interface_token);
+            append_string16(delivery.payload, u"android.os.IServiceCallback");
+            append_string16(delivery.payload, name);
+
+            const uint64_t object_position = delivery.payload.size();
+            const bool local = service.owner_pid == registration.pid;
+            append_u32(delivery.payload, local ? binder::kernel::binder_object_type
+                                               : binder::kernel::handle_object_type);
+            append_u32(delivery.payload, local ? service.flags : 0);
+            append_u64(delivery.payload, local ? service.binder
+                : handle_for(registration.pid, service.id));
+            append_u64(delivery.payload, local ? service.cookie : 0);
+            append_u32(delivery.payload, service.stability);
+            delivery.transaction.data_size = object_position +
+                sizeof(binder::kernel::FlatBinderObject64) + sizeof(uint32_t);
+            delivery.transaction.offsets_size = sizeof(uint64_t);
+            delivery.transaction.offsets = delivery.transaction.data_size;
+            append_u64(delivery.payload, object_position);
+            enqueue(std::move(delivery), registration.pid);
+        }
     }
 
     void remove_process(uint32_t pid) {
@@ -293,6 +338,15 @@ struct BinderBrokerState {
         std::erase_if(local_nodes, [pid](const auto& entry) {
             return std::get<0>(entry.first) == pid;
         });
+        for (auto iterator = notifications.begin(); iterator != notifications.end();) {
+            std::erase_if(iterator->second, [pid, &dead_nodes](const auto& registration) {
+                return registration.pid == pid ||
+                    std::find(dead_nodes.begin(), dead_nodes.end(),
+                              registration.callback_node_id) != dead_nodes.end();
+            });
+            if (iterator->second.empty()) iterator = notifications.erase(iterator);
+            else ++iterator;
+        }
         for (auto iterator = death_notifications.begin(); iterator != death_notifications.end();) {
             const auto handle = handles.find(iterator->first);
             if (iterator->first.first == pid || handle == handles.end() ||
@@ -553,7 +607,7 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                         payload_data.insert(payload_data.end(), bytes, bytes + descriptor.size() * sizeof(char16_t));
                         payload_data.resize((payload_data.size() + sizeof(char16_t) + 3) & ~size_t{3});
                         data_size = payload_data.size();
-                    } else if (target_handle == 0 && transaction_code >= 1 && transaction_code <= 6) {
+                    } else if (target_handle == 0 && transaction_code >= 1 && transaction_code <= 9) {
                         const auto data_begin = static_cast<size_t>(transaction.buffer);
                         const auto parcel = request.subspan(data_begin,
                             static_cast<size_t>(transaction.data_size));
@@ -601,6 +655,75 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                                    service_name.empty()) {
                             reply.status = 22;
                             break;
+                        } else if (transaction_code == 7 || transaction_code == 8) {
+                            if (transaction.offsets_size != sizeof(uint64_t) ||
+                                parcel_cursor > transaction.data_size ||
+                                transaction.data_size - parcel_cursor <
+                                    sizeof(binder::kernel::FlatBinderObject64) + sizeof(uint32_t)) {
+                                reply.status = 22;
+                                break;
+                            }
+                            uint64_t object_position{};
+                            std::memcpy(&object_position, request.data() + transaction.offsets,
+                                        sizeof(object_position));
+                            if (object_position != parcel_cursor ||
+                                object_position > transaction.data_size -
+                                    sizeof(binder::kernel::FlatBinderObject64) - sizeof(uint32_t)) {
+                                reply.status = 22;
+                                break;
+                            }
+                            const auto* object = parcel.data() + object_position;
+                            const uint32_t type = load_u32(object);
+                            uint64_t value{}, cookie{};
+                            std::memcpy(&value, object + 8, sizeof(value));
+                            std::memcpy(&cookie, object + 16, sizeof(cookie));
+                            const BinderServiceNode* callback = nullptr;
+                            if (type == binder::kernel::binder_object_type) {
+                                callback = state.local_node(caller_pid, value, cookie,
+                                    load_u32(object + 4), load_u32(object + 24));
+                            } else if (type == binder::kernel::handle_object_type &&
+                                       value <= UINT32_MAX) {
+                                callback = state.resolve_handle(caller_pid,
+                                    static_cast<uint32_t>(value));
+                            }
+                            if (!callback) {
+                                reply.status = 22;
+                                break;
+                            }
+                            const uint64_t callback_node_id = callback->id;
+                            auto& registrations = state.notifications[service_name];
+                            if (transaction_code == 7) {
+                                const auto duplicate = std::find_if(registrations.begin(),
+                                    registrations.end(), [&](const auto& registration) {
+                                        return registration.pid == caller_pid &&
+                                            registration.callback_node_id == callback_node_id;
+                                    });
+                                if (duplicate == registrations.end()) {
+                                    registrations.push_back({caller_pid, callback_node_id});
+                                }
+                                if (const auto found = state.services.find(service_name);
+                                    found != state.services.end()) {
+                                    state.notify_service(found->first, found->second);
+                                } else if (const auto builtin =
+                                               BuiltinServiceRegistry::Find(service_name)) {
+                                    state.register_builtin_service(service_name, *builtin);
+                                }
+                            } else {
+                                std::erase_if(registrations, [&](const auto& registration) {
+                                    return registration.pid == caller_pid &&
+                                        registration.callback_node_id == callback_node_id;
+                                });
+                                if (registrations.empty())
+                                    state.notifications.erase(service_name);
+                            }
+                            append_u32(payload_data, 0); // AIDL no-exception marker.
+                            data_size = sizeof(uint32_t);
+                        } else if (transaction_code == 9) {
+                            const bool declared = state.services.contains(service_name) ||
+                                BuiltinServiceRegistry::Find(service_name).has_value();
+                            append_u32(payload_data, 0); // AIDL no-exception marker.
+                            append_u32(payload_data, declared ? 1u : 0u);
+                            data_size = 2 * sizeof(uint32_t);
                         } else if (transaction_code == 5) {
                             if (transaction.offsets_size != sizeof(uint64_t) ||
                                 transaction.data_size - parcel_cursor < 24 + 12) {
@@ -631,7 +754,10 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                                 reply.status = 22;
                                 break;
                             }
-                            state.services.insert_or_assign(std::move(service_name), *node);
+                            const auto [service, inserted] = state.services.insert_or_assign(
+                                std::move(service_name), *node);
+                            static_cast<void>(inserted);
+                            state.notify_service(service->first, service->second);
                             append_u32(payload_data, 0); // AIDL no-exception result
                             data_size = sizeof(uint32_t);
                         } else {

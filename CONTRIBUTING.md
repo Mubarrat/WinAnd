@@ -2,7 +2,20 @@
 
 Contributions can include compatibility reports, fixes, C++ tests, and documentation. Follow the [code of conduct](CODE_OF_CONDUCT.md) in all project discussions.
 
+WinAnd is a non-commercial project without a paid support team. Maintainers and
+contributors check the repository occasionally, so responses are not guaranteed.
+
 ## Report a problem
+
+For bugs, open an Issue first so the problem can be tracked. You do not need to
+provide a fix to report a bug; if you can fix it, a Pull Request is welcome too.
+Report suspected security issues promptly through the
+[private security reporting process](SECURITY.md), not in a public Issue or
+Discussion.
+
+For feature requests and improvements, start a Discussion before opening an
+Issue or Pull Request. If you can, try building the improvement yourself and
+share what you learn.
 
 Include the WinAnd revision, command and options, Windows version and architecture, and the runtime revision or folder in use. Describe what you expected and what happened. For launch failures, include the complete diagnostic and the output of `winand doctor --json`. Identify the input format and whether split APKs were involved when relevant.
 

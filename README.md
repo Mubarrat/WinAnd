@@ -130,8 +130,9 @@ The [staging guide](winand/SUPPORT.md#aosp-image-staging) covers non-GMS x86-64 
 Guest Binder-device access lazily starts or attaches to the per-installation
 `winandsys.exe` broker. Its tested Binder subset includes ServiceManager
 registration and lookup, Android 17 kernel Parcel headers and `Service` typed
-return objects, `listServices`, synchronous transactions between Windows
-processes, Binder-object handle translation, and death notifications.
+return objects, `listServices`, service-notification registration and callback
+delivery, `isDeclared`, synchronous transactions between Windows processes,
+Binder-object handle translation, and death notifications.
 The mmap area and Binder command set are still partial; file descriptors,
 complete reference semantics, Android framework services, and full Activity
 window lifecycle are not implemented. See the
@@ -163,6 +164,21 @@ Developer Tools provides live diagnostics over DAP via stdin/stdout or loopback 
 - [Security reporting](SECURITY.md)
 - [Code of conduct](CODE_OF_CONDUCT.md)
 - [MIT license for original WinAnd code and third-party notices](LICENSE.md)
+
+## Contributing and support
+
+WinAnd is a non-commercial project without a paid support team. Maintainers and
+contributors check the repository occasionally, so responses are not guaranteed.
+
+- **Bugs:** Open an Issue so the problem can be tracked. If you can fix it, a
+  Pull Request is welcome too.
+- **Security issues:** Report suspected vulnerabilities promptly through the
+  [private security process](SECURITY.md), not in a public Issue or Discussion.
+- **Features and improvements:** Start a Discussion before opening an Issue or
+  Pull Request. If you can, try building the improvement yourself and share
+  what you learn.
+
+See the [contribution guide](CONTRIBUTING.md) for details.
 
 For general project questions, email [contact@mubarrat.com](mailto:contact@mubarrat.com).
 

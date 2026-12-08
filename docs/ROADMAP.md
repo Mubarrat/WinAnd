@@ -50,8 +50,10 @@ their original guest mount when they remain below that mount, avoiding leaked
 `cache/mnt/C/...` lock-file tree, but the WorkManager database remains empty and
 SQLite initialization is not verified. AndroidX Startup skips the lazy
 `ProcessLifecycleInitializer` failure; process lifecycle callbacks are not
-installed. The latest DevTools run faults while finalizing
-`NativeDisplayEventReceiver` with a null pointer. Activity resume and a rendered
+installed. Earlier DevTools runs faulted while finalizing
+`NativeDisplayEventReceiver` with a null pointer. After the broker notification
+fix, the latest run instead repeatedly receives null for `SurfaceFlingerAIDL`;
+the display-event connection is not implemented. Activity resume and a rendered
 frame remain unverified.
 
 ## Future Windows desktop integration
@@ -502,7 +504,8 @@ Applications also depend on Android framework APIs and services.
 WinAnd creates the per-runtime identity namespace lazily when guest code opens
 a Binder device. This starts or attaches to the per-runtime `winandsys.exe`
 broker and verifies its readiness record. The broker now implements a tested
-subset of ServiceManager registration and lookup, Android 17 kernel Parcel and
+subset of ServiceManager registration and lookup, service-notification
+registration and callback delivery, `isDeclared`, Android 17 kernel Parcel and
 typed `Service` return encoding, cross-process synchronous transactions, Binder
 object translation, and death notifications. Built-in service implementations
 are split into nested service files and use the C++20 AIDL dispatch engine for
@@ -512,17 +515,19 @@ definitions keep ioctl layouts and command payload sizes consistent between
 the broker and Bionic client. They cover a partial
 `IDisplayManager`, notification channel operations, and existing PackageManager,
 ActivityTaskManager, ActivityClientController, JobScheduler, and Connectivity
-subsets. Binder FDs, complete driver reference accounting, unimplemented
-ServiceManager methods, and Android framework services remain.
+subsets. Binder FDs, complete driver reference accounting, most remaining
+ServiceManager methods, and the SurfaceFlinger display-event connection remain.
 A DevTools Breezy Weather launch has created Android's system and app
 `ContextImpl` objects; `LoadedApk` uses the APK class loader and the app
 component factory hook. The versioned ashmem path succeeds, and the broker
 answers notification channel deletion and creation transactions. Android
 linker namespace APIs now route through the runtime backend, including from
-ART worker threads. The latest adapter capture still reports a background
-`DeadSystemException` in earlier output and now faults during
-`Instrumentation.callActivityOnCreate`. A resumed launcher Activity and
-rendered frame remain unverified. Full
+ART worker threads. The latest DevTools run successfully handles
+`registerForNotifications`, then repeatedly receives null for the missing
+`SurfaceFlingerAIDL` service. The display-event connection and its BitTube
+file-descriptor transfer remain unimplemented. Earlier captures also reported
+a background `DeadSystemException`. A resumed launcher Activity and rendered
+frame remain unverified. Full
 native-poll/Choreographer integration, window services, live input, and ongoing
 lifecycle behavior remain incomplete. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).
