@@ -9,7 +9,20 @@ namespace {
 constexpr uint32_t get_content_provider = 35;
 constexpr uint32_t get_intent_sender = 70;
 constexpr uint32_t get_intent_sender_with_feature = 71;
+constexpr uint32_t get_historical_process_exit_reasons = 235;
 constexpr uint32_t check_permission_for_device = 264;
+constexpr uint32_t register_receiver_with_feature = 2;
+
+bool ReadNullBinderObject(ParcelReader& reader) {
+    const auto type = reader.ReadU32();
+    const auto flags = reader.ReadU32();
+    const auto target = reader.ReadU64();
+    const auto cookie = reader.ReadU64();
+    return type && flags && target && cookie &&
+           (*type.value == kernel::binder_object_type ||
+            *type.value == kernel::handle_object_type) &&
+           *flags.value == 0 && *target.value == 0 && *cookie.value == 0;
+}
 
 void append_u64(std::vector<std::byte>& destination, uint64_t value) {
     const auto* bytes = reinterpret_cast<const std::byte*>(&value);
@@ -58,6 +71,28 @@ bool BuiltinActivityManager::ReplyWithController(uint32_t code,
 
     ParcelWriter writer(result);
     switch (code) {
+    case register_receiver_with_feature: {
+        // BroadcastStickyCache uses this API with a null IIntentReceiver to
+        // query for an existing sticky Intent. WinAnd has no system broadcast
+        // registry, so a null Intent is the correct result for that query.
+        // Real receiver registration needs broker-owned callback routing and
+        // remains unsupported.
+        if (!reader.Skip(sizeof(kernel::FlatBinderObject64)) ||
+            !reader.ReadString16() || !reader.ReadNullableString16() ||
+            !reader.ReadNullableString16() || !ReadNullBinderObject(reader)) {
+            return false;
+        }
+        const auto filter_present = reader.ReadU32();
+        if (!filter_present || *filter_present.value > 1 ||
+            reader.Remaining() < 3 * sizeof(uint32_t)) {
+            return false;
+        }
+
+        writer.WriteU32(0); // AIDL no-exception marker.
+        writer.WriteU32(0); // No sticky Intent is registered in this runtime.
+        data_size = result.size();
+        return true;
+    }
     case get_content_provider: {
         // IActivityManager.getContentProvider takes an IApplicationThread Binder,
         // two strings, user ID, and the stable flag. This host does not yet own
@@ -75,6 +110,20 @@ bool BuiltinActivityManager::ReplyWithController(uint32_t code,
         // IntentSender tokens require ActivityManager's pending-intent registry.
         // Until that registry exists, return a correctly marshalled null Binder.
         return write_null_intent_sender(result, data_size, offsets_size, offsets_offset);
+    case get_historical_process_exit_reasons: {
+        // This host has no Android process-history database. Return an empty
+        // AOSP ParceledListSlice instead of failing the Binder transaction.
+        const auto package_name = reader.ReadNullableString16();
+        const auto pid = reader.ReadI32();
+        const auto max_count = reader.ReadI32();
+        const auto user_id = reader.ReadI32();
+        if (!package_name || !pid || !max_count || !user_id) return false;
+
+        writer.WriteU32(0); // AIDL no-exception marker.
+        writer.WriteU32(0); // ParceledListSlice with zero elements.
+        data_size = result.size();
+        return true;
+    }
     case check_permission_for_device: {
         const auto permission = reader.ReadString16();
         const auto pid = reader.ReadI32();

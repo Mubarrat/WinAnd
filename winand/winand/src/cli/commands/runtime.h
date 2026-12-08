@@ -45,7 +45,23 @@ using Default = cli::Command<
 	},
 	"Set or clear the default WinAndSys runtime">;
 
-using Group = cli::Group<"runtime", List, Add, Remove, Default>;
+namespace graphics_parameters {
+using Runtime = cli::Option<std::filesystem::path, cli::Names<"--runtime">,
+	cli::Description<"WinAndSys installation or bin directory">>;
+using Mode = cli::Positional<std::string, "mode",
+	cli::Description<"Graphics mode: auto, gpu, or software">>;
+}
+
+using Graphics = cli::Command<
+	"graphics",
+	[](graphics_parameters::Runtime runtime, graphics_parameters::Mode mode,
+		cli::Output& output) -> int {
+		return winand::commands::RuntimeGraphicsAction(
+			runtime.value, mode.value, output);
+	},
+	"Select GPU rendering or the software fallback for a runtime">;
+
+using Group = cli::Group<"runtime", List, Add, Remove, Default, Graphics>;
 
 } // namespace winand::commands::schema::runtime
 

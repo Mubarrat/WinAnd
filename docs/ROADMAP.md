@@ -53,8 +53,14 @@ with AOSP's behavior for DSOs without `__cfi_check`. The optional
 `ProcessLifecycleInitializer` is skipped because APK provider discovery is
 unavailable; the remaining four Startup initializers complete. A later
 DevTools run creates, attaches, and resumes Breezy Weather's launcher
-Activity. The software renderer is still being validated at the View
-measure/layout/draw boundary, and no Windows frame has been verified. The
+Activity. Rendering policy defaults to GPU preferred, with an explicit
+software fallback when the backend is unavailable or disabled through
+`winand runtime graphics software`. The graphics mode is stored in the
+runtime's binary `config/graphics.bin` file. The current build has no Android
+EGL/GLES-to-D3D surface bridge; auto and GPU modes therefore select software.
+The software fallback currently fails while constructing its detached
+`ViewRootImpl`, before drawing to an Android Bitmap or passing a frame to the
+host. No Windows frame has been verified. The
 previous `NativeDisplayEventReceiver` null-VM and `ArtMethod` failures no longer
 reproduce in the latest launch path.
 
@@ -536,11 +542,15 @@ confirms both descriptors import and the guest sends `requestNextVsync`. With
 a writable `WINAND_DATA` mount, Breezy Weather reaches SQLite initialization
 and initializes its databases. AndroidX Startup skips the optional
 `ProcessLifecycleInitializer` when provider discovery is unavailable and
-completes four other initializers. A later DevTools launch creates, attaches,
-and resumes Breezy Weather's launcher Activity. The current software renderer
-is still being validated at the View measure/layout/draw boundary; no presented
-Windows frame has been verified. Full
-native-poll/Choreographer integration, window services, live input, and
+completes four other initializers. A DevTools launch creates and resumes
+Breezy Weather's launcher Activity and opens the Win32 host window, which
+currently remains black. The CPU Bitmap readback and upload path has been
+removed. Android `ViewRootImpl` attachment still aborts because no gralloc
+mapper is available, while detached Compose content cannot find a window
+recomposer. The Android `ANativeWindow`/BufferQueue and EGL path must produce
+GPU resources interoperable with the Windows D3D surface before Android
+content can be presented. No Android frame has been rendered or presented.
+Native-poll/Choreographer integration, window services, live input, and
 ongoing lifecycle behavior remain incomplete. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).
 
@@ -570,7 +580,17 @@ A small offline application is an appropriate early target because it can exerci
 
 ## Future graphics and media integration
 
-The current Windows runtime provides Win32 window and DirectComposition infrastructure.
+The current Windows runtime provides Win32 window, DirectComposition, and D3D
+swap-chain infrastructure. Rendering defaults to GPU preferred, with software
+selected when GPU rendering is unavailable or disabled in the runtime's
+versioned binary `config/graphics.bin` setting. The current build does not yet
+provide an Android `ANativeWindow`, gralloc allocator/mapper, BufferQueue, or
+EGL/GLES implementation that renders into a shareable D3D texture. The
+temporary software fallback is being implemented with Android Bitmap drawing
+and a host frame callback; the current detached `ViewRootImpl` construction
+fails before producing a frame. It is not the target GPU path. A complete GPU
+backend must let Android's renderer write GPU-side resources that the host can
+present without CPU pixel copies.
 
 Full Android graphics and media compatibility requires additional work.
 

@@ -9,13 +9,21 @@
 namespace winand::ipc::binder {
 
 struct HasNavigationBar : AidlMethod<
-    "android.view.IWindowManager", 78, bool, int32_t> {};
+    "android.view.IWindowManager", 74, bool, int32_t> {};
+
+struct HideTransientBars : AidlOnewayMethod<
+    "android.view.IWindowManager", 70, int32_t> {};
+
+struct SetRecentsVisibility : AidlOnewayMethod<
+    "android.view.IWindowManager", 71, bool> {};
 
 class BuiltinWindowManager final : public AidlService<
     BuiltinWindowManager,
     "android.view.IWindowManager",
-    HasNavigationBar> {
+    HideTransientBars, SetRecentsVisibility, HasNavigationBar> {
 public:
+    static void Handle(HideTransientBars, int32_t display_id);
+    static void Handle(SetRecentsVisibility, bool visible);
     static bool Handle(HasNavigationBar, int32_t display_id);
     static bool ReplyWithController(uint32_t code, std::span<const std::byte> parcel,
                                     uint32_t session_handle,

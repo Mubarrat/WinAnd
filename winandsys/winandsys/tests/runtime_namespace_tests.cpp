@@ -1,6 +1,7 @@
 #include <WinSock2.h>
 
 #include "winand/runtime_namespace.h"
+#include "winand/runtime_graphics.h"
 #include "winand/binder_transport.h"
 #include "winand/binder/services/job_scheduler.hpp"
 #include "winand/binder/services/notification_manager.hpp"
@@ -9,11 +10,15 @@
 #include "winand/binder/services/sensor_server.hpp"
 #include "winand/binder/services/activity_manager.hpp"
 #include "winand/binder/services/locale_manager.hpp"
+#include "winand/binder/services/input_method_manager.hpp"
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -21,6 +26,53 @@
 #include <vector>
 
 namespace {
+
+bool graphics_config_defaults_round_trips_and_rejects_corruption() {
+    wchar_t temp[MAX_PATH]{};
+    const auto length = GetTempPathW(MAX_PATH, temp);
+    if (!length || length >= MAX_PATH) return false;
+
+    const auto root = std::filesystem::path(temp) /
+        (L"winand-graphics-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+         std::to_wstring(GetTickCount64()));
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    } cleanup{root};
+
+    try {
+        if (winand::ipc::ReadRuntimeGraphicsConfig(root).mode !=
+            winand::ipc::RuntimeGraphicsMode::automatic)
+            return false;
+
+        for (const auto mode : {winand::ipc::RuntimeGraphicsMode::automatic,
+                                winand::ipc::RuntimeGraphicsMode::gpu,
+                                winand::ipc::RuntimeGraphicsMode::software}) {
+            winand::ipc::WriteRuntimeGraphicsConfig(root, mode);
+            if (winand::ipc::ReadRuntimeGraphicsConfig(root).mode != mode) return false;
+        }
+
+        const auto file = root / L"config" / L"graphics.bin";
+        {
+            std::ofstream stream(file, std::ios::binary | std::ios::trunc);
+            const std::uint32_t malformed = 0;
+            stream.write(reinterpret_cast<const char*>(&malformed), sizeof(malformed));
+            if (!stream) return false;
+        }
+        try {
+            (void)winand::ipc::ReadRuntimeGraphicsConfig(root);
+            return false;
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "Graphics config test failed: " << error.what() << '\n';
+        return false;
+    }
+}
 
 class TemporaryInstallations {
 public:
@@ -486,7 +538,7 @@ bool typed_service_replies_match_aidl_wire_layout() {
     ParcelWriter window_writer(window_request);
     window_writer.WriteU32(0);
     std::vector<std::byte> window_reply;
-    if (!BuiltinWindowManager::Reply(78, window_request, window_reply) ||
+    if (!BuiltinWindowManager::Reply(74, window_request, window_reply) ||
         window_reply.size() != 2 * sizeof(uint32_t)) return false;
     uint32_t exception_marker{}, has_navigation_bar{};
     std::memcpy(&exception_marker, window_reply.data(), sizeof(exception_marker));
@@ -494,10 +546,52 @@ bool typed_service_replies_match_aidl_wire_layout() {
                 sizeof(has_navigation_bar));
     if (exception_marker != 0 || has_navigation_bar != 0) return false;
 
+    auto recents_visibility_request = request_for(u"android.view.IWindowManager");
+    ParcelWriter recents_visibility_writer(recents_visibility_request);
+    recents_visibility_writer.WriteU32(1);
+    std::vector<std::byte> recents_visibility_reply;
+    if (!BuiltinWindowManager::Reply(71, recents_visibility_request,
+                                     recents_visibility_reply) ||
+        !recents_visibility_reply.empty()) {
+        std::cerr << "WindowManager.setRecentsVisibility one-way dispatch failed\n";
+        return false;
+    }
+
+    auto malformed_recents_request = request_for(u"android.view.IWindowManager");
+    if (BuiltinWindowManager::Reply(71, malformed_recents_request,
+                                    recents_visibility_reply)) {
+        std::cerr << "WindowManager accepted a truncated one-way request\n";
+        return false;
+    }
+
+    auto input_method_request = request_for(
+        u"com.android.internal.view.IInputMethodManager");
+    ParcelWriter input_method_writer(input_method_request);
+    for (uint32_t index = 0; index < 13; ++index)
+        input_method_writer.WriteU32(index == 0 ? kernel::binder_object_type : 0);
+    std::vector<std::byte> input_method_reply;
+    if (!BuiltinInputMethodManager::Reply(1, input_method_request,
+                                          input_method_reply) ||
+        input_method_reply.size() != sizeof(uint32_t)) {
+        std::cerr << "InputMethodManager.addClient reply failed\n";
+        return false;
+    }
+    uint32_t input_method_exception{};
+    std::memcpy(&input_method_exception, input_method_reply.data(), sizeof(uint32_t));
+    if (input_method_exception != 0) return false;
+
+    auto malformed_input_method_request = request_for(
+        u"com.android.internal.view.IInputMethodManager");
+    if (BuiltinInputMethodManager::Reply(1, malformed_input_method_request,
+                                         input_method_reply)) {
+        std::cerr << "InputMethodManager accepted a truncated addClient request\n";
+        return false;
+    }
+
     auto open_session_request = request_for(u"android.view.IWindowManager");
     ParcelWriter open_session_writer(open_session_request);
     open_session_writer.WriteU32(kernel::binder_object_type);
-    open_session_writer.WriteU32(0);
+    open_session_writer.WriteU32(kernel::flat_binder_flag_accepts_fds);
     open_session_writer.WriteU64(0x1234);
     open_session_writer.WriteU64(0x5678);
     open_session_writer.WriteU32(12);
@@ -542,17 +636,58 @@ bool typed_service_replies_match_aidl_wire_layout() {
     }
     ParcelReader add_window_reader(add_window_reply);
     const auto add_window_exception = add_window_reader.ReadU32();
-    const auto add_window_result = add_window_reader.ReadU32();
-    const auto input_channel_initialized = add_window_reader.ReadU32();
+    const auto add_window_result_present = add_window_reader.ReadU32();
+    const auto add_window_parcelable_size = add_window_reader.ReadU32();
+    const auto relayout_result_present = add_window_reader.ReadU32();
+    std::array<uint32_t, 4> add_window_result_tail{};
+    if (add_window_reply.size() >= sizeof(add_window_result_tail)) {
+        std::memcpy(add_window_result_tail.data(),
+                    add_window_reply.data() + add_window_reply.size() -
+                        sizeof(add_window_result_tail),
+                    sizeof(add_window_result_tail));
+    }
     if (!add_window_exception || *add_window_exception.value != 0 ||
-        !add_window_result || *add_window_result.value != 0 ||
-        !input_channel_initialized || *input_channel_initialized.value != 0) {
-        std::cerr << "WindowSession.addToDisplayAsUser reply has an invalid status layout\n";
+        !add_window_result_present || *add_window_result_present.value != 1 ||
+        !add_window_parcelable_size ||
+        *add_window_parcelable_size.value != add_window_reply.size() - 8 ||
+        !relayout_result_present || *relayout_result_present.value != 1 ||
+        add_window_result_tail != std::array<uint32_t, 4>{0, 1, 1, 0}) {
+        std::cerr << "WindowSession.addToDisplayAsUser returned an invalid Android 17 "
+                     "AddWindowResult parcel\n";
         return false;
     }
     auto malformed_add_window_request = request_for(u"android.view.IWindowSession");
     if (BuiltinWindowSession::Reply(2, malformed_add_window_request, add_window_reply)) {
         std::cerr << "WindowSession accepted a truncated addToDisplayAsUser request\n";
+        return false;
+    }
+
+    auto relayout_request = request_for(u"android.view.IWindowSession");
+    ParcelWriter relayout_request_writer(relayout_request);
+    for (uint32_t index = 0; index < 96; ++index)
+        relayout_request_writer.WriteU32(index == 0 ? kernel::binder_object_type : 0);
+    std::vector<std::byte> relayout_reply;
+    if (!BuiltinWindowSession::Reply(4, relayout_request, relayout_reply) ||
+        relayout_reply.size() + 24 != add_window_reply.size()) {
+        std::cerr << "WindowSession.relayout returned an invalid Android 17 "
+                     "out-parameter layout\n";
+        return false;
+    }
+    uint32_t relayout_exception{}, relayout_flags{}, frame_left{}, frame_top{};
+    std::memcpy(&relayout_exception, relayout_reply.data(), sizeof(uint32_t));
+    std::memcpy(&relayout_flags, relayout_reply.data() + 4, sizeof(uint32_t));
+    std::memcpy(&frame_left, relayout_reply.data() + 8, sizeof(uint32_t));
+    std::memcpy(&frame_top, relayout_reply.data() + 12, sizeof(uint32_t));
+    if (relayout_exception != 0 || relayout_flags != 0 ||
+        frame_left != 0 || frame_top != 0) {
+        std::cerr << "WindowSession.relayout returned an invalid result header/frame\n";
+        return false;
+    }
+
+    std::vector<std::byte> relayout_async_reply;
+    if (!BuiltinWindowSession::Reply(5, relayout_request, relayout_async_reply) ||
+        !relayout_async_reply.empty()) {
+        std::cerr << "WindowSession.relayoutAsync emitted a reply for an oneway call\n";
         return false;
     }
 
@@ -703,6 +838,39 @@ bool typed_service_replies_match_aidl_wire_layout() {
         return false;
     }
 
+    auto sticky_intent_request = request_for(u"android.app.IActivityManager");
+    append_test_u32(sticky_intent_request, 0x73622a85); // IApplicationThread Binder.
+    append_test_u32(sticky_intent_request, 0);
+    append_test_u64(sticky_intent_request, 0);
+    append_test_u64(sticky_intent_request, 0);
+    append_test_string16(sticky_intent_request, u"org.breezyweather");
+    append_test_u32(sticky_intent_request, UINT32_MAX); // Nullable calling feature ID.
+    append_test_string16(sticky_intent_request, u"null"); // Sticky query receiver ID.
+    append_test_u32(sticky_intent_request, 0x73622a85); // Null IIntentReceiver Binder.
+    append_test_u32(sticky_intent_request, 0);
+    append_test_u64(sticky_intent_request, 0);
+    append_test_u64(sticky_intent_request, 0);
+    append_test_u32(sticky_intent_request, 1); // IntentFilter present.
+    append_test_u32(sticky_intent_request, 0); // Opaque filter payload.
+    append_test_u32(sticky_intent_request, UINT32_MAX); // No broadcast permission.
+    append_test_u32(sticky_intent_request, 0); // User 0.
+    append_test_u32(sticky_intent_request, 0); // No receiver flags.
+    std::vector<std::byte> sticky_intent_reply;
+    if (!BuiltinActivityManager::ReplyWithController(2, sticky_intent_request, 0,
+            sticky_intent_reply, data_size, offsets_size, offsets_offset) ||
+        data_size != 8 || offsets_size != 0 || sticky_intent_reply.size() != 8) {
+        std::cerr << "ActivityManager sticky Intent query reply failed\n";
+        return false;
+    }
+    uint32_t sticky_exception{}, sticky_intent_present{};
+    std::memcpy(&sticky_exception, sticky_intent_reply.data(), sizeof(uint32_t));
+    std::memcpy(&sticky_intent_present,
+                sticky_intent_reply.data() + sizeof(uint32_t), sizeof(uint32_t));
+    if (sticky_exception != 0 || sticky_intent_present != 0) {
+        std::cerr << "ActivityManager returned an invalid null sticky Intent\n";
+        return false;
+    }
+
     auto intent_sender_request = request_for(u"android.app.IActivityManager");
     std::vector<std::byte> intent_sender_reply;
     if (!BuiltinActivityManager::ReplyWithController(71, intent_sender_request, 0,
@@ -736,6 +904,23 @@ bool typed_service_replies_match_aidl_wire_layout() {
     uint32_t permission_exception{}, permission_result{};
     std::memcpy(&permission_exception, permission_reply.data(), sizeof(uint32_t));
     std::memcpy(&permission_result, permission_reply.data() + sizeof(uint32_t), sizeof(uint32_t));
+    auto exit_reasons_request = request_for(u"android.app.IActivityManager");
+    append_test_u32(exit_reasons_request, UINT32_MAX); // nullable package filter
+    append_test_u32(exit_reasons_request, 0);
+    append_test_u32(exit_reasons_request, 16);
+    append_test_u32(exit_reasons_request, 0);
+    std::vector<std::byte> exit_reasons_reply;
+    if (!BuiltinActivityManager::ReplyWithController(235, exit_reasons_request, 0,
+            exit_reasons_reply, data_size, offsets_size, offsets_offset) ||
+        data_size != 8 || offsets_size != 0 || exit_reasons_reply.size() != 8) {
+        std::cerr << "ActivityManager empty historical-exit reply failed\n";
+        return false;
+    }
+    uint32_t exit_reasons_exception{}, exit_reasons_count{};
+    std::memcpy(&exit_reasons_exception, exit_reasons_reply.data(), sizeof(uint32_t));
+    std::memcpy(&exit_reasons_count, exit_reasons_reply.data() + sizeof(uint32_t),
+                sizeof(uint32_t));
+    if (exit_reasons_exception != 0 || exit_reasons_count != 0) return false;
     return permission_exception == 0 && permission_result == UINT32_MAX;
 }
 
@@ -1933,6 +2118,8 @@ int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 2 && std::wstring_view(argv[1]) == L"--binder-unit")
             return typed_service_replies_match_aidl_wire_layout() ? 0 : 1;
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--graphics-config")
+            return graphics_config_defaults_round_trips_and_rejects_corruption() ? 0 : 1;
         if (argc == 4 && std::wstring_view(argv[1]) == L"--join-broker") {
             const auto lease = winand::ipc::BrokerLease::Connect(argv[2], argv[3]);
             return lease.process_id() && transport_echoes_across_processes(lease) ? 0 : 1;

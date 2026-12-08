@@ -146,10 +146,27 @@ void CallVoid(void* env, void* instance, void* method, const JValue* arguments) 
 } // namespace
 
 void ArtSoftwareRenderer::Reset(JavaVmSession& vm) noexcept {
+    if (attached_ && decor_view_ && vm.env()) {
+        const auto* table = *static_cast<void***>(vm.env());
+        using Find = void* (BIONIC_CALL *)(void*, const char*);
+        using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+        using CallVoidMethod = void (BIONIC_CALL *)(void*, void*, void*, const void*);
+        using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+        using ExceptionClear = void (BIONIC_CALL *)(void*);
+        auto* type = reinterpret_cast<Find>(table[6])(vm.env(), "android/view/View");
+        auto* detach = type ? reinterpret_cast<GetMethod>(table[33])(
+            vm.env(), type, "dispatchDetachedFromWindow", "()V") : nullptr;
+        if (detach) reinterpret_cast<CallVoidMethod>(table[63])(
+            vm.env(), decor_view_, detach, nullptr);
+        if (reinterpret_cast<ExceptionCheck>(table[228])(vm.env()))
+            reinterpret_cast<ExceptionClear>(table[17])(vm.env());
+    }
+    vm.DeleteGlobalReference(view_root_);
     vm.DeleteGlobalReference(decor_view_);
     vm.DeleteGlobalReference(bitmap_);
     vm.DeleteGlobalReference(canvas_);
     vm.DeleteGlobalReference(pixels_array_);
+    view_root_ = nullptr;
     decor_view_ = nullptr;
     bitmap_ = nullptr;
     canvas_ = nullptr;
@@ -157,6 +174,104 @@ void ArtSoftwareRenderer::Reset(JavaVmSession& vm) noexcept {
     pixels_.clear();
     width_ = 0;
     height_ = 0;
+    attached_ = false;
+}
+
+bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* decor_view,
+                                           std::wstring& error) {
+    auto* env = vm.env();
+    LocalFrame locals(env);
+    if (!locals) {
+        error = L"ART could not allocate JNI local references for the Android window root.";
+        return false;
+    }
+
+    const auto* table = *static_cast<void***>(env);
+    using GetObjectField = void* (BIONIC_CALL *)(void*, void*, void*);
+    using GetField = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using NewObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using CallVoidMethod = void (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+
+    const auto failed = [&](std::wstring_view operation) {
+        error.assign(L"Android ");
+        error.append(operation);
+        error.append(L" failed while preparing the software ViewRootImpl.");
+        if (reinterpret_cast<ExceptionCheck>(table[228])(env)) {
+            const auto detail = TakeJavaException(env);
+            if (!detail.empty()) error.append(L" " + detail);
+        }
+        return false;
+    };
+
+    auto* activity_class = FindClass(env, "android/app/Activity");
+    if (!activity_class) return failed(L"Activity class lookup");
+    auto* get_window_manager = activity_class
+        ? GetMethod(env, activity_class, "getWindowManager", "()Landroid/view/WindowManager;")
+        : nullptr;
+    if (!get_window_manager) return failed(L"Activity.getWindowManager lookup");
+    auto* window_manager = get_window_manager
+        ? CallObject(env, vm.launcher_activity(), get_window_manager, nullptr) : nullptr;
+    if (!window_manager) return failed(L"Activity.getWindowManager");
+    auto* window_manager_class = window_manager
+        ? FindClass(env, "android/view/WindowManager") : nullptr;
+    if (!window_manager_class) return failed(L"WindowManager class lookup");
+    auto* get_display = window_manager_class
+        ? GetMethod(env, window_manager_class, "getDefaultDisplay", "()Landroid/view/Display;")
+        : nullptr;
+    if (!get_display) return failed(L"WindowManager.getDefaultDisplay lookup");
+    auto* display = get_display
+        ? CallObject(env, window_manager, get_display, nullptr) : nullptr;
+    if (!display) return failed(L"WindowManager.getDefaultDisplay");
+    auto* root_class = FindClass(env, "android/view/ViewRootImpl");
+    if (!root_class) return failed(L"ViewRootImpl class lookup");
+    auto* constructor = root_class
+        ? GetMethod(env, root_class, "<init>",
+            "(Landroid/content/Context;Landroid/view/Display;)V") : nullptr;
+    if (!constructor) return failed(L"ViewRootImpl constructor lookup");
+    JValue root_arguments[2]{};
+    root_arguments[0].value.l = vm.launcher_activity();
+    root_arguments[1].value.l = display;
+    auto* root = constructor
+        ? reinterpret_cast<NewObject>(table[30])(env, root_class, constructor, root_arguments)
+        : nullptr;
+    if (ExceptionCheck(env) || !root) {
+        const bool pending_exception = ExceptionCheck(env) != 0;
+        failed(L"ViewRootImpl constructor");
+        error.append(pending_exception
+            ? L" A Java exception was pending, but ART did not expose its message."
+            : L" JNI returned a null root without a pending Java exception.");
+        return false;
+    }
+
+    auto* attach_info_field = reinterpret_cast<GetField>(table[94])(
+        env, root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;");
+    auto* attach_info = attach_info_field
+        ? reinterpret_cast<GetObjectField>(table[95])(env, root, attach_info_field) : nullptr;
+    auto* view_class = FindClass(env, "android/view/View");
+    auto* attach = view_class
+        ? GetMethod(env, view_class, "dispatchAttachedToWindow",
+            "(Landroid/view/View$AttachInfo;I)V") : nullptr;
+    if (ExceptionCheck(env) || !attach_info || !attach) {
+        return failed(L"ViewRootImpl AttachInfo lookup");
+    }
+
+    JValue attach_arguments[2]{};
+    attach_arguments[0].value.l = attach_info;
+    attach_arguments[1].value.i = 0; // View.VISIBLE.
+    reinterpret_cast<CallVoidMethod>(table[63])(
+        env, decor_view, attach, attach_arguments);
+    if (ExceptionCheck(env)) {
+        return failed(L"DecorView attachment");
+    }
+
+    view_root_ = vm.NewGlobalReference(root);
+    if (!view_root_) {
+        error = L"ART could not retain the software ViewRootImpl.";
+        return false;
+    }
+    attached_ = true;
+    return true;
 }
 
 bool ArtSoftwareRenderer::CacheDecorView(JavaVmSession& vm, std::wstring& error) {
@@ -180,6 +295,7 @@ bool ArtSoftwareRenderer::CacheDecorView(JavaVmSession& vm, std::wstring& error)
         error = L"Android did not provide the launcher Activity's DecorView.";
         return false;
     }
+    if (!AttachDecorView(vm, decor, error)) return false;
     decor_view_ = vm.NewGlobalReference(decor);
     if (!decor_view_) {
         error = L"ART could not retain the Android DecorView for frame rendering.";

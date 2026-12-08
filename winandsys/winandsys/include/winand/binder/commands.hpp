@@ -38,6 +38,16 @@ inline constexpr uint32_t weak_binder_object_type = FourCC<'w', 'b', '*', 0x85>(
 inline constexpr uint32_t weak_handle_object_type = FourCC<'w', 'h', '*', 0x85>();
 inline constexpr uint32_t file_descriptor_object_type = FourCC<'f', 'd', '*', 0x85>();
 
+inline constexpr uint32_t flat_binder_flag_priority_mask = 0x00ff;
+inline constexpr uint32_t flat_binder_flag_accepts_fds = 0x0100;
+inline constexpr uint32_t flat_binder_flag_sched_policy_mask = 0x0600;
+inline constexpr uint32_t flat_binder_flag_inherit_rt = 0x0800;
+inline constexpr uint32_t flat_binder_flag_txn_security_context = 0x1000;
+inline constexpr uint32_t flat_binder_flag_valid_mask =
+    flat_binder_flag_priority_mask | flat_binder_flag_accepts_fds |
+    flat_binder_flag_sched_policy_mask | flat_binder_flag_inherit_rt |
+    flat_binder_flag_txn_security_context;
+
 struct BinderTransactionData64 {
     uint32_t target_handle;
     uint32_t target_padding;

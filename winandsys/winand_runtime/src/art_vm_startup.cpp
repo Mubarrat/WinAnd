@@ -990,55 +990,11 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
         env, instrumentation, call_resume, single_argument);
     if (auto error = failed(L"Running Activity.onResume"); !error.empty()) return error;
 
-    auto* get_window = get_method(env, activity_class, "getWindow",
-                                  "()Landroid/view/Window;");
-    auto* get_window_manager = get_method(env, activity_class, "getWindowManager",
-        "()Landroid/view/WindowManager;");
-    auto* window = get_window
-        ? refs.Keep(call_object(env, activity, get_window, nullptr)) : nullptr;
-    auto* window_class = window
-        ? refs.Keep(find_class(env, "android/view/Window")) : nullptr;
-    auto* get_attributes = window_class
-        ? get_method(env, window_class, "getAttributes",
-            "()Landroid/view/WindowManager$LayoutParams;") : nullptr;
-    auto* attributes = get_attributes
-        ? refs.Keep(call_object(env, window, get_attributes, nullptr)) : nullptr;
-    auto* layout_params_class = attributes
-        ? refs.Keep(find_class(env, "android/view/WindowManager$LayoutParams")) : nullptr;
-    auto* input_features_field = layout_params_class
-        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(table[94])(
-            env, layout_params_class, "inputFeatures", "I") : nullptr;
-    if (!get_window_manager || !attributes || !input_features_field || exception_check(env)) {
-        const auto detail = failed(L"Preparing Activity window attachment");
-        return detail.empty() ? L" Activity window attachment APIs are unavailable." : detail;
-    }
-    // The first window is presented by WinAnd's software renderer. Until the
-    // Windows host input channel is connected, avoid registering an Android
-    // InputChannel with no live InputDispatcher peer.
-    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, int)>(table[109])(
-        env, attributes, input_features_field, 1);
-    auto* window_manager = refs.Keep(
-        call_object(env, activity, get_window_manager, nullptr));
-    auto* window_manager_class = window_manager
-        ? refs.Keep(reinterpret_cast<void* (BIONIC_CALL *)(void*, void*)>(table[31])(
-            env, window_manager)) : nullptr;
-    auto* add_view = window_manager_class
-        ? get_method(env, window_manager_class, "addView",
-            "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
-    auto* get_decor = window_class
-        ? get_method(env, window_class, "getDecorView", "()Landroid/view/View;") : nullptr;
-    auto* decor = get_decor
-        ? refs.Keep(call_object(env, window, get_decor, nullptr)) : nullptr;
-    if (!window_manager || !add_view || !decor || exception_check(env)) {
-        const auto detail = failed(L"Resolving Activity WindowManager.addView");
-        return detail.empty() ? L" Activity WindowManager.addView is unavailable." : detail;
-    }
-    JValue add_view_arguments[2]{};
-    add_view_arguments[0].value.l = decor;
-    add_view_arguments[1].value.l = attributes;
-    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
-        env, window_manager, add_view, add_view_arguments);
-    if (auto error = failed(L"Attaching the Activity DecorView"); !error.empty()) return error;
+    // Do not attach the DecorView through WindowManager yet. That path requires
+    // a gralloc mapper, BufferQueue, and EGL/GPU backend interoperable with the
+    // Win32 D3D surface. When no such GPU backend is available, the bridge
+    // attaches the DecorView to a detached ViewRootImpl and uses Bitmap drawing
+    // as the configured software fallback.
 
     auto* retained_loader = session.NewGlobalReference(effective_loader);
     auto* retained_activity = session.NewGlobalReference(activity);
@@ -1050,7 +1006,8 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     }
     session.SetAppObjects(retained_loader, retained_activity);
     loaded = true;
-    return L" APK Application and launcher Activity were created, attached, and resumed: " +
+    return L" APK Application and launcher Activity were created and resumed; "
+        L"the renderer will use the available configured backend: " +
         app.launcher_activity + L".";
 }
 

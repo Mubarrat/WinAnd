@@ -17,6 +17,14 @@ void append_u64(std::vector<std::byte>& destination, uint64_t value) {
 
 } // namespace
 
+void BuiltinWindowManager::Handle(HideTransientBars, int32_t display_id) {
+    static_cast<void>(display_id);
+}
+
+void BuiltinWindowManager::Handle(SetRecentsVisibility, bool visible) {
+    static_cast<void>(visible);
+}
+
 bool BuiltinWindowManager::Handle(HasNavigationBar, int32_t display_id) {
     static_cast<void>(display_id);
     return false;
@@ -39,7 +47,8 @@ bool BuiltinWindowManager::ReplyWithController(
     const auto cookie = reader.ReadU64();
     if (!type || !flags || !binder || !cookie ||
         (*type.value != kernel::binder_object_type &&
-         *type.value != kernel::handle_object_type) || *flags.value != 0 ||
+         *type.value != kernel::handle_object_type) ||
+        (*flags.value & ~kernel::flat_binder_flag_valid_mask) != 0 ||
         !*binder.value) {
         return false;
     }

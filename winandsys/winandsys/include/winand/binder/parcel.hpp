@@ -79,9 +79,11 @@ public:
         return ReadScalar<double>();
     }
 
-    ParcelResult<std::u16string_view> ReadString16() noexcept {
+    ParcelResult<std::optional<std::u16string_view>> ReadNullableString16() noexcept {
         const auto length = ReadI32();
         if (!length) return {};
+        if (*length.value == -1)
+            return {std::optional<std::u16string_view>{}, ParcelError::none};
         if (*length.value < 0 || *length.value > 1024)
             return {std::nullopt, ParcelError::invalid_length};
         const size_t byte_count = static_cast<size_t>(*length.value) * sizeof(char16_t);
@@ -95,7 +97,14 @@ public:
         offset_ += byte_count + sizeof(char16_t);
         offset_ = (offset_ + 3) & ~size_t{3};
         if (offset_ > bytes_.size()) return {};
-        return {view, ParcelError::none};
+        return {std::optional<std::u16string_view>{view}, ParcelError::none};
+    }
+
+    ParcelResult<std::u16string_view> ReadString16() noexcept {
+        const auto value = ReadNullableString16();
+        if (!value) return {std::nullopt, value.error};
+        if (!*value.value) return {std::nullopt, ParcelError::invalid_value};
+        return {**value.value, ParcelError::none};
     }
 
     ParcelResult<std::string_view> ReadString8() noexcept {

@@ -10,6 +10,7 @@
 #include "encoding.h"
 #include "package_file.h"
 #include "json.h"
+#include "winand/runtime_graphics.h"
 #include "libdl/dlfcn.h"
 #include "libc/android/dlext.h"
 #include "libc/sys/system_properties.h"
@@ -1517,8 +1518,10 @@ struct ArtSession {
     std::unique_ptr<ArtLibraries> libraries;
     std::unique_ptr<winand::runtime::JavaVmSession> vm;
     std::optional<WinAndSurfaceV1> surface;
-    std::unique_ptr<winand::runtime::ArtSoftwareRenderer> renderer;
+    std::unique_ptr<winand::runtime::ArtSoftwareRenderer> software_renderer;
     std::unique_ptr<winand::runtime::ArtInputDispatcher> input_dispatcher;
+    winand::ipc::RuntimeGraphicsMode configured_graphics_mode =
+        winand::ipc::RuntimeGraphicsMode::automatic;
     bool frame_error_logged = false;
     bool first_frame_logged = false;
     bool looper_error_logged = false;
@@ -1533,6 +1536,23 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
     try {
         auto runtime = std::make_unique<ArtSession>();
         runtime->system = std::filesystem::path(guest->runtime_folder).parent_path() / L"system";
+        const auto graphics_config = winand::ipc::ReadRuntimeGraphicsConfig(
+            runtime->system.parent_path());
+        runtime->configured_graphics_mode = graphics_config.mode;
+        // The current runtime has no Win32-compatible EGL/GLES interop backend.
+        // auto/gpu therefore fall back to the real Android View software renderer;
+        // software skips probing for a future GPU backend explicitly.
+        constexpr bool win32_gpu_backend_available = false;
+        const bool use_software = graphics_config.mode ==
+                winand::ipc::RuntimeGraphicsMode::software || !win32_gpu_backend_available;
+        const auto requested_mode = graphics_config.mode == winand::ipc::RuntimeGraphicsMode::automatic
+            ? L"auto" : graphics_config.mode == winand::ipc::RuntimeGraphicsMode::gpu
+                ? L"gpu" : L"software";
+        RecordDiagnostic(L"graphics.mode.selected", L"graphics.initialization", L"information",
+            L"requested=" + std::wstring(requested_mode) + L"; active=" +
+            (use_software ? L"software" : L"gpu") +
+            (win32_gpu_backend_available ? L"; GPU backend available" :
+                L"; Win32 EGL/GLES backend unavailable, software fallback selected"));
         const auto& system = runtime->system;
         const auto app_identity = ReadAndroidPackageIdentity(guest->host_exe, guest->app_metadata);
         if (!app_identity.package_id.empty() && !app_identity.launcher_activity.empty()) {
@@ -1681,14 +1701,17 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             RecordDiagnostic(activity_resumed ? L"app.activity.resumed" : L"app.activity.unavailable",
                 L"activity.launch", activity_resumed ? L"information" : L"warning", result);
             if (activity_resumed) {
-                runtime->renderer = std::make_unique<winand::runtime::ArtSoftwareRenderer>();
+                if (use_software)
+                    runtime->software_renderer =
+                        std::make_unique<winand::runtime::ArtSoftwareRenderer>();
                 runtime->input_dispatcher = std::make_unique<winand::runtime::ArtInputDispatcher>();
             }
             if (!runtime->vm || !context_created)
                 return Fail(error, capacity, result, ERROR_NOT_SUPPORTED);
             RecordDiagnostic(L"art.session.ready", L"art.vm.startup", L"information",
                 L"ART, the system ContextImpl, and any instantiated APK launcher Activity are retained "
-                L"for the native window session. Activity lifecycle dispatch and Android surface composition are not implemented yet.");
+                L"for the native window session. GPU is preferred by configuration; the active "
+                L"renderer follows graphics.mode.selected.");
             *session = runtime.release();
             return 0;
         } catch (const std::exception& failure) {
@@ -1745,7 +1768,8 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
     if (frame) *frame = {};
     if (!opaque || !frame) return ERROR_INVALID_PARAMETER;
     auto& runtime = *static_cast<ArtSession*>(opaque);
-    if (!runtime.surface || !runtime.vm || !runtime.renderer) return ERROR_INVALID_STATE;
+    if (!runtime.surface || !runtime.vm || !runtime.software_renderer)
+        return ERROR_INVALID_STATE;
     const winand::GuestFsScope fs;
     const winand::GuestGsTranslationScope gs;
     if (!fs.active()) return ERROR_NOT_SUPPORTED;
@@ -1762,9 +1786,8 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
             }
         }
         render_error.clear();
-        if (!runtime.renderer->Render(*runtime.vm, runtime.surface->width,
-                                      runtime.surface->height, software_frame,
-                                      render_error)) {
+        if (!runtime.software_renderer->Render(*runtime.vm, runtime.surface->width,
+                runtime.surface->height, software_frame, render_error)) {
             if (!runtime.frame_error_logged) {
                 RecordDiagnostic(L"app.frame.failed", L"activity.render", L"error", render_error);
                 runtime.frame_error_logged = true;
@@ -1793,14 +1816,10 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
     frame->row_bytes = software_frame.row_bytes;
     frame->format = WinAndPixelFormatV1::Bgra8;
     if (!runtime.first_frame_logged) {
-        const auto pixel_count = static_cast<std::uint64_t>(frame->width) * frame->height;
-        std::uint64_t nontransparent = 0;
-        const auto* pixels = static_cast<const std::uint32_t*>(frame->pixels);
-        for (std::uint64_t index = 0; index < pixel_count; ++index)
-            nontransparent += (pixels[index] >> 24) != 0;
         RecordDiagnostic(L"app.frame.rendered", L"activity.render", L"information",
-            L"Rendered the first Android Activity frame at " + std::to_wstring(frame->width) + L"x" +
-            std::to_wstring(frame->height) + L"; nontransparent_pixels=" + std::to_wstring(nontransparent));
+            L"Rendered the Android Activity through the software fallback at " +
+            std::to_wstring(frame->width) + L"x" + std::to_wstring(frame->height) +
+            L"; the frame is uploaded to the Win32 D3D swap chain.");
         runtime.first_frame_logged = true;
     }
     runtime.frame_error_logged = false;
@@ -1813,9 +1832,9 @@ void WINAPI Stop(void* opaque) {
     const winand::GuestFsScope fs;
     const winand::GuestGsTranslationScope gs;
     if (runtime->vm) {
-        if (runtime->renderer)
-            runtime->renderer->Reset(*runtime->vm);
-        runtime->renderer.reset();
+        if (runtime->software_renderer)
+            runtime->software_renderer->Reset(*runtime->vm);
+        runtime->software_renderer.reset();
         const auto result = runtime->vm->Destroy();
         std::fprintf(stderr, "[WinAnd ART] DestroyJavaVM: %d\n", result);
         std::fflush(stderr);

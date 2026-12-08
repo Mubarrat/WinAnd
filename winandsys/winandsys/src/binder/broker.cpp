@@ -16,6 +16,7 @@
 #include "winand/binder/services/sensor_server.hpp"
 #include "winand/binder/services/activity_manager.hpp"
 #include "winand/binder/services/locale_manager.hpp"
+#include "winand/binder/services/input_method_manager.hpp"
 
 #include <winsock2.h>
 #include <afunix.h>
@@ -174,6 +175,8 @@ using BuiltinServiceRegistry = binder::ServiceMap<
         &ReplyBuiltinService<binder::BuiltinDisplayEventConnection>}>,
     binder::ServiceEntry<"jobscheduler", BuiltinServiceDefinition{
         &ReplyBuiltinService<binder::BuiltinJobScheduler>, nullptr}>,
+    binder::ServiceEntry<"input_method", BuiltinServiceDefinition{
+        &ReplyBuiltinService<binder::BuiltinInputMethodManager>, nullptr}>,
     binder::ServiceEntry<"locale", BuiltinServiceDefinition{
         &ReplyBuiltinService<binder::BuiltinLocaleManager>, nullptr}>,
     binder::ServiceEntry<"notification", BuiltinServiceDefinition{

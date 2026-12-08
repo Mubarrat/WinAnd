@@ -23,6 +23,8 @@ int RuntimeListAction(winand::cli::Output&);
 int RuntimeAddAction(const std::filesystem::path&, winand::cli::Output&);
 int RuntimeRemoveAction(const std::filesystem::path&, winand::cli::Output&);
 int RuntimeDefaultAction(const std::filesystem::path&, bool, winand::cli::Output&);
+int RuntimeGraphicsAction(const std::filesystem::path&, const std::string&,
+	winand::cli::Output&);
 int DoctorAction(const std::filesystem::path&, winand::cli::Output&);
 int ServiceAddAction(const std::filesystem::path&, const std::filesystem::path&,
 	const std::string&, bool, winand::cli::Output&);

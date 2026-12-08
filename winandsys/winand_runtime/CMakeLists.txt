@@ -82,7 +82,8 @@ add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_input_dispatcher
     src/art_software_renderer.cpp src/app_dex_file.cpp src/guest_fips.cpp
     src/art_runtime_properties.cpp src/art_vm_startup.cpp)
 winand_apply_defaults(winand_art_bridge)
-target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common libbionic-win bcrypt version)
+target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common
+    winandsys_ipc libbionic-win bcrypt version)
 add_dependencies(winand_runtime winand_art_bridge)
 
 add_executable(winand_native_prep tools/prepare_aot.cpp tools/aosp_symbol_archive.cpp

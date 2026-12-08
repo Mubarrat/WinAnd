@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace winand::ipc::binder {
@@ -136,30 +137,43 @@ bool BuiltinWindowSession::Reply(uint32_t code,
 
     result.clear();
     ParcelWriter writer(result);
-    if (code == 6 || code == 7 || code == 9 || code == 10) return true;
+    if (code == 5 || code == 6 || code == 7 || code == 9 || code == 10)
+        return true;
 
     writer.WriteU32(0); // AIDL no-exception marker.
     if (code == 2) {
+        // Android 17 r2 returns a structured AddWindowResult parcelable rather than
+        // the older int return plus out InputChannel/WindowRelayoutResult values.
+        writer.WriteU32(1); // Non-null AddWindowResult.
+        const auto parcelable_start = result.size();
+        writer.WriteU32(0); // Generated AIDL structured-parcelable size.
+        writer.WriteU32(1); // Non-null relayoutResult.
+        const auto width = DisplayDimension(SM_CXSCREEN);
+        const auto height = DisplayDimension(SM_CYSCREEN);
+        WriteWindowRelayoutResult(writer, width, height);
+        writer.WriteU32(0); // No input channel; ViewRootImpl permits this.
+        writer.WriteU32(1); // inTouchMode
+        writer.WriteU32(1); // appVisible
         writer.WriteU32(0); // ADD_OKAY
-        writer.WriteU32(0); // InputChannel is uninitialized; no input channel requested.
+        const auto parcelable_size = static_cast<uint32_t>(result.size() - parcelable_start);
+        std::memcpy(result.data() + parcelable_start, &parcelable_size,
+                    sizeof(parcelable_size));
     } else if (code == 3) {
         return true;
-    } else if (code == 4 || code == 5) {
-        writer.WriteU32(0); // No native SurfaceControl surface; host software path presents.
+    } else if (code == 4) {
+        writer.WriteU32(0); // No relayout flags are set.
     } else if (code == 8) {
         writer.WriteU32(0); // outOfMemory = false
         return true;
     }
 
-    if (code == 2 || code == 4 || code == 5) {
+    if (code == 4) {
         const auto width = DisplayDimension(SM_CXSCREEN);
         const auto height = DisplayDimension(SM_CYSCREEN);
+        // Android 17 r2 declares relayout(..., in SurfaceControl,
+        // out @nullable WindowRelayoutResult). The generated AIDL proxy reads
+        // this out parameter directly; it has no typed-object presence marker.
         WriteWindowRelayoutResult(writer, width, height);
-        if (code == 4) {
-            writer.WriteU32(0); // SurfaceControl width
-            writer.WriteU32(0); // SurfaceControl height
-            writer.WriteU32(0); // No native SurfaceControl object.
-        }
     }
     return true;
 }

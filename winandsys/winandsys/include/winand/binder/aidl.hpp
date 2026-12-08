@@ -29,6 +29,11 @@ struct AidlMethod {
     using args_type = std::tuple<Args...>;
 };
 
+template <FixedString Descriptor, uint32_t Code, typename... Args>
+struct AidlOnewayMethod : AidlMethod<Descriptor, Code, void, Args...> {
+    static constexpr bool one_way = true;
+};
+
 template <typename... Methods>
 consteval bool UniqueCodes() {
     constexpr std::array<uint32_t, sizeof...(Methods)> codes{Methods::code...};

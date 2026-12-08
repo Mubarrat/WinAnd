@@ -45,16 +45,28 @@ private:
         auto arguments = ReadParcelTuple<typename Method::args_type>::Read(reader);
         if (!arguments) return false;
 
-        writer.WriteU32(0); // The AIDL no-exception header appears once per reply.
-        if constexpr (std::is_void_v<typename Method::return_type>) {
+        constexpr bool one_way = [] {
+            if constexpr (requires { Method::one_way; }) return Method::one_way;
+            return false;
+        }();
+        if constexpr (one_way) {
+            static_assert(std::is_void_v<typename Method::return_type>,
+                          "one-way AIDL methods must return void");
             std::apply([](auto&&... args) {
                 Derived::Handle(Method{}, std::forward<decltype(args)>(args)...);
             }, std::move(*arguments));
         } else {
-            auto result = std::apply([](auto&&... args) {
-                return Derived::Handle(Method{}, std::forward<decltype(args)>(args)...);
-            }, std::move(*arguments));
-            WriteAidlValue(writer, result);
+            writer.WriteU32(0); // The AIDL no-exception header appears once per reply.
+            if constexpr (std::is_void_v<typename Method::return_type>) {
+                std::apply([](auto&&... args) {
+                    Derived::Handle(Method{}, std::forward<decltype(args)>(args)...);
+                }, std::move(*arguments));
+            } else {
+                auto result = std::apply([](auto&&... args) {
+                    return Derived::Handle(Method{}, std::forward<decltype(args)>(args)...);
+                }, std::move(*arguments));
+                WriteAidlValue(writer, result);
+            }
         }
         return true;
     }
