@@ -36,6 +36,7 @@ inline constexpr uint32_t binder_object_type = FourCC<'s', 'b', '*', 0x85>();
 inline constexpr uint32_t handle_object_type = FourCC<'s', 'h', '*', 0x85>();
 inline constexpr uint32_t weak_binder_object_type = FourCC<'w', 'b', '*', 0x85>();
 inline constexpr uint32_t weak_handle_object_type = FourCC<'w', 'h', '*', 0x85>();
+inline constexpr uint32_t file_descriptor_object_type = FourCC<'f', 'd', '*', 0x85>();
 
 struct BinderTransactionData64 {
     uint32_t target_handle;
@@ -216,5 +217,6 @@ static_assert(br_transaction == UINT32_C(0x80407202));
 static_assert(br_transaction_secctx == UINT32_C(0x80487202));
 static_assert(system_interface_token == UINT32_C(0x53595354));
 static_assert(binder_object_type == UINT32_C(0x73622a85));
+static_assert(file_descriptor_object_type == UINT32_C(0x66642a85));
 
 } // namespace winand::ipc::binder::kernel

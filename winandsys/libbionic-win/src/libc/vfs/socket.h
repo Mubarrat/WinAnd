@@ -2,14 +2,21 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <array>
 #include <memory>
+#include <mutex>
 
 namespace bionic::vfs {
 
 struct Socket {
-    explicit Socket(uintptr_t value) : value(value) {}
+    explicit Socket(uintptr_t value, bool fixed_224_byte_records = false)
+        : value(value), fixed_224_byte_records(fixed_224_byte_records) {}
     ~Socket();
     const uintptr_t value;
+    const bool fixed_224_byte_records;
+    mutable std::mutex receive_mutex;
+    mutable std::array<std::byte, 224> receive_record{};
+    mutable size_t receive_record_bytes{};
 };
 
 int install_socket(std::shared_ptr<Socket> socket, int flags);

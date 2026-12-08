@@ -124,6 +124,55 @@ std::wstring TakeJavaException(void* env) {
     return detail;
 }
 
+std::wstring InitializeApplicationSharedMemory(JavaVmSession& session) {
+    void* env = session.env();
+    const auto* table = *static_cast<void***>(env);
+    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
+    using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using CallStaticObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using CallStaticVoid = void (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+
+    auto* shared_memory = reinterpret_cast<FindClass>(table[6])(
+        env, "com/android/internal/os/ApplicationSharedMemory");
+    auto* create = shared_memory
+        ? reinterpret_cast<GetStaticMethod>(table[113])(
+            env, shared_memory, "create",
+            "()Lcom/android/internal/os/ApplicationSharedMemory;")
+        : nullptr;
+    if (!create || reinterpret_cast<ExceptionCheck>(table[228])(env)) {
+        const auto detail = TakeJavaException(env);
+        return detail.empty() ? L" Android ApplicationSharedMemory initializer is unavailable."
+                              : L" Android ApplicationSharedMemory creation failed: " + detail + L".";
+    }
+
+    auto* instance = reinterpret_cast<CallStaticObject>(table[116])(
+        env, shared_memory, create, nullptr);
+    if (reinterpret_cast<ExceptionCheck>(table[228])(env) || !instance) {
+        const auto detail = TakeJavaException(env);
+        return detail.empty() ? L" Android ApplicationSharedMemory creation returned null."
+                              : L" Android ApplicationSharedMemory creation failed: " + detail + L".";
+    }
+
+    auto* set_instance = reinterpret_cast<GetStaticMethod>(table[113])(
+        env, shared_memory, "setInstance",
+        "(Lcom/android/internal/os/ApplicationSharedMemory;)V");
+    if (!set_instance) {
+        const auto detail = TakeJavaException(env);
+        return detail.empty() ? L" Android ApplicationSharedMemory setter is unavailable."
+                              : L" Android ApplicationSharedMemory setup failed: " + detail + L".";
+    }
+    JValue arguments[1]{};
+    arguments[0].value.l = instance;
+    reinterpret_cast<CallStaticVoid>(table[143])(env, shared_memory, set_instance, arguments);
+    if (reinterpret_cast<ExceptionCheck>(table[228])(env)) {
+        const auto detail = TakeJavaException(env);
+        return detail.empty() ? L" Android ApplicationSharedMemory setup raised a Java exception."
+                              : L" Android ApplicationSharedMemory setup failed: " + detail + L".";
+    }
+    return {};
+}
+
 std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_created) {
     void* env = session.env();
     system_context_created = false;
@@ -195,6 +244,8 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
         return L" Android main Looper integration state could not be retained.";
     }
     std::wstring result = L" Android main Looper prepared on the launch thread.";
+    if (auto error = InitializeApplicationSharedMemory(session); !error.empty())
+        return result + error;
     using NewObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
     const auto find_class = reinterpret_cast<FindClass>(table[6]);
     const auto get_instance_method = reinterpret_cast<GetMethod>(table[33]);
@@ -256,12 +307,40 @@ std::wstring GuestPath(const std::filesystem::path& path) {
     return guest;
 }
 
+std::wstring InitializeSystemTypefaces(JavaVmSession& session) {
+    void* env = session.env();
+    const auto* table = *static_cast<void***>(env);
+    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
+    using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using CallStaticVoid = void (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+
+    auto* typeface = reinterpret_cast<FindClass>(table[6])(env, "android/graphics/Typeface");
+    auto* initialize = typeface
+        ? reinterpret_cast<GetStaticMethod>(table[113])(
+            env, typeface, "loadPreinstalledSystemFontMap", "()V")
+        : nullptr;
+    if (!initialize || reinterpret_cast<ExceptionCheck>(table[228])(env)) {
+        const auto detail = TakeJavaException(env);
+        return detail.empty() ? L" Android system Typeface initializer is unavailable."
+                              : L" Android system Typeface initialization failed: " + detail + L".";
+    }
+    reinterpret_cast<CallStaticVoid>(table[143])(env, typeface, initialize, nullptr);
+    if (reinterpret_cast<ExceptionCheck>(table[228])(env)) {
+        const auto detail = TakeJavaException(env);
+        return detail.empty() ? L" Android system Typeface initialization raised a Java exception."
+                              : L" Android system Typeface initialization failed: " + detail + L".";
+    }
+    return {};
+}
+
 std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bool& loaded) {
     loaded = false;
     if (app.apk_files.empty() || app.package_id.empty() || app.launcher_activity.empty())
         return L" APK launcher metadata or APK files are unavailable.";
     if (app.apk_files.size() > 64)
         return L" Too many APK splits were supplied for class loading.";
+    if (auto error = InitializeSystemTypefaces(session); !error.empty()) return error;
 
     std::wstring dex_path;
     for (const auto& apk : app.apk_files) {
@@ -770,30 +849,6 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
                      initialized.size());
     }
 
-    auto* application_shared_memory_class = refs.Keep(
-        find_class(env, "com/android/internal/os/ApplicationSharedMemory"));
-    if (auto error = failed(L"Finding ApplicationSharedMemory"); !error.empty()) return error;
-    auto* create_application_shared_memory = application_shared_memory_class
-        ? get_static_method(env, application_shared_memory_class, "create",
-            "()Lcom/android/internal/os/ApplicationSharedMemory;") : nullptr;
-    auto* set_application_shared_memory = application_shared_memory_class
-        ? get_static_method(env, application_shared_memory_class, "setInstance",
-            "(Lcom/android/internal/os/ApplicationSharedMemory;)V") : nullptr;
-    if (!create_application_shared_memory || !set_application_shared_memory || exception_check(env)) {
-        const auto detail = failed(L"Resolving ApplicationSharedMemory bootstrap methods");
-        return detail.empty() ? L" ApplicationSharedMemory bootstrap methods are unavailable." : detail;
-    }
-    auto* application_shared_memory = refs.Keep(call_static_object(
-        env, application_shared_memory_class, create_application_shared_memory, nullptr));
-    if (auto error = failed(L"Creating ApplicationSharedMemory"); !error.empty()) return error;
-    if (!application_shared_memory)
-        return L" ApplicationSharedMemory.create() returned null.";
-    JValue shared_memory_argument[1]{};
-    shared_memory_argument[0].value.l = application_shared_memory;
-    call_static_void(env, application_shared_memory_class, set_application_shared_memory,
-                     shared_memory_argument);
-    if (auto error = failed(L"Installing ApplicationSharedMemory"); !error.empty()) return error;
-
     auto* application_on_create = get_method(env, instrumentation_class, "callApplicationOnCreate",
         "(Landroid/app/Application;)V");
     if (!application_on_create) return L" Instrumentation.callApplicationOnCreate is unavailable.";
@@ -948,8 +1003,12 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
 
 } // namespace
 
-JavaVmSession::JavaVmSession(void* vm, void* env, DestroyFunction destroy) noexcept
-    : vm_(vm), env_(env), destroy_(destroy) {}
+JavaVmSession::JavaVmSession(void* vm, void* env, DestroyFunction destroy,
+                             void** android_runtime_vm_slot) noexcept
+    : vm_(vm), env_(env), destroy_(destroy),
+      android_runtime_vm_slot_(android_runtime_vm_slot) {
+    if (android_runtime_vm_slot_) *android_runtime_vm_slot_ = vm_;
+}
 
 JavaVmSession::~JavaVmSession() {
     Destroy();
@@ -1314,6 +1373,9 @@ int JavaVmSession::Destroy() noexcept {
     // error. Never call it a second time from the session destructor.
     destroy_attempted_ = true;
     destroy_result_ = destroy_(vm_);
+    if (android_runtime_vm_slot_ && *android_runtime_vm_slot_ == vm_)
+        *android_runtime_vm_slot_ = nullptr;
+    android_runtime_vm_slot_ = nullptr;
     if (destroy_result_ == 0) {
         vm_ = nullptr;
         env_ = nullptr;
@@ -1323,12 +1385,15 @@ int JavaVmSession::Destroy() noexcept {
 }
 
 std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
-                         void* register_framework, const AppStartup* app,
+                         void* register_framework, void** android_runtime_vm_slot,
+                         const AppStartup* app,
                          std::unique_ptr<JavaVmSession>& session,
                          bool& system_context_created, bool& activity_resumed) {
     session.reset();
     system_context_created = false;
     activity_resumed = false;
+    if (!android_runtime_vm_slot)
+        return L"AndroidRuntime's JavaVM slot is unavailable in libandroid_runtime.so.";
     if (app) {
         std::wstring directory_error;
         if (!PrepareAppDataDirectories(app->data_directory, directory_error)) return directory_error;
@@ -1445,7 +1510,8 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
         return L"ART JNI_CreateJavaVM returned " + std::to_wstring(result) + L".";
     const auto* functions = *static_cast<void***>(vm);
     session = std::make_unique<JavaVmSession>(vm, env,
-        reinterpret_cast<JavaVmSession::DestroyFunction>(functions[3]));
+        reinterpret_cast<JavaVmSession::DestroyFunction>(functions[3]),
+        android_runtime_vm_slot);
     std::wstring registration_result;
     if (register_framework) {
         using Register = int (BIONIC_CALL *)(void*);

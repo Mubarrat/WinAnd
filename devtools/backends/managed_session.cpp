@@ -35,6 +35,34 @@ std::optional<std::wstring> Lookup(const Array& locals, std::wstring_view name) 
     }
     return result;
 }
+
+std::wstring ExceptionMessage(JdwpSession& java, uint64_t object) {
+    std::set<uint64_t> visited;
+    std::wstring result;
+    for (unsigned depth = 0; object && depth < 8 && visited.insert(object).second; ++depth) {
+        const auto signature = java.ObjectSignature(object);
+        const auto fields = java.ExpandObject(object, 'L', 0, 128);
+        std::wstring message;
+        uint64_t cause = 0;
+        for (const auto& field : fields) {
+            const auto name = field.string({L"name"}).value_or(L"");
+            if (name == L"detailMessage") {
+                message = field.string({L"value"}).value_or(L"");
+                if (message.size() >= 2 && message.front() == L'"' && message.back() == L'"')
+                    message = message.substr(1, message.size() - 2);
+            } else if (name == L"cause") {
+                const auto id = field.string({L"objectId"});
+                if (id) cause = JdwpSession::ParseId(*id);
+            }
+        }
+        if (!message.empty()) {
+            if (!result.empty()) result += L"\nCaused by: ";
+            result += signature + L": " + message;
+        }
+        object = cause;
+    }
+    return result;
+}
 }
 
 std::wstring ManagedSession::Prepare(const Value& launch) {
@@ -414,8 +442,16 @@ Object ManagedSession::Request(const Value& request,bool native_stopped) {
     if (command == L"exceptionInfo" && exception_ && exception_->thread == raw()) {
         const auto signature = java_->ObjectSignature(exception_->exception);
         const bool caught = exception_->catch_location.type != 0;
+        std::wstring message;
+        try { message = ExceptionMessage(*java_, exception_->exception); }
+        catch (const std::exception&) {}
+        Object details{{L"typeName", Text(signature)}};
+        if (!message.empty()) details.emplace(L"message", Text(message));
         return {{L"exceptionId",Text(signature)},{L"breakMode",Text(caught ? L"always" : L"unhandled")},
-                {L"description",Text(caught ? L"Caught Java exception" : L"Uncaught Java exception")}};
+                {L"description",Text(message.empty()
+                    ? (caught ? L"Caught Java exception" : L"Uncaught Java exception")
+                    : message)},
+                {L"details",Value{std::move(details)}}};
     }
     throw std::runtime_error("This request is not implemented for Java frames");
 }

@@ -13,12 +13,12 @@ add_library(winandsys_ipc STATIC
 )
 winand_apply_defaults(winandsys_ipc)
 target_include_directories(winandsys_ipc PUBLIC include)
-target_link_libraries(winandsys_ipc PUBLIC advapi32 bcrypt)
+target_link_libraries(winandsys_ipc PUBLIC advapi32 bcrypt ws2_32)
 
 add_library(winandsys_ipc_static STATIC ${WINAND_NAMESPACE_SOURCES} ${WINAND_NAMESPACE_HEADERS})
 winand_apply_defaults(winandsys_ipc_static)
 target_include_directories(winandsys_ipc_static PUBLIC include)
-target_link_libraries(winandsys_ipc_static PUBLIC advapi32 bcrypt)
+target_link_libraries(winandsys_ipc_static PUBLIC advapi32 bcrypt ws2_32)
 if(MSVC)
     set_property(TARGET winandsys_ipc_static PROPERTY MSVC_RUNTIME_LIBRARY
         "MultiThreaded$<$<CONFIG:Debug>:Debug>")

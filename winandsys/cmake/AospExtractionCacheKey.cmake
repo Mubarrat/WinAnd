@@ -27,7 +27,7 @@ function(winand_compute_aosp_extraction_cache_keys prefix)
 
     file(SHA256 "${ARG_CLEANUP_SOURCE}" cleanup_hash)
     # Bump this version when extraction rules or staged input-tree policy change.
-    set(extraction_identity "5\n${ARG_IMAGE_SHA256}\n${cleanup_hash}")
+    set(extraction_identity "6\n${ARG_IMAGE_SHA256}\n${cleanup_hash}")
     foreach(input IN ITEMS "${ARG_UNPACK_SOURCE}" "${ARG_PACKAGE_SOURCE}" "${ARG_PACKAGE_HEADER}")
         file(SHA256 "${input}" input_hash)
         string(APPEND extraction_identity "\n${input}\n${input_hash}")

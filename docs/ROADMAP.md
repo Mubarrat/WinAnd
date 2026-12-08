@@ -46,15 +46,18 @@ and fails startup if it cannot determine the mounted root. The Bionic VFS accept
 x86-64 Android's automatically added `O_LARGEFILE` bit; SQLite record locks use
 Windows byte-range locks. `realpath()` now maps canonical host paths back into
 their original guest mount when they remain below that mount, avoiding leaked
-`/mnt/<drive>` paths for app data. DevTools no longer shows the duplicate
-`cache/mnt/C/...` lock-file tree, but the WorkManager database remains empty and
-SQLite initialization is not verified. AndroidX Startup skips the lazy
-`ProcessLifecycleInitializer` failure; process lifecycle callbacks are not
-installed. Earlier DevTools runs faulted while finalizing
-`NativeDisplayEventReceiver` with a null pointer. After the broker notification
-fix, the latest run instead repeatedly receives null for `SurfaceFlingerAIDL`;
-the display-event connection is not implemented. Activity resume and a rendered
-frame remain unverified.
+`/mnt/<drive>` paths for app data. DevTools now confirms WorkManager and
+Breezy Weather database initialization pass the earlier SQLite lock failure.
+ART also reaches AndroidX startup after the Bionic CFI dispatcher was aligned
+with AOSP's behavior for DSOs without `__cfi_check`. The optional
+`ProcessLifecycleInitializer` is skipped because APK provider discovery is
+unavailable; the remaining four Startup initializers complete. The latest
+DevTools run then hits an access violation in
+`ArtMethod::ThrowInvocationTimeError`: its `this` pointer points into
+`libart.so` executable code (`+0x21ce60`) rather than an `ArtMethod` object,
+and the following read faults at `0x56415779`. The previous
+`NativeDisplayEventReceiver` null-VM failure no longer reproduces. Activity
+resume and a rendered frame remain unverified.
 
 ## Future Windows desktop integration
 
@@ -515,21 +518,28 @@ definitions keep ioctl layouts and command payload sizes consistent between
 the broker and Bionic client. They cover a partial
 `IDisplayManager`, notification channel operations, and existing PackageManager,
 ActivityTaskManager, ActivityClientController, JobScheduler, and Connectivity
-subsets. Binder FDs, complete driver reference accounting, most remaining
-ServiceManager methods, and the SurfaceFlinger display-event connection remain.
-A DevTools Breezy Weather launch has created Android's system and app
+subsets. Binder FD support currently handles the SurfaceComposer BitTube
+transfer; complete driver reference accounting and most remaining ServiceManager
+methods remain. A DevTools Breezy Weather launch has created Android's system and app
 `ContextImpl` objects; `LoadedApk` uses the APK class loader and the app
 component factory hook. The versioned ashmem path succeeds, and the broker
 answers notification channel deletion and creation transactions. Android
 linker namespace APIs now route through the runtime backend, including from
-ART worker threads. The latest DevTools run successfully handles
-`registerForNotifications`, then repeatedly receives null for the missing
-`SurfaceFlingerAIDL` service. The display-event connection and its BitTube
-file-descriptor transfer remain unimplemented. Earlier captures also reported
-a background `DeadSystemException`. A resumed launcher Activity and rendered
-frame remain unverified. Full
-native-poll/Choreographer integration, window services, live input, and ongoing
-lifecycle behavior remain incomplete. See the
+ART worker threads. The runtime now binds its directly created JavaVM into the
+exported AOSP `AndroidRuntime::mJavaVM` slot; the previous null dereference in
+`NativeDisplayEventReceiver` cleanup no longer reproduces. The broker has a
+tested SurfaceComposer connection and socket-record channel implementation.
+Its BitTube FD objects now use the AOSP `BINDER_TYPE_FD` value; DevTools
+confirms both descriptors import and the guest sends `requestNextVsync`. With
+a writable `WINAND_DATA` mount, Breezy Weather reaches SQLite initialization
+and initializes its databases. AndroidX Startup skips the optional
+`ProcessLifecycleInitializer` when provider discovery is unavailable and
+completes four other initializers. The latest launch then hits an access
+violation in `ArtMethod::ThrowInvocationTimeError` after receiving a code
+address where an `ArtMethod` object is expected. Activity resume, VSync
+reception, and a rendered frame remain unverified. Full
+native-poll/Choreographer integration, window services, live input, and
+ongoing lifecycle behavior remain incomplete. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).
 
 After a successful VM boot, WinAnd needs to progressively implement the framework functionality required by real applications.

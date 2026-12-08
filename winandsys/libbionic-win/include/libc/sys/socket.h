@@ -10,6 +10,7 @@
 #define BIONIC_AF_INET6 10
 #define BIONIC_SOCK_STREAM 1
 #define BIONIC_SOCK_DGRAM 2
+#define BIONIC_SOCK_SEQPACKET 5
 #define BIONIC_SOCK_NONBLOCK 00004000
 #define BIONIC_SOCK_CLOEXEC 02000000
 #define BIONIC_SOL_SOCKET 1
@@ -54,6 +55,8 @@ extern "C" {
  * The DLL also exports these functions under the Android names. */
 BIONIC_API int bionic_socket(int domain, int type, int protocol);
 BIONIC_API int bionic_socketpair(int domain, int type, int protocol, int fds[2]);
+BIONIC_API int bionic_socket_import_protocol_info(const void* protocol_info, size_t size,
+                                                  uint32_t transport_flags);
 BIONIC_API struct bionic_cmsghdr* __cmsg_nxthdr(struct bionic_msghdr* message,
     struct bionic_cmsghdr* current);
 BIONIC_API int bionic_bind(int fd, const struct bionic_sockaddr* address, bionic_socklen_t length);

@@ -256,8 +256,11 @@ struct Epoll {
     size_t cursor = 0;
 };
 
+struct ProcessLockFile;
+
 struct FileDescription {
     HANDLE handle = INVALID_HANDLE_VALUE;
+    std::shared_ptr<ProcessLockFile> process_lock;
     NodeKind kind = NodeKind::handle;
     std::atomic<int> flags{O_RDONLY};
     bool directory = false;
@@ -295,6 +298,57 @@ struct FileDescription {
         if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
     }
 };
+
+struct ProcessLockFile {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    std::mutex mutex;
+    std::map<std::pair<uint64_t, uint64_t>, unsigned char> ranges;
+
+    ~ProcessLockFile() {
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+};
+
+struct FileIdentity {
+    DWORD volume = 0;
+    DWORD index_high = 0;
+    DWORD index_low = 0;
+
+    bool operator<(const FileIdentity& other) const noexcept {
+        if (volume != other.volume) return volume < other.volume;
+        if (index_high != other.index_high) return index_high < other.index_high;
+        return index_low < other.index_low;
+    }
+};
+
+std::shared_ptr<ProcessLockFile> get_process_lock_file(FileDescription& file) {
+    if (file.process_lock) return file.process_lock;
+
+    BY_HANDLE_FILE_INFORMATION information{};
+    if (!GetFileInformationByHandle(file.handle, &information)) return {};
+    const FileIdentity identity{information.dwVolumeSerialNumber,
+                                information.nFileIndexHigh,
+                                information.nFileIndexLow};
+
+    static std::mutex registry_mutex;
+    static std::map<FileIdentity, std::weak_ptr<ProcessLockFile>> registry;
+    std::lock_guard lock(registry_mutex);
+    if (const auto entry = registry.find(identity); entry != registry.end()) {
+        if (auto shared = entry->second.lock()) {
+            file.process_lock = std::move(shared);
+            return file.process_lock;
+        }
+    }
+
+    auto shared = std::make_shared<ProcessLockFile>();
+    if (!DuplicateHandle(GetCurrentProcess(), file.handle, GetCurrentProcess(),
+                         &shared->handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        return {};
+    }
+    registry[identity] = shared;
+    file.process_lock = shared;
+    return shared;
+}
 
 void release_binder_buffers(const std::shared_ptr<FileDescription>& file,
                             std::span<const std::byte> commands) {
@@ -2844,6 +2898,9 @@ int fcntl_lock(int fd, int command, uintptr_t argument) {
         if (!file) return fail(9);
         if (file->kind != NodeKind::handle || file->directory ||
             GetFileType(file->handle) != FILE_TYPE_DISK) return fail(95);
+        const auto process_lock = get_process_lock_file(*file);
+        if (!process_lock) return fail(windows_error(GetLastError()));
+        std::lock_guard process_lock_guard(process_lock->mutex);
 
         int64_t start = requested->l_start;
         if (requested->l_whence == SEEK_CUR) {
@@ -2881,19 +2938,106 @@ int fcntl_lock(int fd, int command, uintptr_t argument) {
             requested->l_pid = 0;
             return 0;
         }
+        const auto key = std::pair{offset, static_cast<uint64_t>(length)};
+        auto held = process_lock->ranges.find(key);
         if (requested->l_type == F_UNLCK) {
-            if (UnlockFileEx(file->handle, 0, length_low, length_high, &range)) return 0;
-            const DWORD error = GetLastError();
-            return error == ERROR_NOT_LOCKED ? 0 : fail(windows_error(error));
+            const unsigned char lock_types = held == process_lock->ranges.end() ? 0 : held->second;
+            const int unlock_count = ((lock_types & 1) != 0) + ((lock_types & 2) != 0);
+            const int attempts = unlock_count == 0 ? 1 : unlock_count;
+            for (int index = 0; index < attempts; ++index) {
+                if (UnlockFileEx(process_lock->handle, 0, length_low, length_high, &range)) continue;
+                const DWORD error = GetLastError();
+                if (error != ERROR_NOT_LOCKED) return fail(windows_error(error));
+            }
+            if (held != process_lock->ranges.end()) process_lock->ranges.erase(held);
+            return 0;
         }
-        DWORD lock_flags = requested->l_type == F_WRLCK ? LOCKFILE_EXCLUSIVE_LOCK : 0;
+        bool inserted = false;
+        if (held == process_lock->ranges.end()) {
+            const auto slot = process_lock->ranges.try_emplace(key, 0);
+            held = slot.first;
+            inserted = slot.second;
+        }
+        const bool wants_write = requested->l_type == F_WRLCK;
+        const unsigned char wanted = wants_write ? 2 : 1;
+        unsigned char existing = held->second;
+        if (wants_write && (existing & wanted) != 0) return 0;
+        if (!wants_write && existing == 1) return 0;
+        const bool restore_shared = wants_write && existing == 1;
+        if (restore_shared) {
+            // Windows does not support an atomic shared-to-exclusive conversion.
+            // Drop this process's shared range before asking the kernel for the
+            // exclusive lock, then restore it if another process wins the race.
+            if (!UnlockFileEx(process_lock->handle, 0, length_low, length_high, &range)) {
+                const DWORD error = GetLastError();
+                if (error != ERROR_NOT_LOCKED) return fail(windows_error(error));
+            }
+            existing = 0;
+            held->second = 0;
+        }
+        if (!wants_write && existing == 3) {
+            if (!UnlockFileEx(process_lock->handle, 0, length_low, length_high, &range)) {
+                const DWORD error = GetLastError();
+                return fail(windows_error(error));
+            }
+            held->second = 1;
+            return 0;
+        }
+
+        DWORD lock_flags = wants_write ? LOCKFILE_EXCLUSIVE_LOCK : 0;
         if (command == F_SETLK) lock_flags |= LOCKFILE_FAIL_IMMEDIATELY;
-        if (LockFileEx(file->handle, lock_flags, 0, length_low, length_high, &range)) return 0;
+        if (LockFileEx(process_lock->handle, lock_flags, 0, length_low, length_high, &range)) {
+            existing |= wanted;
+            if (!wants_write && (existing & 2) != 0) {
+                // LockFileEx allows an overlapping shared lock on the same handle.
+                // Releasing the exclusive lock leaves the shared lock in place,
+                // matching an fcntl downgrade from F_WRLCK to F_RDLCK.
+                if (!UnlockFileEx(process_lock->handle, 0, length_low, length_high, &range)) {
+                    const DWORD error = GetLastError();
+                    held->second = existing;
+                    return fail(windows_error(error));
+                }
+                existing &= static_cast<unsigned char>(~2);
+            }
+            held->second = existing;
+            return 0;
+        }
         const DWORD error = GetLastError();
         if (error == ERROR_IO_PENDING && command == F_SETLKW) {
             DWORD transferred{};
-            return GetOverlappedResult(file->handle, &range, &transferred, TRUE)
-                ? 0 : fail(windows_error(GetLastError()));
+            if (GetOverlappedResult(process_lock->handle, &range, &transferred, TRUE)) {
+                existing |= wanted;
+                held->second = existing;
+                return 0;
+            }
+            const DWORD wait_error = GetLastError();
+            if (restore_shared) {
+                OVERLAPPED restore{};
+                restore.Offset = static_cast<DWORD>(offset);
+                restore.OffsetHigh = static_cast<DWORD>(offset >> 32);
+                if (LockFileEx(process_lock->handle, LOCKFILE_FAIL_IMMEDIATELY, 0,
+                               length_low, length_high, &restore)) {
+                    held->second = 1;
+                } else {
+                    process_lock->ranges.erase(held);
+                }
+            } else if (inserted) {
+                process_lock->ranges.erase(held);
+            }
+            return fail(windows_error(wait_error));
+        }
+        if (restore_shared) {
+            OVERLAPPED restore{};
+            restore.Offset = static_cast<DWORD>(offset);
+            restore.OffsetHigh = static_cast<DWORD>(offset >> 32);
+            if (LockFileEx(process_lock->handle, LOCKFILE_FAIL_IMMEDIATELY, 0,
+                           length_low, length_high, &restore)) {
+                held->second = 1;
+            } else {
+                process_lock->ranges.erase(held);
+            }
+        } else if (inserted) {
+            process_lock->ranges.erase(held);
         }
         return fail(error == ERROR_LOCK_VIOLATION || error == ERROR_IO_PENDING
             ? 11 : windows_error(error));
@@ -3077,9 +3221,54 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                     result.operation != winand::ipc::binder_transport_write_read ||
                     result.read_bytes > write_read.read_size ||
                     result.payload_bytes > winand::ipc::binder_transport_max_buffer ||
-                    response.size() != sizeof(result) + result.read_bytes + result.payload_bytes)
+                    result.ancillary_bytes > winand::ipc::binder_transport_max_buffer ||
+                    response.size() != sizeof(result) + result.read_bytes + result.payload_bytes +
+                        result.ancillary_bytes)
                     return fail(5);
                 if (result.status) return fail(result.status);
+
+                std::vector<winand::ipc::BinderTransportFdRecord> fd_records;
+                const std::byte* ancillary = response.data() + sizeof(result) +
+                    result.read_bytes + result.payload_bytes;
+                if (result.ancillary_bytes) {
+                    if (result.ancillary_bytes < sizeof(winand::ipc::BinderTransportAncillaryHeader))
+                        return fail(5);
+                    winand::ipc::BinderTransportAncillaryHeader ancillary_header{};
+                    std::memcpy(&ancillary_header, ancillary, sizeof(ancillary_header));
+                    if (ancillary_header.fd_count > 1024 ||
+                        ancillary_header.records_bytes != ancillary_header.fd_count *
+                            sizeof(winand::ipc::BinderTransportFdRecord) ||
+                        ancillary_header.records_bytes > result.ancillary_bytes - sizeof(ancillary_header))
+                        return fail(5);
+                    fd_records.resize(ancillary_header.fd_count);
+                    if (!fd_records.empty())
+                        std::memcpy(fd_records.data(), ancillary + sizeof(ancillary_header),
+                                    ancillary_header.records_bytes);
+                    const size_t minimum_data_offset = sizeof(ancillary_header) +
+                        ancillary_header.records_bytes;
+                    for (size_t index = 0; index < fd_records.size(); ++index) {
+                        const auto& record = fd_records[index];
+                        if (record.protocol_info_size == 0 ||
+                            record.reserved != 0 ||
+                            (record.flags & ~winand::ipc::binder_transport_fd_fixed_224_byte_records) != 0 ||
+                            record.protocol_info_offset < minimum_data_offset ||
+                            record.protocol_info_offset > result.ancillary_bytes ||
+                            record.protocol_info_size > result.ancillary_bytes -
+                                record.protocol_info_offset) return fail(5);
+                        for (size_t prior = 0; prior < index; ++prior) {
+                            if (fd_records[prior].object_offset == record.object_offset)
+                                return fail(5);
+                        }
+                    }
+                }
+
+                struct TransferredFdGuard {
+                    std::vector<int> descriptors;
+                    bool released = false;
+                    ~TransferredFdGuard() {
+                        if (!released) for (const int descriptor : descriptors) close(descriptor);
+                    }
+                } transferred_fds;
 
                 void* reply_allocation = nullptr;
                 if (result.payload_bytes) {
@@ -3131,6 +3320,72 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                                     static_cast<uintptr_t>(data_offset);
                                 const uintptr_t offsets_address = reinterpret_cast<uintptr_t>(reply_allocation) +
                                     static_cast<uintptr_t>(offsets_offset);
+                                if (offsets_size % sizeof(uint64_t) != 0) {
+                                    HeapFree(GetProcessHeap(), 0, reply_allocation);
+                                    return fail(5);
+                                }
+                                auto* parcel_data = static_cast<std::byte*>(reply_allocation) +
+                                    static_cast<size_t>(data_offset);
+                                const auto* parcel_offsets = static_cast<const std::byte*>(reply_allocation) +
+                                    static_cast<size_t>(offsets_offset);
+                                std::vector<bool> used_fd_records(fd_records.size(), false);
+                                for (size_t offset_index = 0;
+                                     offset_index < offsets_size / sizeof(uint64_t); ++offset_index) {
+                                    uint64_t object_offset{};
+                                    std::memcpy(&object_offset,
+                                        parcel_offsets + offset_index * sizeof(object_offset),
+                                        sizeof(object_offset));
+                                    if (object_offset > data_size || data_size - object_offset <
+                                        sizeof(winand::ipc::binder::kernel::FlatBinderObject64)) {
+                                        HeapFree(GetProcessHeap(), 0, reply_allocation);
+                                        return fail(5);
+                                    }
+                                    uint32_t object_type{};
+                                    std::memcpy(&object_type, parcel_data + object_offset,
+                                                sizeof(object_type));
+#if !defined(NDEBUG)
+                                    std::fprintf(stderr,
+                                        "[WinAnd Binder] reply object offset=%llu type=0x%08x\n",
+                                        static_cast<unsigned long long>(object_offset), object_type);
+#endif
+                                    if (object_type != winand::ipc::binder::kernel::file_descriptor_object_type)
+                                        continue;
+                                    const auto record = std::find_if(fd_records.begin(), fd_records.end(),
+                                        [object_offset](const auto& item) {
+                                            return item.object_offset == object_offset;
+                                        });
+                                    if (record == fd_records.end()) {
+                                        HeapFree(GetProcessHeap(), 0, reply_allocation);
+                                        return fail(5);
+                                    }
+                                    const size_t record_index = static_cast<size_t>(
+                                        record - fd_records.begin());
+                                    if (used_fd_records[record_index]) {
+                                        HeapFree(GetProcessHeap(), 0, reply_allocation);
+                                        return fail(5);
+                                    }
+                                    const int guest_fd = bionic_socket_import_protocol_info(
+                                        ancillary + record->protocol_info_offset,
+                                        record->protocol_info_size, record->flags);
+                                    if (guest_fd < 0) {
+                                        HeapFree(GetProcessHeap(), 0, reply_allocation);
+                                        return -1;
+                                    }
+#if !defined(NDEBUG)
+                                    std::fprintf(stderr,
+                                        "[WinAnd Binder] imported reply fd offset=%llu guest_fd=%d\n",
+                                        static_cast<unsigned long long>(object_offset), guest_fd);
+#endif
+                                    transferred_fds.descriptors.push_back(guest_fd);
+                                    used_fd_records[record_index] = true;
+                                    std::memcpy(parcel_data + object_offset + 8, &guest_fd,
+                                                sizeof(guest_fd));
+                                }
+                                if (std::find(used_fd_records.begin(), used_fd_records.end(), false) !=
+                                    used_fd_records.end()) {
+                                    HeapFree(GetProcessHeap(), 0, reply_allocation);
+                                    return fail(5);
+                                }
                                 std::memcpy(response.data() + transaction_offset + 48,
                                             &data_address, sizeof(data_address));
                                 std::memcpy(response.data() + transaction_offset + 56,
@@ -3168,6 +3423,7 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                 if (!WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(argument),
                         &write_read, sizeof(write_read), &copied) || copied != sizeof(write_read))
                     return fail(14);
+                transferred_fds.released = true;
                 return 0;
             }
             default:

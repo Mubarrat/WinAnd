@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. Interpreted ART startup and system-context creation pass. DevTools verifies app class-loader and app-context construction. Breezy Weather throws in Application.onCreate because WorkManager is not initialized; launcher Activity construction and first-frame presentation have not been reached. Native Looper polling/Choreographer, framework display/window services, and live input remain incomplete |
+| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. Interpreted ART startup and system-context creation pass. DevTools verifies app class-loader and app-context construction. Direct ART startup binds the VM into AOSP `AndroidRuntime::mJavaVM`, resolving the prior `NativeDisplayEventReceiver` null-VM crash. The SurfaceComposer BitTube FD transfer now uses the AOSP object type; DevTools confirms descriptor import and a `requestNextVsync` transaction. WorkManager and Breezy Weather database initialization pass the earlier lock failure. AndroidX Startup skips the optional `ProcessLifecycleInitializer` when provider discovery is unavailable and completes four other initializers. DevTools then shows ART receiving an address in `libart.so` executable code where it expects an `ArtMethod` object; method invocation faults. Activity resume and first-frame presentation remain unverified. Native Looper polling/Choreographer, framework window services, and live input remain incomplete |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. APK native-library integration remains incomplete |
 
 ## Release CRT packaging
@@ -128,12 +128,19 @@ invokes its `AppComponentFactory.instantiateClassLoader` hook, and seeds
 its class-loader fields with the resulting loaders so app-context creation
 does not recreate a loader and invoke the unavailable dex-load PackageManager
 reporter. DevTools confirms creation of the app `ContextImpl` and
-Application; Breezy Weather then throws in Application.onCreate because
-WorkManager is not initialized. Its launcher Activity and application JNI
-initialization have not yet been reached. The frame callback can dispatch one
-Android main-Looper message per Windows tick, but app lifecycle completion and
-a real APK frame are unverified. Native poll integration, Choreographer/vsync,
-real display/window services, and input delivery remain incomplete.
+Application. WorkManager and Breezy Weather database initialization now pass
+the earlier SQLite locking failure. After the Bionic CFI dispatcher was
+aligned with AOSP behavior for libraries without `__cfi_check`, startup
+reaches AndroidX initialization; it skips `ProcessLifecycleInitializer`
+because APK provider discovery is unavailable, then completes four other
+initializers. The latest run hits an access violation in
+`ArtMethod::ThrowInvocationTimeError` after its `this` pointer resolves to an
+address inside `libart.so` executable code instead of an `ArtMethod` object.
+The launcher Activity has not resumed and no Android frame is verified. The frame callback
+can dispatch one Android main-Looper message per Windows tick, but app
+lifecycle completion and a real APK frame remain open. Native poll integration,
+Choreographer/vsync, real display/window services, and input delivery remain
+incomplete.
 `winand app run` forwards package ID and
 launcher metadata through the V2 runtime ABI and stages APK bytes directly;
 APK native-library AOT plans are still prepared only by `winand app build`.
@@ -408,17 +415,21 @@ handle objects across processes, and reports service death to registered
 recipients. This is not a complete Android Binder driver: Binder FDs, full
 reference accounting, all driver commands and ServiceManager methods, and real
 framework services remain unsupported. A DevTools launch of Breezy Weather
-completes ART initialization, ServiceManager lookup, and system and app
-`ContextImpl` creation. `LoadedApk` uses the APK class loader and invokes the
-app component factory hook. The Application object is created, but Breezy
-Weather's Application.onCreate throws because WorkManager is not initialized.
-The launcher Activity and real APK frame have not been reached. In the latest
-run `DestroyJavaVM` returned 0 and the process exited with
-`ERROR_INVALID_STATE`; the reported teardown access violation did not
-reproduce against the current build. Native MessageQueue polling,
-Choreographer/vsync integration, full ActivityThread binding/lifecycle,
-display/window services, and a DevTools-verified Android-to-DXGI frame remain
-incomplete.
+completes ART initialization, ServiceManager lookup, system and app
+`ContextImpl` creation, and the SurfaceComposer BitTube descriptor handoff.
+The FD object type matches AOSP, and the guest issues `requestNextVsync`.
+With a writable `WINAND_DATA` mount, WorkManager and Breezy Weather database
+initialization pass. The Bionic CFI dispatcher now treats DSOs without
+`__cfi_check` as unchecked, matching AOSP; this removed the reproduced abort
+inside `__cfi_slowpath_diag`. AndroidX Startup skips
+`ProcessLifecycleInitializer` because APK provider discovery is unavailable
+and completes four other initializers. The latest run then hits an access
+violation in `ArtMethod::ThrowInvocationTimeError` after its `this` pointer
+resolves inside `libart.so` executable code rather than method metadata. The
+launcher Activity has not resumed and no Android frame is verified.
+Native MessageQueue polling, Choreographer/vsync integration, full
+ActivityThread binding/lifecycle, display/window services, and a
+DevTools-verified Android-to-DXGI frame remain incomplete.
 See the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md)
 for the tested boundary and remaining work.
 The Binder observer reads a UUID from `/proc/sys/kernel/random/boot_id`.
@@ -432,12 +443,17 @@ structured import and startup events. In the latest Breezy Weather DAP launch,
 ART and framework ELF import resolution passed, framework JNI registration
 returned 0, ServiceManager lookup completed, and system and app `ContextImpl`
 objects were created. `LoadedApk` uses the APK class loader and invokes the
-app component factory hook. The Application object is created, but its onCreate
-throws because WorkManager is not initialized; launcher Activity startup and
-frame presentation remain open. The latest teardown returned
-`DestroyJavaVM: 0` and exit status `ERROR_INVALID_STATE`, without reproducing
-the previously reported access violation. Earlier captures showed a null
-ServiceManager result caused by
+app component factory hook. The SurfaceComposer BitTube descriptors are
+imported and `requestNextVsync` is issued. With writable `WINAND_DATA`, the
+WorkManager and Breezy Weather database initialization pass. The Bionic CFI
+dispatcher now treats DSOs without `__cfi_check` as unchecked, matching AOSP;
+this removed the reproduced abort inside `__cfi_slowpath_diag`. The latest run
+skips AndroidX `ProcessLifecycleInitializer` because APK provider discovery is
+unavailable, then completes four other initializers. ART next receives an
+address in its executable code where an `ArtMethod` object is expected and
+faults in `ArtMethod::ThrowInvocationTimeError`. Activity resume and frame
+presentation remain open.
+Earlier captures showed a null ServiceManager result caused by
 an incorrectly encoded Android 17 `Service` AIDL typed-object envelope. The
 statsd APEX staging includes
 `libstats_jni.so` and its packed AOT plan, so the earlier missing-library

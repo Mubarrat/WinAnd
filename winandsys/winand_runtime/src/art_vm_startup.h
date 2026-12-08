@@ -19,7 +19,8 @@ class JavaVmSession {
 public:
     using DestroyFunction = int (BIONIC_CALL *)(void*);
 
-    JavaVmSession(void* vm, void* env, DestroyFunction destroy) noexcept;
+    JavaVmSession(void* vm, void* env, DestroyFunction destroy,
+                  void** android_runtime_vm_slot = nullptr) noexcept;
     ~JavaVmSession();
     JavaVmSession(const JavaVmSession&) = delete;
     JavaVmSession& operator=(const JavaVmSession&) = delete;
@@ -52,6 +53,7 @@ private:
     void* vm_ = nullptr;
     void* env_ = nullptr;
     DestroyFunction destroy_ = nullptr;
+    void** android_runtime_vm_slot_ = nullptr;
     int destroy_result_ = 0;
     bool destroy_attempted_ = false;
     void* activity_thread_ = nullptr;
@@ -85,7 +87,8 @@ bool PrepareAppDataDirectories(const std::filesystem::path& root, std::wstring& 
 std::wstring AppDataGuestPath(std::wstring_view package_id);
 
 std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
-                         void* register_framework, const AppStartup* app,
+                         void* register_framework, void** android_runtime_vm_slot,
+                         const AppStartup* app,
                          std::unique_ptr<JavaVmSession>& session,
                          bool& system_context_created, bool& activity_resumed);
 

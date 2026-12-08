@@ -21,6 +21,7 @@
 #include "libc/malloc.h"
 #include "libc/vfs/socket.h"
 #include "libc/errno.h"
+#include "winand/binder_transport.h"
 
 extern "C" const IN6_ADDR bionic_in6addr_any{};
 static_assert(sizeof(bionic_in6addr_any) == 16);
@@ -150,7 +151,7 @@ void output_address(sockaddr_storage& native, int native_length, bionic_sockaddr
     *length = actual;
 }
 
-int adopt_socket(SOCKET native, int flags) {
+int adopt_socket(SOCKET native, int flags, bool fixed_224_byte_records = false) {
     u_long nonblocking = (flags & BIONIC_SOCK_NONBLOCK) != 0;
     if (ioctlsocket(native, FIONBIO, &nonblocking) == SOCKET_ERROR) {
         const int error = WSAGetLastError();
@@ -158,7 +159,8 @@ int adopt_socket(SOCKET native, int flags) {
         return fail(socket_error(error));
     }
     try {
-        return bionic::vfs::install_socket(std::make_shared<Socket>(native), flags);
+        return bionic::vfs::install_socket(
+            std::make_shared<Socket>(native, fixed_224_byte_records), flags);
     } catch (const std::bad_alloc&) {
         closesocket(native);
         return fail(12);
@@ -274,6 +276,27 @@ int64_t socket_receive(const Socket& socket, void* buffer, size_t length, int fl
     if (flags & ~guest_receive_flags) return fail(95);
     if (!buffer && length) return fail(14);
     const int capacity = static_cast<int>((std::min)(length, size_t{INT_MAX}));
+    if (socket.fixed_224_byte_records) {
+        if (capacity < static_cast<int>(socket.receive_record.size())) return fail(90);
+        if (flags & MSG_PEEK) return fail(95);
+        std::lock_guard lock(socket.receive_mutex);
+        while (socket.receive_record_bytes < socket.receive_record.size()) {
+            const int remaining = static_cast<int>(socket.receive_record.size() -
+                socket.receive_record_bytes);
+            const int received = recv(socket.value,
+                reinterpret_cast<char*>(socket.receive_record.data()) + socket.receive_record_bytes,
+                remaining, receive_flags(flags));
+            if (received == SOCKET_ERROR) return receive_result(received, remaining);
+            if (received == 0) {
+                if (socket.receive_record_bytes == 0) return 0;
+                return fail(5);
+            }
+            socket.receive_record_bytes += static_cast<size_t>(received);
+        }
+        std::memcpy(buffer, socket.receive_record.data(), socket.receive_record.size());
+        socket.receive_record_bytes = 0;
+        return static_cast<int64_t>(socket.receive_record.size());
+    }
     char unused;
     return receive_result(recv(socket.value, buffer ? static_cast<char*>(buffer) : &unused,
                                capacity, receive_flags(flags)), capacity);
@@ -306,7 +329,8 @@ int bionic_socket(int domain, int type, int protocol) {
     if (native_domain == AF_UNSPEC) return fail(97);
     const int flags = type & (BIONIC_SOCK_CLOEXEC | BIONIC_SOCK_NONBLOCK);
     const int socket_type = type & ~flags;
-    if (socket_type != BIONIC_SOCK_STREAM && socket_type != BIONIC_SOCK_DGRAM) return fail(94);
+    if (socket_type != BIONIC_SOCK_STREAM && socket_type != BIONIC_SOCK_DGRAM &&
+        socket_type != BIONIC_SOCK_SEQPACKET) return fail(94);
     // Use an overlapped-capable handle even for blocking guest sockets.
     // A synchronous Windows handle can serialize send behind a pending recv.
     const SOCKET native = WSASocketW(native_domain, socket_type, protocol, nullptr, 0,
@@ -320,7 +344,9 @@ int bionic_socketpair(int domain, int type, int protocol, int fds[2]) {
     if (domain != BIONIC_AF_UNIX) return fail(97);
     if (protocol != 0) return fail(93);
     const int flags = type & (BIONIC_SOCK_CLOEXEC | BIONIC_SOCK_NONBLOCK);
-    if ((type & ~flags) != BIONIC_SOCK_STREAM) return fail(94);
+    const int socket_type = type & ~flags;
+    if (socket_type != BIONIC_SOCK_STREAM && socket_type != BIONIC_SOCK_SEQPACKET)
+        return fail(94);
     const int startup = winsock_startup();
     if (startup) return fail(socket_error(startup));
 
@@ -348,16 +374,16 @@ int bionic_socketpair(int domain, int type, int protocol, int fds[2]) {
     if (!length) return fail(36);
     const auto* native_address = reinterpret_cast<const sockaddr*>(&address);
     const int address_size = static_cast<int>(offsetof(sockaddr_un, sun_path)) + length;
-    const auto open_stream = [] {
-        return WSASocketW(AF_UNIX, SOCK_STREAM, 0, nullptr, 0,
+    const auto open_socket = [socket_type] {
+        return WSASocketW(AF_UNIX, socket_type, 0, nullptr, 0,
                           WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
     };
-    NativeSocket listener{open_stream()};
+    NativeSocket listener{open_socket()};
     if (listener.value == INVALID_SOCKET || bind(listener.value, native_address, address_size) == SOCKET_ERROR)
         return fail(socket_error(WSAGetLastError()));
     endpoint.bound = true;
     if (listen(listener.value, 1) == SOCKET_ERROR) return fail(socket_error(WSAGetLastError()));
-    NativeSocket client{open_stream()};
+    NativeSocket client{open_socket()};
     if (client.value == INVALID_SOCKET || connect(client.value, native_address, address_size) == SOCKET_ERROR)
         return fail(socket_error(WSAGetLastError()));
     NativeSocket server{accept(listener.value, nullptr, nullptr)};
@@ -375,6 +401,22 @@ int bionic_socketpair(int domain, int type, int protocol, int fds[2]) {
     fds[0] = first;
     fds[1] = second;
     return 0;
+}
+
+int bionic_socket_import_protocol_info(const void* protocol_info, size_t size,
+                                       uint32_t transport_flags) {
+    if (!protocol_info || size != sizeof(WSAPROTOCOL_INFOW)) return fail(22);
+    if (transport_flags & ~winand::ipc::binder_transport_fd_fixed_224_byte_records)
+        return fail(22);
+    const int startup = winsock_startup();
+    if (startup != 0) return fail(socket_error(startup));
+    WSAPROTOCOL_INFOW info{};
+    std::memcpy(&info, protocol_info, sizeof(info));
+    const SOCKET native = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+        FROM_PROTOCOL_INFO, &info, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (native == INVALID_SOCKET) return fail(socket_error(WSAGetLastError()));
+    return adopt_socket(native, BIONIC_SOCK_NONBLOCK | BIONIC_SOCK_CLOEXEC,
+        (transport_flags & winand::ipc::binder_transport_fd_fixed_224_byte_records) != 0);
 }
 
 void bionic_freeaddrinfo(bionic_addrinfo* entry) {

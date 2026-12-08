@@ -1629,6 +1629,12 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             auto* register_framework = framework.FindFunction("registerFrameworkNatives");
             if (!register_framework)
                 throw std::runtime_error("Missing registerFrameworkNatives export");
+            auto** android_runtime_vm_slot = static_cast<void**>(framework.FindSymbol(
+                "_ZN7android14AndroidRuntime7mJavaVME"));
+            if (!android_runtime_vm_slot)
+                throw std::runtime_error("Missing AndroidRuntime::mJavaVM in libandroid_runtime.so");
+            RecordDiagnostic(L"framework.vm_slot.found", L"framework.initialization",
+                             L"information", L"Resolved AndroidRuntime::mJavaVM for ART integration", module);
             RecordDiagnostic(L"framework.initializers.completed", stage, L"information",
                              L"Framework ELF initializers returned", module);
             stage = L"art.vm.startup";
@@ -1667,7 +1673,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             bool context_created = false;
             bool activity_resumed = false;
             const auto result = winand::runtime::StartJavaVm(
-                system, create, register_framework, app_startup ? &*app_startup : nullptr,
+                system, create, register_framework, android_runtime_vm_slot,
+                app_startup ? &*app_startup : nullptr,
                 runtime->vm, context_created, activity_resumed);
             RecordDiagnostic(runtime->vm ? L"art.vm.created" : L"art.vm.failed", stage,
                              runtime->vm ? L"information" : L"error", result);

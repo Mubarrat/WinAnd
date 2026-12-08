@@ -65,6 +65,8 @@
 #include <vector>
 #include "libc/errno.h"
 
+bool run_fixed_record_socket_test();
+
 namespace {
 
 void require(bool success, std::source_location location = std::source_location::current()) {
@@ -1212,14 +1214,14 @@ void binder_descriptor_supports_driver_initialization() {
     std::memcpy(&reply_offsets_size, reply_bytes + 8 + 40, 8);
     std::memcpy(&reply_data_address, reply_bytes + 8 + 48, 8);
     std::memcpy(&reply_offsets_address, reply_bytes + 8 + 56, 8);
-    require(reply_data_size == 48 && reply_offsets_size == sizeof(uint64_t) && reply_data_address &&
+    require(reply_data_size == 52 && reply_offsets_size == sizeof(uint64_t) && reply_data_address &&
             reply_offsets_address == reply_data_address + reply_data_size);
     uint64_t object_offset{};
     std::memcpy(&object_offset, reinterpret_cast<const void*>(reply_offsets_address), sizeof(object_offset));
     require(object_offset == 20);
     const auto* service_reply = reinterpret_cast<const uint32_t*>(reply_data_address);
     require(service_reply[0] == 0 && service_reply[1] == 1 && service_reply[2] == 0 &&
-            service_reply[3] == 1 && service_reply[4] == 32 && service_reply[5] == 0x73622a85 &&
+            service_reply[3] == 1 && service_reply[4] == 36 && service_reply[5] == 0x73622a85 &&
             service_reply[11] == 0);
     std::array<unsigned char, 12> free_buffer_command{};
     const uint32_t free_buffer = 0x40086303;
@@ -2884,6 +2886,7 @@ void run_vfs_io_tests() {
     guest_cpu_count_matches_mask_and_windows_topology();
     guest_ppoll_checks_ready_descriptors_and_invalid_timeouts();
     guest_socketpair_moves_data_both_directions();
+    require(run_fixed_record_socket_test());
     guest_timerfd_reports_expiration_and_rearms();
     guest_inotify_reports_directory_events_and_removal();
     guest_terminal_attributes_distinguish_pipes_and_consoles();

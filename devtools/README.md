@@ -173,6 +173,9 @@ stepIn, next, stepOut, continue and exceptionInfo for Java debugging. Legacy
 winand/javaThreads and winand/javaStack requests remain available for raw JDWP
 IDs. Cross-JNI stepping and interleaved native/Java stacks remain separate
 integration work; they are not implied by reverse attachment.
+Java `exceptionInfo` includes the throwable's message and up to seven nested
+causes when ART exposes those fields through JDWP. The normal Java stack trace
+remains available through `stackTrace`.
 
 ## GUI Notice
 

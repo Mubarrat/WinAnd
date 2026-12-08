@@ -140,7 +140,7 @@ set(legacy_build_extraction_cache "${OUTPUT}.extraction-cache")
 file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/PrepareAospLibrary.cmake" worker_hash)
 # Bump this only when the selected AOSP files, their staged paths, or the
 # preparation policy changes. Cache orchestration edits do not change outputs.
-set(staged_tree_policy_version 1)
+set(staged_tree_policy_version 2)
 set(stage_identity
 	"${image_sha256}\n${extraction_key}\n${staged_tree_policy_version}\n${worker_hash}\n${PREPARE_NATIVE}\n${fips_symbols_viewer_url}")
 foreach(input IN ITEMS "${EROFS}" "${SEVEN_ZR}" "${SEVEN_Z_INSTALLER}"
@@ -286,8 +286,8 @@ if(super_magic STREQUAL "67446c61" OR gpt_magic STREQUAL "4546492050415254")
     execute_process(COMMAND "${UNPACK_SYSTEM}" "${container}" "${partition}" COMMAND_ERROR_IS_FATAL ANY)
 endif()
 extract_image("${partition}" "${work}/partition"
-    "system/framework*" "system/lib64*" "system/etc*" "system/apex*" "system/build.prop"
-    "framework*" "lib64*" "etc*" "apex*" "build.prop"
+    "system/framework*" "system/lib64*" "system/etc*" "system/fonts*" "system/apex*" "system/build.prop"
+    "framework*" "lib64*" "etc*" "fonts*" "apex*" "build.prop"
     "system/app/Google*" "system/priv-app/Google*" "system/priv-app/PrebuiltGmsCore*"
     "system/priv-app/Phonesky*" "app/Google*" "priv-app/Google*"
     "priv-app/PrebuiltGmsCore*" "priv-app/Phonesky*")
@@ -308,7 +308,7 @@ if(google_components)
 endif()
 
 # Keep the system framework and native libraries from the same AOSP build.
-foreach(path IN ITEMS framework lib64 etc)
+foreach(path IN ITEMS framework lib64 etc fonts)
     if(IS_DIRECTORY "${system}/${path}")
         file(RENAME "${system}/${path}" "${work}/staged/${path}")
     endif()
@@ -368,6 +368,9 @@ endforeach()
 stage_apex(com.android.os.statsd "javalib/*.jar" "lib64/*.so")
 if(NOT EXISTS "${work}/staged/apex/com.android.os.statsd/lib64/libstats_jni.so")
     message(FATAL_ERROR "The statsd APEX is missing lib64/libstats_jni.so required by Android StatsLog")
+endif()
+if(NOT EXISTS "${work}/staged/fonts/Roboto-Regular.ttf")
+    message(FATAL_ERROR "The AOSP system image is missing fonts/Roboto-Regular.ttf required by Typeface initialization")
 endif()
 set(art "${work}/staged/apex/com.android.art")
 if(NOT IS_DIRECTORY "${art}")

@@ -105,7 +105,10 @@ extern "C" BIONIC_API void __cfi_slowpath_diag(uint64_t type, void* target, void
             if (owner) break;
         }
     }
-    if (!owner || !owner->cfi_check) bionic_abort();
+    if (!owner) bionic_abort();
+    // AOSP's CFI shadow marks libraries without __cfi_check as unchecked.
+    // They are valid CFI targets, but cannot perform an instrumented check.
+    if (!owner->cfi_check) return;
     using Check = void (BIONIC_CALL *)(uint64_t, void*, void*);
     reinterpret_cast<Check>(owner->cfi_check)(type, target, diagnostic);
 }

@@ -284,13 +284,16 @@ int main() {
         expected_delete_env = live_env;
         deleted_references = 0;
         get_env_status = 0;
-        winand::runtime::JavaVmSession session(vm, old_env, Destroy);
+        void* android_runtime_vm = nullptr;
+        winand::runtime::JavaVmSession session(vm, old_env, Destroy, &android_runtime_vm);
+        Require(android_runtime_vm == vm);
         Require(session.vm() == vm);
         Require(session.env() == old_env);
         session.SetActivityObjects(reinterpret_cast<void*>(7), reinterpret_cast<void*>(8));
         Require(destroyed == 0);
         Require(session.Destroy() == 0);
         Require(destroyed == 1);
+        Require(android_runtime_vm == nullptr);
         Require(deleted_references == 2);
         Require(session.Destroy() == 0);
         Require(destroyed == 1);
@@ -418,6 +421,29 @@ int main() {
             Require(destroyed == 5);
         }
         Require(destroyed == 5);
+        destroy_status = 0;
+    }
+
+    {
+        void* env_table[256]{};
+        void** env_functions = env_table;
+        void*** env = &env_functions;
+        void* vm_table[8]{};
+        vm_table[4] = reinterpret_cast<void*>(AttachCurrentThread);
+        vm_table[6] = reinterpret_cast<void*>(GetEnv);
+        void** vm_functions = vm_table;
+        void*** vm = &vm_functions;
+        void* android_runtime_vm = nullptr;
+        expected_vm = vm;
+        get_env_status = 0;
+        current_env = env;
+        destroy_status = -1;
+        {
+            winand::runtime::JavaVmSession session(vm, env, Destroy, &android_runtime_vm);
+            Require(android_runtime_vm == vm);
+            Require(session.Destroy() == -1);
+            Require(android_runtime_vm == nullptr);
+        }
         destroy_status = 0;
     }
 

@@ -12,12 +12,16 @@
 #include "winand/binder/services/package_manager.hpp"
 #include "winand/binder/services/window_manager.hpp"
 #include "winand/binder/services/user_manager.hpp"
+#include "winand/binder/services/surface_composer.hpp"
 
+#include <winsock2.h>
+#include <afunix.h>
 #include <windows.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cwchar>
 #include <cstring>
 #include <deque>
@@ -27,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -115,15 +120,10 @@ void append_string16(std::vector<std::byte>& destination, std::u16string_view va
 
 using BinderTransactionData64 = binder::kernel::BinderTransactionData64;
 
-struct BuiltinReplyMetadata {
-    uint64_t data_size{};
-    uint64_t offsets_size{};
-    uint64_t offsets_offset{};
-};
-
-using BuiltinReplyFn = bool (*)(uint32_t, std::span<const std::byte>,
-                                std::vector<std::byte>&, uint32_t,
-                                BuiltinReplyMetadata&);
+using BuiltinReplyFn = bool (*)(binder::BuiltinReplyContext&, uint32_t, uint32_t,
+                                std::span<const std::byte>, std::vector<std::byte>&,
+                                uint32_t, binder::BuiltinReplyMetadata&);
+using BuiltinReplyMetadata = binder::BuiltinReplyMetadata;
 
 struct BuiltinServiceDefinition {
     BuiltinReplyFn reply{};
@@ -131,9 +131,17 @@ struct BuiltinServiceDefinition {
 };
 
 template <typename Service>
-bool ReplyBuiltinService(uint32_t code, std::span<const std::byte> parcel,
+bool ReplyBuiltinService(binder::BuiltinReplyContext& context, uint32_t caller_pid,
+                         uint32_t code, std::span<const std::byte> parcel,
                          std::vector<std::byte>& result, uint32_t related_handle,
                          BuiltinReplyMetadata& metadata) {
+    if constexpr (requires {
+        Service::ReplyWithContext(code, parcel, result, related_handle, caller_pid,
+                                  context, metadata);
+    }) {
+        return Service::ReplyWithContext(code, parcel, result, related_handle,
+                                         caller_pid, context, metadata);
+    } else
     if constexpr (requires {
         Service::ReplyWithController(code, parcel, related_handle, result,
                                      metadata.data_size, metadata.offsets_size,
@@ -157,6 +165,9 @@ using BuiltinServiceRegistry = binder::ServiceMap<
         &ReplyBuiltinService<binder::BuiltinConnectivityManager>, nullptr}>,
     binder::ServiceEntry<"display", BuiltinServiceDefinition{
         &ReplyBuiltinService<binder::BuiltinDisplayManager>, nullptr}>,
+    binder::ServiceEntry<"SurfaceFlingerAIDL", BuiltinServiceDefinition{
+        &ReplyBuiltinService<binder::BuiltinSurfaceComposer>,
+        &ReplyBuiltinService<binder::BuiltinDisplayEventConnection>}>,
     binder::ServiceEntry<"jobscheduler", BuiltinServiceDefinition{
         &ReplyBuiltinService<binder::BuiltinJobScheduler>, nullptr}>,
     binder::ServiceEntry<"notification", BuiltinServiceDefinition{
@@ -209,7 +220,22 @@ struct BinderServiceNotification {
     uint64_t callback_node_id{};
 };
 
-struct BinderBrokerState {
+struct BinderDisplayEventChannel {
+    explicit BinderDisplayEventChannel(SOCKET sender_socket, uint32_t owner)
+        : sender(sender_socket), owner_pid(owner) {}
+
+    ~BinderDisplayEventChannel() {
+        worker.request_stop();
+        if (worker.joinable()) worker.join();
+        if (sender != INVALID_SOCKET) closesocket(sender);
+    }
+
+    SOCKET sender = INVALID_SOCKET;
+    uint32_t owner_pid{};
+    std::jthread worker;
+};
+
+struct BinderBrokerState : binder::BuiltinReplyContext {
     std::map<std::u16string, BinderServiceNode, std::less<>> services;
     std::map<uint64_t, BinderServiceNode> nodes;
     std::map<std::tuple<uint32_t, uint64_t, uint64_t>, uint64_t> local_nodes;
@@ -220,8 +246,13 @@ struct BinderBrokerState {
     std::map<uint32_t, uint32_t> next_handle;
     std::map<uint32_t, std::deque<BinderDelivery>> incoming;
     std::map<std::pair<uint32_t, uint32_t>, std::vector<BinderPendingCall>> pending_calls;
+    std::vector<std::shared_ptr<BinderDisplayEventChannel>> display_event_channels;
     uint64_t next_node_id{1};
     uint64_t next_transaction_id{1};
+    uint32_t missing_service_diagnostics{};
+
+    bool CreateDisplayEventChannel(uint32_t caller_pid,
+        std::vector<std::byte>& parcel, BuiltinReplyMetadata& metadata) override;
 
     const BinderServiceNode* local_node(uint32_t pid, uint64_t binder, uint64_t cookie,
                                         uint32_t flags, uint32_t stability = 12) {
@@ -404,6 +435,9 @@ struct BinderBrokerState {
             }
         }
         next_handle.erase(pid);
+        std::erase_if(display_event_channels, [pid](const auto& channel) {
+            return channel->owner_pid == pid;
+        });
     }
 
     void enqueue(BinderDelivery delivery, uint32_t recipient_pid) {
@@ -423,6 +457,166 @@ struct BinderBrokerState {
         return delivery;
     }
 };
+
+namespace {
+
+struct NativeSocket {
+    SOCKET value = INVALID_SOCKET;
+    ~NativeSocket() { if (value != INVALID_SOCKET) closesocket(value); }
+    SOCKET release() noexcept { return std::exchange(value, INVALID_SOCKET); }
+};
+
+struct UnixSocketPair {
+    NativeSocket first;
+    NativeSocket second;
+    wchar_t path[MAX_PATH]{};
+    bool path_created = false;
+
+    ~UnixSocketPair() {
+        if (path_created) DeleteFileW(path);
+    }
+};
+
+bool initialize_winsock() {
+    static const bool initialized = [] {
+        WSADATA data{};
+        return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    }();
+    return initialized;
+}
+
+bool create_unix_socket_pair(UnixSocketPair& pair) {
+    if (!initialize_winsock()) return false;
+    const DWORD temp_length = GetTempPathW(MAX_PATH, pair.path);
+    if (!temp_length || temp_length >= MAX_PATH - 24) return false;
+    wchar_t generated[MAX_PATH]{};
+    if (!GetTempFileNameW(pair.path, L"wvs", 0, generated)) return false;
+    if (!DeleteFileW(generated)) return false;
+    wcscpy_s(pair.path, generated);
+
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const int path_length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+        pair.path, -1, address.sun_path, sizeof(address.sun_path), nullptr, nullptr);
+    if (!path_length) return false;
+    const int address_size = static_cast<int>(offsetof(sockaddr_un, sun_path)) + path_length;
+    const auto open_socket = [] {
+        return WSASocketW(AF_UNIX, SOCK_STREAM, 0, nullptr, 0,
+                          WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    };
+    NativeSocket listener{open_socket()};
+    if (listener.value == INVALID_SOCKET ||
+        bind(listener.value, reinterpret_cast<const sockaddr*>(&address), address_size) == SOCKET_ERROR)
+        return false;
+    pair.path_created = true;
+    if (listen(listener.value, 1) == SOCKET_ERROR) return false;
+    pair.first.value = open_socket();
+    if (pair.first.value == INVALID_SOCKET ||
+        connect(pair.first.value, reinterpret_cast<const sockaddr*>(&address), address_size) == SOCKET_ERROR)
+        return false;
+    pair.second.value = accept(listener.value, nullptr, nullptr);
+    return pair.second.value != INVALID_SOCKET;
+}
+
+void append_bytes(std::vector<std::byte>& destination, const void* source, size_t size) {
+    const auto* bytes = static_cast<const std::byte*>(source);
+    destination.insert(destination.end(), bytes, bytes + size);
+}
+
+uint64_t monotonic_now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void start_vsync_source(const std::shared_ptr<BinderDisplayEventChannel>& channel) {
+    BinderDisplayEventChannel* const source = channel.get();
+    channel->worker = std::jthread([source](std::stop_token stop) {
+        constexpr int64_t frame_interval = 16'666'667;
+        uint64_t sequence = 0;
+        while (!stop.stop_requested()) {
+            std::array<std::byte, 224> event{};
+            const uint32_t type = UINT32_C(0x7673796e); // DISPLAY_EVENT_VSYNC
+            const int64_t timestamp = static_cast<int64_t>(monotonic_now_ns());
+            const uint32_t timeline_count = 1;
+            const int64_t deadline = timestamp + frame_interval;
+            std::memcpy(event.data(), &type, sizeof(type));
+            std::memcpy(event.data() + 16, &timestamp, sizeof(timestamp));
+            std::memcpy(event.data() + 24, &sequence, sizeof(uint32_t));
+            std::memcpy(event.data() + 32, &frame_interval, sizeof(frame_interval));
+            const uint32_t preferred_timeline = 0;
+            std::memcpy(event.data() + 40, &preferred_timeline, sizeof(preferred_timeline));
+            std::memcpy(event.data() + 44, &timeline_count, sizeof(timeline_count));
+            std::memcpy(event.data() + 56, &sequence, sizeof(sequence));
+            std::memcpy(event.data() + 64, &deadline, sizeof(deadline));
+            std::memcpy(event.data() + 72, &deadline, sizeof(deadline));
+            static_cast<void>(send(source->sender,
+                reinterpret_cast<const char*>(event.data()), static_cast<int>(event.size()), 0));
+            ++sequence;
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+    });
+}
+
+} // namespace
+
+bool BinderBrokerState::CreateDisplayEventChannel(uint32_t caller_pid,
+    std::vector<std::byte>& parcel, BuiltinReplyMetadata& metadata) {
+    UnixSocketPair sockets;
+    if (!create_unix_socket_pair(sockets)) return false;
+
+    u_long nonblocking = 1;
+    if (ioctlsocket(sockets.first.value, FIONBIO, &nonblocking) == SOCKET_ERROR)
+        return false;
+    WSAPROTOCOL_INFOW receive_info{};
+    WSAPROTOCOL_INFOW send_info{};
+    if (WSADuplicateSocketW(sockets.second.value, caller_pid, &receive_info) == SOCKET_ERROR ||
+        WSADuplicateSocketW(sockets.first.value, caller_pid, &send_info) == SOCKET_ERROR)
+        return false;
+
+    metadata.ancillary.clear();
+    BinderTransportAncillaryHeader auxiliary_header{2,
+        2 * sizeof(BinderTransportFdRecord)};
+    append_bytes(metadata.ancillary, &auxiliary_header, sizeof(auxiliary_header));
+    const uint32_t receive_info_offset = sizeof(auxiliary_header) +
+        2 * sizeof(BinderTransportFdRecord);
+    const uint32_t send_info_offset = receive_info_offset + sizeof(receive_info);
+    const uint64_t receive_object_offset = parcel.size();
+    const uint64_t send_object_offset = receive_object_offset +
+        sizeof(binder::kernel::FlatBinderObject64);
+    const std::array records{
+        BinderTransportFdRecord{receive_object_offset, receive_info_offset,
+            sizeof(receive_info), binder_transport_fd_fixed_224_byte_records, 0},
+        BinderTransportFdRecord{send_object_offset, send_info_offset,
+            sizeof(send_info), binder_transport_fd_fixed_224_byte_records, 0}};
+    append_bytes(metadata.ancillary, records.data(), sizeof(records));
+    append_bytes(metadata.ancillary, &receive_info, sizeof(receive_info));
+    append_bytes(metadata.ancillary, &send_info, sizeof(send_info));
+
+    const uint64_t first_object = parcel.size();
+    const uint64_t second_object = first_object + sizeof(binder::kernel::FlatBinderObject64);
+    append_u32(parcel, binder::kernel::file_descriptor_object_type);
+    append_u32(parcel, 0);
+    append_u32(parcel, 0); // Replaced with a guest descriptor by libbionic-win.
+    append_u32(parcel, 0);
+    append_u64(parcel, 0);
+    append_u32(parcel, binder::kernel::file_descriptor_object_type);
+    append_u32(parcel, 0);
+    append_u32(parcel, 0); // Replaced with a guest descriptor by libbionic-win.
+    append_u32(parcel, 0);
+    append_u64(parcel, 0);
+
+    metadata.data_size = parcel.size();
+    metadata.offsets_size = 2 * sizeof(uint64_t);
+    metadata.offsets_offset = parcel.size();
+    append_u64(parcel, first_object);
+    append_u64(parcel, second_object);
+
+    auto channel = std::make_shared<BinderDisplayEventChannel>(
+        sockets.first.release(), caller_pid);
+    start_vsync_source(channel);
+    display_event_channels.push_back(std::move(channel));
+    return true;
+}
 
 bool read_string16(std::span<const std::byte> parcel, size_t& cursor,
                    std::u16string& value) {
@@ -516,9 +710,10 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                                                BinderBrokerState& state) {
     using namespace winand::ipc;
     BinderTransportReply reply{binder_transport_magic, binder_transport_version,
-        binder_transport_write_read, 0, 0, 0, 0};
+        binder_transport_write_read, 0, 0, 0, 0, 0};
     std::vector<std::byte> commands;
     std::vector<std::byte> payload_data;
+    std::vector<std::byte> ancillary_data;
     deferred = false;
     if (request.size() < sizeof(BinderTransportRequest)) {
         reply.status = 22;
@@ -764,6 +959,16 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                             if (const auto builtin = BuiltinServiceRegistry::Find(service_name))
                                 state.register_builtin_service(service_name, *builtin);
                             const auto found = state.services.find(service_name);
+                            if (found == state.services.end() && transaction_code == 4 &&
+                                state.missing_service_diagnostics < 16) {
+                                ++state.missing_service_diagnostics;
+                                std::fprintf(stderr, "[WinAnd Binder] missing service code=4 name=");
+                                for (const char16_t character : service_name) {
+                                    std::fputc(character >= 0x20 && character <= 0x7e
+                                        ? static_cast<int>(character) : '?', stderr);
+                                }
+                                std::fputc('\n', stderr);
+                            }
                             if (found != state.services.end()) {
                                 const auto& service = found->second;
                                 const bool modern = transaction_code == 2 || transaction_code == 4;
@@ -839,11 +1044,18 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                             const uint32_t related_handle = target->related_node_id
                                 ? state.handle_for(caller_pid, target->related_node_id) : 0;
                             BuiltinReplyMetadata metadata{};
-                            if (target->builtin_reply(transaction_code, parcel, payload_data,
-                                                      related_handle, metadata)) {
+                            if (target->builtin_reply(state, caller_pid, transaction_code,
+                                    parcel, payload_data, related_handle, metadata)) {
                                 data_size = metadata.data_size;
                                 offsets_size = metadata.offsets_size;
                                 offsets_offset = metadata.offsets_offset;
+                                if (!metadata.ancillary.empty()) {
+                                    if (!ancillary_data.empty()) {
+                                        reply.status = 95;
+                                        break;
+                                    }
+                                    ancillary_data = std::move(metadata.ancillary);
+                                }
                                 builtin_ping = transaction_code == binder::ping_transaction;
                             } else {
                                 append_u32(commands, binder::kernel::br_failed_reply);
@@ -1013,14 +1225,17 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
     if (reply.status != 0) {
         commands.clear();
         payload_data.clear();
+        ancillary_data.clear();
         reply.write_consumed = 0;
     }
     reply.read_bytes = static_cast<uint32_t>(commands.size());
     reply.payload_bytes = static_cast<uint32_t>(payload_data.size());
+    reply.ancillary_bytes = static_cast<uint32_t>(ancillary_data.size());
     std::vector<std::byte> result(sizeof(reply));
     std::memcpy(result.data(), &reply, sizeof(reply));
     result.insert(result.end(), commands.begin(), commands.end());
     result.insert(result.end(), payload_data.begin(), payload_data.end());
+    result.insert(result.end(), ancillary_data.begin(), ancillary_data.end());
     return result;
 }
 

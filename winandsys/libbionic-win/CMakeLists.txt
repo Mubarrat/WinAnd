@@ -63,6 +63,7 @@ if(BIONIC_TEST_SOURCES)
         libbionic-win
         winand_common
         synchronization
+        ws2_32
     )
 
     add_test(NAME libbionic-win.all COMMAND libbionic-win_tests)

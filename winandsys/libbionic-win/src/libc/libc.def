@@ -49,6 +49,9 @@ EXPORTS
     open64
     openat
     openat64
+    dup
+    dup2
+    dup3
     socketpair=bionic_socketpair PRIVATE
     gethostname=bionic_gethostname PRIVATE
     gai_strerror=bionic_gai_strerror PRIVATE

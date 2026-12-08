@@ -1,3 +1,5 @@
+#include <WinSock2.h>
+
 #include "winand/runtime_namespace.h"
 #include "winand/binder_transport.h"
 #include "winand/binder/services/job_scheduler.hpp"
@@ -242,6 +244,158 @@ bool broker_decodes_binder_commands(const winand::ipc::BrokerLease& lease) {
         malformed_reply.read_bytes == 0;
 }
 
+std::vector<std::byte> service_manager_transaction(uint32_t code,
+                                                    std::span<const std::byte> parcel,
+                                                    std::span<const uint64_t> offsets,
+                                                    uint32_t target_handle = 0,
+                                                    uint32_t transaction_flags = 0);
+void append_test_u32(std::vector<std::byte>& data, uint32_t value);
+void append_test_u64(std::vector<std::byte>& data, uint64_t value);
+void append_test_string16(std::vector<std::byte>& data, std::u16string_view value);
+void append_test_interface_token(std::vector<std::byte>& data, std::u16string_view value);
+
+bool broker_provides_surface_composer_event_channel(const winand::ipc::BrokerLease& lease) {
+    using namespace winand::ipc;
+    const auto fail = [](const char* reason) {
+        std::cerr << "SurfaceComposer channel: " << reason << '\n';
+        return false;
+    };
+    std::vector<std::byte> lookup;
+    append_test_u32(lookup, 0);
+    append_test_u32(lookup, UINT32_MAX);
+    append_test_interface_token(lookup, u"android.os.IServiceManager");
+    append_test_string16(lookup, u"SurfaceFlingerAIDL");
+    const auto service_reply = lease.Exchange(service_manager_transaction(4, lookup, {}));
+    if (service_reply.size() < sizeof(BinderTransportReply) + 72 + 52)
+        return fail("service lookup reply was truncated");
+
+    BinderTransportReply service_header{};
+    std::memcpy(&service_header, service_reply.data(), sizeof(service_header));
+    if (service_header.status || service_header.payload_bytes < 52)
+        return fail("service lookup failed");
+    const size_t service_parcel = sizeof(service_header) + service_header.read_bytes;
+    uint32_t service_exception{}, service_object_type{}, composer_handle{};
+    std::memcpy(&service_exception, service_reply.data() + service_parcel, 4);
+    std::memcpy(&service_object_type, service_reply.data() + service_parcel + 20, 4);
+    std::memcpy(&composer_handle, service_reply.data() + service_parcel + 28, 4);
+    if (service_exception || service_object_type != 0x73682a85 || composer_handle == 0) {
+        std::cerr << "SurfaceComposer lookup exception=" << service_exception
+                  << " object=0x" << std::hex << service_object_type
+                  << " handle=0x" << composer_handle << std::dec
+                  << " bytes=" << service_header.payload_bytes << '\n';
+        return fail("service handle was not returned");
+    }
+
+    std::vector<std::byte> create_connection;
+    append_test_u32(create_connection, 0);
+    append_test_u32(create_connection, UINT32_MAX);
+    append_test_interface_token(create_connection, u"android.gui.ISurfaceComposer");
+    append_test_u32(create_connection, 0); // EventRegistration
+    append_test_u32(create_connection, 0x73622a85); // Nullable layer Binder
+    append_test_u32(create_connection, 0);
+    append_test_u64(create_connection, 0);
+    append_test_u64(create_connection, 0);
+    const uint64_t null_layer_offset = create_connection.size() - 24;
+    const std::array<uint64_t, 1> layer_offsets{null_layer_offset};
+    const auto connection_reply = lease.Exchange(service_manager_transaction(
+        2, create_connection, layer_offsets, composer_handle));
+    if (connection_reply.size() < sizeof(BinderTransportReply) + 72 + 28)
+        return fail("createDisplayEventConnection reply was truncated");
+
+    BinderTransportReply connection_header{};
+    std::memcpy(&connection_header, connection_reply.data(), sizeof(connection_header));
+    if (connection_header.status || connection_header.payload_bytes < 28)
+        return fail("createDisplayEventConnection failed");
+    const size_t connection_parcel = sizeof(connection_header) + connection_header.read_bytes;
+    uint32_t connection_exception{}, connection_type{}, connection_handle{};
+    std::memcpy(&connection_exception, connection_reply.data() + connection_parcel, 4);
+    std::memcpy(&connection_type, connection_reply.data() + connection_parcel + 4, 4);
+    std::memcpy(&connection_handle, connection_reply.data() + connection_parcel + 12, 4);
+    if (connection_exception || connection_type != 0x73682a85 || connection_handle == 0)
+        return fail("display event connection Binder was not returned");
+
+    std::vector<std::byte> steal_channel;
+    append_test_u32(steal_channel, 0);
+    append_test_u32(steal_channel, UINT32_MAX);
+    append_test_interface_token(steal_channel, u"android.gui.IDisplayEventConnection");
+    const auto channel_reply = lease.Exchange(service_manager_transaction(
+        1, steal_channel, {}, connection_handle));
+    if (channel_reply.size() < sizeof(BinderTransportReply) + 72 + 52) {
+        BinderTransportReply failure{};
+        if (channel_reply.size() >= sizeof(failure))
+            std::memcpy(&failure, channel_reply.data(), sizeof(failure));
+        std::cerr << "SurfaceComposer steal response size=" << channel_reply.size()
+                  << " status=" << failure.status << " read=" << failure.read_bytes
+                  << " payload=" << failure.payload_bytes << " ancillary="
+                  << failure.ancillary_bytes << '\n';
+        return fail("stealReceiveChannel reply was truncated");
+    }
+
+    BinderTransportReply channel_header{};
+    std::memcpy(&channel_header, channel_reply.data(), sizeof(channel_header));
+    if (channel_header.status || channel_header.payload_bytes != 68 ||
+        channel_header.ancillary_bytes < sizeof(BinderTransportAncillaryHeader))
+        return fail("stealReceiveChannel reply metadata is invalid");
+    const size_t channel_parcel = sizeof(channel_header) + channel_header.read_bytes;
+    uint32_t no_exception{}, receive_type{}, send_type{};
+    std::memcpy(&no_exception, channel_reply.data() + channel_parcel, 4);
+    std::memcpy(&receive_type, channel_reply.data() + channel_parcel + 4, 4);
+    std::memcpy(&send_type, channel_reply.data() + channel_parcel + 28, 4);
+    if (no_exception || receive_type != 0x66640085 || send_type != 0x66640085)
+        return fail("Binder FD objects are missing");
+
+    const size_t auxiliary_offset = sizeof(channel_header) + channel_header.read_bytes +
+        channel_header.payload_bytes;
+    if (channel_reply.size() != auxiliary_offset + channel_header.ancillary_bytes)
+        return fail("ancillary block length does not match reply");
+    const auto* ancillary = channel_reply.data() + auxiliary_offset;
+    BinderTransportAncillaryHeader ancillary_header{};
+    std::memcpy(&ancillary_header, ancillary, sizeof(ancillary_header));
+    if (ancillary_header.fd_count != 2 || ancillary_header.records_bytes !=
+        2 * sizeof(BinderTransportFdRecord)) return fail("FD record table is malformed");
+    std::array<BinderTransportFdRecord, 2> records{};
+    std::memcpy(records.data(), ancillary + sizeof(ancillary_header), sizeof(records));
+    const auto* receive_record = &records[0];
+    const size_t protocol_info_offset = receive_record->protocol_info_offset;
+    if (receive_record->object_offset != 4 ||
+        receive_record->protocol_info_size != sizeof(WSAPROTOCOL_INFOW) ||
+        protocol_info_offset > channel_header.ancillary_bytes ||
+        sizeof(WSAPROTOCOL_INFOW) > channel_header.ancillary_bytes - protocol_info_offset)
+        return fail("receiver socket record is malformed");
+
+    WSAPROTOCOL_INFOW protocol_info{};
+    std::memcpy(&protocol_info, ancillary + protocol_info_offset, sizeof(protocol_info));
+    if (protocol_info.iSocketType != SOCK_STREAM ||
+        receive_record->flags != binder_transport_fd_fixed_224_byte_records)
+        return fail("received socket is not a flagged fixed-record stream");
+    WSADATA winsock_data{};
+    if (WSAStartup(MAKEWORD(2, 2), &winsock_data) != 0)
+        return fail("Winsock startup failed");
+    const SOCKET receiver = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+        FROM_PROTOCOL_INFO, &protocol_info, 0,
+        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (receiver == INVALID_SOCKET) {
+        WSACleanup();
+        return fail("WSASocket could not import receiver");
+    }
+    WSAPOLLFD wait{receiver, POLLRDNORM, 0};
+    const int ready = WSAPoll(&wait, 1, 2000);
+    std::array<std::byte, 224> event{};
+    const int received = ready > 0
+        ? recv(receiver, reinterpret_cast<char*>(event.data()), static_cast<int>(event.size()), 0)
+        : SOCKET_ERROR;
+    closesocket(receiver);
+    WSACleanup();
+    if (received != static_cast<int>(event.size())) return fail("VSync event was not delivered");
+    uint32_t event_type{}, timeline_count{};
+    int64_t frame_interval{};
+    std::memcpy(&event_type, event.data(), sizeof(event_type));
+    std::memcpy(&frame_interval, event.data() + 32, sizeof(frame_interval));
+    std::memcpy(&timeline_count, event.data() + 44, sizeof(timeline_count));
+    return event_type == UINT32_C(0x7673796e) && frame_interval == 16'666'667 &&
+        timeline_count == 1 ? true : fail("VSync event payload is invalid");
+}
+
 void append_test_u32(std::vector<std::byte>& data, uint32_t value) {
     const auto* bytes = reinterpret_cast<const std::byte*>(&value);
     data.insert(data.end(), bytes, bytes + sizeof(value));
@@ -353,8 +507,8 @@ bool typed_service_replies_match_aidl_wire_layout() {
 std::vector<std::byte> service_manager_transaction(uint32_t code,
                                                     std::span<const std::byte> parcel,
                                                     std::span<const uint64_t> offsets,
-                                                    uint32_t target_handle = 0,
-                                                    uint32_t transaction_flags = 0) {
+                                                    uint32_t target_handle,
+                                                    uint32_t transaction_flags) {
     using namespace winand::ipc;
     constexpr uint32_t bc_transaction = 0x40406300;
     BinderTransportRequest header{binder_transport_magic, binder_transport_version,
@@ -1431,6 +1585,7 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
     const bool connectivity = broker_exposes_connectivity(first);
     const bool package_manager = broker_exposes_package_manager(first);
     const bool activity_client_controller = broker_exposes_activity_client_controller(first);
+    const bool surface_composer = broker_provides_surface_composer_event_channel(first);
     const bool peer_transaction = broker_routes_a_sync_transaction_to_a_remote_service(
         installs.first(), broker, first);
     first = {};
@@ -1473,12 +1628,14 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
     if (!package_manager) std::wcerr << L"Built-in PackageManager Binder assertion failed\n";
     if (!activity_client_controller)
         std::wcerr << L"Built-in ActivityClientController Binder assertion failed\n";
+    if (!surface_composer)
+        std::wcerr << L"SurfaceComposer Binder event-channel assertion failed\n";
     if (!peer_transaction) std::wcerr << L"Binder cross-process transaction assertion failed\n";
     if (!idle_shutdown) std::wcerr << L"Idle broker shutdown assertion failed\n";
     if (!broker_restarted) std::wcerr << L"Broker restart after idle shutdown assertion failed\n";
     return isolated && shared && child_attached && first_exchange && second_exchange && binder_commands &&
         service_registry && job_scheduler && connectivity && package_manager &&
-        activity_client_controller && peer_transaction &&
+        activity_client_controller && surface_composer && peer_transaction &&
         idle_shutdown && broker_restarted;
 }
 
