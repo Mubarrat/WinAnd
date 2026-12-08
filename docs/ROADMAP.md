@@ -53,16 +53,21 @@ with AOSP's behavior for DSOs without `__cfi_check`. The optional
 `ProcessLifecycleInitializer` is skipped because APK provider discovery is
 unavailable; the remaining four Startup initializers complete. A later
 DevTools run creates, attaches, and resumes Breezy Weather's launcher
-Activity. Rendering defaults to GPU per app, with software fallback when the
-backend is unavailable or the app config sets `graphics.renderer` to
+Activity. Rendering defaults to GPU per app, with a software fallback selected
+when the backend is unavailable or the app config sets `graphics.renderer` to
 `"software"`. The setting lives in the app's manual JSONC config, which can
 inherit through a `parent` chain. Saving a setting updates only its value and
 preserves the existing document's comments and formatting; new config files
 use tabs. The current build has no Android EGL/GLES-to-D3D surface bridge, so
-GPU requests select software.
-The software fallback currently fails while constructing its detached
-`ViewRootImpl`, before drawing to an Android Bitmap or passing a frame to the
-host. No Windows frame has been verified. The
+GPU requests select a legacy Bitmap software path. That path calls
+`ViewRootImpl` for attachment state; AOSP starts
+`ThreadedRenderer.preInitBufferAllocator()` asynchronously from its constructor.
+The worker reaches `GraphicBufferAllocator`, whose `GraphicBufferMapper`
+constructor aborts with `gralloc-mapper is missing` because no mapper HAL is
+available. The process exits before the host receives a frame. The legacy
+fallback also reads Bitmap pixels back to the CPU and uploads them with
+`UpdateSubresource`, which does not meet the direct-rendering requirement and
+must not be treated as the target backend. No Windows frame has been verified. The
 previous `NativeDisplayEventReceiver` null-VM and `ArtMethod` failures no longer
 reproduce in the latest launch path.
 
@@ -585,15 +590,16 @@ A small offline application is an appropriate early target because it can exerci
 The current Windows runtime provides Win32 window, DirectComposition, and D3D
 swap-chain infrastructure. Rendering defaults to GPU per app, with software
 selected when GPU rendering is unavailable or disabled by setting
-`graphics.renderer` to `"software"` in the app's JSONC config.
-The current build does not yet
-provide an Android `ANativeWindow`, gralloc allocator/mapper, BufferQueue, or
-EGL/GLES implementation that renders into a shareable D3D texture. The
-temporary software fallback is being implemented with Android Bitmap drawing
-and a host frame callback; the current detached `ViewRootImpl` construction
-fails before producing a frame. It is not the target GPU path. A complete GPU
-backend must let Android's renderer write GPU-side resources that the host can
-present without CPU pixel copies.
+`graphics.renderer` to `"software"` in the app's JSONC config. The current
+build has no Android `ANativeWindow`, gralloc allocator/mapper, BufferQueue, or
+EGL/GLES implementation that renders into a shareable D3D texture. The legacy
+Bitmap fallback currently enters `ViewRootImpl` construction, where AOSP
+asynchronously initializes the gralloc allocator and terminates the process
+because no mapper HAL is available. If it reaches frame extraction, it copies
+Bitmap pixels to CPU memory and uploads them to D3D; that path violates the
+direct-rendering requirement and is not a valid fallback. The graphics backend
+must give Android rendering a host-compatible surface and let the host present
+GPU resources without CPU pixel readback or upload.
 
 Full Android graphics and media compatibility requires additional work.
 

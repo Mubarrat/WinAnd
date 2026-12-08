@@ -807,7 +807,12 @@ bool typed_service_replies_match_aidl_wire_layout() {
     append_test_u32(sticky_intent_request, 0); // User 0.
     append_test_u32(sticky_intent_request, 0); // No receiver flags.
     std::vector<std::byte> sticky_intent_reply;
-    if (!BuiltinActivityManager::ReplyWithController(2, sticky_intent_request, 0,
+    if (BuiltinActivityManager::ReplyWithController(2, sticky_intent_request, 0,
+            sticky_intent_reply, data_size, offsets_size, offsets_offset)) {
+        std::cerr << "ActivityManager accepted a non-AOSP registerReceiverWithFeature code\n";
+        return false;
+    }
+    if (!BuiltinActivityManager::ReplyWithController(22, sticky_intent_request, 0,
             sticky_intent_reply, data_size, offsets_size, offsets_offset) ||
         data_size != 8 || offsets_size != 0 || sticky_intent_reply.size() != 8) {
         std::cerr << "ActivityManager sticky Intent query reply failed\n";

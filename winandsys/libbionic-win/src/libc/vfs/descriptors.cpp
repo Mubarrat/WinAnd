@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -590,6 +591,27 @@ std::optional<bionic::vfs::RoutedPath> resolve_disk_mutation(int dirfd, const ch
 
 std::atomic<uint32_t> creation_mask{0022};
 
+bool trace_database_open(std::string_view path) noexcept {
+    constexpr std::string_view suffixes[] = {".db", ".db-wal", ".db-shm", ".db-journal",
+                                              "-wal", "-shm", "-journal"};
+    const bool database_file = std::any_of(std::begin(suffixes), std::end(suffixes),
+        [path](std::string_view suffix) { return path.ends_with(suffix); });
+    if (!database_file) return false;
+    wchar_t enabled[2]{};
+    return GetEnvironmentVariableW(L"WINAND_VFS_TRACE", enabled, 2) == 1 && enabled[0] == L'1';
+}
+
+void report_database_open(std::string_view path, int flags, DWORD access,
+                          DWORD disposition, DWORD error) noexcept {
+    if (!trace_database_open(path)) return;
+    std::fprintf(stderr,
+        "[WinAnd VFS] database open path=%.*s flags=0x%08x access=0x%08lx disposition=%lu result=%s win32=%lu\n",
+        static_cast<int>(path.size()), path.data(), static_cast<unsigned>(flags),
+        static_cast<unsigned long>(access), static_cast<unsigned long>(disposition),
+        error ? "failed" : "ok", static_cast<unsigned long>(error));
+    std::fflush(stderr);
+}
+
 DWORD creation_attributes(uint32_t mode) {
     return (mode & ~creation_mask.load(std::memory_order_relaxed) & 0222)
         ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
@@ -696,7 +718,9 @@ int open_path(int dirfd, const char* path, int flags, uint32_t mode) {
     file->handle = CreateFileW(routed->host.c_str(), desired,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                disposition, attributes, nullptr);
-    if (file->handle == INVALID_HANDLE_VALUE) return fail(windows_error(GetLastError()));
+    const DWORD open_error = file->handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    report_database_open(file->guest_path, flags, desired, disposition, open_error);
+    if (open_error != ERROR_SUCCESS) return fail(windows_error(open_error));
 
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(file->handle, &info)) return fail(windows_error(GetLastError()));

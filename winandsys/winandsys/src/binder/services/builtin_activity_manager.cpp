@@ -11,7 +11,7 @@ constexpr uint32_t get_intent_sender = 70;
 constexpr uint32_t get_intent_sender_with_feature = 71;
 constexpr uint32_t get_historical_process_exit_reasons = 235;
 constexpr uint32_t check_permission_for_device = 264;
-constexpr uint32_t register_receiver_with_feature = 2;
+constexpr uint32_t register_receiver_with_feature = 22;
 
 bool ReadNullBinderObject(ParcelReader& reader) {
     const auto type = reader.ReadU32();

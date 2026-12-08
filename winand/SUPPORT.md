@@ -133,12 +133,12 @@ the earlier SQLite locking failure. After the Bionic CFI dispatcher was
 aligned with AOSP behavior for libraries without `__cfi_check`, startup
 reaches AndroidX initialization; it skips `ProcessLifecycleInitializer`
 because APK provider discovery is unavailable, then completes four other
-initializers. The latest run hits an access violation in
-`ArtMethod::ThrowInvocationTimeError` after its `this` pointer resolves to an
-address inside `libart.so` executable code instead of an `ArtMethod` object.
-The launcher Activity has not resumed and no Android frame is verified. The frame callback
-can dispatch one Android main-Looper message per Windows tick, but app
-lifecycle completion and a real APK frame remain open. Native poll integration,
+initializers. The latest run creates and resumes the launcher Activity. The
+first render attempt constructs a detached `ViewRootImpl`, which starts AOSP's
+gralloc allocator initialization on a worker. `GraphicBufferMapper` aborts
+because no mapper HAL is available; the process exits with status 134 and no
+Android frame is verified. The frame callback can dispatch one Android
+main-Looper message per Windows tick, but Android surface integration,
 Choreographer/vsync, real display/window services, and input delivery remain
 incomplete.
 `winand app run` forwards package ID and
@@ -423,13 +423,14 @@ initialization pass. The Bionic CFI dispatcher now treats DSOs without
 `__cfi_check` as unchecked, matching AOSP; this removed the reproduced abort
 inside `__cfi_slowpath_diag`. AndroidX Startup skips
 `ProcessLifecycleInitializer` because APK provider discovery is unavailable
-and completes four other initializers. The latest run then hits an access
-violation in `ArtMethod::ThrowInvocationTimeError` after its `this` pointer
-resolves inside `libart.so` executable code rather than method metadata. The
-launcher Activity has not resumed and no Android frame is verified.
-Native MessageQueue polling, Choreographer/vsync integration, full
-ActivityThread binding/lifecycle, display/window services, and a
-DevTools-verified Android-to-DXGI frame remain incomplete.
+and completes four other initializers. Breezy Weather's launcher Activity is
+created and resumed. On the first frame attempt, AOSP's asynchronous
+`ThreadedRenderer.preInitBufferAllocator()` reaches `GraphicBufferMapper` and
+aborts because no mapper HAL is available. The process exits with status 134;
+no Android frame is verified. Native MessageQueue polling,
+Choreographer/vsync integration, full ActivityThread binding/lifecycle,
+display/window services, and a DevTools-verified Android-to-DXGI frame remain
+incomplete.
 See the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md)
 for the tested boundary and remaining work.
 The Binder observer reads a UUID from `/proc/sys/kernel/random/boot_id`.
