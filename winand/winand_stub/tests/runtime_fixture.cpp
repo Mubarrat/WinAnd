@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <vector>
 
 extern "C" __declspec(dllexport) int WINAPI WinAndLaunchPackagesV1(
     HINSTANCE, const wchar_t* host, const wchar_t*, std::uint32_t count, const WinAndPackageV1* files,
@@ -18,12 +19,11 @@ extern "C" __declspec(dllexport) int WINAPI WinAndLaunchPackagesV1(
         return 83;
     for (int index = 1; index + 1 < argc; ++index) {
         if (std::wstring_view(argv[index]) != L"--expected-config") continue;
-        std::wstring actual(32768, L'\0');
+        std::vector<wchar_t> actual(32768, L'\0');
         const DWORD length = GetEnvironmentVariableW(L"WINAND_APP_CONFIG", actual.data(),
                                                       static_cast<DWORD>(actual.size()));
         if (!length || length >= actual.size()) return 86;
-        actual.resize(length);
-        if (actual != argv[index + 1]) return 87;
+        if (std::wstring_view(actual.data(), length) != argv[index + 1]) return 87;
     }
     if (std::wstring_view(host).ends_with(L"winand.exe")) {
         if (argc < 3 || argc > 4 || std::wstring_view(argv[1]) != L"--")
