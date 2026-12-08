@@ -1,6 +1,7 @@
 #include "app_run.h"
 
 #include "app_build.h"
+#include "app_config.h"
 #include "encoding.h"
 #include "cli/cli.h"
 #include "internal/runtime_registry.h"
@@ -130,12 +131,14 @@ void EditConfig(const fs::path& file, Output& output) {
         Print(output, L"Edit this file and run the command again: " + file.wstring() + L"\n");
 }
 
-bool Remember(const stub::ConfigPaths& paths, const fs::path& folder, bool registered, Output& output) {
+bool Remember(const stub::ConfigPaths& paths, const fs::path& folder,
+              bool registered, Output& output) {
     for (;;) {
         Print(output, L"\nRemember " + folder.wstring() + L"?\n"
               L"1. Don't remember\n"
-              L"2. Save in the executable/package directory\n");
-        if (paths.working_generated)
+              + (paths.explicit_config ? L"2. Save to the selected config file\n"
+                                       : L"2. Save in the executable/package directory\n"));
+        if (paths.working_config)
             Print(output, L"3. Save in the working directory\n");
         if (registered)
             Print(output, L"4. Mark as default\n");
@@ -147,9 +150,9 @@ bool Remember(const stub::ConfigPaths& paths, const fs::path& folder, bool regis
             return true;
         const fs::path* save_to = nullptr;
         if (*input == L"2")
-            save_to = &paths.executable_generated;
-        if (*input == L"3" && paths.working_generated)
-            save_to = &*paths.working_generated;
+            save_to = &paths.executable_config;
+        if (*input == L"3" && paths.working_config)
+            save_to = &*paths.working_config;
         if (*input == L"4" && registered) {
             try {
                 SetDefaultRuntime(folder);
@@ -165,7 +168,8 @@ bool Remember(const stub::ConfigPaths& paths, const fs::path& folder, bool regis
     }
 }
 
-std::optional<RuntimeHost> SelectRuntime(const stub::ConfigPaths& paths, const RuntimeCatalog& catalog,
+std::optional<RuntimeHost> SelectRuntime(const stub::ConfigPaths& paths,
+                                         const RuntimeCatalog& catalog,
                                          std::wstring reason, Output& output) {
     if (!catalog.error.empty())
         Print(output, catalog.error + L"\n");
@@ -228,13 +232,19 @@ std::optional<RuntimeHost> SelectRuntime(const stub::ConfigPaths& paths, const R
 } // namespace
 
 int RunApp(const fs::path& host, std::span<const fs::path> packages,
-           const fs::path& runtime_folder, const std::wstring& runtime_name, std::span<const std::string> args,
-           Output& output) {
+           const fs::path& runtime_folder, const std::wstring& runtime_name,
+           const fs::path& config_file, std::span<const std::string> args, Output& output) {
     const bool json = output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl;
     const GuestOutput guest_output(json);
     stub::CommandLine command;
     command.exe_path = fs::absolute(packages.front());
-    const stub::ConfigPaths paths(command.exe_path);
+    if (!config_file.empty()) command.config_override = config_file;
+    if (!config_file.empty()) {
+        std::wstring config_error;
+        if (!winand::load_app_config(command.exe_path, {}, &config_error, config_file))
+            throw std::runtime_error(encode_text(config_error, Encoding::Utf8));
+    }
+    const stub::ConfigPaths paths(command.exe_path, command.config_override);
     if (!runtime_folder.empty())
         command.winandsys_override = runtime_folder;
     std::optional<RuntimeCatalog> catalog;

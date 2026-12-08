@@ -41,6 +41,8 @@ using RuntimeFolder = cli::Option<std::filesystem::path, cli::Names<"--winandsys
 using RuntimeName = cli::Option<std::string, cli::Names<"--runtime">,
 	cli::Description<"Registered runtime folder name">,
 	cli::OneOfGroup<RuntimeSelection>>;
+using ConfigFile = cli::Option<std::filesystem::path, cli::Names<"--config">,
+	cli::Description<"Use this existing per-app JSONC config file">>;
 using AppArguments = cli::Rest<std::string, "arguments", cli::AfterSeparator>;
 }
 
@@ -88,6 +90,7 @@ using Run = winand::cli::Command<
 		parameters::Packages packages,
 		parameters::RuntimeFolder folder,
 		parameters::RuntimeName runtime,
+		parameters::ConfigFile config,
 		parameters::AppArguments arguments,
 		winand::cli::Output& output) -> int {
 		return winand::commands::AppRun(
@@ -95,6 +98,7 @@ using Run = winand::cli::Command<
 			packages.value,
 			folder.value,
 			runtime.value,
+			config.value,
 			arguments.value,
 			output);
 	},

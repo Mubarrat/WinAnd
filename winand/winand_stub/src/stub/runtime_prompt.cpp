@@ -187,11 +187,13 @@ std::optional<RuntimeSelection> ChooseRuntime(const fs::path& exe,
 RememberAction RememberRuntime(const fs::path& exe, const std::wstring& title, const ConfigPaths& paths,
                                const RuntimeSelection& selection, const std::wstring& error) {
     std::vector<Choice> choices{{UseOnce, L"Don't remember\nUse this runtime for this launch."}};
-    if (paths.working_generated) {
+    if (paths.working_config) {
         choices.push_back({SaveWorking, L"Save in the working directory\n" +
-                                        paths.working_generated->wstring()});
+                                        paths.working_config->wstring()});
     }
-    choices.push_back({SaveExecutable, L"Save in the executable folder\n" + paths.executable_generated.wstring()});
+    choices.push_back({SaveExecutable,
+        (paths.explicit_config ? L"Save to the selected config file\n" : L"Save in the executable folder\n") +
+        paths.executable_config.wstring()});
     if (selection.registered)
         choices.push_back({MarkDefault, L"Mark as default\nSet the preferred runtime for this user in WinAnd."});
 

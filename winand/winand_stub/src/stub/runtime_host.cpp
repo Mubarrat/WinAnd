@@ -1,8 +1,50 @@
 #include "stub/runtime_host.h"
 
+#include <system_error>
 #include <utility>
 
 namespace winand::stub {
+namespace {
+
+class ScopedAppConfigEnvironment {
+public:
+    explicit ScopedAppConfigEnvironment(const std::optional<std::filesystem::path>& path) {
+        if (!path) return;
+        constexpr wchar_t name[] = L"WINAND_APP_CONFIG";
+        const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+        if (required) {
+            previous_.resize(required);
+            const DWORD copied = GetEnvironmentVariableW(name, previous_.data(), required);
+            if (!copied || copied >= required)
+                throw std::system_error(GetLastError(), std::system_category(),
+                                        "Cannot read previous WINAND_APP_CONFIG");
+            previous_.resize(copied);
+            had_previous_ = true;
+        } else if (GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+            throw std::system_error(GetLastError(), std::system_category(),
+                                    "Cannot inspect WINAND_APP_CONFIG");
+        }
+        if (!SetEnvironmentVariableW(name, path->c_str()))
+            throw std::system_error(GetLastError(), std::system_category(),
+                                    "Cannot set WINAND_APP_CONFIG");
+        active_ = true;
+    }
+
+    ~ScopedAppConfigEnvironment() {
+        if (active_)
+            SetEnvironmentVariableW(L"WINAND_APP_CONFIG", had_previous_ ? previous_.c_str() : nullptr);
+    }
+
+    ScopedAppConfigEnvironment(const ScopedAppConfigEnvironment&) = delete;
+    ScopedAppConfigEnvironment& operator=(const ScopedAppConfigEnvironment&) = delete;
+
+private:
+    std::wstring previous_;
+    bool had_previous_ = false;
+    bool active_ = false;
+};
+
+} // namespace
 
 RuntimeHost::~RuntimeHost() {
     if (module_) {
@@ -70,6 +112,7 @@ std::optional<RuntimeHost> RuntimeHost::Load(const std::filesystem::path& winand
 
 int RuntimeHost::Launch(HINSTANCE hInstance, const CommandLine& cmd, std::span<const PackageView> packages,
                         const WinAndAppMetadataV1* app_metadata) const {
+    const ScopedAppConfigEnvironment app_config_environment(cmd.config_override);
     if (!packages.empty()) {
         std::vector<WinAndPackageV1> inputs;
         inputs.reserve(packages.size());

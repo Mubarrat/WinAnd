@@ -57,8 +57,8 @@ bool ConfirmRuntime(const std::filesystem::path& exe, const std::wstring& title,
                 return true;
             error = L"WinAnd could not mark this runtime as the default.";
             continue;
-        case RememberAction::WorkingDirectory: save_path = &*paths.working_generated; break;
-        case RememberAction::ExecutableDirectory: save_path = &paths.executable_generated; break;
+        case RememberAction::WorkingDirectory: save_path = &*paths.working_config; break;
+        case RememberAction::ExecutableDirectory: save_path = &paths.executable_config; break;
         }
         if (SaveRuntime(*save_path, selection.folder))
             return true;
@@ -69,11 +69,15 @@ bool ConfirmRuntime(const std::filesystem::path& exe, const std::wstring& title,
 int Launch(HINSTANCE instance) {
     const auto cmd = CommandLine::ParseCurrentProcess();
     const auto title = QueryAppTitle(cmd.exe_path);
-    const ConfigPaths paths(cmd.exe_path);
+    const ConfigPaths paths(cmd.exe_path, cmd.config_override);
     const PackageFile executable(cmd.exe_path);
     const auto packages = embedded_packages(executable.bytes());
 
     auto configured = LocateConfiguredRuntime(cmd, paths);
+    if (!configured.error.empty() && (cmd.config_override || !cmd.parse_error.empty())) {
+        ReportError(configured.error);
+        return ERROR_INVALID_DATA;
+    }
     if (configured.folder) {
         if (auto host = RuntimeHost::Load(*configured.folder, configured.error, !packages.empty()))
             return host->Launch(instance, cmd, packages);

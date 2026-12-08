@@ -23,9 +23,21 @@ void TestPackagedLaunch(const std::filesystem::path& cli, const std::filesystem:
 
     // Act
     const auto launch = Run(packaged, {L"--winandsys", runtime.wstring(), L"--guest"}, log);
+    const auto config = work / L"custom.jsonc";
+    std::ofstream(config, std::ios::binary) << "{\n\t\"graphics\": {\"renderer\": \"software\"}\n}\n";
+    const auto configured_launch = Run(packaged,
+        {L"--config", config.wstring(), L"--winandsys", runtime.wstring(),
+         L"--expected-config", config.wstring(), L"--guest"}, log);
+    const auto invalid_config_launch = Run(packaged,
+        {L"--config", (work / L"missing.jsonc").wstring(), L"--winandsys", runtime.wstring(),
+         L"--guest"}, log);
 
     // Assert
     Require(launch.code == 42, "Packaged launch did not deliver original package bytes");
+    Require(configured_launch.code == 42,
+        "Explicit packaged-app config path was not passed to the runtime");
+    Require(invalid_config_launch.code == ERROR_INVALID_DATA,
+        "Packaged launch accepted a missing explicit config file");
 }
 
 } // namespace

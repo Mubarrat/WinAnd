@@ -78,8 +78,17 @@ target_include_directories(winand_runtime_dex_source_tests PRIVATE
 target_link_libraries(winand_runtime_dex_source_tests PRIVATE libbionic-win)
 add_test(NAME winand_runtime.dex_source_readonly COMMAND winand_runtime_dex_source_tests)
 
+add_executable(winand_runtime_app_config_tests
+    tests/app_config_tests.cpp
+    src/app_config.cpp)
+winand_apply_defaults(winand_runtime_app_config_tests)
+target_include_directories(winand_runtime_app_config_tests PRIVATE
+    src "${PROJECT_SOURCE_DIR}/common/include")
+target_link_libraries(winand_runtime_app_config_tests PRIVATE winand_common)
+add_test(NAME winand_runtime.app_config COMMAND winand_runtime_app_config_tests)
+
 add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_input_dispatcher.cpp
-    src/art_software_renderer.cpp src/app_dex_file.cpp src/guest_fips.cpp
+    src/art_software_renderer.cpp src/app_config.cpp src/app_dex_file.cpp src/guest_fips.cpp
     src/art_runtime_properties.cpp src/art_vm_startup.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common

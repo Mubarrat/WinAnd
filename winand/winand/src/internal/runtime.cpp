@@ -3,7 +3,6 @@
 
 #include "encoding.h"
 #include "json.h"
-#include "winand/runtime_graphics.h"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -243,22 +242,6 @@ std::string Utf8(const std::filesystem::path& value) {
     return encode_text(value.wstring(), Encoding::Utf8);
 }
 
-std::filesystem::path RuntimeRoot(const std::filesystem::path& selected) {
-    namespace fs = std::filesystem;
-    fs::path bin = selected;
-    if (bin.empty()) {
-        const auto catalog = RegisteredRuntimes();
-        if (catalog.preferred) bin = catalog.folders[*catalog.preferred];
-        else if (catalog.folders.size() == 1) bin = catalog.folders.front();
-        else throw std::runtime_error(
-            "Select a WinAndSys installation with --runtime or set a default runtime");
-    }
-    if (!fs::is_regular_file(bin / L"winandsys.exe")) bin /= L"bin";
-    bin = fs::canonical(bin);
-    if (!fs::is_regular_file(bin / L"winandsys.exe"))
-        throw std::runtime_error("Selected runtime does not contain winandsys.exe");
-    return bin.parent_path();
-}
 }
 
 int RuntimeListAction(winand::cli::Output& output) { winand::cli::ListRuntimes(output); return 0; }
@@ -298,26 +281,4 @@ int RuntimeDefaultAction(const std::filesystem::path& folder, bool clear, winand
     return 0;
 }
 
-int RuntimeGraphicsAction(const std::filesystem::path& selected,
-                          const std::string& requested_mode, Output& output) {
-    winand::ipc::RuntimeGraphicsMode mode;
-    if (requested_mode == "auto") mode = winand::ipc::RuntimeGraphicsMode::automatic;
-    else if (requested_mode == "gpu") mode = winand::ipc::RuntimeGraphicsMode::gpu;
-    else if (requested_mode == "software") mode = winand::ipc::RuntimeGraphicsMode::software;
-    else throw std::runtime_error("Graphics mode must be auto, gpu, or software");
-
-    const auto root = RuntimeRoot(selected);
-    winand::ipc::WriteRuntimeGraphicsConfig(root, mode);
-    if (output.Options().format == OutputFormat::json ||
-        output.Options().format == OutputFormat::jsonl) {
-        output.Write(Value{Value::Object{
-            {L"runtime", Value{root.wstring()}},
-            {L"graphics_mode", Value{utf16(requested_mode)}}
-        }});
-    } else {
-        output.WriteLine("Graphics mode set to " + requested_mode +
-            "; GPU is preferred and software is used when unavailable.");
-    }
-    return 0;
-}
 } // namespace winand::commands

@@ -1,10 +1,10 @@
 #include "stub/locator.h"
 
+#include "app_config.h"
 #include "config.h"
-#include "json.h"
+#include "encoding.h"
 
 #include <windows.h>
-#include <objbase.h>
 #include "stub/app_info.h"
 
 namespace winand::stub {
@@ -35,22 +35,38 @@ LocateResult ReadRuntime(const fs::path& path) {
 
 } // namespace
 
-ConfigPaths::ConfigPaths(const fs::path& exe) {
+ConfigPaths::ConfigPaths(const fs::path& exe,
+                         const std::optional<fs::path>& explicit_config) {
+    if (explicit_config) {
+        std::error_code error;
+        executable_config = fs::absolute(*explicit_config, error);
+        if (error) executable_config = *explicit_config;
+        this->explicit_config = true;
+        return;
+    }
     const auto name = exe.filename().wstring();
     const auto manual = name + L".winand.jsonc";
-    const auto generated = name + L".winand-generated.json";
     executable_config = exe.parent_path() / manual;
-    executable_generated = exe.parent_path() / generated;
 
     std::error_code error;
     const auto cwd = fs::current_path(error);
     if (!error && !AreSameDirectory(cwd, exe.parent_path())) {
         working_config = cwd / manual;
-        working_generated = cwd / generated;
     }
 }
 
 LocateResult LocateConfiguredRuntime(const CommandLine& cmd, const ConfigPaths& paths) {
+    if (!cmd.parse_error.empty())
+        return {{}, cmd.parse_error};
+    LocateResult explicit_config_runtime;
+    if (cmd.config_override) {
+        std::error_code filesystem_error;
+        if (!fs::is_regular_file(paths.executable_config, filesystem_error) || filesystem_error)
+            return {{}, L"The --config path must identify an existing JSONC config file:\n" +
+                           paths.executable_config.wstring()};
+        explicit_config_runtime = ReadRuntime(paths.executable_config);
+        if (!explicit_config_runtime.error.empty()) return explicit_config_runtime;
+    }
     if (cmd.winandsys_override && !cmd.winandsys_override->empty()) {
         std::error_code error;
         const auto folder = fs::absolute(*cmd.winandsys_override, error);
@@ -58,6 +74,7 @@ LocateResult LocateConfiguredRuntime(const CommandLine& cmd, const ConfigPaths& 
             return {{}, L"Cannot resolve the runtime folder specified by --winandsys."};
         return {folder, {}};
     }
+    if (explicit_config_runtime.folder) return explicit_config_runtime;
 
     const DWORD service_runtime_size = GetEnvironmentVariableW(L"WINAND_SERVICE_RUNTIME", nullptr, 0);
     if (service_runtime_size) {
@@ -70,12 +87,9 @@ LocateResult LocateConfiguredRuntime(const CommandLine& cmd, const ConfigPaths& 
         return {fs::path(folder), {}};
     }
 
-    // A saved selection supplies the runtime for its directory, including when the manual
-    // file needs repair. Other config consumers still read the manual file.
+    // A saved selection supplies the runtime for its directory.
     const fs::path* candidates[] = {
-        paths.working_generated ? &*paths.working_generated : nullptr,
         paths.working_config ? &*paths.working_config : nullptr,
-        &paths.executable_generated,
         &paths.executable_config,
     };
     for (const auto* candidate : candidates) {
@@ -89,47 +103,18 @@ LocateResult LocateConfiguredRuntime(const CommandLine& cmd, const ConfigPaths& 
 }
 
 bool SaveRuntime(const std::filesystem::path& file, const std::filesystem::path& folder) {
-    std::filesystem::path temporary;
-    try {
-        const auto existing = std::filesystem::exists(file)
-            ? JsonDeserializer::Load(file)
-            : Value{Value::Object{}};
-        if (!std::holds_alternative<Value::Object>(existing.data))
-            return false;
-
-        const auto updated = existing.with_string({L"runtime", L"winandsys"}, folder.wstring());
-        GUID id{};
-        wchar_t suffix[40]{};
-        if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, suffix, 40))
-            return false;
-
-        temporary = file;
-        temporary += suffix;
-        if (JsonSerializer::Save(temporary, updated) &&
-            MoveFileExW(temporary.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            return true;
-    } catch (const std::runtime_error&) {
-        // Preserve the original file if reading, updating, or saving fails.
-    }
-    if (!temporary.empty())
-        DeleteFileW(temporary.c_str());
-    return false;
+    std::wstring error;
+    return save_app_config_string(file, {L"runtime", L"winandsys"}, folder.wstring(), &error);
 }
 
 bool CreateAppConfig(const std::filesystem::path& file) {
-    static constexpr char starter[] =
-        "{\n"
-        "  // Set this to the folder containing winand_runtime.dll.\n"
-        "  \"runtime\": {\n"
-        "    // \"winandsys\": \"C:/Path/To/WinAndSys\"\n"
-        "  }\n"
-        "}\n";
+    const auto starter = encode_text(default_app_config_text(), Encoding::Utf8);
     const HANDLE output = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                       FILE_ATTRIBUTE_NORMAL, nullptr);
     if (output != INVALID_HANDLE_VALUE) {
         DWORD written = 0;
-        const DWORD length = sizeof(starter) - 1;
-        const bool saved = WriteFile(output, starter, length, &written, nullptr) && written == length;
+        const DWORD length = static_cast<DWORD>(starter.size());
+        const bool saved = WriteFile(output, starter.data(), length, &written, nullptr) && written == length;
         CloseHandle(output);
         if (!saved) {
             DeleteFileW(file.c_str());

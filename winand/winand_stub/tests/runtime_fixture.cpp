@@ -1,6 +1,7 @@
 #include "package_launch.h"
 
 #include <cstdio>
+#include <string>
 #include <string_view>
 
 extern "C" __declspec(dllexport) int WINAPI WinAndLaunchPackagesV1(
@@ -15,6 +16,15 @@ extern "C" __declspec(dllexport) int WINAPI WinAndLaunchPackagesV1(
         return 82;
     if (argc < 2 || std::wstring_view(argv[argc - 1]) != L"--guest")
         return 83;
+    for (int index = 1; index + 1 < argc; ++index) {
+        if (std::wstring_view(argv[index]) != L"--expected-config") continue;
+        std::wstring actual(32768, L'\0');
+        const DWORD length = GetEnvironmentVariableW(L"WINAND_APP_CONFIG", actual.data(),
+                                                      static_cast<DWORD>(actual.size()));
+        if (!length || length >= actual.size()) return 86;
+        actual.resize(length);
+        if (actual != argv[index + 1]) return 87;
+    }
     if (std::wstring_view(host).ends_with(L"winand.exe")) {
         if (argc < 3 || argc > 4 || std::wstring_view(argv[1]) != L"--")
             return 84;

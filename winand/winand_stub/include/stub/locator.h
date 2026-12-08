@@ -9,12 +9,12 @@
 namespace winand::stub {
 
 struct ConfigPaths {
-    explicit ConfigPaths(const std::filesystem::path& exe);
+    explicit ConfigPaths(const std::filesystem::path& exe,
+                         const std::optional<std::filesystem::path>& explicit_config = std::nullopt);
 
     std::optional<std::filesystem::path> working_config;
-    std::optional<std::filesystem::path> working_generated;
     std::filesystem::path executable_config;
-    std::filesystem::path executable_generated;
+    bool explicit_config = false;
 };
 
 struct LocateResult {

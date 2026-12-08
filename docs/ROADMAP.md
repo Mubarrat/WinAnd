@@ -53,11 +53,13 @@ with AOSP's behavior for DSOs without `__cfi_check`. The optional
 `ProcessLifecycleInitializer` is skipped because APK provider discovery is
 unavailable; the remaining four Startup initializers complete. A later
 DevTools run creates, attaches, and resumes Breezy Weather's launcher
-Activity. Rendering policy defaults to GPU preferred, with an explicit
-software fallback when the backend is unavailable or disabled through
-`winand runtime graphics software`. The graphics mode is stored in the
-runtime's binary `config/graphics.bin` file. The current build has no Android
-EGL/GLES-to-D3D surface bridge; auto and GPU modes therefore select software.
+Activity. Rendering defaults to GPU per app, with software fallback when the
+backend is unavailable or the app config sets `graphics.renderer` to
+`"software"`. The setting lives in the app's manual JSONC config, which can
+inherit through a `parent` chain. Saving a setting updates only its value and
+preserves the existing document's comments and formatting; new config files
+use tabs. The current build has no Android EGL/GLES-to-D3D surface bridge, so
+GPU requests select software.
 The software fallback currently fails while constructing its detached
 `ViewRootImpl`, before drawing to an Android Bitmap or passing a frame to the
 host. No Windows frame has been verified. The
@@ -149,7 +151,7 @@ A binding should resolve its target against the current application hierarchy ra
 
 Bindings are intended to be editable and persistent.
 
-Changes should be saved immediately to the machine-generated `.winand-generated.json` configuration, without requiring the user to manually edit configuration files.
+Changes should be saved immediately to the app's `.winand.jsonc` configuration while preserving its comments and existing formatting, without requiring the user to manually edit configuration files.
 
 The long-term goal is to make input binding work across different resolutions, window sizes, and application layouts while retaining explicit control over how each binding is resolved.
 
@@ -581,9 +583,10 @@ A small offline application is an appropriate early target because it can exerci
 ## Future graphics and media integration
 
 The current Windows runtime provides Win32 window, DirectComposition, and D3D
-swap-chain infrastructure. Rendering defaults to GPU preferred, with software
-selected when GPU rendering is unavailable or disabled in the runtime's
-versioned binary `config/graphics.bin` setting. The current build does not yet
+swap-chain infrastructure. Rendering defaults to GPU per app, with software
+selected when GPU rendering is unavailable or disabled by setting
+`graphics.renderer` to `"software"` in the app's JSONC config.
+The current build does not yet
 provide an Android `ANativeWindow`, gralloc allocator/mapper, BufferQueue, or
 EGL/GLES implementation that renders into a shareable D3D texture. The
 temporary software fallback is being implemented with Android Bitmap drawing

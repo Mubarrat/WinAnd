@@ -1,10 +1,14 @@
 #include "encoding.h"
+#include "app_config.h"
 #include "json.h"
+#include "jsonc_edit.h"
 #include "package_file.h"
 
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <chrono>
+#include <filesystem>
 #include <stdexcept>
 
 namespace {
@@ -71,6 +75,103 @@ void JsonIndentationControlsWhitespace() {
     Require(saved && winand::decode_text(bytes, winand::Encoding::Utf8) == tabs, "Save did not honor tab indentation");
 }
 
+void AppConfigSavePreservesJsoncCommentsAndStyle() {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() /
+        (L"winand-app-config-" + std::to_wstring(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup {
+        fs::path root;
+        ~Cleanup() {
+            std::error_code ignored;
+            fs::remove_all(root, ignored);
+        }
+    } cleanup{root};
+    const auto app_dir = root / L"app";
+    const auto working_dir = root / L"working";
+    fs::create_directories(app_dir);
+    fs::create_directories(working_dir);
+    const auto executable = app_dir / L"weather.exe";
+    const auto manual = app_dir / L"weather.exe.winand.jsonc";
+    const auto parent = app_dir / L"base.jsonc";
+    const auto new_config = app_dir / L"new-app.winand.jsonc";
+    const auto write = [](const fs::path& file, std::string_view content) {
+        std::ofstream stream(file, std::ios::binary | std::ios::trunc);
+        stream.write(content.data(), static_cast<std::streamsize>(content.size()));
+        Require(static_cast<bool>(stream), "Could not write app config test fixture");
+    };
+
+    write(parent, R"({"source":"parent","graphics":{"renderer":"software","scale":1}})");
+    write(manual,
+        "{\n"
+        "  // Keep this user comment.\n"
+        "  \"parent\": \"base.jsonc\",\n"
+        "  \"source\": \"manual\",\n"
+        "  \"runtime\": {\n"
+        "    // Keep this runtime comment too.\n"
+        "    \"label\": \"preserve\"\n"
+        "  },\n"
+        "  \"graphics\": {\n"
+        "    \"scale\": 2\n"
+        "  }\n"
+        "}\n");
+
+    std::wstring error;
+    const auto merged = winand::load_app_config(executable, working_dir, &error);
+    Require(merged.has_value(), "App config chain failed to load");
+    Require(merged->string({L"source"}) == L"manual", "Manual config did not override its parent");
+    Require(merged->string({L"graphics", L"renderer"}) == L"software", "Parent config value was lost");
+    Require(merged->number({L"graphics", L"scale"}) == 2, "Manual config did not override its parent");
+
+    Require(winand::save_app_config_string(manual, {L"runtime", L"winandsys"},
+                                            L"runtime-path", &error),
+        "Could not update the manual JSONC config");
+    std::ifstream input(manual, std::ios::binary);
+    const std::string saved{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    Require(saved.find("// Keep this user comment.") != std::string::npos &&
+            saved.find("// Keep this runtime comment too.") != std::string::npos,
+        "Saving JSONC removed user comments");
+    Require(saved.find("\"runtime\": {\n    // Keep this runtime comment too.\n    \"label\": \"preserve\",\n    \"winandsys\": \"runtime-path\"\n  }") != std::string::npos,
+        "Saving JSONC did not follow the file's two-space formatting");
+    const auto updated = winand::load_app_config(executable, working_dir, &error);
+    Require(updated && updated->string({L"runtime", L"winandsys"}) == L"runtime-path",
+        "Updated runtime setting did not load through the manual config");
+
+    const auto explicit_config = app_dir / L"custom.jsonc";
+    write(explicit_config,
+        "{\n"
+        "  // Explicit path beats normal app config discovery.\n"
+        "  \"graphics\": {\"renderer\": \"software\"}\n"
+        "}\n");
+    const auto explicit_loaded = winand::load_app_config(executable, working_dir, &error,
+                                                          explicit_config);
+    Require(explicit_loaded &&
+            explicit_loaded->string({L"graphics", L"renderer"}) == L"software" &&
+            !explicit_loaded->string({L"runtime", L"winandsys"}),
+        "Explicit JSONC config path did not replace automatic config discovery");
+    Require(!winand::load_app_config(executable, working_dir, &error,
+                                      app_dir / L"missing.jsonc"),
+        "Missing explicit config path was accepted");
+
+    Require(winand::save_app_config_string(new_config, {L"runtime", L"winandsys"},
+                                            L"new-runtime", &error),
+        "Could not create a new manual JSONC config");
+    std::ifstream new_input(new_config, std::ios::binary);
+    const std::string created{std::istreambuf_iterator<char>(new_input), std::istreambuf_iterator<char>()};
+    Require(created.find("\n\t\"runtime\": {\n\t\t\"winandsys\": \"new-runtime\"") != std::string::npos,
+        "New JSONC config did not use tab indentation");
+
+    const auto duplicate = winand::set_jsonc_string_value(
+        LR"({"runtime":{"winandsys":"a","winandsys":"b"}})",
+        {std::wstring_view(L"runtime"), std::wstring_view(L"winandsys")}, L"c", &error);
+    Require(!duplicate, "JSONC edit accepted a duplicate path key");
+
+    const auto starter = winand::default_app_config_text();
+    const auto parsed_starter = winand::JsoncDeserializer::Deserialize(starter);
+    Require(parsed_starter.lookup({L"runtime"}) && parsed_starter.lookup({L"graphics", L"renderer"}),
+        "Default app config starter is invalid JSONC or missing its top-level sections");
+}
+
 void LocateOverlayBeforeCertificateTable() {
     // Arrange
     std::vector<char> image(320);
@@ -113,6 +214,7 @@ int main() {
         JsonAndEncodingRoundTrip();
         RejectTruncatedOverlay();
         JsonIndentationControlsWhitespace();
+        AppConfigSavePreservesJsoncCommentsAndStyle();
         LocateOverlayBeforeCertificateTable();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

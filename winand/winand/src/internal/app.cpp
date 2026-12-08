@@ -278,6 +278,7 @@ int AppInstall(const fs::path& file, const std::vector<fs::path>& packages,
 
 int AppRun(const fs::path& file, const std::vector<fs::path>& packages,
            const fs::path& runtime_folder, const std::string& runtime,
+           const fs::path& config_file,
            const std::vector<std::string>& arguments, Output& output) {
     if (!runtime_folder.empty() && !runtime.empty())
         throw std::runtime_error("--winandsys and --runtime cannot be used together");
@@ -286,7 +287,7 @@ int AppRun(const fs::path& file, const std::vector<fs::path>& packages,
     for (const auto& package : packages) options.splits.push_back(Utf8Path(package));
     const auto host = stub::CommandLine::ParseCurrentProcess().exe_path;
     const int status = RunApp(host, PackagePaths(options), runtime_folder,
-                              utf16(runtime), arguments, output);
+                              utf16(runtime), config_file, arguments, output);
     if (output.Options().format == OutputFormat::json || output.Options().format == OutputFormat::jsonl)
         output.Write(Value{Value::Object{{L"exit_code", Value{static_cast<double>(status)}}}});
     return status;

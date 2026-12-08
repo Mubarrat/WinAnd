@@ -1,7 +1,6 @@
 #include <WinSock2.h>
 
 #include "winand/runtime_namespace.h"
-#include "winand/runtime_graphics.h"
 #include "winand/binder_transport.h"
 #include "winand/binder/services/job_scheduler.hpp"
 #include "winand/binder/services/notification_manager.hpp"
@@ -18,7 +17,6 @@
 #include <cstring>
 #include <filesystem>
 #include <initializer_list>
-#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -26,53 +24,6 @@
 #include <vector>
 
 namespace {
-
-bool graphics_config_defaults_round_trips_and_rejects_corruption() {
-    wchar_t temp[MAX_PATH]{};
-    const auto length = GetTempPathW(MAX_PATH, temp);
-    if (!length || length >= MAX_PATH) return false;
-
-    const auto root = std::filesystem::path(temp) /
-        (L"winand-graphics-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-         std::to_wstring(GetTickCount64()));
-    struct Cleanup {
-        std::filesystem::path path;
-        ~Cleanup() {
-            std::error_code ignored;
-            std::filesystem::remove_all(path, ignored);
-        }
-    } cleanup{root};
-
-    try {
-        if (winand::ipc::ReadRuntimeGraphicsConfig(root).mode !=
-            winand::ipc::RuntimeGraphicsMode::automatic)
-            return false;
-
-        for (const auto mode : {winand::ipc::RuntimeGraphicsMode::automatic,
-                                winand::ipc::RuntimeGraphicsMode::gpu,
-                                winand::ipc::RuntimeGraphicsMode::software}) {
-            winand::ipc::WriteRuntimeGraphicsConfig(root, mode);
-            if (winand::ipc::ReadRuntimeGraphicsConfig(root).mode != mode) return false;
-        }
-
-        const auto file = root / L"config" / L"graphics.bin";
-        {
-            std::ofstream stream(file, std::ios::binary | std::ios::trunc);
-            const std::uint32_t malformed = 0;
-            stream.write(reinterpret_cast<const char*>(&malformed), sizeof(malformed));
-            if (!stream) return false;
-        }
-        try {
-            (void)winand::ipc::ReadRuntimeGraphicsConfig(root);
-            return false;
-        } catch (const std::runtime_error&) {
-            return true;
-        }
-    } catch (const std::exception& error) {
-        std::cerr << "Graphics config test failed: " << error.what() << '\n';
-        return false;
-    }
-}
 
 class TemporaryInstallations {
 public:
@@ -2118,8 +2069,6 @@ int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 2 && std::wstring_view(argv[1]) == L"--binder-unit")
             return typed_service_replies_match_aidl_wire_layout() ? 0 : 1;
-        if (argc == 2 && std::wstring_view(argv[1]) == L"--graphics-config")
-            return graphics_config_defaults_round_trips_and_rejects_corruption() ? 0 : 1;
         if (argc == 4 && std::wstring_view(argv[1]) == L"--join-broker") {
             const auto lease = winand::ipc::BrokerLease::Connect(argv[2], argv[3]);
             return lease.process_id() && transport_echoes_across_processes(lease) ? 0 : 1;

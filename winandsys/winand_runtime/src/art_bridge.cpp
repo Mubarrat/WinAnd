@@ -3,14 +3,16 @@
 #include "art_software_renderer.h"
 #include "art_input_dispatcher.h"
 #include "art_runtime_properties.h"
+#include "app_config.h"
+#include <app_config.h>
 #include "app_dex_file.h"
 
 #include "elf_image.h"
 #include "guest_fips.h"
 #include "encoding.h"
 #include "package_file.h"
+#include "config.h"
 #include "json.h"
-#include "winand/runtime_graphics.h"
 #include "libdl/dlfcn.h"
 #include "libc/android/dlext.h"
 #include "libc/sys/system_properties.h"
@@ -39,6 +41,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include <windows.h>
 #include <winver.h>
 
 namespace {
@@ -66,6 +69,20 @@ void RecordDiagnostic(std::wstring event, std::wstring stage, std::wstring sever
     } catch (...) {
         // Diagnostics must not interrupt Android startup.
     }
+}
+
+std::filesystem::path ExplicitAppConfig() {
+    const DWORD required = ::GetEnvironmentVariableW(L"WINAND_APP_CONFIG", nullptr, 0);
+    if (!required) {
+        if (::GetLastError() == ERROR_ENVVAR_NOT_FOUND) return {};
+        throw std::runtime_error("Cannot inspect WINAND_APP_CONFIG");
+    }
+    std::wstring value(required, L'\0');
+    const DWORD copied = ::GetEnvironmentVariableW(L"WINAND_APP_CONFIG", value.data(), required);
+    if (!copied || copied >= required)
+        throw std::runtime_error("Cannot read WINAND_APP_CONFIG");
+    value.resize(copied);
+    return std::filesystem::path(std::move(value));
 }
 
 const wchar_t bridge_module_anchor = L'\0';
@@ -1520,8 +1537,6 @@ struct ArtSession {
     std::optional<WinAndSurfaceV1> surface;
     std::unique_ptr<winand::runtime::ArtSoftwareRenderer> software_renderer;
     std::unique_ptr<winand::runtime::ArtInputDispatcher> input_dispatcher;
-    winand::ipc::RuntimeGraphicsMode configured_graphics_mode =
-        winand::ipc::RuntimeGraphicsMode::automatic;
     bool frame_error_logged = false;
     bool first_frame_logged = false;
     bool looper_error_logged = false;
@@ -1529,25 +1544,28 @@ struct ArtSession {
 };
 
 int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std::uint32_t capacity) {
-    if (!guest || !guest->runtime_folder || !session)
+    if (!guest || !guest->host_exe || !guest->runtime_folder || !session)
         return Fail(error, capacity, L"Invalid ART bridge launch request.", ERROR_INVALID_PARAMETER);
     *session = nullptr;
 
     try {
         auto runtime = std::make_unique<ArtSession>();
         runtime->system = std::filesystem::path(guest->runtime_folder).parent_path() / L"system";
-        const auto graphics_config = winand::ipc::ReadRuntimeGraphicsConfig(
-            runtime->system.parent_path());
-        runtime->configured_graphics_mode = graphics_config.mode;
+        std::wstring app_config_error;
+        const auto config_override = ExplicitAppConfig();
+        const auto app_config = winand::load_app_config(
+            guest->host_exe, {}, &app_config_error, config_override);
+        if (!app_config)
+            return Fail(error, capacity, L"Cannot load app config:\n" + app_config_error,
+                        ERROR_INVALID_DATA);
+        const auto graphics_mode = winand::runtime::GraphicsModeFromAppConfig(*app_config);
         // The current runtime has no Win32-compatible EGL/GLES interop backend.
-        // auto/gpu therefore fall back to the real Android View software renderer;
-        // software skips probing for a future GPU backend explicitly.
+        // GPU is the per-app default; an explicit software setting skips GPU selection.
         constexpr bool win32_gpu_backend_available = false;
-        const bool use_software = graphics_config.mode ==
-                winand::ipc::RuntimeGraphicsMode::software || !win32_gpu_backend_available;
-        const auto requested_mode = graphics_config.mode == winand::ipc::RuntimeGraphicsMode::automatic
-            ? L"auto" : graphics_config.mode == winand::ipc::RuntimeGraphicsMode::gpu
-                ? L"gpu" : L"software";
+        const bool use_software = graphics_mode ==
+                winand::runtime::AppGraphicsMode::software || !win32_gpu_backend_available;
+        const auto requested_mode = graphics_mode ==
+                winand::runtime::AppGraphicsMode::gpu ? L"gpu" : L"software";
         RecordDiagnostic(L"graphics.mode.selected", L"graphics.initialization", L"information",
             L"requested=" + std::wstring(requested_mode) + L"; active=" +
             (use_software ? L"software" : L"gpu") +
@@ -1710,8 +1728,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 return Fail(error, capacity, result, ERROR_NOT_SUPPORTED);
             RecordDiagnostic(L"art.session.ready", L"art.vm.startup", L"information",
                 L"ART, the system ContextImpl, and any instantiated APK launcher Activity are retained "
-                L"for the native window session. GPU is preferred by configuration; the active "
-                L"renderer follows graphics.mode.selected.");
+                L"for the native window session. The per-app graphics setting selects the renderer "
+                L"reported by graphics.mode.selected.");
             *session = runtime.release();
             return 0;
         } catch (const std::exception& failure) {
