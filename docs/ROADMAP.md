@@ -11,7 +11,8 @@ engineering priorities and longer-term directions.
 AOSP staging downloads the x86-64 Cuttlefish image from
 `aosp-android-latest-release` unless a local image is provided. It prepares
 verified syscall images and supported FS/GS templates with the native C++ tool
-and packed binary plans. The persistent content-keyed cache under
+and packed binary plans, including plans for staged framework/APEX `.odex`
+ELF files. The persistent content-keyed cache under
 `%LOCALAPPDATA%/WinAnd/aosp-cache` survives CMake clean and is shared across
 Debug and Release; `WINAND_AOSP_CACHE_DIR` changes its location. Runtime `%fs`
 uses WRFSBASE only when CPU and Windows thread-switch checks pass, with AOT
@@ -69,12 +70,13 @@ latency is still a major gap.
 3. **Reduce cold startup time.** Profile Activity initialization and its Binder,
    storage, and framework calls; optimize the measured `onCreate()` work. ART
    JIT helps hot methods after warm-up, so it is not by itself a cold-start fix.
-4. **Enable ART JIT safely.** The experimental
-   [`art-winand.patch`](../art-winand.patch) changes AOSP x86-64 TLS emission,
-   but has not compiled against the current AOSP checkout and is not enabled by
-   WinAnd. JIT-generated code still needs verified FS/GS/syscall behavior and
-   publication-time integrity checks before runtime enablement. See the AOT
-   design's patch status.
+4. **Build and enable patched ART JIT safely.** A pinned WSL build script and
+   manual GitHub Actions workflow are in place to produce the patched x86-64
+   `libart.so` and Linux-host `dex2oat`; CMake can validate and stage those
+   artifacts. The Soong build and runtime selection are not verified yet. WinAnd still
+   starts ART in interpreter mode; generated code needs verified FS/GS/syscall
+   behavior and publication-time integrity checks before JIT is enabled. See
+   the [AOT design](design/1-AOT-Translation.md) for provenance and limits.
 5. **Expand compatibility from observed app needs.** Add Binder services,
    framework behavior, input, storage, and rendering APIs as compatibility
    tests expose requirements. Current service handlers and framework behavior

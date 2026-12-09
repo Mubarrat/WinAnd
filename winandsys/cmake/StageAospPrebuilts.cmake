@@ -140,9 +140,16 @@ set(legacy_build_extraction_cache "${OUTPUT}.extraction-cache")
 file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/PrepareAospLibrary.cmake" worker_hash)
 # Bump this only when the selected AOSP files, their staged paths, or the
 # preparation policy changes. Cache orchestration edits do not change outputs.
-set(staged_tree_policy_version 2)
+set(staged_tree_policy_version 3)
 set(stage_identity
 	"${image_sha256}\n${extraction_key}\n${staged_tree_policy_version}\n${worker_hash}\n${PREPARE_NATIVE}\n${fips_symbols_viewer_url}")
+if(PATCHED_ART_LIBRARY)
+    if(NOT EXISTS "${PATCHED_ART_LIBRARY}" OR IS_DIRECTORY "${PATCHED_ART_LIBRARY}")
+        message(FATAL_ERROR "PATCHED_ART_LIBRARY does not name a file")
+    endif()
+    file(SHA256 "${PATCHED_ART_LIBRARY}" patched_art_sha256)
+    string(APPEND stage_identity "\npatched-art:${patched_art_sha256}")
+endif()
 foreach(input IN ITEMS "${EROFS}" "${SEVEN_ZR}" "${SEVEN_Z_INSTALLER}"
                        "${IMAGE_NOTICES}" "${OBJDUMP}")
     if(input AND EXISTS "${input}")
@@ -426,6 +433,15 @@ endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/PrepareAospLibrary.cmake")
 
+if(NOT prepared_cache_hit AND PATCHED_ART_LIBRARY)
+    set(staged_libart "${work}/staged/apex/com.android.art/lib64/libart.so")
+    if(NOT EXISTS "${staged_libart}")
+        message(FATAL_ERROR "Cannot replace libart.so: staged ART APEX library is missing")
+    endif()
+    file(COPY_FILE "${PATCHED_ART_LIBRARY}" "${staged_libart}" ONLY_IF_DIFFERENT)
+    message(STATUS "Using hash-validated WinAnd libart.so")
+endif()
+
 if(PREPARE_NATIVE AND NOT prepared_cache_hit)
     if(NOT EXISTS "${NATIVE_PREP}" OR NOT EXISTS "${OBJDUMP}")
         message(FATAL_ERROR "Native AOT preparation requires winand_native_prep and LLVM objdump")
@@ -449,8 +465,9 @@ rule prepare
   command = cmd.exe /D /C ""%WINAND_STAGE_CMAKE%" -DJOB=$job -P "%WINAND_STAGE_WORKER%""
   description = Preparing $library
 ]=])
-    file(GLOB_RECURSE libraries LIST_DIRECTORIES FALSE "${work}/staged/*.so")
-    foreach(library IN LISTS libraries)
+    file(GLOB_RECURSE guest_elf_files LIST_DIRECTORIES FALSE
+        "${work}/staged/*.so" "${work}/staged/*.odex")
+    foreach(library IN LISTS guest_elf_files)
         get_filename_component(name "${library}" NAME)
         if(name IN_LIST bionic_provided_libraries)
             continue()
@@ -488,7 +505,7 @@ rule prepare
         if(workers LESS 1)
             set(workers 1)
         endif()
-        message(STATUS "Preparing ${jobs} AOSP libraries with up to ${workers} workers (${available_ram} MiB RAM available)")
+        message(STATUS "Preparing ${jobs} AOSP ELF files with up to ${workers} workers (${available_ram} MiB RAM available)")
         execute_process(COMMAND "${NINJA}" -f prepare.ninja -j "${workers}"
             WORKING_DIRECTORY "${work}" COMMAND_ERROR_IS_FATAL ANY)
     else()

@@ -78,14 +78,28 @@ void* android_dlopen_ext(const char* filename, int flags, const android_dlextinf
     }
     if (info && (info->flags & ANDROID_DLEXT_USE_NAMESPACE)) {
         const auto* active = backend.load(std::memory_order_acquire);
+        constexpr uint64_t namespace_flags = ANDROID_DLEXT_USE_NAMESPACE |
+            ANDROID_DLEXT_FORCE_LOAD;
         if (!active || !active->open_namespace || !info->library_namespace || !filename ||
-            (info->flags & ~static_cast<uint64_t>(ANDROID_DLEXT_USE_NAMESPACE)) ||
+            (info->flags & ~namespace_flags) ||
             (flags & ~supported_open_flags)) {
             set_error("android_dlopen_ext failed", "invalid namespace request");
             return nullptr;
         }
         auto* handle = active->open_namespace(
-            active->context, info->library_namespace, filename, flags);
+            active->context, info->library_namespace, filename, flags, info->flags);
+        if (!handle) set_error("android_dlopen_ext failed", filename);
+        return handle;
+    }
+    if (info && info->flags == ANDROID_DLEXT_FORCE_LOAD) {
+        const auto* active = backend.load(std::memory_order_acquire);
+        if (!active || !active->open_namespace || !filename ||
+            (flags & ~supported_open_flags)) {
+            set_error("android_dlopen_ext failed", "invalid force-load request");
+            return nullptr;
+        }
+        auto* handle = active->open_namespace(
+            active->context, nullptr, filename, flags, info->flags);
         if (!handle) set_error("android_dlopen_ext failed", filename);
         return handle;
     }

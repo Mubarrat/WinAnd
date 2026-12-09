@@ -92,6 +92,11 @@ winand_apply_defaults(winand_runtime_input_mapping_tests)
 target_include_directories(winand_runtime_input_mapping_tests PRIVATE src)
 add_test(NAME winand_runtime.input_mapping COMMAND winand_runtime_input_mapping_tests)
 
+add_executable(winand_runtime_art_guest_paths_tests tests/art_guest_paths_tests.cpp)
+winand_apply_defaults(winand_runtime_art_guest_paths_tests)
+target_include_directories(winand_runtime_art_guest_paths_tests PRIVATE src)
+add_test(NAME winand_runtime.art_guest_oat_paths COMMAND winand_runtime_art_guest_paths_tests)
+
 add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_input_dispatcher.cpp
     src/art_software_renderer.cpp src/app_config.cpp src/app_dex_file.cpp src/guest_fips.cpp
     src/art_runtime_properties.cpp src/art_vm_startup.cpp)

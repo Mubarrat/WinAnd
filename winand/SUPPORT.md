@@ -38,6 +38,63 @@ cmake --install build/winand --config Release --prefix build/release
 The runtime DLLs and app-local CRT will be under `build/release/winandsys/bin`.
 This install rule does not stage the Android system image or other runtime data.
 
+## Building patched ART with WSL
+
+The AOSP x86-64 ART emitter patch is based on pinned source revisions and can
+be built with `scripts/build-art-wsl.sh` from Ubuntu 24.04 under WSL. The script
+initializes the pinned manifest and syncs only its explicit ART/Soong/Bionic,
+system-library, external-library, device-config, and host-tool project list;
+it does not fetch the full AOSP platform. It builds only `libart` and host
+`dex2oat`, then restores the source tree to its original clean ART state. The
+sparse checkout's actual disk requirement has not yet been measured.
+The script initializes repositories with `repo init --depth=1` to avoid
+fetching full project history. Its `dex2oat` output is the Linux host executable
+used to compile app bytecode under WSL; it is not the Android target
+`dex2oat64` binary.
+`WINAND_AOSP_ROOT` must be a fresh sparse checkout; the script refuses to reuse
+unlisted projects and never deletes existing source. `WINAND_ART_OUTPUT` and
+`WINAND_ART_JOBS` override their defaults.
+
+The manual `Patched AOSP ART artifacts` GitHub Actions workflow runs the same
+sparse source build on the selected Linux runner. Its disk and memory needs
+have not yet been measured; a runner that runs out of space will fail the
+build. The standard AOSP full-tree 400 GiB requirement does not describe this
+sparse checkout.
+Download the `winand-art-prebuilts-<commit>` workflow artifact with GitHub
+CLI:
+
+```powershell
+gh run list --repo Mubarrat/WinAnd --workflow art-winand.yml --limit 5
+gh run download <run-id> --repo Mubarrat/WinAnd `
+  --name winand-art-prebuilts-<commit> --dir .\art-prebuilts
+```
+
+The downloaded artifact contains `winand-art-prebuilts.tar.gz`. Extract it
+into a WSL Linux directory to preserve `dex2oat`'s executable bit, or run
+`wsl chmod +x` on the extracted binary when it resides on a Windows-mounted
+drive.
+
+```powershell
+tar -xzf .\art-prebuilts\winand-art-prebuilts.tar.gz -C .\art-prebuilts
+cmake --preset ninja-clang-cl-debug `
+  "-DWINAND_PATCHED_ART_DIR=$((Resolve-Path .\art-prebuilts).Path)"
+```
+
+Configure WinAnd with `-DWINAND_PATCHED_ART_DIR=<artifact-directory>`. CMake
+validates artifact provenance, notices, and SHA-256 values, replaces the
+staged APEX `libart.so`, and regenerates its packed native plans. It also
+copies the Linux-host `dex2oat` into
+`build/winand/winandsys/aosp-tools/linux-x86/`; run that tool only from WSL.
+The Windows runtime currently uses interpreter mode and does not invoke this
+`dex2oat` automatically. Patched ART JIT execution is still a separate,
+unverified runtime milestone.
+
+The sparse checkout's runner disk needs have not yet been measured. The
+workflow no longer rejects runners using the full-tree 400 GiB requirement;
+choose a runner with enough space for this subset and its build outputs.
+The workflow artifact contains AOSP ART `LICENSE` and `NOTICE` files and a
+`SHA256SUMS` manifest.
+
 ## Offline native preparation
 
 The native C++ executable exposes `aot-plan` and `fips-plan`. AOSP staging runs

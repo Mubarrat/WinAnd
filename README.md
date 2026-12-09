@@ -48,7 +48,7 @@ starts, then fades to the app frame. Startup still takes many seconds.
 | Area | Current result |
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
-| ART and app launch | Staged Android 17 x86-64 ART starts in interpreter mode. The bridge loads the APK class loader and supported app native libraries, creates the app context, runs AndroidX Startup (skipping unavailable provider discovery), and resumes Breezy Weather's launcher Activity. This is verified for Breezy Weather, not arbitrary apps. |
+| ART and app launch | Staged Android 17 x86-64 ART starts in interpreter mode. The bridge loads the APK class loader and supported app native libraries, creates the app context, runs AndroidX Startup (skipping unavailable provider discovery), and resumes Breezy Weather's launcher Activity. The ELF loader has guarded dispatch for OAT `.odex` paths, but app OAT generation and translation plans are not yet produced or packaged. This is verified for Breezy Weather, not arbitrary apps. |
 | Rendering and input | The software Bitmap/Canvas path uploads the first Activity frame to the Win32 host. The current renderer constructs `ViewRootImpl` attachment state and dispatches input directly to the Activity; it does not implement Android's normal WindowManager/Surface/InputChannel pipeline. Breezy Weather's search interaction gate remains unverified. |
 | Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
 | GPU and JIT | Direct Android GPU rendering is not implemented. ART JIT remains disabled because generated code does not yet receive verified WinAnd FS/GS/syscall handling. |
@@ -72,6 +72,52 @@ AOT thunks with VEH recovery. AOSP libc/libm are provided by `libbionic-win.dll`
 and are not loaded as guest ELF files. See the
 [native translation design](docs/design/1-AOT-Translation.md) for limits and
 integrity details.
+
+### Build the WinAnd ART binaries
+
+`art-winand.patch` is pinned to the AOSP manifest and `platform/art` revisions
+recorded in [the ART design](docs/design/1-AOT-Translation.md). To build its
+x86-64 `libart.so` and Linux-host `dex2oat` yourself, use Ubuntu 24.04 under
+WSL. The script initializes the pinned AOSP manifest and syncs only the ART,
+Soong, Bionic, required system/external library, device-config, and host-tool
+projects listed in the script. It does not sync the full Android platform
+source tree. It installs missing Ubuntu build prerequisites with `sudo`,
+applies and reverts the patch safely, and writes the binaries plus AOSP notices
+and SHA-256 checksums under
+`build/art-prebuilts/` in the WinAnd checkout:
+
+```bash
+bash scripts/build-art-wsl.sh
+```
+
+Run it from the WinAnd repository root in WSL.
+
+Set `WINAND_AOSP_ROOT` to select a fresh sparse AOSP source directory,
+`WINAND_ART_OUTPUT` to select the artifact directory, and `WINAND_ART_JOBS` to
+set build parallelism. The script refuses to reuse a checkout containing
+projects outside its allowlist and will not delete existing source. The first
+run downloads that subset and can still take time; the exact disk requirement
+for the sparse build has not yet been measured. `repo init --depth=1` limits
+project history to shallow clones. The manual GitHub Actions
+workflow runs the same sparse build on a selected Linux runner; download its
+`winand-art-prebuilts-*` workflow artifact from the Actions run.
+
+To stage patched ART with the regular Windows build, point CMake at the
+downloaded or locally generated artifact folder. The local build script writes
+to `build/art-prebuilts` by default:
+
+```powershell
+$art = (Resolve-Path .\build\art-prebuilts).Path
+cmake --preset ninja-clang-cl-debug "-DWINAND_PATCHED_ART_DIR=$art"
+cmake --build --preset build-ninja-clang-debug
+```
+
+CMake verifies the manifest, ART base commit, patch hash, artifact checksums,
+licenses, and x86-64 ELF headers. It substitutes `libart.so` before producing
+the normal packed WinAnd plans and caches. The Linux `dex2oat` executable is
+staged separately under `build/winand/winandsys/aosp-tools/linux-x86/` for use
+from WSL; Windows does not execute this Linux binary. The current runtime still
+starts ART with `-Xint`, so staging patched ART does not enable JIT by itself.
 
 The current launch uses `-Xint`. Enabling ART JIT requires a compatible AOSP
 emitter and verified handling for JIT-generated FS/GS/syscall instructions.
@@ -178,9 +224,10 @@ interaction gate has not been verified.
 
 Remaining work includes moving frame scheduling to Android Choreographer,
 implementing Android's input-channel pipeline, validating interactive input
-with Breezy Weather, implementing direct GPU presentation, adding a hash-keyed
-ART AOT cache, and safely translating JIT-generated code before enabling ART
-JIT. See the [roadmap](docs/ROADMAP.md) for current status and limitations.
+with Breezy Weather, implementing direct GPU presentation, generating and
+translating app OAT files before adding a hash-keyed ART AOT cache, and safely
+translating JIT-generated code before enabling ART JIT. See the
+[roadmap](docs/ROADMAP.md) for current status and limitations.
 
 
 ## Repository layout

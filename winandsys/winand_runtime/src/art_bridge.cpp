@@ -3,6 +3,7 @@
 #include "art_software_renderer.h"
 #include "art_input_dispatcher.h"
 #include "art_runtime_properties.h"
+#include "art_guest_paths.h"
 #include "app_config.h"
 #include <app_config.h>
 #include "app_dex_file.h"
@@ -554,6 +555,26 @@ std::filesystem::path AppDataDirectory(std::wstring_view package_id) {
     return std::filesystem::path(root) / std::wstring(package_id);
 }
 
+std::filesystem::path WinAndDataRoot() {
+    const DWORD required = GetEnvironmentVariableW(L"WINAND_DATA", nullptr, 0);
+    if (required && required <= 32768) {
+        std::wstring value(required, L'\0');
+        const DWORD length = GetEnvironmentVariableW(L"WINAND_DATA", value.data(), required);
+        if (length && length < required) {
+            value.resize(length);
+            return std::filesystem::path(value);
+        }
+    }
+    const DWORD local_required = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+    if (!local_required || local_required > 32768) return {};
+    std::wstring local(local_required, L'\0');
+    const DWORD local_length = GetEnvironmentVariableW(
+        L"LOCALAPPDATA", local.data(), local_required);
+    if (!local_length || local_length >= local_required) return {};
+    local.resize(local_length);
+    return std::filesystem::path(local) / L"WinAnd" / L"data";
+}
+
 class ArtLibraries {
     struct NamespaceRecord {
         std::string name;
@@ -584,8 +605,11 @@ public:
     using MissingImports = std::map<std::string, std::set<std::string>>;
 
     ArtLibraries(const std::filesystem::path& system, const std::vector<std::filesystem::path>& dirs,
-                 MissingImports* missing = nullptr)
-        : system_(system), dirs_(dirs), missing_(missing),
+                 const std::filesystem::path& app_root, MissingImports* missing = nullptr)
+        : system_(system), dirs_(dirs), app_roots_(app_root.empty()
+              ? std::vector<std::filesystem::path>{}
+              : std::vector<std::filesystem::path>{app_root}),
+          data_root_(WinAndDataRoot()), missing_(missing),
           previous_backend_(winand_set_dl_backend(&backend_)) {}
 
     ~ArtLibraries() { winand_set_dl_backend(previous_backend_); }
@@ -965,9 +989,9 @@ private:
     }
 
     static void* OpenNamespace(void* context, android_namespace_t* library_namespace,
-        const char* name, int flags) noexcept {
+        const char* name, int flags, uint64_t extension_flags) noexcept {
         return static_cast<ArtLibraries*>(context)->OpenNamespace(
-            library_namespace, name, flags);
+            library_namespace, name, flags, extension_flags);
     }
 
     static void* Open(void* context, const char* name, int flags, Namespace library_namespace) noexcept {
@@ -1161,12 +1185,35 @@ private:
         }
     }
 
-    void* OpenNamespace(android_namespace_t* raw, const char* name, int flags) noexcept {
+    void* OpenNamespace(android_namespace_t* raw, const char* name, int flags,
+                        uint64_t extension_flags) noexcept {
         try {
             constexpr int supported_flags = RTLD_LAZY | RTLD_NOW | RTLD_NOLOAD |
                 RTLD_GLOBAL | RTLD_NODELETE;
-            if (!raw || !name || !*name || (flags & ~supported_flags)) return nullptr;
-            if (raw == ExportedNamespace("system")) return OpenSystemLibrary(this, name, flags);
+            constexpr uint64_t force_load_only = ANDROID_DLEXT_FORCE_LOAD;
+            if (!name || !*name || (flags & ~supported_flags) ||
+                (extension_flags & ~static_cast<uint64_t>(ANDROID_DLEXT_USE_NAMESPACE |
+                    force_load_only)) ||
+                (!raw && extension_flags != force_load_only))
+                return nullptr;
+            if (extension_flags & ANDROID_DLEXT_FORCE_LOAD) {
+                if (const auto oat_path = winand::runtime::ResolveGuestOatPath(
+                        name, data_root_, system_, app_roots_)) {
+                    const std::lock_guard loader_lock(load_mutex_);
+                    if ((flags & RTLD_NOLOAD) && !images_.contains(*oat_path)) return nullptr;
+                    auto* handle = const_cast<winand::elf::Image*>(&Load(*oat_path));
+                    ++handles_[handle];
+                    RecordDiagnostic(L"art.oat.loaded", L"oat.loading", L"information",
+                        L"Loaded verified, translated OAT ELF through the guest linker",
+                        winand::decode_text(name));
+                    return handle;
+                }
+                if (!raw) return nullptr;
+            }
+            if (!raw) return nullptr;
+            if (raw == ExportedNamespace("system")) {
+                return OpenSystemLibrary(this, name, flags);
+            }
             if (raw == ExportedNamespace("com_android_art")) return OpenArtLibrary(this, name, flags);
             if (raw == ExportedNamespace("com_android_conscrypt")) return OpenConscryptLibrary(this, name, flags);
             if (raw == ExportedNamespace("com_android_os_statsd")) return OpenStatsdLibrary(this, name, flags);
@@ -1222,7 +1269,9 @@ private:
                 }
             }
             return linked_namespace
-                ? OpenNamespace(linked_namespace, std::filesystem::path(requested_name).filename().string().c_str(), flags)
+                ? OpenNamespace(linked_namespace,
+                    std::filesystem::path(requested_name).filename().string().c_str(), flags,
+                    extension_flags)
                 : nullptr;
         } catch (const std::exception& failure) {
             std::fprintf(stderr, "[WinAnd ELF] namespace dlopen(%s): %s\n", name, failure.what());
@@ -1274,6 +1323,8 @@ private:
 
     const std::filesystem::path& system_;
     const std::vector<std::filesystem::path>& dirs_;
+    const std::vector<std::filesystem::path> app_roots_;
+    const std::filesystem::path data_root_;
     MissingImports* missing_;
     mutable std::recursive_mutex load_mutex_;
     mutable std::mutex paths_mutex_;
@@ -1622,7 +1673,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 return Fail(error, capacity, message, ERROR_FILE_NOT_FOUND);
             }
             runtime->app_libraries.Extract(*guest);
-            runtime->libraries = std::make_unique<ArtLibraries>(system, runtime->library_dirs);
+            runtime->libraries = std::make_unique<ArtLibraries>(system, runtime->library_dirs,
+                runtime->app_libraries.directory);
             auto& libraries = *runtime->libraries;
             const bool fs_hardware = winand_guest_fs_hardware_available();
             RecordDiagnostic(L"runtime.fast_paths.selected", L"art.vm.startup", L"information",

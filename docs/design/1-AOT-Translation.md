@@ -181,13 +181,13 @@ after methods become hot.
 
 [`art-winand.patch`](../../art-winand.patch) applies from the root of
 AOSP's `platform/art` repository. Its base commit is
-`b753cf97923c3695338d21466fa14c57b480a59a`. The local AOSP checkout's
-`platform/manifest` revision was `4d72de2fe043005a7b716283d562c4211bd9f02c`.
+`b753cf97923c3695338d21466fa14c57b480a59a`. The pinned AOSP
+`platform/manifest` revision is `4d72de2fe043005a7b716283d562c4211bd9f02c`.
 
 The patch adds an opt-in x86-64 emitter mode shared by the optimizing
 compiler, JNI stub compiler, intrinsics, and compiler-generated trampolines.
-Set `WINAND_ART_EMIT_FS_TLS=1` in the compilation process before compiler
-initialization to select it. Default builds still generate normal Android GS
+Set `WINAND_ART_EMIT_FS_TLS=1` in the process that generates guest code, before
+compiler initialization. Default mode generates normal Android GS
 instructions. In the opt-in mode, generated code loads the emulated ART
 thread base from WinAnd Bionic's `FS:[88]` slot and addresses fields relative
 to that pointer. The slot is updated by the existing guest `ARCH_SET_GS`
@@ -199,11 +199,55 @@ Android OAT products and excluded from runtimes that cannot provide that
 layout. The runtime does not yet select this mode, enable JIT, or accept those
 OAT products. The patch does not change prebuilt ART runtime assembly.
 
-Soong verification in Ubuntu is still pending. A targeted `m libart dex2oat`
-attempt with `ALLOW_MISSING_DEPENDENCIES=true` passed missing-default analysis
-but stopped during graph generation on a reported cycle:
-`libbase -> fmtlib -> aidl-cpp -> libaidl-common -> libbase`. No ART source was
-compiled, so the patch is not build- or runtime-verified yet.
+The repository script `scripts/build-art-wsl.sh` syncs a pinned, explicit
+subset of manifest projects for ART, Soong, Bionic, required system/external
+libraries, and host tools; it does not sync the full AOSP platform. It checks
+the exact `platform/art` base, applies the patch for the Soong build, and
+reverts it on exit. It emits `libart.so`, host `dex2oat`, provenance,
+checksums, and AOSP notices. Repository projects are initialized with shallow
+history (`repo init --depth=1`). The `dex2oat` artifact is the Linux host tool
+that runs under WSL to generate app OAT files, not target `dex2oat64`. The
+manual GitHub Actions workflow runs the same
+script. The sparse build has not yet completed successfully in this checkout,
+and its actual disk needs remain unmeasured, so the patch outputs and patched
+runtime are not build- or runtime-verified. The current Windows runtime still
+uses interpreter mode.
+
+Set `WINAND_PATCHED_ART_DIR` to a generated or downloaded artifact directory
+to replace the staged APEX `libart.so`. CMake verifies the pinned manifest and
+patch hashes, verifies both x86-64 ELF files and their checksums, and includes
+the replacement hash in the prepared-tree cache key. It then generates the
+regular packed binary plans for the replacement library. The Linux host
+`dex2oat` is copied to `winandsys/aosp-tools/linux-x86/` for manual WSL use;
+Windows does not execute it, and WinAnd does not yet invoke it to compile APK
+DEX files. Matching the artifact's ART revision with the staged Android
+framework image remains necessary for runtime compatibility.
+
+### Stock ART OAT loading status
+
+Stock ART's `DlOpenOatFile` calls `android_dlopen_ext` for executable OAT ELF
+files. Its `OatFileAssistant` checks the OAT's DEX and boot-classpath state
+before ART asks the linker to map the file. WinAnd's guest linker accepts the
+stock call forms (`FORCE_LOAD` with or without `USE_NAMESPACE`) for absolute
+`.odex` paths under the staged `/system` and `/apex` trees, the WinAnd data
+root, or the current app's extracted package directory. It sends an accepted
+file through the existing ELF loader, which requires and validates the
+adjacent packed TLS plan and any syscall plan before mapping translated bytes.
+Paths outside those roots, path traversal, non-`.odex` files, unsupported
+extension flags, and missing files are rejected. The current image cache still
+reuses a mapping when ART force-loads the same canonical path more than once;
+distinct paths receive distinct mappings. Stock ART remains in `-Xint` mode.
+
+This implements the OAT load dispatch boundary, not OAT production. The normal
+AOSP system-image download does not provide the Linux host `dex2oat` executable;
+the optional host tool is currently staged only with a validated
+`WINAND_PATCHED_ART_DIR`. `winand app build` does not yet invoke that tool,
+prepare generated app OAT TLS/syscall plans, package the derived artifacts, or
+publish them into the runtime's dalvik cache. AOSP staging now prepares
+translation plans alongside staged framework/APEX `.odex` files. Consequently
+no app AOT speedup or boot-image compatibility has been verified. ART's own
+OatFileAssistant remains responsible for rejecting stale DEX, boot-image, and
+class-loader-context metadata before the linker callback.
 
 ## Integrity and trust
 

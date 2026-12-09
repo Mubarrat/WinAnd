@@ -1,0 +1,35 @@
+name: Patched AOSP ART artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Linux runner label for the sparse ART and dex2oat source build
+        required: true
+        default: ubuntu-24.04
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-art:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build patched libart.so and dex2oat
+        shell: bash
+        env:
+          WINAND_AOSP_ROOT: ${{ runner.temp }}/aosp
+          WINAND_ART_OUTPUT: ${{ runner.temp }}/art-prebuilts
+          WINAND_ART_ALLOW_NATIVE_LINUX: '1'
+        run: bash scripts/build-art-wsl.sh
+      - name: Package ART artifacts with Linux file modes
+        run: tar -C "${{ runner.temp }}/art-prebuilts" -czf "${{ runner.temp }}/winand-art-prebuilts.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winand-art-prebuilts-${{ github.sha }}
+          path: ${{ runner.temp }}/winand-art-prebuilts.tar.gz
+          if-no-files-found: error
+          retention-days: 90

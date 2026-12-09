@@ -110,10 +110,12 @@ static void check_android_system_namespace() {
         int child_opens{};
         int creates{};
         int links{};
+        int oat_opens{};
         android_namespace_t* system{};
         android_namespace_t* art{};
         android_namespace_t* statsd{};
         android_namespace_t* child{};
+        uint64_t last_extension_flags{};
     } calls;
     const WinAndDlBackend backend{&calls, nullptr, nullptr, nullptr, nullptr,
         [](void* context, const char* name, int flags) noexcept -> void* {
@@ -152,9 +154,16 @@ static void check_android_system_namespace() {
             return true;
         },
         [](void* context, android_namespace_t* library_namespace, const char* name,
-           int flags) noexcept -> void* {
+           int flags, uint64_t extension_flags) noexcept -> void* {
             auto& state = *static_cast<NamespaceCalls*>(context);
+            state.last_extension_flags = extension_flags;
             if (flags != RTLD_NOW) return nullptr;
+            if (!library_namespace && extension_flags == ANDROID_DLEXT_FORCE_LOAD &&
+                std::string_view(name) ==
+                    "/apex/com.android.art/javalib/oat/x86_64/boot.odex") {
+                ++state.oat_opens;
+                return context;
+            }
             if (library_namespace == state.child && std::string_view(name) == "libapp.so") {
                 ++state.child_opens;
                 return context;
@@ -180,6 +189,13 @@ static void check_android_system_namespace() {
     const auto* unknown = android_get_exported_namespace("unknown");
     const auto* opened = android_dlopen_ext("libandroid.so", RTLD_NOW, &options);
     const auto* invalid_flags = android_dlopen_ext("libandroid.so", -1, &options);
+    options.flags = ANDROID_DLEXT_USE_NAMESPACE | ANDROID_DLEXT_FORCE_LOAD;
+    const auto* force_loaded = android_dlopen_ext("libandroid.so", RTLD_NOW, &options);
+    const bool force_load_forwarded = calls.last_extension_flags ==
+        (ANDROID_DLEXT_USE_NAMESPACE | ANDROID_DLEXT_FORCE_LOAD);
+    options.flags = ANDROID_DLEXT_USE_NAMESPACE | ANDROID_DLEXT_RESERVED_ADDRESS;
+    const auto* reserved_address = android_dlopen_ext("libandroid.so", RTLD_NOW, &options);
+    options.flags = ANDROID_DLEXT_USE_NAMESPACE;
     const auto* system_namespace = options.library_namespace;
     options.library_namespace = android_get_exported_namespace("com_android_art");
     const bool distinct = options.library_namespace && options.library_namespace != system_namespace;
@@ -189,21 +205,30 @@ static void check_android_system_namespace() {
     const bool statsd_distinct = options.library_namespace && options.library_namespace != system_namespace &&
         options.library_namespace != art_namespace;
     const auto* statsd = android_dlopen_ext("libstats-fixture.so", RTLD_NOW, &options);
+    options.flags = ANDROID_DLEXT_FORCE_LOAD;
+    options.library_namespace = nullptr;
+    const auto* apex_oat = android_dlopen_ext(
+        "/apex/com.android.art/javalib/oat/x86_64/boot.odex", RTLD_NOW, &options);
+    const bool apex_force_load_forwarded = calls.last_extension_flags == ANDROID_DLEXT_FORCE_LOAD;
     auto* child = android_create_namespace("clns-test", nullptr, "/mnt/C/app/lib", 1,
         "/data:/mnt/expand", calls.system);
     const bool created = child && child == calls.child;
     const bool linked = android_link_namespaces(child, calls.system,
         "libandroid.so:liblog.so");
+    options.flags = ANDROID_DLEXT_USE_NAMESPACE;
     options.library_namespace = child;
     const auto* app_library = android_dlopen_ext("libapp.so", RTLD_NOW, &options);
     options.library_namespace = nullptr;
     const auto* invalid_namespace = android_dlopen_ext("libandroid.so", RTLD_NOW, &options);
     dlerror();
     winand_set_dl_backend(previous);
-    if (unknown || opened != &calls || invalid_flags || worker_namespace != calls.system ||
+    if (unknown || opened != &calls || invalid_flags || force_loaded != &calls ||
+        !force_load_forwarded || reserved_address || worker_namespace != calls.system ||
         !distinct || art != &calls ||
-        !statsd_distinct || statsd != &calls || !created || !linked || app_library != &calls ||
-        invalid_namespace || calls.exported_opens != 3 || calls.creates != 1 ||
+        !statsd_distinct || statsd != &calls || apex_oat != &calls ||
+        !apex_force_load_forwarded || calls.oat_opens != 1 || !created || !linked ||
+        app_library != &calls ||
+        invalid_namespace || calls.exported_opens != 4 || calls.creates != 1 ||
         calls.links != 1 || calls.child_opens != 1) {
         throw std::runtime_error("Guest namespaces did not validate or dispatch their opens: " +
             std::to_string(calls.exported_opens) + "," + std::to_string(calls.creates) + "," +

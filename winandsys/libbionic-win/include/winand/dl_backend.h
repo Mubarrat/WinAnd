@@ -18,7 +18,8 @@ struct WinAndDlBackend {
         uint64_t, const char*, android_namespace_t*) noexcept = nullptr;
     bool (*link_namespaces)(void*, android_namespace_t*, android_namespace_t*,
         const char*) noexcept = nullptr;
-    void* (*open_namespace)(void*, android_namespace_t*, const char*, int) noexcept = nullptr;
+    void* (*open_namespace)(void*, android_namespace_t*, const char*, int,
+        uint64_t) noexcept = nullptr;
 };
 
 extern "C" BIONIC_API const WinAndDlBackend* winand_set_dl_backend(const WinAndDlBackend* backend);
