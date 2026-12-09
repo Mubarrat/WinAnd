@@ -1542,6 +1542,7 @@ struct ArtSession {
     bool first_frame_logged = false;
     bool looper_error_logged = false;
     bool input_error_logged = false;
+    std::uint32_t input_dispatched_mask = 0;
 };
 
 int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std::uint32_t capacity) {
@@ -1768,6 +1769,16 @@ void WINAPI Input(void* opaque, const WinAndInputV1* input) {
             }
             return;
         }
+        const auto input_kind = static_cast<std::uint32_t>(input->kind);
+        const auto input_bit = input_kind < 32 ? std::uint32_t{1} << input_kind : 0;
+        if (input_bit && !(runtime.input_dispatched_mask & input_bit)) {
+            RecordDiagnostic(L"app.input.dispatched", L"activity.input", L"information",
+                L"Win32 input kind " + std::to_wstring(input_kind) +
+                L" was accepted by Android's input dispatch path without a Java exception; "
+                L"dispatched=" + (runtime.input_dispatcher->last_event_dispatched()
+                    ? std::wstring(L"true") : std::wstring(L"false")) + L".");
+            runtime.input_dispatched_mask |= input_bit;
+        }
         runtime.input_error_logged = false;
     } catch (const std::exception& failure) {
         if (!runtime.input_error_logged) {
@@ -1826,6 +1837,13 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
                              L"Unknown failure while rendering the Android Activity.");
             runtime.frame_error_logged = true;
         }
+        return 0;
+    }
+    // WindowManager.addView schedules the first ViewRootImpl traversal. Until
+    // that main-Looper callback attaches the DecorView, Render reports success
+    // with an empty frame so the host keeps its current surface contents.
+    if (!software_frame.pixels || !software_frame.byte_count ||
+        !software_frame.width || !software_frame.height) {
         return 0;
     }
     frame->pixels = software_frame.pixels;

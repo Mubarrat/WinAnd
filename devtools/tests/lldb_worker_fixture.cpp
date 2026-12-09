@@ -51,7 +51,8 @@ int main() {
             const auto command = request.string({L"command"}).value();
             if (command == L"initialize") {
                 respond(id,command,{{L"supportsExceptionInfoRequest",Value{true}}});
-                event(L"initialized");
+                if (request.string({L"arguments", L"clientID"}) != L"omit-initialized")
+                    event(L"initialized");
             } else if (command == L"launch") {
                 Check(request.string({L"arguments",L"env",L"WINAND_ART_JDWP_CONNECT"}).value_or(L"").starts_with(L"127.0.0.1:"), "Replace stale endpoint with private listener");
                 Check(request.string({L"arguments",L"env",L"WINAND_DEVTOOLS_INSPECT"}) == L"1", "Enable inspection");

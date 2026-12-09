@@ -14,6 +14,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using winand::Value;
@@ -163,8 +164,17 @@ public:
         const auto id = ++sequence_;
         SendMessage(Object{{L"seq",Value{id}}, {L"type",Text(L"request")}, {L"command",Text(command)},
             {L"arguments",Value{std::move(arguments)}}});
-        auto response = Take([&](const Value& value) { return value.string({L"type"}) == L"response" &&
-            value.number({L"request_seq"}) == id; });
+        Value response;
+        try {
+            response = Take([&](const Value& value) {
+                return value.string({L"type"}) == L"response" &&
+                    value.number({L"request_seq"}) == id;
+            });
+        } catch (const std::exception& failure) {
+            throw std::runtime_error("DAP command '" +
+                winand::encode_text(command, winand::Encoding::Utf8) +
+                "' did not reply: " + failure.what());
+        }
         if (!Boolean(response, {L"success"})) throw std::runtime_error(winand::encode_text(
             std::wstring(command) + L": " + winand::JsonSerializer::Serialize(response), winand::Encoding::Utf8));
         if (const auto* body = response.lookup({L"body"})) return *body;
@@ -174,14 +184,30 @@ public:
     void EnableReverseFixture() { reverse_fixture_ = true; }
     double ReverseId() const noexcept { return reverse_id_; }
     Value Event(std::wstring_view name) {
-        return Take([&](const Value& value) { return value.string({L"type"}) == L"event" &&
-            value.string({L"event"}) == name; });
+        try {
+            return Take([&](const Value& value) {
+                return value.string({L"type"}) == L"event" &&
+                    value.string({L"event"}) == name;
+            });
+        } catch (const std::exception& failure) {
+            auto detail = std::string("Timed out waiting for DAP event '") +
+                winand::encode_text(name, winand::Encoding::Utf8) + "': " + failure.what();
+            for (const auto& pending : pending_)
+                detail += "\npending: " + winand::encode_text(
+                    winand::JsonSerializer::Serialize(pending), winand::Encoding::Utf8);
+            if (!buffered_.empty()) detail += "\nbuffered: " + buffered_;
+            throw std::runtime_error(std::move(detail));
+        }
     }
-    Value NextEvent() { return Take([](const Value& value) { return value.string({L"type"}) == L"event"; }); }
-    void Initialize() {
-        const auto caps = Call(L"initialize", {{L"adapterID", Text(L"winand")},
+    Value NextEvent(std::chrono::seconds timeout = 0s) {
+        return Take([](const Value& value) { return value.string({L"type"}) == L"event"; }, timeout);
+    }
+    void Initialize(bool worker_omits_initialized = false) {
+        Object arguments{{L"adapterID", Text(L"winand")},
             {L"linesStartAt1", Value{true}}, {L"columnsStartAt1", Value{true}},
-            {L"pathFormat", Text(L"path")}});
+            {L"pathFormat", Text(L"path")}};
+        if (worker_omits_initialized) arguments.emplace(L"clientID", Text(L"omit-initialized"));
+        const auto caps = Call(L"initialize", std::move(arguments));
         Check(Boolean(caps, {L"supportsExceptionInfoRequest"}), "Exception support");
         Event(L"initialized");
     }
@@ -193,10 +219,51 @@ public:
         return pid;
     }
     double Stop(std::wstring_view reason) {
-        const auto event = Event(L"stopped");
-        if (String(event, {L"body", L"reason"}) != reason)
-            throw std::runtime_error("Unexpected stop event: " + winand::encode_text(
-                winand::JsonSerializer::Serialize(event), winand::Encoding::Utf8));
+        const auto event = Take([](const Value& value) {
+            if (value.string({L"type"}) != L"event") return false;
+            const auto name = value.string({L"event"});
+            return name == L"stopped" || name == L"exited" || name == L"terminated";
+        });
+        if (String(event, {L"event"}) != L"stopped") {
+            auto detail = winand::JsonSerializer::Serialize(event);
+            for (const auto& pending : pending_) {
+                if (pending.string({L"type"}) == L"event" &&
+                    pending.string({L"event"}) == L"output") {
+                    detail += L"\noutput: " + pending.string({L"body", L"output"}).value_or(L"");
+                }
+            }
+            throw std::runtime_error("Target ended before debugger stop: " +
+                winand::encode_text(detail, winand::Encoding::Utf8));
+        }
+        if (String(event, {L"body", L"reason"}) != reason) {
+            auto detail = winand::JsonSerializer::Serialize(event);
+            const auto thread = Number(event, {L"body", L"threadId"});
+            if (thread > 0) {
+                try {
+                    const auto stack = Call(L"stackTrace", {{L"threadId", Value{thread}}});
+                    detail += L"\nstackTrace: " + winand::JsonSerializer::Serialize(stack);
+                    const auto frames = Items(stack, {L"stackFrames"});
+                    if (!frames.empty()) {
+                        if (const auto address = frames.front().string({L"instructionPointerReference"})) {
+                            const auto code = Call(L"disassemble", {{L"memoryReference", Text(*address)},
+                                {L"instructionOffset", Value{-4.0}}, {L"instructionCount", Value{8.0}},
+                                {L"resolveSymbols", Value{true}}});
+                            detail += L"\ndisassemble: " + winand::JsonSerializer::Serialize(code);
+                        }
+                    }
+                } catch (const std::exception& failure) {
+                    detail += L"\nstackTrace failed: " + winand::decode_text(failure.what());
+                }
+                try {
+                    const auto exception = Call(L"exceptionInfo", {{L"threadId", Value{thread}}});
+                    detail += L"\nexceptionInfo: " + winand::JsonSerializer::Serialize(exception);
+                } catch (const std::exception& failure) {
+                    detail += L"\nexceptionInfo failed: " + winand::decode_text(failure.what());
+                }
+            }
+            throw std::runtime_error("Unexpected stop event: " +
+                winand::encode_text(detail, winand::Encoding::Utf8));
+        }
         return Number(event, {L"body", L"threadId"});
     }
     Array Stack(double thread) { return Items(Call(L"stackTrace", {{L"threadId", Value{thread}}}), {L"stackFrames"}); }
@@ -238,8 +305,8 @@ private:
             "Read DAP pipe");
         return std::string(bytes, count);
     }
-    template<class Predicate> Value Take(Predicate predicate) {
-        const auto deadline = std::chrono::steady_clock::now() + timeout_;
+    template<class Predicate> Value Take(Predicate predicate, std::chrono::seconds timeout = 0s) {
+        const auto deadline = std::chrono::steady_clock::now() + (timeout > 0s ? timeout : timeout_);
         for (;;) {
             const auto match = std::find_if(pending_.begin(), pending_.end(), predicate);
             if (match != pending_.end()) { auto result = std::move(*match); pending_.erase(match); return result; }
@@ -698,10 +765,11 @@ void UnhandledException(const std::filesystem::path& adapter, const std::filesys
 
 
 // Exercise the public WinAnd endpoint, not a directly started LLDB adapter.
-void LldbBroker(const std::filesystem::path& adapter, const std::filesystem::path& worker, bool tcp) {
+void LldbBroker(const std::filesystem::path& adapter, const std::filesystem::path& worker,
+                bool tcp, bool worker_omits_initialized = false) {
     DapSession session(adapter,tcp,15s,worker);
     session.EnableReverseFixture();
-    session.Initialize();
+    session.Initialize(worker_omits_initialized);
     session.Call(L"launch", {{L"program",Text(worker.wstring())}, {L"mixedDebug",Value{false}},
         {L"sourceFileMap",Value{Object{{L"F:/build",Text(L"C:/source")},{L"F:/build/project",Text(L"C:/source/project")}}}},
         {L"env",Value{Object{{L"winand_art_jdwp_connect",Text(L"stale")},{L"OTHER",Text(L"yes")}}}}});
@@ -765,11 +833,58 @@ void ArtStartup(const std::filesystem::path& adapter, const std::filesystem::pat
     session.Call(L"stackTrace",Thread(java)); session.Call(L"continue",Thread(java)); session.Finish();
 }
 
+void WaitForRuntimeEvent(const std::filesystem::path& adapter,
+                         const std::filesystem::path& program,
+                         std::wstring_view expected, bool tcp) {
+    Check(expected == L"app.frame.rendered",
+        "--wait-event currently supports app.frame.rendered");
+    DapSession session(adapter, tcp, 15s);
+    session.Initialize();
+    session.Call(L"launch", {{L"program", Text(std::filesystem::absolute(program).wstring())},
+        {L"noDebug", Value{true}}, {L"stopOnEntry", Value{false}}});
+    session.Call(L"configurationDone");
+    const auto pid = Number(session.Event(L"process"), {L"body", L"systemProcessId"});
+    Handle target(::OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid)));
+    Check(target.value != nullptr, "Open packaged runtime process");
+
+    const auto deadline = std::chrono::steady_clock::now() + 180s;
+    std::wstring output;
+    for (;;) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw std::runtime_error("Timed out waiting for runtime event 'app.frame.rendered'. Output: " +
+                winand::encode_text(output, winand::Encoding::Utf8));
+        }
+        Value event;
+        try {
+            event = session.NextEvent(5s);
+        } catch (const std::runtime_error& failure) {
+            if (std::string_view(failure.what()).starts_with("DAP message timeout")) continue;
+            throw;
+        }
+        const auto name = String(event, {L"event"});
+        if (name == L"output") {
+            const auto chunk = String(event, {L"body", L"output"});
+            output += chunk;
+            if (chunk.find(L"Rendered the Android Activity through the software fallback at ") !=
+                std::wstring::npos) {
+                std::wcerr << L"Observed app.frame.rendered for process " << pid << L"\n";
+                session.Finish();
+                Check(::WaitForSingleObject(target.value, 10000) == WAIT_OBJECT_0,
+                    "Runtime process did not exit after DAP disconnect");
+                return;
+            }
+        } else if (name == L"exited" || name == L"terminated") {
+            throw std::runtime_error("Packaged process exited before app.frame.rendered. Output: " +
+                winand::encode_text(output, winand::Encoding::Utf8));
+        }
+    }
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        Check(argc >= 3, "Usage: dap_session_tests adapter program [--native|--stop|--source-step|--inspection|--exception|--jdwp|--art] [--tcp] [--source path] [expected-event]");
+        Check(argc >= 3, "Usage: dap_session_tests adapter program [--native|--stop|--source-step|--inspection|--exception|--jdwp|--art|--wait-event name] [--tcp] [--source path] [expected-event]");
         Winsock winsock;
         const auto adapter = std::filesystem::absolute(argv[1]);
         const auto program = std::filesystem::absolute(argv[2]);
@@ -781,10 +896,13 @@ int wmain(int argc, wchar_t** argv) {
             if (arg == L"--tcp") tcp = true;
             else if (arg == L"--worker") { Check(i + 1 < argc, "Missing --worker value"); worker = std::filesystem::absolute(argv[++i]); }
             else if (arg == L"--source") { Check(i + 1 < argc, "Missing --source value"); source = argv[++i]; }
+            else if (arg == L"--wait-event") { Check(i + 1 < argc, "Missing --wait-event value"); mode = arg; expected = argv[++i]; }
             else if (arg.starts_with(L"--")) { Check(mode.empty(), "Multiple test modes"); mode = arg; }
-            else expected = arg;
+            else if (expected.empty()) expected = arg;
+            else Check(false, "Unexpected extra argument");
         }
         if (mode == L"--lldb-broker") LldbBroker(adapter,program,tcp);
+        else if (mode == L"--lldb-broker-no-initialized") LldbBroker(adapter,program,tcp,true);
         else if (mode == L"--lldb-native") { Check(!worker.empty(),"Missing LLDB worker"); LldbNative(adapter,worker,program,source); }
         else if (mode == L"--jdwp") JavaProtocol(adapter, tcp);
         else if (mode == L"--mixed-art") ArtStartup(adapter, program, tcp);
@@ -795,6 +913,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (mode == L"--source-checksum") SourceChecksum(adapter, program, source, tcp);
         else if (mode == L"--inspection") NativeInspection(adapter, program, source, tcp);
         else if (mode == L"--exception") UnhandledException(adapter, program, tcp);
+        else if (mode == L"--wait-event") WaitForRuntimeEvent(adapter, program, expected, tcp);
         else { Check(mode.empty() || mode == L"--native", "Unknown test mode"); Diagnostic(adapter, program, source, mode == L"--native", tcp, expected); }
         return 0;
     } catch (const std::exception& failure) { std::cerr << failure.what() << '\n'; return 1; }

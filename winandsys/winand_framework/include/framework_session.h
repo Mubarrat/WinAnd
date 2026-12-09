@@ -12,8 +12,6 @@
 
 namespace winand::framework {
 
-class StartupWindow;
-
 class WINAND_FRAMEWORK_API Session {
 public:
     Session();
@@ -22,12 +20,12 @@ public:
     Session& operator=(const Session&) = delete;
 
     int Start(const WinAndGuestV1& guest, std::wstring& error);
+    void Stop() noexcept;
     void Surface(const WinAndSurfaceV1* surface) const;
     void Activity(WinAndActivityV1 state) const;
     void Input(const WinAndInputV1& input) const;
     int Frame(WinAndFrameV1& frame) const;
-    int RunWindow(const wchar_t* host_exe, std::wstring& error,
-                  StartupWindow* startup_window = nullptr);
+    int RunWindow(const WinAndGuestV1& guest, std::wstring& error);
 
 private:
     HMODULE module_ = nullptr;

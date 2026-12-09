@@ -82,7 +82,9 @@ bool BuiltinDisplayEventConnection::ReplyWithContext(uint32_t code,
     ParcelWriter writer(result);
     if (code == 1) {
         writer.WriteU32(0); // AIDL no-exception marker.
-        writer.WriteU32(1); // Non-null Parcelable marker for the out BitTube.
+        // The generated AIDL reply writes the nullable BitTube parcelable marker
+        // before its two file descriptors and Binder object metadata.
+        writer.WriteU32(1);
         if (!context.CreateDisplayEventChannel(caller_pid, result, metadata)) return false;
         return true;
     }

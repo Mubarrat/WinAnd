@@ -11,6 +11,9 @@
 #include "winand/binder/services/activity_manager.hpp"
 #include "winand/binder/services/locale_manager.hpp"
 #include "winand/binder/services/input_method_manager.hpp"
+#include "winand/binder/services/content_service.hpp"
+#include "winand/binder/services/activity_task_manager.hpp"
+#include "winand/binder/activity_launch.hpp"
 
 #include <array>
 #include <cstddef>
@@ -340,16 +343,23 @@ bool broker_provides_surface_composer_event_channel(const winand::ipc::BrokerLea
 
     BinderTransportReply channel_header{};
     std::memcpy(&channel_header, channel_reply.data(), sizeof(channel_header));
-    if (channel_header.status || channel_header.payload_bytes != 68 ||
+    if (channel_header.status || channel_header.payload_bytes != 72 ||
         channel_header.ancillary_bytes < sizeof(BinderTransportAncillaryHeader))
         return fail("stealReceiveChannel reply metadata is invalid");
     const size_t channel_parcel = sizeof(channel_header) + channel_header.read_bytes;
-    uint32_t no_exception{}, receive_type{}, send_type{};
+    uint32_t no_exception{}, present{}, receive_type{}, send_type{};
     std::memcpy(&no_exception, channel_reply.data() + channel_parcel, 4);
-    std::memcpy(&receive_type, channel_reply.data() + channel_parcel + 4, 4);
-    std::memcpy(&send_type, channel_reply.data() + channel_parcel + 28, 4);
-    if (no_exception || receive_type != 0x66640085 || send_type != 0x66640085)
+    std::memcpy(&present, channel_reply.data() + channel_parcel + 4, 4);
+    std::memcpy(&receive_type, channel_reply.data() + channel_parcel + 8, 4);
+    std::memcpy(&send_type, channel_reply.data() + channel_parcel + 32, 4);
+    if (no_exception || present != 1 || receive_type != 0x66642a85 ||
+        send_type != 0x66642a85)
         return fail("Binder FD objects are missing");
+    uint64_t receive_offset{}, send_offset{};
+    std::memcpy(&receive_offset, channel_reply.data() + channel_parcel + 56, sizeof(receive_offset));
+    std::memcpy(&send_offset, channel_reply.data() + channel_parcel + 64, sizeof(send_offset));
+    if (receive_offset != 8 || send_offset != 32)
+        return fail("Binder FD object offsets are not aligned or valid");
 
     const size_t auxiliary_offset = sizeof(channel_header) + channel_header.read_bytes +
         channel_header.payload_bytes;
@@ -364,7 +374,7 @@ bool broker_provides_surface_composer_event_channel(const winand::ipc::BrokerLea
     std::memcpy(records.data(), ancillary + sizeof(ancillary_header), sizeof(records));
     const auto* receive_record = &records[0];
     const size_t protocol_info_offset = receive_record->protocol_info_offset;
-    if (receive_record->object_offset != 4 ||
+    if (receive_record->object_offset != 8 ||
         receive_record->protocol_info_size != sizeof(WSAPROTOCOL_INFOW) ||
         protocol_info_offset > channel_header.ancillary_bytes ||
         sizeof(WSAPROTOCOL_INFOW) > channel_header.ancillary_bytes - protocol_info_offset)
@@ -430,6 +440,68 @@ void append_test_interface_token(std::vector<std::byte>& data, std::u16string_vi
 
 bool typed_service_replies_match_aidl_wire_layout() {
     using namespace winand::ipc::binder;
+
+    const auto start_activity_request = [](std::u16string_view package,
+                                           std::u16string_view component) {
+        auto request = std::vector<std::byte>{};
+        append_test_u32(request, 0);
+        append_test_u32(request, UINT32_MAX);
+        append_test_interface_token(request, u"android.app.IActivityTaskManager");
+        append_test_u32(request, kernel::binder_object_type);
+        append_test_u32(request, 0);
+        append_test_u64(request, 1);
+        append_test_u64(request, 0);
+        append_test_string16(request, package);
+        append_test_u32(request, UINT32_MAX); // Null calling feature ID.
+        append_test_u32(request, 1); // Non-null Intent.
+        append_test_u32(request, UINT32_MAX); // Null action.
+        append_test_u32(request, 0); // Null Uri.
+        append_test_u32(request, UINT32_MAX); // Null MIME type.
+        append_test_u32(request, UINT32_MAX); // Null identifier.
+        append_test_u32(request, 0); // Intent flags.
+        append_test_u32(request, 0); // Extended flags.
+        append_test_u32(request, UINT32_MAX); // Null package override.
+        append_test_string16(request, package);
+        append_test_string16(request, component);
+        return request;
+    };
+    {
+        auto request = start_activity_request(u"org.breezyweather",
+                                              u".p004ui.search.SearchActivity");
+        std::vector<std::byte> reply;
+        uint64_t data_size = 0;
+        uint64_t offsets_size = 0;
+        uint64_t offsets_offset = 0;
+        if (!BuiltinActivityTaskManager::ReplyWithController(
+                2, request, 0, reply, data_size, offsets_size, offsets_offset) ||
+            data_size != reply.size() || offsets_size != 0 ||
+            reply.size() < sizeof(winand::ipc::binder::ActivityLaunchReplyHeader) +
+                2 * sizeof(uint32_t)) {
+            std::cerr << "ActivityTaskManager did not return an explicit launch request\n";
+            return false;
+        }
+        winand::ipc::binder::ActivityLaunchReplyHeader launch{};
+        std::memcpy(&launch, reply.data() + 2 * sizeof(uint32_t), sizeof(launch));
+        if (launch.magic != winand::ipc::binder::activity_launch_reply_magic ||
+            launch.version != winand::ipc::binder::activity_launch_reply_version ||
+            launch.package_units != std::u16string_view(u"org.breezyweather").size() ||
+            launch.class_units != std::u16string_view(u"org.breezyweather.p004ui.search.SearchActivity").size()) {
+            std::cerr << "ActivityTaskManager returned invalid launch metadata\n";
+            return false;
+        }
+    }
+    {
+        auto request = start_activity_request(u"org.breezyweather", u"org.other.Activity");
+        std::vector<std::byte> reply;
+        uint64_t data_size = 0;
+        uint64_t offsets_size = 0;
+        uint64_t offsets_offset = 0;
+        if (BuiltinActivityTaskManager::ReplyWithController(
+                2, request, 0, reply, data_size, offsets_size, offsets_offset)) {
+            std::cerr << "ActivityTaskManager accepted an out-of-package Activity launch\n";
+            return false;
+        }
+    }
     constexpr std::u16string_view jobs_descriptor = u"android.app.job.IJobScheduler";
     const auto request_for = [](std::u16string_view descriptor) {
         std::vector<std::byte> request;
@@ -499,7 +571,12 @@ bool typed_service_replies_match_aidl_wire_layout() {
     if (exception_marker != 0 || has_navigation_bar != 0) return false;
 
     const auto display_request = request_for(u"android.hardware.display.IDisplayManager");
-    for (const uint32_t code : {4u, 5u}) {
+    const auto display_info = BuiltinDisplayManager::Handle(GetDisplayInfo{}, 0);
+    if (!display_info || display_info->flags != (1u << 10)) {
+        std::cerr << "Virtual display did not suppress unsupported touch feedback\n";
+        return false;
+    }
+    for (const uint32_t code : {4u, 5u, 7u}) {
         std::vector<std::byte> display_reply;
         if (!BuiltinDisplayManager::Reply(code, display_request, display_reply) ||
             display_reply.size() != sizeof(uint32_t)) {
@@ -551,6 +628,43 @@ bool typed_service_replies_match_aidl_wire_layout() {
     if (BuiltinInputMethodManager::Reply(1, malformed_input_method_request,
                                          input_method_reply)) {
         std::cerr << "InputMethodManager accepted a truncated addClient request\n";
+        return false;
+    }
+
+    auto content_observer_request = request_for(u"android.content.IContentService");
+    ParcelWriter content_observer_writer(content_observer_request);
+    content_observer_writer.WriteU32(1); // Non-null typed Uri.
+    content_observer_writer.WriteU32(1); // Uri.TYPE_ID_STRING.
+    content_observer_writer.WriteString8("content://settings/system");
+    content_observer_writer.WriteU32(1); // notifyForDescendants.
+    content_observer_writer.WriteU32(kernel::binder_object_type);
+    content_observer_writer.WriteU32(kernel::flat_binder_flag_accepts_fds);
+    content_observer_writer.WriteU64(0x1234);
+    content_observer_writer.WriteU64(0x5678);
+    content_observer_writer.WriteU32(0); // userHandle.
+    content_observer_writer.WriteU32(35); // targetSdkVersion.
+    std::vector<std::byte> content_observer_reply;
+    if (!BuiltinContentService::Reply(2, content_observer_request,
+                                      content_observer_reply) ||
+        content_observer_reply.size() != sizeof(uint32_t)) {
+        std::cerr << "ContentService.registerContentObserver reply failed\n";
+        return false;
+    }
+    uint32_t content_observer_exception{};
+    std::memcpy(&content_observer_exception, content_observer_reply.data(),
+                sizeof(content_observer_exception));
+    if (content_observer_exception != 0) return false;
+
+    auto malformed_content_observer_request =
+        request_for(u"android.content.IContentService");
+    ParcelWriter malformed_content_observer_writer(malformed_content_observer_request);
+    malformed_content_observer_writer.WriteU32(1);
+    malformed_content_observer_writer.WriteU32(1);
+    malformed_content_observer_writer.WriteString8("content://settings/system");
+    malformed_content_observer_writer.WriteU32(1);
+    if (BuiltinContentService::Reply(2, malformed_content_observer_request,
+                                     content_observer_reply)) {
+        std::cerr << "ContentService accepted a truncated observer Binder\n";
         return false;
     }
 
@@ -654,6 +768,25 @@ bool typed_service_replies_match_aidl_wire_layout() {
     if (!BuiltinWindowSession::Reply(5, relayout_request, relayout_async_reply) ||
         !relayout_async_reply.empty()) {
         std::cerr << "WindowSession.relayoutAsync emitted a reply for an oneway call\n";
+        return false;
+    }
+
+    auto back_callback_request = request_for(u"android.view.IWindowSession");
+    ParcelWriter back_callback_writer(back_callback_request);
+    for (uint32_t index = 0; index < 8; ++index)
+        back_callback_writer.WriteU32(index == 0 ? kernel::binder_object_type : 0);
+    std::vector<std::byte> back_callback_reply;
+    if (!BuiltinWindowSession::Reply(37, back_callback_request, back_callback_reply) ||
+        !back_callback_reply.empty()) {
+        std::cerr << "WindowSession.setOnBackInvokedCallbackInfo one-way dispatch failed\n";
+        return false;
+    }
+    auto malformed_back_callback_request = request_for(u"android.view.IWindowSession");
+    ParcelWriter malformed_back_callback_writer(malformed_back_callback_request);
+    malformed_back_callback_writer.WriteU32(kernel::binder_object_type);
+    if (BuiltinWindowSession::Reply(37, malformed_back_callback_request,
+                                    back_callback_reply)) {
+        std::cerr << "WindowSession accepted a truncated back callback update\n";
         return false;
     }
 

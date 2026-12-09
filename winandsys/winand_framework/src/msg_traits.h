@@ -10,6 +10,8 @@
 
 namespace winand::framework {
 
+inline constexpr UINT WM_WINAND_RUNTIME_EVENT = WM_APP + 0x51;
+
 template<class Fn, class... Args>
 constexpr std::optional<LRESULT> InvokeMsgHandler(Fn&& fn, Args&&... args) noexcept {
     using Ret = std::invoke_result_t<Fn, Args...>;
@@ -611,6 +613,21 @@ struct MsgTraits<WM_CHAR> {
 };
 
 template<>
+struct MsgTraits<WM_IME_COMPOSITION> {
+    template<class Impl>
+    static constexpr bool CanHandle = requires(Impl& impl, CWnd window, WPARAM value, LPARAM flags) {
+        impl.OnImeComposition(window, value, flags);
+    };
+
+    static std::optional<LRESULT> Dispatch(auto& impl, CWnd window, WPARAM value, LPARAM data) noexcept {
+        return InvokeMsgHandler(
+            [&](WPARAM composition, LPARAM flags) {
+                return impl.OnImeComposition(window, composition, flags);
+            }, value, data);
+    }
+};
+
+template<>
 struct MsgTraits<WM_SETFOCUS> {
     template<class Impl>
     static constexpr bool CanHandle = requires(Impl& impl, CWnd window, HWND prevFocus) {
@@ -804,6 +821,19 @@ struct MsgTraits<WM_TIMER> {
 };
 
 template<>
+struct MsgTraits<WM_WINAND_RUNTIME_EVENT> {
+    template<class Impl>
+    static constexpr bool CanHandle = requires(Impl& impl, CWnd window, UINT event) {
+        impl.OnRuntimeEvent(window, event);
+    };
+
+    static std::optional<LRESULT> Dispatch(auto& impl, CWnd window, WPARAM word, LPARAM) noexcept {
+        return InvokeMsgHandler([&](UINT event) { return impl.OnRuntimeEvent(window, event); },
+                                static_cast<UINT>(word));
+    }
+};
+
+template<>
 struct MsgTraits<WM_SETFONT> {
     template<class Impl>
     static constexpr bool CanHandle = requires(Impl& impl, CWnd window, HFONT font, bool redraw) {
@@ -907,7 +937,7 @@ using DefaultMessages = MessageList<
     WM_SETFOCUS, WM_KILLFOCUS, WM_ACTIVATE, WM_ENABLE, WM_GETDLGCODE,
     WM_COMMAND, WM_SYSCOMMAND, WM_NOTIFY, WM_DRAWITEM, WM_MEASUREITEM,
     WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_CTLCOLORBTN,
-    WM_HSCROLL, WM_VSCROLL, WM_TIMER,
+    WM_HSCROLL, WM_VSCROLL, WM_TIMER, WM_WINAND_RUNTIME_EVENT,
     WM_SETFONT, WM_GETFONT, WM_SETTEXT, WM_CONTEXTMENU, //WM_DROPFILES,
     WM_THEMECHANGED, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_DWMCOMPOSITIONCHANGED, WM_DWMCOLORIZATIONCOLORCHANGED
 >;

@@ -13,6 +13,7 @@ std::optional<DisplayInfo> BuiltinDisplayManager::Handle(
     const uint32_t width = static_cast<uint32_t>(std::max(1, GetSystemMetrics(SM_CXSCREEN)));
     const uint32_t height = static_cast<uint32_t>(std::max(1, GetSystemMetrics(SM_CYSCREEN)));
     DisplayInfo info{};
+    info.flags = 1u << 10; // Display.FLAG_TOUCH_FEEDBACK_DISABLED: this host has no audio service.
     info.appWidth = width;
     info.appHeight = height;
     info.smallestNominalAppWidth = width;
@@ -66,6 +67,7 @@ bool BuiltinDisplayManager::HandleRaw(uint32_t code, ParcelReader& reader,
     switch (code) {
     case 4: // registerCallback: the virtual display is static for the app session.
     case 5: // registerCallbackWithEventMask: no changes can occur without a display backend.
+    case 7: // Staged framework uses transaction 7 for callback registration with an event mask.
         writer.WriteU32(0); // AIDL no-exception reply; listener callbacks are not retained.
         return true;
     case 53: // setDisplayIdToMirror: mirroring is owned by the desktop host.

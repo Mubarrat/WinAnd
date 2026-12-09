@@ -47,8 +47,8 @@ Activity is the next milestone. Think of it as Wine for Android on Windows.
 | Windows launcher | Inspect and package APKs and bundles, select a runtime, and open the Win32 host. |
 | Android native code | ELF fixtures cover relocations, dynamic TLS, unwinding, guest GS translation, and inline Linux syscalls. Bionic coverage is partial and includes Windows-backed IPv4 and IPv6 interface enumeration. |
 | Stock ART | The packaged Breezy Weather launch resolves the staged ART and framework ELF dependency graphs and starts the Android 17 x86-64 VM in interpreter-only mode. ART JIT remains disabled until runtime-generated code receives the same verified FS/GS/syscall handling as staged ELF code. |
-| VM and app launch | Packaged launches read manifest metadata from the PE version resource. Direct `winand app run` launches pass package identity and launcher metadata through the versioned runtime ABI and stage APK bytes. The ART bridge creates the app class loader, `LoadedApk`, and app `ContextImpl`; APK native libraries are prepared and mapped. ART worker-thread linker namespace APIs are routed through the runtime backend. Package data directories are created under the configured data mount, and `ApplicationInfo.dataDir` uses `/data/user/0/<package>`. `realpath()` keeps resolved paths inside their guest mount. DevTools confirms database initialization, AndroidX Startup, and the launcher Activity reaching resume. The software path renders and uploads a Breezy Weather Activity frame. During startup, the full-size app window shows the packaged icon centered on a splash background, then hands off at the same screen position to the Android host. |
-| Binder and display | The out-of-process broker supports a tested subset of ServiceManager and Binder transport. A split C++20 AIDL engine uses compile-time service registration and named, layout-checked Binder command definitions for partial typed display, locale, sensor, activity, notification, PackageManager, ActivityClientController, Connectivity, JobScheduler, and SurfaceComposer implementations. SurfaceComposer transfers display-event sockets as correctly typed Binder FD objects; the runtime imports them and receives a `requestNextVsync` transaction. A first software frame is verified, while complete Binder driver semantics, Android service coverage, WindowManager session operations, direct Android GPU rendering, and ongoing frame scheduling remain incomplete. |
+| VM and app launch | Packaged launches read manifest metadata from the PE version resource. Direct `winand app run` launches pass package identity and launcher metadata through the versioned runtime ABI and stage APK bytes. The ART bridge creates the app class loader, `LoadedApk`, and app `ContextImpl`; APK native libraries are prepared and mapped. ART worker-thread linker namespace APIs are routed through the runtime backend. Package data directories are created under the configured data mount, and `ApplicationInfo.dataDir` uses `/data/user/0/<package>`. `realpath()` keeps resolved paths inside their guest mount. DevTools confirms database initialization, AndroidX Startup, and the launcher Activity reaching resume. The software path renders and uploads a Breezy Weather Activity frame. A single full-size app window shows the packaged round icon during ART startup; its first Android frame fades in over the splash. |
+| Binder and display | The out-of-process broker supports a tested subset of ServiceManager and Binder transport. A split C++20 AIDL engine uses compile-time service registration and named, layout-checked Binder command definitions for partial typed display, locale, sensor, activity, notification, PackageManager, ActivityClientController, Connectivity, JobScheduler, and SurfaceComposer implementations. SurfaceComposer transfers display-event sockets as correctly typed Binder FD objects; the runtime imports them and receives a `requestNextVsync` transaction. A first software frame is verified, while complete Binder driver semantics, Android service coverage, real WindowManager/InputChannel delivery, direct Android GPU rendering, and Choreographer-driven redraw scheduling remain incomplete. |
 
 See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import checks, and DevTools launch setup.
 
@@ -150,13 +150,28 @@ window lifecycle are not implemented. See the
 [NT namespace and Binder design](docs/design/2-nt-namespace-binder.md) for the
 supported protocol and remaining gaps.
 
-## Next milestones
+## Current runtime work
 
-1. Verify the packaged APK class-loading, Application, and launcher Activity path with Breezy Weather.
-2. Implement Android main-Looper message dispatch, display/window services, and live input delivery.
-3. Verify the Activity's software-rendered first frame in the Windows host, then make redraws and lifecycle transitions work.
+The current Breezy Weather path creates the app context and launcher Activity,
+resumes it, and uploads software-rendered frames into the Win32 window. Mouse,
+keyboard, and committed IME text are queued to the Android runtime thread and
+sent directly to the launcher Activity. ART startup, main-Looper dispatch,
+input handling, and software rendering run off the Win32 message thread.
+Completed software frames are borrowed until the UI thread uploads or drops
+them; the runtime waits for that acknowledgement before rendering into the same
+buffer again. D3D still uploads software-rendered pixels, so this removes one
+host copy but is not the direct-GPU rendering path.
+This is not yet the normal Android window/input pipeline: Android
+`InputChannel`/`ViewRootImpl` delivery and invalidation-driven Choreographer
+scheduling are incomplete. A 16 ms Win32 timer still requests frames, and
+swap-chain upload/presentation remains on the window thread. The search-screen
+interaction gate has not been verified.
 
-See the [roadmap](docs/ROADMAP.md) for proposed desktop integration, diagnostics, and framework work.
+Remaining work includes moving frame scheduling to Android Choreographer,
+implementing Android's input-channel pipeline, validating interactive input
+with Breezy Weather, implementing direct GPU presentation, adding a hash-keyed
+ART AOT cache, and safely translating JIT-generated code before enabling ART
+JIT. See the [roadmap](docs/ROADMAP.md) for current status and limitations.
 
 
 ## Repository layout

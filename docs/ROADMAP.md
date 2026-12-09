@@ -63,11 +63,21 @@ GPU requests select a Bitmap software fallback. DevTools now confirms that
 Breezy Weather renders an Activity frame at 1008x729 and uploads it to the
 visible 1024x768 Win32 host window. The fallback attaches DecorView through a
 constructed `ViewRootImpl`'s `AttachInfo`, draws into a software Canvas, reads
-Bitmap pixels to CPU memory, and uploads them with `UpdateSubresource`. This
-is a working first-frame path, not Android's normal WindowManager/Surface
-pipeline. Permission-dialog attachment still logs `DeadSystemException` while
-registering a display listener. Direct Android GPU rendering into the Win32
-surface and ongoing Android frame scheduling remain unimplemented. The previous
+Bitmap pixels to CPU memory, and uploads them with `UpdateSubresource`. The host
+releases the borrowed frame buffer after that upload, before waiting for the
+vsynced swap-chain present. This is a working first-frame path, not Android's
+normal WindowManager/Surface pipeline. DevTools showed a display
+callback/event-mask request on `IDisplayManager` transaction 7; the broker now
+replies successfully to that transaction and a CTest regression covers it. The
+subsequent dialog/search click has not yet been verified. Win32 mouse, wheel,
+keyboard, text, and IME
+events are translated to Activity input callbacks; losing mouse capture sends
+`ACTION_CANCEL`. The Breezy Weather search-screen click gate remains unverified.
+The broker also resolves `content` to a typed AOSP `IContentService` handler for
+observer registration and unregistration. It does not retain subscriptions or
+deliver provider change notifications.
+Direct Android GPU rendering into the Win32 surface and invalidation-driven
+Android frame scheduling remain unimplemented. The previous
 `NativeDisplayEventReceiver` null-VM and `ArtMethod` failures no longer
 reproduce in the latest launch path.
 
@@ -544,10 +554,12 @@ ART worker threads. The runtime now binds its directly created JavaVM into the
 exported AOSP `AndroidRuntime::mJavaVM` slot; the previous null dereference in
 `NativeDisplayEventReceiver` cleanup no longer reproduces. The broker has a
 tested SurfaceComposer connection and socket-record channel implementation.
-Its BitTube FD objects now use the AOSP `BINDER_TYPE_FD` value; DevTools
-confirms both descriptors import and the guest sends `requestNextVsync`. With
-a writable `WINAND_DATA` mount, Breezy Weather reaches SQLite initialization
-and initializes its databases. AndroidX Startup skips the optional
+Its BitTube FD objects use the AOSP `BINDER_TYPE_FD` value, and the
+`stealReceiveChannel` reply includes the non-null Parcelable marker before the
+FD objects. `winandsys.runtime_namespace` verifies their offsets, import, and
+VSync socket delivery. With a writable `WINAND_DATA` mount, the DevTools DAP
+`app.frame.rendered` check passes for packaged Breezy Weather after the
+runtime-thread handoff. AndroidX Startup skips the optional
 `ProcessLifecycleInitializer` when provider discovery is unavailable and
 completes four other initializers. A DevTools launch creates and resumes
 Breezy Weather's launcher Activity, renders a 1008x729 software frame, and
@@ -557,16 +569,33 @@ attachment using a constructed `ViewRootImpl`'s `AttachInfo`; it does not
 implement a real Android `WindowManager`/`Surface` pipeline. Permission-dialog
 attachment still encounters a display-listener `DeadSystemException`. Direct
 GPU rendering through Android `ANativeWindow`/BufferQueue and EGL/GLES into a
-shareable D3D resource remains unimplemented. Native-poll/Choreographer
-integration, complete window services, live input, and
-ongoing lifecycle behavior remain incomplete. See the
+shareable D3D resource remains unimplemented. The native host redraws through a
+16 ms Win32 timer and presents through the vsynced swap chain. ART startup,
+main-Looper pumping, input dispatch, and software drawing run on a dedicated
+Android runtime thread. The host queues Win32 input and frame requests, then
+borrows the renderer's persistent software pixel buffer until the window
+thread uploads or drops it. The runtime waits for this acknowledgement before
+rendering again, removing one full-frame host copy; swap-chain upload and
+presentation still run on the window thread. Frames remain
+timer-requested rather than scheduled from Choreographer invalidations.
+Native-poll/Choreographer integration, complete window services, Android
+`InputChannel`/`ViewRootImpl` input delivery, and ongoing lifecycle behavior
+remain incomplete. The native host converts pointer events to Android
+mouse-source `MotionEvent`s with mouse pointer properties, then dispatches
+them directly to the launcher Activity. It maps common Windows keys to Android `KeyEvent`s, preserving
+modifier state, source, repeat count, scan code, and press/release timing.
+`WM_CHAR` text and committed `WM_IME_COMPOSITION` result strings are forwarded
+through the Activity's focused View `InputConnection` when available. This
+direct Activity dispatch is an initial interaction path, not the Android input
+channel pipeline. A DevTools click on “Add a new location” is handled and reaches
+the app's content-observer Binder calls, but the captured frame remains on the
+Locations screen. The search-screen interaction gate has not passed. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).
 
-The launcher now creates a full-size app window with the packaged Android
-`roundIcon` centered on a splash background (falling back to `icon`) before
-synchronous ART startup. The Android host replaces the splash at the same
-screen position after class loading and Activity initialization. This is a
-launch splash, not the Android Activity frame. ART
+The native host creates its app window before synchronous ART startup, so the
+packaged Android `roundIcon` (falling back to `icon`) stays in the same HWND as
+the runtime initializes. The first Android frame fades over the splash after it
+arrives. This is a launch splash, not the Android Activity frame. ART
 still runs with `-Xint`: the AOSP x86-64 JIT emits GS-based
 thread accesses, but generated code does not pass through the staged ELF
 FS/GS/syscall translator. Runtime JIT code publication and verified

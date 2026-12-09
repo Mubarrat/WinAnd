@@ -1,6 +1,7 @@
 #pragma once
 
 #include "android_engine.h"
+#include "art_input_mapping.h"
 
 #include <string>
 
@@ -12,6 +13,7 @@ class ArtInputDispatcher final {
 public:
     bool Dispatch(JavaVmSession& vm, const WinAndInputV1& input,
                   std::wstring& error);
+    bool last_event_dispatched() const noexcept { return last_event_dispatched_; }
 
 private:
     bool DispatchPointer(JavaVmSession& vm, const WinAndInputV1& input,
@@ -20,9 +22,13 @@ private:
                        std::wstring& error);
     bool DispatchKey(JavaVmSession& vm, const WinAndInputV1& input,
                      std::wstring& error);
+    bool DispatchText(JavaVmSession& vm, const WinAndInputV1& input,
+                      std::wstring& error);
 
-    unsigned long long pointer_down_time_ = 0;
-    bool pointer_down_ = false;
+    MousePointerState pointer_state_;
+    KeyDownTimes key_down_times_;
+    Utf16InputDecoder text_decoder_;
+    bool last_event_dispatched_ = false;
 };
 
 } // namespace winand::runtime

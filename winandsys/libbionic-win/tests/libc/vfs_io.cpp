@@ -1481,6 +1481,29 @@ void epoll_rearms_oneshot_registration_and_preserves_guest_data() {
     require(close(waiter) == 0 && close(counter) == 0);
 }
 
+void epoll_registers_guest_socketpair_for_display_event_delivery() {
+    int sockets[2]{-1, -1};
+    require(bionic_socketpair(BIONIC_AF_UNIX,
+        BIONIC_SOCK_STREAM | BIONIC_SOCK_NONBLOCK | BIONIC_SOCK_CLOEXEC, 0, sockets) == 0);
+    const int waiter = epoll_create1(EPOLL_CLOEXEC);
+    require(waiter >= 3);
+
+    epoll_event registration{};
+    registration.events = EPOLLIN;
+    registration.data.u64 = 0x7673796e;
+    const int added = epoll_ctl(waiter, EPOLL_CTL_ADD, sockets[0], &registration);
+    const auto sent = write(sockets[1], "vsync", 5);
+    epoll_event ready_event{};
+    const int ready = epoll_wait(waiter, &ready_event, 1, 1000);
+    char bytes[8]{};
+    const auto received = read(sockets[0], bytes, sizeof(bytes));
+
+    require(added == 0 && sent == 5 && ready == 1 &&
+            ready_event.events == EPOLLIN && ready_event.data.u64 == registration.data.u64);
+    require(received == 5 && std::string_view(bytes, 5) == "vsync");
+    require(close(waiter) == 0 && close(sockets[0]) == 0 && close(sockets[1]) == 0);
+}
+
 void raw_guest_epoll_observes_eventfd_readiness() {
     // Arrange
     const auto counter = static_cast<int>(winand_guest_raw_syscall(290, 0, EFD_NONBLOCK, 0, 0, 0, 0));
@@ -2981,6 +3004,7 @@ void run_vfs_io_tests() {
     poll_reports_pipe_data_hangup_and_invalid_descriptors();
     loopback_socket_integrates_with_guest_descriptors();
     epoll_rearms_oneshot_registration_and_preserves_guest_data();
+    epoll_registers_guest_socketpair_for_display_event_delivery();
     raw_guest_epoll_observes_eventfd_readiness();
     epoll_keeps_registration_until_last_duplicate_closes();
     udp_reports_source_address_and_discards_truncated_tail();

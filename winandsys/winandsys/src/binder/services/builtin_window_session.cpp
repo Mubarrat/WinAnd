@@ -119,6 +119,12 @@ bool HasValidWindowSessionRequest(uint32_t code, ParcelReader& reader) {
     if (code == 6 || code == 7 || code == 9 || code == 10)
         return reader.Remaining() >= 24;
     if (code == 8) return reader.Remaining() >= 24;
+    // Android 17 calls these one-way updates as part of attaching and updating
+    // a ViewRootImpl. The window binder is 24 bytes and the nullable callback
+    // parcelable contributes at least its 32-bit presence marker.
+    if (code == 37) return reader.Remaining() >= 24 + sizeof(uint32_t);
+    // InputTransferToken and the nullable callback parcelable are typed objects.
+    if (code == 38) return reader.Remaining() >= 2 * sizeof(uint32_t);
     return false;
 }
 
@@ -127,7 +133,8 @@ bool HasValidWindowSessionRequest(uint32_t code, ParcelReader& reader) {
 bool BuiltinWindowSession::Reply(uint32_t code,
                                 std::span<const std::byte> parcel,
                                 std::vector<std::byte>& result) {
-    if (code < 2 || code > 10) return Base::Reply(code, parcel, result);
+    if ((code < 2 || code > 10) && code != 37 && code != 38)
+        return Base::Reply(code, parcel, result);
 
     ParcelReader reader(parcel);
     if (!reader.template VerifyInterfaceToken<"android.view.IWindowSession">() ||
@@ -137,7 +144,8 @@ bool BuiltinWindowSession::Reply(uint32_t code,
 
     result.clear();
     ParcelWriter writer(result);
-    if (code == 5 || code == 6 || code == 7 || code == 9 || code == 10)
+    if (code == 5 || code == 6 || code == 7 || code == 9 || code == 10 ||
+        code == 37 || code == 38)
         return true;
 
     writer.WriteU32(0); // AIDL no-exception marker.

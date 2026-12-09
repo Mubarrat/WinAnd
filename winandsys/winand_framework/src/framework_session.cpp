@@ -27,10 +27,15 @@ int ValidateGuest(const WinAndGuestV1& guest, std::wstring& error) {
 Session::Session() = default;
 
 Session::~Session() {
-    if (session_)
-        engine_->stop(session_);
+    Stop();
     if (module_)
         FreeLibrary(module_);
+}
+
+void Session::Stop() noexcept {
+    if (!session_ || !engine_ || !engine_->stop) return;
+    engine_->stop(session_);
+    session_ = nullptr;
 }
 
 int Session::Start(const WinAndGuestV1& guest, std::wstring& error) {

@@ -1,11 +1,23 @@
 #include "framework_session.h"
-#include "startup_window.h"
 #include "window_impl.h"
 
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+
 #include <d3d11.h>
 #include <dcomp.h>
 #include <dxgi1_2.h>
+#include <imm.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <wrl/client.h>
@@ -16,6 +28,19 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using winand::framework::Session;
 constexpr wchar_t window_class[] = L"WinAnd.NativeHost.V1";
+constexpr UINT runtime_ready_event = 1;
+constexpr UINT frame_ready_event = 2;
+constexpr UINT runtime_failed_event = 3;
+
+enum class WorkKind { Input, Activity, Surface };
+
+struct WorkItem {
+    WorkKind kind = WorkKind::Input;
+    WinAndInputV1 input{};
+    WinAndActivityV1 activity = WinAndActivityV1::Resume;
+    WinAndSurfaceV1 surface{};
+    bool has_surface = false;
+};
 
 class NativeHost final : public CWndImpl<CWnd> {
 public:
@@ -28,25 +53,30 @@ public:
         if (icon_) DestroyIcon(icon_);
     }
 
-    HRESULT Initialize(const wchar_t* executable, const RECT* placement) {
-        ExtractIconExW(executable, 0, &icon_, nullptr, 1);
+    HRESULT InitializeWindow(const wchar_t* executable) {
+        UINT icon_resource = 0;
+        PrivateExtractIconsW(executable, 0, 256, 256, &icon_, &icon_resource, 1, LR_DEFAULTCOLOR);
+        if (!icon_)
+            ExtractIconExW(executable, 0, &icon_, nullptr, 1);
         const auto title = std::filesystem::path(executable).stem().wstring();
         if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, window_class, &module_))
             return HRESULT_FROM_WIN32(::GetLastError());
-        const bool created = placement && placement->right > placement->left &&
-                placement->bottom > placement->top
-            ? Create(module_, title.c_str(), placement->left, placement->top,
-                     placement->right - placement->left, placement->bottom - placement->top)
-            : Create(module_, title.c_str(), 1024, 768);
+        const bool created = Create(module_, title.c_str(), 1024, 768);
         if (!created) {
             const auto error = ::GetLastError();
             return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
         }
+        event_window_.store(handle, std::memory_order_release);
         const auto icon = icon_ ? icon_ : ::LoadIconW(nullptr, IDI_APPLICATION);
         Window().SendMessage(WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
         Window().SendMessage(WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
+        Window().Show(SW_SHOWNORMAL);
+        UpdateWindow(handle);
+        return S_OK;
+    }
 
+    HRESULT InitializeGraphics() {
         auto result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, nullptr);
         if (FAILED(result))
@@ -78,9 +108,12 @@ public:
         description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         if (FAILED(result = factory->CreateSwapChainForComposition(device_.Get(), &description, nullptr, &swap_chain_)) ||
             FAILED(result = DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&composition_))) ||
+            FAILED(result = composition_->CreateEffectGroup(&opacity_effect_)) ||
+            FAILED(result = opacity_effect_->SetOpacity(0.0f)) ||
             FAILED(result = composition_->CreateTargetForHwnd(handle, TRUE, &target_)) ||
             FAILED(result = composition_->CreateVisual(&visual_)) ||
             FAILED(result = visual_->SetContent(swap_chain_.Get())) ||
+            FAILED(result = visual_->SetEffect(opacity_effect_.Get())) ||
             FAILED(result = target_->SetRoot(visual_.Get())) ||
             FAILED(result = composition_->Commit()))
             return result;
@@ -89,43 +122,238 @@ public:
         return S_OK;
     }
 
-    int Run() {
+    int Run(const WinAndGuestV1& guest, std::wstring& error) {
         if (!SetTimer(handle, 1, 16, nullptr))
             return GetLastError() ? static_cast<int>(GetLastError()) : ERROR_INVALID_FUNCTION;
+        try {
+            worker_ = std::thread([this, &guest] { RuntimeMain(guest); });
+        } catch (const std::system_error& failure) {
+            KillTimer(handle, 1);
+            error = L"Cannot start the Android runtime worker (error " +
+                std::to_wstring(failure.code().value()) + L").";
+            return failure.code().value() ? failure.code().value() : ERROR_NOT_ENOUGH_MEMORY;
+        }
         Window().Show(SW_SHOW);
         MSG message{};
+        int message_result = 0;
         while (!closed_) {
             const auto status = GetMessageW(&message, nullptr, 0, 0);
             if (status <= 0) {
                 if (status == 0)
                     PostQuitMessage(static_cast<int>(message.wParam));
-                return status < 0 ? static_cast<int>(GetLastError()) : result_;
+                message_result = status < 0 ? static_cast<int>(GetLastError()) : 0;
+                break;
             }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        return result_;
+        RequestStop();
+        if (worker_.joinable()) worker_.join();
+        {
+            std::lock_guard lock(work_mutex_);
+            if (!worker_error_.empty()) error = worker_error_;
+        }
+        if (result_) return result_;
+        return message_result;
     }
 
 private:
     void AttachSurface() {
         const WinAndSurfaceV1 surface{handle, device_.Get(), swap_chain_.Get(), width_, height_};
-        session_.Surface(&surface);
+        {
+            std::lock_guard lock(work_mutex_);
+            surface_ = surface;
+        }
         attached_ = true;
+        QueueSurface(&surface);
+    }
+
+    void QueueWork(WorkItem item) {
+        {
+            std::lock_guard lock(work_mutex_);
+            if (stop_requested_) return;
+            if (item.kind == WorkKind::Input && item.input.kind == WinAndInputKindV1::PointerMove &&
+                !work_queue_.empty() && work_queue_.back().kind == WorkKind::Input &&
+                work_queue_.back().input.kind == WinAndInputKindV1::PointerMove) {
+                work_queue_.back() = std::move(item);
+            } else if (work_queue_.size() < 4096) {
+                work_queue_.push_back(std::move(item));
+            }
+        }
+        work_ready_.notify_one();
+    }
+
+    void QueueSurface(const WinAndSurfaceV1* surface) {
+        WorkItem item;
+        item.kind = WorkKind::Surface;
+        item.has_surface = surface != nullptr;
+        if (surface) item.surface = *surface;
+        QueueWork(std::move(item));
+    }
+
+    void RequestFrame() {
+        {
+            std::lock_guard lock(work_mutex_);
+            if (stop_requested_) return;
+            frame_requested_ = true;
+        }
+        work_ready_.notify_one();
+    }
+
+    void RequestStop() {
+        {
+            std::lock_guard lock(work_mutex_);
+            stop_requested_ = true;
+        }
+        work_ready_.notify_one();
+    }
+
+    bool PostRuntimeEvent(UINT event) noexcept {
+        const auto target = event_window_.load(std::memory_order_acquire);
+        if (target && !PostMessageW(target, WM_WINAND_RUNTIME_EVENT, event, 0)) {
+            return false;
+        }
+        return target != nullptr;
+    }
+
+    void SetWorkerFailure(int status, std::wstring message) {
+        {
+            std::lock_guard lock(work_mutex_);
+            worker_status_ = status ? status : ERROR_GEN_FAILURE;
+            worker_error_ = std::move(message);
+        }
+        PostRuntimeEvent(runtime_failed_event);
+    }
+
+    void RuntimeMain(const WinAndGuestV1& guest) noexcept {
+        try {
+            std::wstring error;
+            const auto started = session_.Start(guest, error);
+            if (started) {
+                SetWorkerFailure(started, error.empty()
+                    ? L"The Android runtime could not start." : std::move(error));
+                session_.Stop();
+                return;
+            }
+            WinAndSurfaceV1 initial_surface{};
+            {
+                std::lock_guard lock(work_mutex_);
+                initial_surface = surface_;
+            }
+            session_.Surface(&initial_surface);
+            {
+                std::lock_guard lock(work_mutex_);
+                frame_requested_ = true;
+            }
+            PostRuntimeEvent(runtime_ready_event);
+
+            bool active = true;
+            for (;;) {
+                std::deque<WorkItem> work;
+                bool render = false;
+                {
+                    std::unique_lock lock(work_mutex_);
+                    work_ready_.wait(lock, [this] {
+                        return stop_requested_ || frame_requested_ || !work_queue_.empty();
+                    });
+                    if (stop_requested_) break;
+                    work.swap(work_queue_);
+                    render = std::exchange(frame_requested_, false);
+                }
+                for (const auto& item : work) {
+                    switch (item.kind) {
+                    case WorkKind::Input:
+                        session_.Input(item.input);
+                        break;
+                    case WorkKind::Activity:
+                        active = item.activity == WinAndActivityV1::Resume;
+                        session_.Activity(item.activity);
+                        if (active) render = true;
+                        break;
+                    case WorkKind::Surface:
+                        session_.Surface(item.has_surface ? &item.surface : nullptr);
+                        break;
+                    }
+                }
+                if (!render || !active) continue;
+
+                WinAndFrameV1 frame{};
+                const auto status = session_.Frame(frame);
+                if (status) {
+                    SetWorkerFailure(status, L"The Android frame callback failed (error " +
+                        std::to_wstring(static_cast<unsigned long>(status)) + L").");
+                    break;
+                }
+                if (!frame.pixels || !frame.width || !frame.height) continue;
+                const auto bytes = static_cast<std::uint64_t>(frame.row_bytes) * frame.height;
+                if (frame.format != WinAndPixelFormatV1::Bgra8 ||
+                    frame.row_bytes < static_cast<std::uint64_t>(frame.width) * 4 ||
+                    bytes > 256ULL * 1024 * 1024 || frame.byte_count < bytes) {
+                    SetWorkerFailure(ERROR_INVALID_DATA,
+                        L"The Android engine returned an invalid frame buffer.");
+                    break;
+                }
+                {
+                    std::lock_guard lock(work_mutex_);
+                    pending_frame_ = frame;
+                    frame_available_ = true;
+                    frame_acknowledged_ = false;
+                }
+                if (!PostRuntimeEvent(frame_ready_event)) {
+                    SetWorkerFailure(ERROR_INVALID_WINDOW_HANDLE,
+                        L"The Android frame could not be handed to the Win32 host window.");
+                    break;
+                }
+                {
+                    std::unique_lock lock(work_mutex_);
+                    work_ready_.wait(lock, [this] {
+                        return stop_requested_ || frame_acknowledged_;
+                    });
+                    if (stop_requested_) break;
+                    frame_available_ = false;
+                    pending_frame_ = {};
+                }
+            }
+        } catch (const std::exception&) {
+            SetWorkerFailure(ERROR_UNHANDLED_EXCEPTION, L"Android runtime worker failed unexpectedly.");
+        } catch (...) {
+            SetWorkerFailure(ERROR_UNHANDLED_EXCEPTION, L"Android runtime worker failed unexpectedly.");
+        }
+        session_.Surface(nullptr);
+        session_.Stop();
     }
 
     template<UINT> friend struct winand::framework::MsgTraits;
 
+    void OnPaint(CWnd, HDC dc, const RECT&) {
+        RECT bounds{};
+        GetClientRect(handle, &bounds);
+        const auto background = CreateSolidBrush(RGB(250, 250, 250));
+        FillRect(dc, &bounds, background);
+        DeleteObject(background);
+        constexpr int icon_size = 256;
+        const int x = (bounds.right - icon_size) / 2;
+        const int y = (bounds.bottom - icon_size) / 2;
+        if (icon_) {
+            const auto circle = CreateEllipticRgn(x, y, x + icon_size, y + icon_size);
+            const int saved = SaveDC(dc);
+            if (circle && saved) {
+                SelectClipRgn(dc, circle);
+                DrawIconEx(dc, x, y, icon_, icon_size, icon_size, 0, nullptr, DI_NORMAL);
+                RestoreDC(dc, saved);
+            }
+            if (circle)
+                DeleteObject(circle);
+        }
+    }
+
     void OnDestroy(CWnd window) {
         KillTimer(window.handle, 1);
-        if (active_) {
-            session_.Activity(WinAndActivityV1::Pause);
-            active_ = false;
-        }
-        if (attached_) {
-            session_.Surface(nullptr);
-            attached_ = false;
-        }
+        event_window_.store(nullptr, std::memory_order_release);
+        RequestStop();
+        active_ = false;
+        runtime_ready_ = false;
+        attached_ = false;
         closed_ = true;
     }
 
@@ -134,14 +362,17 @@ private:
         const bool active = state != WA_INACTIVE;
         if (active == active_) return;
         active_ = active;
-        session_.Activity(active ? WinAndActivityV1::Resume : WinAndActivityV1::Pause);
+        WorkItem item;
+        item.kind = WorkKind::Activity;
+        item.activity = active ? WinAndActivityV1::Resume : WinAndActivityV1::Pause;
+        QueueWork(std::move(item));
     }
 
     void OnSize(CWnd, UINT type, int width, int height) {
         if (!attached_) return;
         minimized_ = type == SIZE_MINIMIZED;
         if (minimized_ || !width || !height || (static_cast<UINT>(width) == width_ && static_cast<UINT>(height) == height_)) return;
-        session_.Surface(nullptr);
+        QueueSurface(nullptr);
         attached_ = false;
         const auto resized = swap_chain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
         if (FAILED(resized)) {
@@ -155,22 +386,67 @@ private:
     }
 
     void OnTimer(CWnd, UINT_PTR id) {
-        if (!attached_) return;
-        if (id == 1 && !minimized_) {
-            WinAndFrameV1 frame{};
-            result_ = session_.Frame(frame);
-            if (!result_ && frame.pixels) {
-                result_ = Present(frame);
-                if (!result_) {
-                    const auto presented = swap_chain_->Present(1, 0);
-                    if (FAILED(presented)) result_ = presented;
-                }
-            }
-        }
-        if (result_) ::DestroyWindow(handle);
+        if (id == 1 && !minimized_) RequestFrame();
     }
 
-    int Present(const WinAndFrameV1& frame) {
+    void OnRuntimeEvent(CWnd, UINT event) {
+        if (event == runtime_ready_event) {
+            runtime_ready_ = true;
+            return;
+        }
+        if (event == runtime_failed_event) {
+            {
+                std::lock_guard lock(work_mutex_);
+                result_ = worker_status_ ? worker_status_ : ERROR_GEN_FAILURE;
+            }
+            if (handle) ::DestroyWindow(handle);
+            return;
+        }
+        if (event != frame_ready_event) return;
+
+        WinAndFrameV1 frame{};
+        bool has_frame = false;
+        {
+            std::lock_guard lock(work_mutex_);
+            frame = pending_frame_;
+            has_frame = frame_available_;
+        }
+        if (!has_frame) return;
+        // A resize can complete while the runtime thread is finishing a frame
+        // for the previous surface. Drop that stale frame and let the next
+        // timer request render at the current dimensions.
+        if (attached_ && !minimized_ && frame.width == width_ && frame.height == height_) {
+            result_ = UploadFrame(frame);
+        }
+        // UpdateSubresource has copied the borrowed Android pixel buffer into
+        // the DXGI back buffer. Release the runtime thread before the vsynced
+        // swap-chain Present can wait for the next display refresh.
+        {
+            std::lock_guard lock(work_mutex_);
+            frame_acknowledged_ = true;
+        }
+        work_ready_.notify_one();
+        if (!result_ && attached_ && !minimized_ && frame.width == width_ && frame.height == height_) {
+            if (!fade_started_) {
+                first_frame_tick_ = GetTickCount64();
+                fade_started_ = true;
+            }
+            const auto elapsed = GetTickCount64() - first_frame_tick_;
+            frame_opacity_ = std::min(1.0f, static_cast<float>(elapsed) / 240.0f);
+            if (FAILED(opacity_effect_->SetOpacity(frame_opacity_)) ||
+                FAILED(composition_->Commit()))
+                result_ = E_FAIL;
+        }
+        if (!result_) {
+            if (attached_ && !minimized_ && frame.width == width_ && frame.height == height_) {
+                const auto presented = swap_chain_->Present(1, 0);
+                if (FAILED(presented)) result_ = presented;
+            }
+        }
+        if (result_ && handle) ::DestroyWindow(handle);
+    }
+
+    int UploadFrame(const WinAndFrameV1& frame) {
         if (!frame.width || !frame.height || frame.format != WinAndPixelFormatV1::Bgra8 ||
             frame.width != width_ || frame.height != height_ ||
             frame.row_bytes < frame.width * 4ULL ||
@@ -195,8 +471,11 @@ private:
     }
 
     void SendInput(WinAndInputKindV1 kind, POINT point, int value, UINT flags) {
-        if (!attached_) return;
-        session_.Input({kind, point.x, point.y, value, flags});
+        if (!attached_ || !runtime_ready_) return;
+        WorkItem item;
+        item.kind = WorkKind::Input;
+        item.input = {kind, point.x, point.y, value, flags};
+        QueueWork(std::move(item));
     }
 
     void OnWheel(HWND window, POINT point, short delta, UINT flags, bool horizontal) {
@@ -205,11 +484,30 @@ private:
     }
 
     void OnMouseMove(CWnd, UINT flags, int x, int y) {
+        last_pointer_ = {x, y};
         SendInput(WinAndInputKindV1::PointerMove, {x, y}, 0, flags);
     }
 
-    void OnLButtonDown(CWnd, UINT flags, int x, int y) { SendButton(flags, x, y, 1); }
-    void OnLButtonUp(CWnd, UINT flags, int x, int y) { SendButton(flags, x, y, -1); }
+    void OnLButtonDown(CWnd window, UINT flags, int x, int y) {
+        SetCapture(window.handle);
+        pointer_capture_active_ = true;
+        last_pointer_ = {x, y};
+        SendButton(flags, x, y, 1);
+    }
+    void OnLButtonUp(CWnd window, UINT flags, int x, int y) {
+        last_pointer_ = {x, y};
+        pointer_capture_active_ = false;
+        SendButton(flags, x, y, -1);
+        if (GetCapture() == window.handle) ReleaseCapture();
+    }
+    void OnLButtonDblClk(CWnd window, UINT flags, int x, int y) {
+        OnLButtonDown(window, flags, x, y);
+    }
+    void OnCaptureChanged(CWnd, HWND) {
+        if (!pointer_capture_active_) return;
+        pointer_capture_active_ = false;
+        SendInput(WinAndInputKindV1::PointerButton, last_pointer_, 0, 0);
+    }
     void OnRButtonDown(CWnd, UINT flags, int x, int y) { SendButton(flags, x, y, 2); }
     void OnRButtonUp(CWnd, UINT flags, int x, int y) { SendButton(flags, x, y, -2); }
     void OnMButtonDown(CWnd, UINT flags, int x, int y) { SendButton(flags, x, y, 3); }
@@ -238,27 +536,74 @@ private:
         SendInput(WinAndInputKindV1::Text, {}, static_cast<int>(text), 0);
     }
 
+    LRESULT OnImeComposition(CWnd window, WPARAM composition, LPARAM flags) {
+        if (!(flags & GCS_RESULTSTR))
+            return DefWindowProcW(window.handle, WM_IME_COMPOSITION, composition, flags);
+        const auto context = ImmGetContext(window.handle);
+        if (!context)
+            return DefWindowProcW(window.handle, WM_IME_COMPOSITION, composition, flags);
+        struct ImmContext final {
+            HWND window;
+            HIMC context;
+            ~ImmContext() { ImmReleaseContext(window, context); }
+        } context_guard{window.handle, context};
+        const auto byte_count = ImmGetCompositionStringW(context, GCS_RESULTSTR, nullptr, 0);
+        if (byte_count > 0 && byte_count <= 1024 * 1024 &&
+            byte_count % sizeof(wchar_t) == 0) {
+            try {
+                std::wstring result(static_cast<std::size_t>(byte_count / sizeof(wchar_t)), L'\0');
+                const auto copied = ImmGetCompositionStringW(context, GCS_RESULTSTR,
+                    result.data(), static_cast<DWORD>(byte_count));
+                if (copied == byte_count) {
+                    for (const auto character : result)
+                        SendInput(WinAndInputKindV1::Text, {}, static_cast<int>(character), 0);
+                }
+            } catch (...) {
+            }
+        }
+        return DefWindowProcW(window.handle, WM_IME_COMPOSITION, composition, flags);
+    }
+
     Session& session_;
+    std::thread worker_;
+    std::atomic<HWND> event_window_{nullptr};
+    std::mutex work_mutex_;
+    std::condition_variable work_ready_;
+    std::deque<WorkItem> work_queue_;
+    WinAndFrameV1 pending_frame_{};
+    std::wstring worker_error_;
+    int worker_status_ = 0;
+    bool stop_requested_ = false;
+    bool frame_requested_ = false;
+    bool frame_available_ = false;
+    bool frame_acknowledged_ = false;
     HINSTANCE module_ = nullptr;
     HICON icon_ = nullptr;
     bool attached_ = false;
     bool active_ = false;
     bool minimized_ = false;
     bool closed_ = false;
+    bool runtime_ready_ = false;
+    bool pointer_capture_active_ = false;
+    POINT last_pointer_{};
     UINT width_ = 0;
     UINT height_ = 0;
+    WinAndSurfaceV1 surface_{};
     int result_ = 0;
+    ULONGLONG first_frame_tick_ = 0;
+    float frame_opacity_ = 0.0f;
+    bool fade_started_ = false;
     ComPtr<ID3D11Device> device_;
     ComPtr<IDXGISwapChain1> swap_chain_;
     ComPtr<IDCompositionDevice> composition_;
+    ComPtr<IDCompositionEffectGroup> opacity_effect_;
     ComPtr<IDCompositionTarget> target_;
     ComPtr<IDCompositionVisual> visual_;
 };
 
 } // namespace
 
-int Session::RunWindow(const wchar_t* host_exe, std::wstring& error,
-                       StartupWindow* startup_window) {
+int Session::RunWindow(const WinAndGuestV1& guest, std::wstring& error) {
     struct ComApartment {
         HRESULT status = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         ~ComApartment() {
@@ -270,16 +615,17 @@ int Session::RunWindow(const wchar_t* host_exe, std::wstring& error,
         return apartment.status;
     }
     NativeHost window(*this);
-    const RECT placement = startup_window ? startup_window->Bounds() : RECT{};
-    const auto status = window.Initialize(host_exe, &placement);
+    const auto status = window.InitializeWindow(guest.host_exe);
     if (FAILED(status)) {
-        error = L"Cannot initialize the Win32 DirectComposition window (HRESULT " +
+        error = L"Cannot initialize the Win32 application window (HRESULT " +
             std::to_wstring(static_cast<unsigned>(status)) + L").";
         return status;
     }
-    if (startup_window)
-        startup_window->Stop();
-    return window.Run();
+    if (FAILED(window.InitializeGraphics())) {
+        error = L"Cannot initialize DirectComposition for the Android application window.";
+        return E_FAIL;
+    }
+    return window.Run(guest, error);
 }
 
 } // namespace winand::framework

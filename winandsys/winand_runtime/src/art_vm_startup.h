@@ -41,7 +41,10 @@ public:
     void* system_context() const noexcept { return system_context_; }
     void* app_class_loader() const noexcept { return app_class_loader_; }
     void* launcher_activity() const noexcept { return launcher_activity_; }
+    uint64_t activity_generation() const noexcept { return activity_generation_; }
     bool PumpMainLooper(std::wstring& error) const;
+    bool StartActivity(std::wstring_view package, std::wstring_view class_name,
+                       std::wstring& error);
     void SetActivityObjects(void* activity_thread, void* system_context) noexcept;
     void SetAppObjects(void* class_loader, void* launcher_activity) noexcept;
     bool SetMainLooperObjects(void* looper, void* handler, void* looper_class,
@@ -60,6 +63,7 @@ private:
     void* system_context_ = nullptr;
     void* app_class_loader_ = nullptr;
     void* launcher_activity_ = nullptr;
+    uint64_t activity_generation_ = 0;
     void* main_looper_ = nullptr;
     void* main_handler_ = nullptr;
     void* looper_class_ = nullptr;

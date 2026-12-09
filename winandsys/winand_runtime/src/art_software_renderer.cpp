@@ -214,30 +214,38 @@ void CallVoid(void* env, void* instance, void* method, const JValue* arguments) 
     reinterpret_cast<Call>(table[63])(env, instance, method, arguments);
 }
 
+bool CallBoolean(void* env, void* instance, void* method, const JValue* arguments) {
+    const auto* table = *static_cast<void***>(env);
+    using Call = unsigned char (BIONIC_CALL *)(void*, void*, void*, const JValue*);
+    return reinterpret_cast<Call>(table[39])(env, instance, method, arguments) != 0;
+}
+
 } // namespace
 
 void ArtSoftwareRenderer::Reset(JavaVmSession& vm) noexcept {
-    if (attached_ && decor_view_ && vm.env()) {
+    if (attached_ && window_manager_ && decor_view_ && vm.env()) {
         const auto* table = *static_cast<void***>(vm.env());
         using Find = void* (BIONIC_CALL *)(void*, const char*);
         using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
         using CallVoidMethod = void (BIONIC_CALL *)(void*, void*, void*, const void*);
         using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
         using ExceptionClear = void (BIONIC_CALL *)(void*);
-        auto* type = reinterpret_cast<Find>(table[6])(vm.env(), "android/view/View");
-        auto* detach = type ? reinterpret_cast<GetMethod>(table[33])(
-            vm.env(), type, "dispatchDetachedFromWindow", "()V") : nullptr;
-        if (detach) reinterpret_cast<CallVoidMethod>(table[63])(
-            vm.env(), decor_view_, detach, nullptr);
+        auto* type = reinterpret_cast<Find>(table[6])(vm.env(), "android/view/WindowManager");
+        auto* remove = type ? reinterpret_cast<GetMethod>(table[33])(
+            vm.env(), type, "removeViewImmediate", "(Landroid/view/View;)V") : nullptr;
+        JValue arguments[1]{};
+        arguments[0].value.l = decor_view_;
+        if (remove) reinterpret_cast<CallVoidMethod>(table[63])(
+            vm.env(), window_manager_, remove, arguments);
         if (reinterpret_cast<ExceptionCheck>(table[228])(vm.env()))
             reinterpret_cast<ExceptionClear>(table[17])(vm.env());
     }
-    vm.DeleteGlobalReference(view_root_);
+    vm.DeleteGlobalReference(window_manager_);
     vm.DeleteGlobalReference(decor_view_);
     vm.DeleteGlobalReference(bitmap_);
     vm.DeleteGlobalReference(canvas_);
     vm.DeleteGlobalReference(pixels_array_);
-    view_root_ = nullptr;
+    window_manager_ = nullptr;
     decor_view_ = nullptr;
     bitmap_ = nullptr;
     canvas_ = nullptr;
@@ -245,10 +253,11 @@ void ArtSoftwareRenderer::Reset(JavaVmSession& vm) noexcept {
     pixels_.clear();
     width_ = 0;
     height_ = 0;
+    activity_generation_ = 0;
     attached_ = false;
 }
 
-bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* decor_view,
+bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* window, void* decor_view,
                                          std::wstring& error) {
     auto* env = vm.env();
     LocalFrame locals(env);
@@ -259,9 +268,8 @@ bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* decor_view,
 
     const auto* table = *static_cast<void***>(env);
     using RegisterNatives = int (BIONIC_CALL *)(void*, void*, const NativeMethod*, int);
-    using GetObjectField = void* (BIONIC_CALL *)(void*, void*, void*);
     using GetField = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
-    using NewObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using SetIntField = void (BIONIC_CALL *)(void*, void*, void*, int);
     using CallVoidMethod = void (BIONIC_CALL *)(void*, void*, void*, const void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
 
@@ -303,49 +311,44 @@ bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* decor_view,
         : nullptr;
     auto* window_manager = get_window_manager
         ? CallObject(env, vm.launcher_activity(), get_window_manager, nullptr) : nullptr;
-    auto* window_manager_class = window_manager
-        ? FindClass(env, "android/view/WindowManager") : nullptr;
-    auto* get_display = window_manager_class
-        ? GetMethod(env, window_manager_class, "getDefaultDisplay", "()Landroid/view/Display;")
-        : nullptr;
-    auto* display = get_display
-        ? CallObject(env, window_manager, get_display, nullptr) : nullptr;
-    auto* root_class = display ? FindClass(env, "android/view/ViewRootImpl") : nullptr;
-    auto* constructor = root_class
-        ? GetMethod(env, root_class, "<init>",
-            "(Landroid/content/Context;Landroid/view/Display;)V") : nullptr;
-    if (HasException(env) || !activity_class || !get_window_manager || !window_manager ||
-        !window_manager_class || !get_display || !display || !root_class || !constructor)
-        return fail(L"ViewRootImpl setup");
+    auto* window_class = FindClass(env, "android/view/Window");
+    auto* get_attributes = window_class
+        ? GetMethod(env, window_class, "getAttributes",
+            "()Landroid/view/WindowManager$LayoutParams;") : nullptr;
+    auto* attributes = get_attributes
+        ? CallObject(env, window, get_attributes, nullptr) : nullptr;
+    auto* layout_params = FindClass(env, "android/view/WindowManager$LayoutParams");
+    auto* flags_field = layout_params
+        ? reinterpret_cast<GetField>(table[94])(env, layout_params, "flags", "I") : nullptr;
+    if (HasException(env) || !window_manager || !attributes || !layout_params || !flags_field)
+        return fail(L"WindowManager layout setup");
 
-    JValue root_arguments[2]{};
-    root_arguments[0].value.l = vm.launcher_activity();
-    root_arguments[1].value.l = display;
-    auto* root = reinterpret_cast<NewObject>(table[30])(
-        env, root_class, constructor, root_arguments);
-    if (HasException(env) || !root) return fail(L"ViewRootImpl construction");
+    // This renderer is explicitly the software fallback. Prevent ViewRootImpl from
+    // creating a ThreadedRenderer that cannot present into the Win32 swap chain.
+    constexpr int hardware_accelerated_flag = 0x01000000;
+    const int flags = reinterpret_cast<int (BIONIC_CALL *)(void*, void*, void*)>(table[100])(
+        env, attributes, flags_field);
+    reinterpret_cast<SetIntField>(table[109])(env, attributes, flags_field,
+        flags & ~hardware_accelerated_flag);
 
-    auto* attach_info_field = reinterpret_cast<GetField>(table[94])(
-        env, root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;");
-    auto* attach_info = attach_info_field
-        ? reinterpret_cast<GetObjectField>(table[95])(env, root, attach_info_field) : nullptr;
-    auto* view_class = FindClass(env, "android/view/View");
-    auto* attach = view_class
-        ? GetMethod(env, view_class, "dispatchAttachedToWindow",
-            "(Landroid/view/View$AttachInfo;I)V") : nullptr;
-    if (HasException(env) || !attach_info || !attach)
-        return fail(L"ViewRootImpl AttachInfo lookup");
-
-    JValue attach_arguments[2]{};
-    attach_arguments[0].value.l = attach_info;
-    attach_arguments[1].value.i = 0; // View.VISIBLE.
+    auto* view_manager_class = FindClass(env, "android/view/ViewManager");
+    auto* add_view = view_manager_class
+        ? GetMethod(env, view_manager_class, "addView",
+            "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
+    if (HasException(env) || !view_manager_class || !add_view)
+        return fail(L"WindowManager.addView lookup");
+    JValue add_arguments[2]{};
+    add_arguments[0].value.l = decor_view;
+    add_arguments[1].value.l = attributes;
     reinterpret_cast<CallVoidMethod>(table[63])(
-        env, decor_view, attach, attach_arguments);
-    if (HasException(env)) return fail(L"DecorView attachment");
+        env, window_manager, add_view, add_arguments);
+    if (HasException(env)) return fail(L"WindowManager.addView");
 
-    view_root_ = vm.NewGlobalReference(root);
-    if (!view_root_) {
-        error = L"ART could not retain the ViewRootImpl for the attached Activity DecorView.";
+    window_manager_ = vm.NewGlobalReference(window_manager);
+    if (!window_manager_) {
+        vm.DeleteGlobalReference(window_manager_);
+        window_manager_ = nullptr;
+        error = L"ART could not retain the WindowManager for the attached Activity window.";
         return false;
     }
     attached_ = true;
@@ -373,10 +376,14 @@ bool ArtSoftwareRenderer::CacheDecorView(JavaVmSession& vm, std::wstring& error)
         error = L"Android did not provide the launcher Activity's DecorView.";
         return false;
     }
-    if (!AttachDecorView(vm, decor, error)) return false;
     decor_view_ = vm.NewGlobalReference(decor);
     if (!decor_view_) {
         error = L"ART could not retain the Android DecorView for frame rendering.";
+        return false;
+    }
+    if (!AttachDecorView(vm, window, decor, error)) {
+        vm.DeleteGlobalReference(decor_view_);
+        decor_view_ = nullptr;
         return false;
     }
     return true;
@@ -472,20 +479,37 @@ bool ArtSoftwareRenderer::Render(JavaVmSession& vm, std::uint32_t width,
         return false;
     }
 
+    if (activity_generation_ != vm.activity_generation()) {
+        Reset(vm);
+        activity_generation_ = vm.activity_generation();
+    }
+
     auto* env = vm.env();
     LocalFrame locals(env);
     if (!locals) {
         error = L"ART could not allocate JNI local references for the frame.";
         return false;
     }
-    if (!CacheDecorView(vm, error) || !Resize(vm, width, height, error)) return false;
+    if (!CacheDecorView(vm, error)) return false;
+
+    auto* view_class = FindClass(env, "android/view/View");
+    auto* is_attached = view_class
+        ? GetMethod(env, view_class, "isAttachedToWindow", "()Z") : nullptr;
+    if (!view_class || !is_attached) {
+        error = L"Android View attachment state is unavailable.";
+        return false;
+    }
+    const bool attached = CallBoolean(env, decor_view_, is_attached, nullptr);
+    if (FailOnJavaException(env, L"View.isAttachedToWindow", error)) return false;
+    if (!attached) return true; // Wait for the ViewRootImpl traversal to attach Compose content.
+
+    if (!Resize(vm, width, height, error)) return false;
 
     const auto* table = *static_cast<void***>(env);
     using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
     using CallStaticInt = int (BIONIC_CALL *)(void*, void*, void*, const JValue*);
     using GetIntArrayRegion = void (BIONIC_CALL *)(void*, void*, int, int, int*);
 
-    auto* view_class = FindClass(env, "android/view/View");
     auto* measure_spec = FindClass(env, "android/view/View$MeasureSpec");
     auto* make_spec = measure_spec
         ? reinterpret_cast<GetStaticMethod>(table[113])(env, measure_spec,

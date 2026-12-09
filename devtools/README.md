@@ -137,6 +137,9 @@ objects, arrays and uncaught exceptions. Set `WINAND_ART_TEST_PROGRAM` at
 configure time to enable the separate packaged ART startup/attach test.
 Before creating the VM, the runtime checks the framework dependency graph and
 reports unresolved symbols under the framework.imports stage.
+When `WINAND_ART_TEST_PROGRAM` points to a packaged app, CTest also registers
+`winand_devtools.art_first_frame`. This waits for `app.frame.rendered` in the
+live DAP session capture, then disconnects and verifies the owned process exits.
 
 Send winand/jdwpVersion with arguments.port to query an existing JDWP
 endpoint on 127.0.0.1. The response contains the VM description, JDWP major

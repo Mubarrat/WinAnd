@@ -1,5 +1,4 @@
 #include "framework_session.h"
-#include "startup_window.h"
 
 #include <filesystem>
 #include <iostream>
@@ -24,14 +23,5 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    // The loading window is independent of ART and must be disposable without
-    // starting a VM or creating a DirectComposition surface.
-    winand::framework::StartupWindow startup;
-    if (!startup.Start(L"WinAnd startup test", L""))
-        return 1;
-    const RECT bounds = startup.Bounds();
-    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top)
-        return 1;
-    startup.Stop();
     return 0;
 }

@@ -5,7 +5,8 @@
 #include <cstdint>
 
 // Borrowed COM pointers. The engine must release back-buffer references when
-// notified with a null surface, and render only on the calling window thread.
+// notified with a null surface. Engine callbacks are serialized on the Android
+// runtime thread; the host presents completed frames on its window thread.
 struct WinAndSurfaceV1 {
     HWND window;
     void* d3d11_device;
@@ -16,8 +17,8 @@ struct WinAndSurfaceV1 {
 
 enum class WinAndPixelFormatV1 : std::uint32_t { Bgra8 = 1 };
 
-// Borrowed for the duration of the frame callback. Pixels are owned by the
-// Android engine and described by row_bytes and byte_count.
+// Pixels are owned by the Android engine and remain valid until the next frame
+// callback. The host consumes each returned frame before requesting another.
 struct WinAndFrameV1 {
     const void* pixels = nullptr;
     std::uint64_t byte_count = 0;

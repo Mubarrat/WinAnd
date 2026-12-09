@@ -17,6 +17,7 @@
 #include <mutex>
 #include <new>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "libc/fcntl.h"
@@ -54,6 +55,8 @@
 #include "winand/runtime_namespace.h"
 #include "winand/binder_transport.h"
 #include "winand/binder/commands.hpp"
+#include "winand/binder/activity_launch.hpp"
+#include "export.h"
 
 struct DIR {
     std::mutex mutex;
@@ -77,6 +80,48 @@ struct DIR {
 namespace {
 
 thread_local int guest_errno;
+thread_local std::u16string pending_activity_package;
+thread_local std::u16string pending_activity_class;
+
+bool capture_activity_launch(std::span<const std::byte> parcel) {
+    using namespace winand::ipc::binder;
+    constexpr size_t fixed_offset = 2 * sizeof(uint32_t);
+    if (parcel.size() < fixed_offset + sizeof(ActivityLaunchReplyHeader)) return false;
+    ActivityLaunchReplyHeader header{};
+    std::memcpy(&header, parcel.data() + fixed_offset, sizeof(header));
+    if (header.magic != activity_launch_reply_magic ||
+        header.version != activity_launch_reply_version ||
+        header.package_units == 0 || header.package_units > 1024 ||
+        header.class_units == 0 || header.class_units > 4096) return false;
+
+    size_t cursor = fixed_offset + sizeof(header);
+    auto read_string16 = [&](uint32_t expected, std::u16string& value) {
+        if (cursor > parcel.size() || parcel.size() - cursor < sizeof(uint32_t)) return false;
+        uint32_t length{};
+        std::memcpy(&length, parcel.data() + cursor, sizeof(length));
+        cursor += sizeof(length);
+        if (length != expected || length > (parcel.size() - cursor) / sizeof(char16_t))
+            return false;
+        const auto* text = reinterpret_cast<const char16_t*>(parcel.data() + cursor);
+        value.assign(text, text + length);
+        cursor += static_cast<size_t>(length) * sizeof(char16_t);
+        if (parcel.size() - cursor < sizeof(uint32_t)) return false;
+        uint32_t terminator{};
+        std::memcpy(&terminator, parcel.data() + cursor, sizeof(terminator));
+        if (terminator != 0) return false;
+        cursor += sizeof(terminator);
+        cursor = (cursor + 3) & ~size_t{3};
+        return cursor <= parcel.size();
+    };
+
+    std::u16string package;
+    std::u16string class_name;
+    if (!read_string16(header.package_units, package) ||
+        !read_string16(header.class_units, class_name)) return false;
+    pending_activity_package = std::move(package);
+    pending_activity_class = std::move(class_name);
+    return true;
+}
 
 int fail(int error) {
     guest_errno = error;
@@ -601,6 +646,17 @@ bool trace_database_open(std::string_view path) noexcept {
     wchar_t enabled[2]{};
     return GetEnvironmentVariableW(L"WINAND_VFS_TRACE", enabled, 2) == 1 && enabled[0] == L'1';
 }
+
+#if !defined(NDEBUG)
+bool trace_binder_transactions() noexcept {
+    static const bool enabled = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"WINAND_BINDER_TRACE", value, 2) == 1 &&
+               value[0] == L'1';
+    }();
+    return enabled;
+}
+#endif
 
 void report_database_open(std::string_view path, std::wstring_view host_path,
                           int flags, DWORD access,
@@ -1542,6 +1598,21 @@ int read_dirent_copy(DIR* directory, Entry* entry, Entry** result) {
 
 extern "C" BIONIC_API int* __errno(void) {
     return &guest_errno;
+}
+
+extern "C" BIONIC_API int WinAndTakePendingActivityLaunchV1(
+    wchar_t* package, uint32_t package_capacity,
+    wchar_t* class_name, uint32_t class_capacity) {
+    if (pending_activity_package.empty() || pending_activity_class.empty()) return 0;
+    if (!package || !class_name || package_capacity <= pending_activity_package.size() ||
+        class_capacity <= pending_activity_class.size()) return -1;
+    std::copy(pending_activity_package.begin(), pending_activity_package.end(), package);
+    package[pending_activity_package.size()] = L'\0';
+    std::copy(pending_activity_class.begin(), pending_activity_class.end(), class_name);
+    class_name[pending_activity_class.size()] = L'\0';
+    pending_activity_package.clear();
+    pending_activity_class.clear();
+    return 1;
 }
 
 namespace bionic::vfs {
@@ -3162,32 +3233,34 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                         &copied) || copied != write_read.write_size)) return fail(14);
 #if !defined(NDEBUG)
                 {
-                    size_t trace_cursor = sizeof(header);
-                    const size_t trace_end = sizeof(header) +
-                        static_cast<size_t>(write_read.write_size);
-                    while (trace_cursor < trace_end) {
-                        uint32_t command{};
-                        std::memcpy(&command, packet.data() + trace_cursor, sizeof(command));
-                        trace_cursor += sizeof(command);
-                        const size_t payload_size =
-                            winand::ipc::binder::kernel::PayloadSize(command);
-                        if (payload_size > trace_end - trace_cursor) break;
-                        if ((command == winand::ipc::binder::kernel::bc_transaction ||
-                             command == winand::ipc::binder::kernel::bc_reply) &&
-                            payload_size == sizeof(
-                                winand::ipc::binder::kernel::BinderTransactionData64)) {
-                            winand::ipc::binder::kernel::BinderTransactionData64 transaction{};
-                            std::memcpy(&transaction, packet.data() + trace_cursor,
-                                        sizeof(transaction));
-                            if (transaction.offsets_size) {
-                                std::fprintf(stderr,
-                                    "[WinAnd Binder] tx has objects handle=%u code=0x%08x offsets=%llu\n",
-                                    transaction.target_handle, transaction.code,
-                                    static_cast<unsigned long long>(transaction.offsets_size));
-                                std::fflush(stderr);
+                    if (trace_binder_transactions()) {
+                        size_t trace_cursor = sizeof(header);
+                        const size_t trace_end = sizeof(header) +
+                            static_cast<size_t>(write_read.write_size);
+                        while (trace_cursor < trace_end) {
+                            uint32_t command{};
+                            std::memcpy(&command, packet.data() + trace_cursor, sizeof(command));
+                            trace_cursor += sizeof(command);
+                            const size_t payload_size =
+                                winand::ipc::binder::kernel::PayloadSize(command);
+                            if (payload_size > trace_end - trace_cursor) break;
+                            if ((command == winand::ipc::binder::kernel::bc_transaction ||
+                                 command == winand::ipc::binder::kernel::bc_reply) &&
+                                payload_size == sizeof(
+                                    winand::ipc::binder::kernel::BinderTransactionData64)) {
+                                winand::ipc::binder::kernel::BinderTransactionData64 transaction{};
+                                std::memcpy(&transaction, packet.data() + trace_cursor,
+                                            sizeof(transaction));
+                                if (transaction.offsets_size) {
+                                    std::fprintf(stderr,
+                                        "[WinAnd Binder] tx has objects handle=%u code=0x%08x offsets=%llu\n",
+                                        transaction.target_handle, transaction.code,
+                                        static_cast<unsigned long long>(transaction.offsets_size));
+                                    std::fflush(stderr);
+                                }
                             }
+                            trace_cursor += payload_size;
                         }
-                        trace_cursor += payload_size;
                     }
                 }
 #endif
@@ -3232,10 +3305,11 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                 }
 #if !defined(NDEBUG)
                 {
-                    size_t log_cursor = sizeof(header);
-                    const size_t commands_end = sizeof(header) +
-                        static_cast<size_t>(write_read.write_size);
-                    while (log_cursor < commands_end) {
+                    if (trace_binder_transactions()) {
+                        size_t log_cursor = sizeof(header);
+                        const size_t commands_end = sizeof(header) +
+                            static_cast<size_t>(write_read.write_size);
+                        while (log_cursor < commands_end) {
                         uint32_t command{};
                         std::memcpy(&command, packet.data() + log_cursor, sizeof(command));
                         log_cursor += sizeof(command);
@@ -3263,6 +3337,39 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                                 target_handle, transaction_code,
                                 static_cast<unsigned long long>(write_read.write_size));
                             std::fprintf(stderr, "%s", diagnostic);
+#if !defined(NDEBUG)
+                            if (trace_binder_transactions() && data_offset <= packet.size() &&
+                                data_size <= packet.size() - data_offset) {
+                                const auto parcel = std::span<const std::byte>(packet).subspan(
+                                    static_cast<size_t>(data_offset), static_cast<size_t>(data_size));
+                                size_t offset = 3 * sizeof(uint32_t);
+                                int32_t length{};
+                                if (parcel.size() >= offset + sizeof(length)) {
+                                    std::memcpy(&length, parcel.data() + offset, sizeof(length));
+                                    offset += sizeof(length);
+                                    if (length > 0 && length <= 1024 &&
+                                        static_cast<size_t>(length) <=
+                                            (parcel.size() - offset) / sizeof(char16_t)) {
+                                        std::array<char, 1025> interface_name{};
+                                        for (int32_t i = 0; i < length; ++i) {
+                                            char16_t character{};
+                                            std::memcpy(&character,
+                                                parcel.data() + offset +
+                                                    static_cast<size_t>(i) * sizeof(character),
+                                                sizeof(character));
+                                            interface_name[static_cast<size_t>(i)] =
+                                                character >= 0x20 && character <= 0x7e
+                                                    ? static_cast<char>(character) : '?';
+                                        }
+                                        std::fprintf(stderr,
+                                            "[WinAnd Binder] tx interface=%s handle=%u code=0x%08x data=%llu\n",
+                                            interface_name.data(), target_handle, transaction_code,
+                                            static_cast<unsigned long long>(data_size));
+                                        std::fflush(stderr);
+                                    }
+                                }
+                            }
+#endif
                             if (target_handle == 0 && transaction_code == 4 &&
                                 data_offset <= packet.size() &&
                                 data_size <= packet.size() - data_offset) {
@@ -3298,8 +3405,9 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                             }
                         }
                         log_cursor += payload_size;
+                        }
+                        std::fflush(stderr);
                     }
-                    std::fflush(stderr);
                 }
 #endif
 
@@ -3316,19 +3424,21 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                 std::memcpy(&result, response.data(), sizeof(result));
 #if !defined(NDEBUG)
                 {
-                    uint32_t first_reply = 0;
-                    uint32_t second_reply = 0;
-                    if (result.read_bytes >= 4)
-                        std::memcpy(&first_reply, response.data() + sizeof(result), 4);
-                    if (result.read_bytes >= 8)
-                        std::memcpy(&second_reply, response.data() + sizeof(result) + 4, 4);
-                    char diagnostic[192]{};
-                    std::snprintf(diagnostic, sizeof(diagnostic),
-                        "[WinAnd Binder] reply status=%d write=%u read=%u payload=%u commands=0x%08x,0x%08x\n",
-                        result.status, result.write_consumed, result.read_bytes, result.payload_bytes,
-                        first_reply, second_reply);
-                    std::fprintf(stderr, "%s", diagnostic);
-                    std::fflush(stderr);
+                    if (trace_binder_transactions()) {
+                        uint32_t first_reply = 0;
+                        uint32_t second_reply = 0;
+                        if (result.read_bytes >= 4)
+                            std::memcpy(&first_reply, response.data() + sizeof(result), 4);
+                        if (result.read_bytes >= 8)
+                            std::memcpy(&second_reply, response.data() + sizeof(result) + 4, 4);
+                        char diagnostic[192]{};
+                        std::snprintf(diagnostic, sizeof(diagnostic),
+                            "[WinAnd Binder] reply status=%d write=%u read=%u payload=%u commands=0x%08x,0x%08x\n",
+                            result.status, result.write_consumed, result.read_bytes, result.payload_bytes,
+                            first_reply, second_reply);
+                        std::fprintf(stderr, "%s", diagnostic);
+                        std::fflush(stderr);
+                    }
                 }
 #endif
                 if (result.magic != winand::ipc::binder_transport_magic ||
@@ -3443,6 +3553,22 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                                     static_cast<size_t>(data_offset);
                                 const auto* parcel_offsets = static_cast<const std::byte*>(reply_allocation) +
                                     static_cast<size_t>(offsets_offset);
+                                uint32_t reply_code{};
+                                std::memcpy(&reply_code, response.data() + transaction_offset + 16,
+                                            sizeof(reply_code));
+                                if (command == winand::ipc::binder::kernel::br_reply &&
+                                    reply_code == 2 && data_size >= 2 * sizeof(uint32_t) +
+                                        sizeof(winand::ipc::binder::ActivityLaunchReplyHeader)) {
+                                    uint32_t launch_magic{};
+                                    std::memcpy(&launch_magic, parcel_data + 2 * sizeof(uint32_t),
+                                                sizeof(launch_magic));
+                                    if (launch_magic == winand::ipc::binder::activity_launch_reply_magic &&
+                                        !capture_activity_launch({parcel_data,
+                                            static_cast<size_t>(data_size)})) {
+                                        HeapFree(GetProcessHeap(), 0, reply_allocation);
+                                        return fail(5);
+                                    }
+                                }
                                 std::vector<bool> used_fd_records(fd_records.size(), false);
                                 for (size_t offset_index = 0;
                                      offset_index < offsets_size / sizeof(uint64_t); ++offset_index) {
@@ -3459,9 +3585,11 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                                     std::memcpy(&object_type, parcel_data + object_offset,
                                                 sizeof(object_type));
 #if !defined(NDEBUG)
-                                    std::fprintf(stderr,
-                                        "[WinAnd Binder] reply object offset=%llu type=0x%08x\n",
-                                        static_cast<unsigned long long>(object_offset), object_type);
+                                    if (trace_binder_transactions()) {
+                                        std::fprintf(stderr,
+                                            "[WinAnd Binder] reply object offset=%llu type=0x%08x\n",
+                                            static_cast<unsigned long long>(object_offset), object_type);
+                                    }
 #endif
                                     if (object_type != winand::ipc::binder::kernel::file_descriptor_object_type)
                                         continue;
@@ -3487,9 +3615,11 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                                         return -1;
                                     }
 #if !defined(NDEBUG)
-                                    std::fprintf(stderr,
-                                        "[WinAnd Binder] imported reply fd offset=%llu guest_fd=%d\n",
-                                        static_cast<unsigned long long>(object_offset), guest_fd);
+                                    if (trace_binder_transactions()) {
+                                        std::fprintf(stderr,
+                                            "[WinAnd Binder] imported reply fd offset=%llu guest_fd=%d\n",
+                                            static_cast<unsigned long long>(object_offset), guest_fd);
+                                    }
 #endif
                                     transferred_fds.descriptors.push_back(guest_fd);
                                     used_fd_records[record_index] = true;

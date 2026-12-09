@@ -3,8 +3,9 @@
 #include "art_input_dispatcher.h"
 #include "art_vm_startup.h"
 
-#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstdio>
 
 namespace winand::runtime {
 namespace {
@@ -92,50 +93,29 @@ void* CallStaticObject(void* env, void* type, void* method, const JValue* argume
     return reinterpret_cast<Call>(table[116])(env, type, method, arguments);
 }
 
+void* CallObject(void* env, void* instance, void* method, const JValue* arguments) {
+    const auto* table = *static_cast<void***>(env);
+    using Call = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
+    return reinterpret_cast<Call>(table[36])(env, instance, method, arguments);
+}
+
 bool CallBoolean(void* env, void* instance, void* method, const JValue* arguments) {
     const auto* table = *static_cast<void***>(env);
     using Call = unsigned char (BIONIC_CALL *)(void*, void*, void*, const JValue*);
     return reinterpret_cast<Call>(table[39])(env, instance, method, arguments) != 0;
 }
 
-int AndroidKeyCode(int virtual_key) {
-    if (virtual_key >= 'A' && virtual_key <= 'Z') return 29 + virtual_key - 'A';
-    if (virtual_key >= '0' && virtual_key <= '9') return 7 + virtual_key - '0';
-    switch (virtual_key) {
-    case VK_BACK: return 67;
-    case VK_TAB: return 61;
-    case VK_RETURN: return 66;
-    case VK_ESCAPE: return 111;
-    case VK_SPACE: return 62;
-    case VK_PRIOR: return 92;
-    case VK_NEXT: return 93;
-    case VK_END: return 123;
-    case VK_HOME: return 122;
-    case VK_LEFT: return 21;
-    case VK_UP: return 19;
-    case VK_RIGHT: return 22;
-    case VK_DOWN: return 20;
-    case VK_INSERT: return 124;
-    case VK_DELETE: return 112;
-    case VK_SHIFT: return 59;
-    case VK_CONTROL: return 113;
-    case VK_MENU: return 57;
-    case VK_LWIN: return 117;
-    case VK_RWIN: return 118;
-    case VK_F1: return 131;
-    case VK_F2: return 132;
-    case VK_F3: return 133;
-    case VK_F4: return 134;
-    case VK_F5: return 135;
-    case VK_F6: return 136;
-    case VK_F7: return 137;
-    case VK_F8: return 138;
-    case VK_F9: return 139;
-    case VK_F10: return 140;
-    case VK_F11: return 141;
-    case VK_F12: return 142;
-    default: return 0;
-    }
+std::uint64_t UptimeMillis() noexcept {
+    using QueryPrecise = VOID (WINAPI*)(PULONGLONG);
+    static const auto precise = []() -> QueryPrecise {
+        const auto kernelbase = ::GetModuleHandleW(L"kernelbase.dll");
+        return kernelbase ? reinterpret_cast<QueryPrecise>(
+            ::GetProcAddress(kernelbase, "QueryUnbiasedInterruptTimePrecise")) : nullptr;
+    }();
+    ULONGLONG ticks = 0;
+    if (precise) precise(&ticks);
+    else ::QueryUnbiasedInterruptTime(&ticks);
+    return static_cast<std::uint64_t>(ticks / 10'000);
 }
 
 int MetaState() {
@@ -152,6 +132,92 @@ bool FinishCall(void* env, std::wstring& error, const wchar_t* message) {
     ClearException(env);
     error = message;
     return false;
+}
+
+void* CurrentViewRoot(void* env, void* activity, std::wstring& error) {
+    auto* activity_class = FindClass(env, "android/app/Activity");
+    auto* get_window = activity_class
+        ? GetMethod(env, activity_class, "getWindow", "()Landroid/view/Window;") : nullptr;
+    auto* window = get_window ? CallObject(env, activity, get_window, nullptr) : nullptr;
+    if (!FinishCall(env, error, L"Android could not get the launcher Activity window.") ||
+        !activity_class || !get_window || !window) {
+        if (error.empty()) error = L"The launcher Activity window is unavailable.";
+        return nullptr;
+    }
+
+    auto* window_class = FindClass(env, "android/view/Window");
+    auto* get_decor = window_class
+        ? GetMethod(env, window_class, "getDecorView", "()Landroid/view/View;") : nullptr;
+    auto* decor = get_decor ? CallObject(env, window, get_decor, nullptr) : nullptr;
+    if (!FinishCall(env, error, L"Android could not get the launcher DecorView.") ||
+        !window_class || !get_decor || !decor) {
+        if (error.empty()) error = L"The launcher Activity DecorView is unavailable.";
+        return nullptr;
+    }
+
+    auto* view_class = FindClass(env, "android/view/View");
+    auto* get_root = view_class
+        ? GetMethod(env, view_class, "getViewRootImpl", "()Landroid/view/ViewRootImpl;") : nullptr;
+    auto* root = get_root ? CallObject(env, decor, get_root, nullptr) : nullptr;
+    if (!FinishCall(env, error, L"Android could not get the attached ViewRootImpl.") ||
+        !view_class || !get_root || !root) {
+        if (error.empty()) error = L"The launcher DecorView has no attached ViewRootImpl.";
+        return nullptr;
+    }
+    return root;
+}
+
+bool QueueInputEvent(JavaVmSession& vm, void* root, void* event, std::wstring& error) {
+    auto* env = vm.env();
+    const auto* table = *static_cast<void***>(env);
+    auto* root_class = FindClass(env, "android/view/ViewRootImpl");
+    auto* dispatch = root_class
+        ? GetMethod(env, root_class, "dispatchInputEvent", "(Landroid/view/InputEvent;)V")
+        : nullptr;
+    auto* handler_field = root_class
+        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(
+            table[94])(env, root_class, "mHandler", "Landroid/view/ViewRootImpl$ViewRootHandler;")
+        : nullptr;
+    auto* handler = handler_field
+        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, void*)>(
+            table[95])(env, root, handler_field)
+        : nullptr;
+    auto* handler_class = handler ? FindClass(env, "android/os/Handler") : nullptr;
+    auto* has_messages = handler_class
+        ? GetMethod(env, handler_class, "hasMessages", "(I)Z") : nullptr;
+    if (!FinishCall(env, error, L"Android ViewRootImpl input dispatch is unavailable.") ||
+        !root_class || !dispatch || !handler || !handler_class || !has_messages) {
+        if (error.empty()) error = L"Android ViewRootImpl's input queue is unavailable.";
+        return false;
+    }
+    // dispatchInputEvent posts MSG_DISPATCH_INPUT_EVENT. Pump other already
+    // due main-Looper work until that exact handler message is delivered, so
+    // the frame following this input reflects its ViewRootImpl input stages.
+    JValue arguments[1]{};
+    arguments[0].value.l = event;
+    CallVoid(env, root, dispatch, arguments);
+    if (!FinishCall(env, error, L"Android rejected an input event in ViewRootImpl.")) return false;
+    constexpr int dispatch_input_event = 7;
+    constexpr int max_looper_messages = 32;
+    for (int index = 0; index < max_looper_messages; ++index) {
+        JValue has_message_arguments[1]{};
+        has_message_arguments[0].value.i = dispatch_input_event;
+        const bool pending = CallBoolean(env, handler, has_messages, has_message_arguments);
+        if (!FinishCall(env, error, L"Android ViewRootImpl input queue inspection failed."))
+            return false;
+        if (!pending) return true;
+        if (!vm.PumpMainLooper(error)) return false;
+    }
+    JValue has_message_arguments[1]{};
+    has_message_arguments[0].value.i = dispatch_input_event;
+    const bool pending = CallBoolean(env, handler, has_messages, has_message_arguments);
+    if (!FinishCall(env, error, L"Android ViewRootImpl input queue inspection failed."))
+        return false;
+    if (pending) {
+        error = L"Android main Looper did not reach the ViewRootImpl input dispatch message.";
+        return false;
+    }
+    return true;
 }
 
 void Recycle(void* env, void* event, void* event_class) {
@@ -187,81 +253,127 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
         error = L"ART could not allocate JNI references for pointer input.";
         return false;
     }
-    auto* activity_class = FindClass(env, "android/app/Activity");
+    const auto now = UptimeMillis();
+    const auto pointer_event = input.kind == WinAndInputKindV1::PointerButton
+        ? pointer_state_.Button(input.value, now)
+        : pointer_state_.Move(now);
+    if (!pointer_event.dispatch) return true;
+
+    const auto* table = *static_cast<void***>(env);
+    using NewObjectArray = void* (BIONIC_CALL *)(void*, int, void*, void*);
+    using SetObjectArray = void (BIONIC_CALL *)(void*, void*, int, void*);
+    using GetField = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using SetIntField = void (BIONIC_CALL *)(void*, void*, void*, int);
+    using SetFloatField = void (BIONIC_CALL *)(void*, void*, void*, float);
+
     auto* motion_class = FindClass(env, "android/view/MotionEvent");
+    auto* properties_class = FindClass(env, "android/view/MotionEvent$PointerProperties");
+    auto* coords_class = FindClass(env, "android/view/MotionEvent$PointerCoords");
+    auto* properties_constructor = properties_class
+        ? GetMethod(env, properties_class, "<init>", "()V") : nullptr;
+    auto* coords_constructor = coords_class
+        ? GetMethod(env, coords_class, "<init>", "()V") : nullptr;
     auto* obtain = motion_class ? GetStaticMethod(env, motion_class, "obtain",
-        "(JJIFFI)Landroid/view/MotionEvent;") : nullptr;
-    auto* dispatch_touch = activity_class ? GetMethod(env, activity_class, "dispatchTouchEvent",
-        "(Landroid/view/MotionEvent;)Z") : nullptr;
-    auto* dispatch_generic = activity_class ? GetMethod(env, activity_class,
-        "dispatchGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") : nullptr;
-    auto* set_source = motion_class ? GetMethod(env, motion_class, "setSource", "(I)V") : nullptr;
-    auto* set_button_state = motion_class
-        ? GetMethod(env, motion_class, "setButtonState", "(I)V") : nullptr;
+        "(JJII[Landroid/view/MotionEvent$PointerProperties;[Landroid/view/MotionEvent$PointerCoords;IIFFIIIII)Landroid/view/MotionEvent;")
+        : nullptr;
     if (!FinishCall(env, error, L"Android pointer event methods could not be resolved.") ||
-        !activity_class || !motion_class || !obtain || !dispatch_touch || !dispatch_generic ||
-        !set_source || !set_button_state) {
+        !motion_class || !properties_constructor || !coords_constructor || !obtain) {
         if (error.empty()) error = L"Android pointer event methods are unavailable.";
         return false;
     }
 
-    constexpr int action_down = 0;
-    constexpr int action_up = 1;
-    constexpr int action_move = 2;
-    constexpr int action_hover_move = 7;
-    constexpr int source_mouse = 0x00002002;
-    constexpr int button_primary = 1;
-    int action = action_hover_move;
-    bool generic = true;
-    int button_state = 0;
-    auto now = ::GetTickCount64();
-    if (input.kind == WinAndInputKindV1::PointerButton) {
-        if (input.value == 1) {
-            pointer_down_time_ = now;
-            pointer_down_ = true;
-            action = action_down;
-            generic = false;
-            button_state = button_primary;
-        } else if (input.value == -1 && pointer_down_) {
-            action = action_up;
-            generic = false;
-            now = std::max(now, pointer_down_time_);
-        } else {
-            return true;
-        }
-    } else if (pointer_down_) {
-        action = action_move;
-        generic = false;
-        button_state = button_primary;
+    auto* properties = NewObject(env, properties_class, properties_constructor, nullptr);
+    auto* coords = NewObject(env, coords_class, coords_constructor, nullptr);
+    const auto get_field = reinterpret_cast<GetField>(table[94]);
+    auto* id_field = get_field(env, properties_class, "id", "I");
+    auto* tool_type_field = get_field(env, properties_class, "toolType", "I");
+    auto* x_field = get_field(env, coords_class, "x", "F");
+    auto* y_field = get_field(env, coords_class, "y", "F");
+    if (properties && id_field)
+        reinterpret_cast<SetIntField>(table[109])(env, properties, id_field, 0);
+    if (coords && x_field)
+        reinterpret_cast<SetFloatField>(table[111])(env, coords, x_field,
+            static_cast<float>(input.x));
+    if (coords && y_field)
+        reinterpret_cast<SetFloatField>(table[111])(env, coords, y_field,
+            static_cast<float>(input.y));
+    auto* properties_array = reinterpret_cast<NewObjectArray>(table[172])(
+        env, 1, properties_class, nullptr);
+    auto* coords_array = reinterpret_cast<NewObjectArray>(table[172])(
+        env, 1, coords_class, nullptr);
+    if (properties_array)
+        reinterpret_cast<SetObjectArray>(table[174])(env, properties_array, 0, properties);
+    if (coords_array)
+        reinterpret_cast<SetObjectArray>(table[174])(env, coords_array, 0, coords);
+    if (!FinishCall(env, error, L"Android mouse pointer properties could not be initialized.") ||
+        !properties || !coords || !id_field || !tool_type_field || !x_field || !y_field ||
+        !properties_array || !coords_array) {
+        if (error.empty()) error = L"Android mouse pointer properties are unavailable.";
+        return false;
     }
-    const auto down_time = pointer_down_ ? pointer_down_time_ : now;
-    JValue event_arguments[6]{};
-    event_arguments[0].value.j = static_cast<long long>(down_time);
+
+    // Windows mouse presses are delivered through View.dispatchTouchEvent by
+    // Android's ViewRootImpl. SOURCE_MOUSE would route ACTION_DOWN/UP through
+    // generic-motion handlers, which Compose click targets do not treat as a
+    // touch gesture. Keep hover events as mouse input and represent an active
+    // primary-button gesture as a finger touch sequence.
+    if (properties && tool_type_field)
+        reinterpret_cast<SetIntField>(table[109])(env, properties, tool_type_field,
+            AndroidPointerToolType(pointer_event));
+    if (!FinishCall(env, error, L"Android mouse pointer tool type could not be initialized.") ||
+        !tool_type_field) {
+        if (error.empty()) error = L"Android mouse pointer tool type is unavailable.";
+        return false;
+    }
+    JValue event_arguments[15]{};
+    event_arguments[0].value.j = static_cast<long long>(pointer_event.down_time);
     event_arguments[1].value.j = static_cast<long long>(now);
-    event_arguments[2].value.i = action;
-    event_arguments[3].value.f = static_cast<float>(input.x);
-    event_arguments[4].value.f = static_cast<float>(input.y);
-    event_arguments[5].value.i = MetaState();
+    event_arguments[2].value.i = pointer_event.action;
+    event_arguments[3].value.i = 1;
+    event_arguments[4].value.l = properties_array;
+    event_arguments[5].value.l = coords_array;
+    event_arguments[6].value.i = MetaState();
+    event_arguments[7].value.i = pointer_event.generic ? pointer_event.button_state : 0;
+    event_arguments[8].value.f = 1.0f;
+    event_arguments[9].value.f = 1.0f;
+    event_arguments[10].value.i = -1; // Virtual mouse device.
+    event_arguments[12].value.i = AndroidPointerSource(pointer_event);
     auto* event = CallStaticObject(env, motion_class, obtain, event_arguments);
-    JValue source_argument[1]{};
-    source_argument[0].value.i = source_mouse;
-    if (event) CallVoid(env, event, set_source, source_argument);
-    JValue button_argument[1]{};
-    button_argument[0].value.i = button_state;
-    if (event) CallVoid(env, event, set_button_state, button_argument);
     if (!FinishCall(env, error, L"Android could not construct a mouse MotionEvent.") || !event) {
         Recycle(env, event, motion_class);
         if (error.empty()) error = L"Android could not construct a mouse MotionEvent.";
         return false;
     }
-    JValue dispatch_argument[1]{};
-    dispatch_argument[0].value.l = event;
-    CallBoolean(env, vm.launcher_activity(), generic ? dispatch_generic : dispatch_touch,
-        dispatch_argument);
-    Recycle(env, event, motion_class);
-    if (input.kind == WinAndInputKindV1::PointerButton && input.value == -1)
-        pointer_down_ = false;
-    return FinishCall(env, error, L"The launcher Activity rejected a mouse event.");
+    auto* root = CurrentViewRoot(env, vm.launcher_activity(), error);
+    if (!root || !QueueInputEvent(vm, root, event, error)) {
+        Recycle(env, event, motion_class);
+        return false;
+    }
+    // ViewRootImpl owns queued events and recycles them after input dispatch.
+    last_event_dispatched_ = true;
+
+    if (input.kind == WinAndInputKindV1::PointerButton && input.value == -1) {
+        const auto module = ::GetModuleHandleW(L"libbionic-win.dll");
+        using TakeActivityLaunch = int (BIONIC_CALL *)(wchar_t*, uint32_t,
+                                                       wchar_t*, uint32_t);
+        const auto take_launch = module ? reinterpret_cast<TakeActivityLaunch>(
+            ::GetProcAddress(module, "WinAndTakePendingActivityLaunchV1")) : nullptr;
+        if (take_launch) {
+            std::array<wchar_t, 1025> package{};
+            std::array<wchar_t, 4097> class_name{};
+            const int launch = take_launch(package.data(), static_cast<uint32_t>(package.size()),
+                                           class_name.data(), static_cast<uint32_t>(class_name.size()));
+            if (launch < 0) {
+                error = L"The Android Activity launch request exceeded the supported component-name size.";
+                return false;
+            }
+            if (launch > 0 && !vm.StartActivity(package.data(), class_name.data(), error)) {
+                std::fwprintf(stderr, L"[WinAnd ART] Activity launch failed: %ls\n", error.c_str());
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 bool ArtInputDispatcher::DispatchWheel(JavaVmSession& vm, const WinAndInputV1& input,
@@ -279,7 +391,6 @@ bool ArtInputDispatcher::DispatchWheel(JavaVmSession& vm, const WinAndInputV1& i
     using SetIntField = void (BIONIC_CALL *)(void*, void*, void*, int);
     using SetFloatField = void (BIONIC_CALL *)(void*, void*, void*, float);
 
-    auto* activity_class = FindClass(env, "android/app/Activity");
     auto* motion_class = FindClass(env, "android/view/MotionEvent");
     auto* properties_class = FindClass(env, "android/view/MotionEvent$PointerProperties");
     auto* coords_class = FindClass(env, "android/view/MotionEvent$PointerCoords");
@@ -292,13 +403,10 @@ bool ArtInputDispatcher::DispatchWheel(JavaVmSession& vm, const WinAndInputV1& i
     auto* obtain = motion_class ? GetStaticMethod(env, motion_class, "obtain",
         "(JJII[Landroid/view/MotionEvent$PointerProperties;[Landroid/view/MotionEvent$PointerCoords;IIFFIIIII)Landroid/view/MotionEvent;")
         : nullptr;
-    auto* dispatch = activity_class
-        ? GetMethod(env, activity_class, "dispatchGenericMotionEvent",
-            "(Landroid/view/MotionEvent;)Z") : nullptr;
     auto* recycle = motion_class ? GetMethod(env, motion_class, "recycle", "()V") : nullptr;
     if (!FinishCall(env, error, L"Android wheel event methods could not be resolved.") ||
-        !activity_class || !motion_class || !properties_constructor || !coords_constructor ||
-        !set_axis || !obtain || !dispatch || !recycle) {
+        !motion_class || !properties_constructor || !coords_constructor ||
+        !set_axis || !obtain || !recycle) {
         if (error.empty()) error = L"Android wheel event methods are unavailable.";
         return false;
     }
@@ -340,7 +448,7 @@ bool ArtInputDispatcher::DispatchWheel(JavaVmSession& vm, const WinAndInputV1& i
         return false;
     }
 
-    const auto now = ::GetTickCount64();
+    const auto now = UptimeMillis();
     JValue arguments[15]{};
     arguments[0].value.j = static_cast<long long>(now);
     arguments[1].value.j = static_cast<long long>(now);
@@ -359,11 +467,13 @@ bool ArtInputDispatcher::DispatchWheel(JavaVmSession& vm, const WinAndInputV1& i
         error = L"Android could not create a mouse wheel MotionEvent.";
         return false;
     }
-    JValue dispatch_argument[1]{};
-    dispatch_argument[0].value.l = event;
-    CallBoolean(env, vm.launcher_activity(), dispatch, dispatch_argument);
-    CallVoid(env, event, recycle, nullptr);
-    return FinishCall(env, error, L"The launcher Activity rejected a mouse wheel event.");
+    auto* root = CurrentViewRoot(env, vm.launcher_activity(), error);
+    if (!root || !QueueInputEvent(vm, root, event, error)) {
+        CallVoid(env, event, recycle, nullptr);
+        return false;
+    }
+    last_event_dispatched_ = true;
+    return true;
 }
 
 bool ArtInputDispatcher::DispatchKey(JavaVmSession& vm, const WinAndInputV1& input,
@@ -374,51 +484,130 @@ bool ArtInputDispatcher::DispatchKey(JavaVmSession& vm, const WinAndInputV1& inp
         error = L"ART could not allocate JNI references for keyboard input.";
         return false;
     }
-    auto* activity_class = FindClass(env, "android/app/Activity");
+    if (input.kind == WinAndInputKindV1::Text)
+        return DispatchText(vm, input, error);
+
+    const auto meta_state = MetaState();
+    constexpr int meta_ctrl_alt = 0x00001002;
+    if (IsTextProducingKey(input.value) && !(meta_state & meta_ctrl_alt) &&
+        !(meta_state & 0x00010000))
+        return true; // WM_CHAR commits the translated text through InputConnection.
+
     auto* key_class = FindClass(env, "android/view/KeyEvent");
-    auto* dispatch = activity_class ? GetMethod(env, activity_class, "dispatchKeyEvent",
-        "(Landroid/view/KeyEvent;)Z") : nullptr;
     void* event = nullptr;
-    if (input.kind == WinAndInputKindV1::Text) {
-        const auto* table = *static_cast<void***>(env);
-        using NewString = void* (BIONIC_CALL *)(void*, const std::uint16_t*, int);
-        const auto character = static_cast<std::uint16_t>(input.value);
-        auto* text = reinterpret_cast<NewString>(table[163])(env, &character, 1);
-        auto* constructor = key_class ? GetMethod(env, key_class, "<init>",
-            "(JLjava/lang/String;II)V") : nullptr;
-        const auto now = ::GetTickCount64();
-        JValue arguments[4]{};
-        arguments[0].value.j = static_cast<long long>(now);
-        arguments[1].value.l = text;
-        arguments[2].value.i = -1;
-        event = constructor ? NewObject(env, key_class, constructor, arguments) : nullptr;
-    } else {
-        auto* constructor = key_class ? GetMethod(env, key_class, "<init>", "(JJIII)V") : nullptr;
-        const int code = AndroidKeyCode(input.value);
-        if (!code) return true;
-        const auto now = ::GetTickCount64();
-        const bool up = (input.modifiers & 0x80000000U) != 0;
-        const auto repeat_field = static_cast<unsigned>(input.modifiers & 0xffffU);
-        JValue arguments[5]{};
-        arguments[0].value.j = static_cast<long long>(now);
-        arguments[1].value.j = static_cast<long long>(now);
-        arguments[2].value.i = up ? 1 : 0; // KeyEvent.ACTION_UP / ACTION_DOWN
-        arguments[3].value.i = code;
-        arguments[4].value.i = up || repeat_field == 0 ? 0
-            : static_cast<int>(repeat_field - 1);
-        event = constructor ? NewObject(env, key_class, constructor, arguments) : nullptr;
-    }
+    auto* constructor = key_class ? GetMethod(env, key_class, "<init>",
+        "(JJIIIIIIII)V") : nullptr;
+    const int code = AndroidKeyCode(input.value);
+    if (!code) return true;
+    const auto now = UptimeMillis();
+    const bool up = (input.modifiers & 0x80000000U) != 0;
+    const auto repeat_field = static_cast<unsigned>(input.modifiers & 0xffffU);
+    const bool repeated = (input.modifiers & 0x40000000U) != 0;
+    const auto timing = key_down_times_.ForEvent(
+        static_cast<std::uint32_t>(input.value), up, repeated, repeat_field, now);
+    JValue arguments[10]{};
+    arguments[0].value.j = static_cast<long long>(timing.down_time);
+    arguments[1].value.j = static_cast<long long>(now);
+    arguments[2].value.i = up ? 1 : 0; // KeyEvent.ACTION_UP / ACTION_DOWN
+    arguments[3].value.i = code;
+    arguments[4].value.i = timing.repeat_count;
+    arguments[5].value.i = meta_state;
+    arguments[6].value.i = -1; // KeyCharacterMap.VIRTUAL_KEYBOARD.
+    arguments[7].value.i = static_cast<int>((input.modifiers >> 16) & 0xffU);
+    arguments[8].value.i = 0;
+    arguments[9].value.i = 0x00000101; // InputDevice.SOURCE_KEYBOARD.
+    event = constructor ? NewObject(env, key_class, constructor, arguments) : nullptr;
     if (!FinishCall(env, error, L"Android could not construct a KeyEvent.") ||
-        !activity_class || !key_class || !dispatch || !event) {
+        !key_class || !event) {
         if (error.empty()) error = L"Android key event methods are unavailable.";
         return false;
     }
-    JValue dispatch_argument[1]{};
-    dispatch_argument[0].value.l = event;
-    CallBoolean(env, vm.launcher_activity(), dispatch, dispatch_argument);
-    auto* recycle = GetMethod(env, key_class, "recycle", "()V");
-    if (recycle) CallVoid(env, event, recycle, nullptr);
-    return FinishCall(env, error, L"The launcher Activity rejected a keyboard event.");
+    auto* root = CurrentViewRoot(env, vm.launcher_activity(), error);
+    if (!root || !QueueInputEvent(vm, root, event, error)) {
+        auto* recycle = GetMethod(env, key_class, "recycle", "()V");
+        if (recycle) CallVoid(env, event, recycle, nullptr);
+        return false;
+    }
+    last_event_dispatched_ = true;
+    return true;
+}
+
+bool ArtInputDispatcher::DispatchText(JavaVmSession& vm, const WinAndInputV1& input,
+                                     std::wstring& error) {
+    if (input.value < 0x20) return true;
+    const auto text_chunk = text_decoder_.Push(static_cast<std::uint16_t>(input.value));
+    if (text_chunk.size == 0) return true;
+    auto* env = vm.env();
+    const auto* table = *static_cast<void***>(env);
+    using NewString = void* (BIONIC_CALL *)(void*, const std::uint16_t*, int);
+
+    auto* activity_class = FindClass(env, "android/app/Activity");
+    auto* get_current_focus = activity_class
+        ? GetMethod(env, activity_class, "getCurrentFocus", "()Landroid/view/View;") : nullptr;
+    auto* focused_view = get_current_focus
+        ? CallObject(env, vm.launcher_activity(), get_current_focus, nullptr) : nullptr;
+    if (!FinishCall(env, error, L"Android could not find the focused text editor.")) return false;
+    if (focused_view) {
+        auto* view_class = FindClass(env, "android/view/View");
+        auto* editor_info_class = FindClass(env, "android/view/inputmethod/EditorInfo");
+        auto* editor_info_constructor = editor_info_class
+            ? GetMethod(env, editor_info_class, "<init>", "()V") : nullptr;
+        auto* create_connection = view_class
+            ? GetMethod(env, view_class, "onCreateInputConnection",
+                "(Landroid/view/inputmethod/EditorInfo;)Landroid/view/inputmethod/InputConnection;")
+            : nullptr;
+        auto* editor_info = editor_info_constructor
+            ? NewObject(env, editor_info_class, editor_info_constructor, nullptr) : nullptr;
+        JValue connection_arguments[1]{};
+        connection_arguments[0].value.l = editor_info;
+        auto* input_connection = create_connection && editor_info
+            ? CallObject(env, focused_view, create_connection, connection_arguments) : nullptr;
+        if (!FinishCall(env, error, L"Android could not create a text input connection.")) return false;
+        if (input_connection) {
+            auto* input_connection_class = FindClass(env, "android/view/inputmethod/InputConnection");
+            auto* commit_text = input_connection_class
+                ? GetMethod(env, input_connection_class, "commitText",
+                    "(Ljava/lang/CharSequence;I)Z") : nullptr;
+            auto* text = reinterpret_cast<NewString>(table[163])(
+                env, text_chunk.units.data(), static_cast<int>(text_chunk.size));
+            if (!FinishCall(env, error, L"Android could not prepare committed text.") ||
+                !commit_text || !text) {
+                if (error.empty()) error = L"Android's text input connection is unavailable.";
+                return false;
+            }
+            JValue commit_arguments[2]{};
+            commit_arguments[0].value.l = text;
+            commit_arguments[1].value.i = 1;
+            last_event_dispatched_ = CallBoolean(env, input_connection, commit_text, commit_arguments);
+            return FinishCall(env, error, L"Android rejected committed keyboard text.");
+        }
+    }
+
+    // Preserve basic typing when no editable View exposes an InputConnection.
+    auto* key_class = FindClass(env, "android/view/KeyEvent");
+    auto* constructor = key_class
+        ? GetMethod(env, key_class, "<init>", "(JLjava/lang/String;II)V") : nullptr;
+    auto* text = reinterpret_cast<NewString>(table[163])(
+        env, text_chunk.units.data(), static_cast<int>(text_chunk.size));
+    const auto now = UptimeMillis();
+    JValue arguments[4]{};
+    arguments[0].value.j = static_cast<long long>(now);
+    arguments[1].value.l = text;
+    arguments[2].value.i = -1;
+    void* event = constructor ? NewObject(env, key_class, constructor, arguments) : nullptr;
+    if (!FinishCall(env, error, L"Android could not construct a text KeyEvent.") ||
+        !activity_class || !event) {
+        if (error.empty()) error = L"Android text dispatch methods are unavailable.";
+        return false;
+    }
+    auto* root = CurrentViewRoot(env, vm.launcher_activity(), error);
+    if (!root || !QueueInputEvent(vm, root, event, error)) {
+        auto* recycle = GetMethod(env, key_class, "recycle", "()V");
+        if (recycle) CallVoid(env, event, recycle, nullptr);
+        return false;
+    }
+    last_event_dispatched_ = true;
+    return true;
 }
 
 } // namespace winand::runtime

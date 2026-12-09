@@ -100,6 +100,10 @@ if(WINAND_ART_TEST_PROGRAM)
     add_test(NAME winand_devtools.art_startup COMMAND winand_devtools_dap_tests
         "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}" --mixed-art)
     set_tests_properties(winand_devtools.art_startup PROPERTIES TIMEOUT 120)
+    add_test(NAME winand_devtools.art_first_frame COMMAND winand_devtools_dap_tests
+        "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
+        --wait-event app.frame.rendered)
+    set_tests_properties(winand_devtools.art_first_frame PROPERTIES TIMEOUT 180)
 endif()
 
 add_executable(winand_devtools_core_tests tests/debugger_core_tests.cpp
@@ -151,6 +155,7 @@ target_link_libraries(winand_devtools_lldb_worker_fixture PRIVATE winand_common 
 add_dependencies(winand_devtools_dap_tests winand_devtools_lldb_worker_fixture)
 winand_dap_test(lldb_broker_stdio winand_devtools_lldb_worker_fixture --lldb-broker)
 winand_dap_test(lldb_broker_tcp winand_devtools_lldb_worker_fixture --lldb-broker --tcp)
+winand_dap_test(lldb_broker_no_initialized_event winand_devtools_lldb_worker_fixture --lldb-broker-no-initialized)
 # Required real LLDB test: staging is part of the adapter target, so this
 # regression must run rather than disappear when no system LLVM is installed.
 winand_dap_test(lldb_native winand_devtools_native_step_fixture --lldb-native --source "${step_source}"

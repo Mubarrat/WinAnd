@@ -61,6 +61,10 @@ add_test(NAME winand.app_launch_metadata COMMAND winand_cli_tests
     "$<TARGET_FILE:winand>" "$<TARGET_FILE_DIR:winand_stub_test_runtime>"
     "${CMAKE_CURRENT_BINARY_DIR}/test-app-metadata" --app-metadata)
 set_tests_properties(winand.app_launch_metadata PROPERTIES TIMEOUT 30)
+add_test(NAME winand.app_icon COMMAND winand_cli_tests
+    "$<TARGET_FILE:winand>" "$<TARGET_FILE_DIR:winand_stub_test_runtime>"
+    "${CMAKE_CURRENT_BINARY_DIR}/test-app-icon" --adaptive-icon)
+set_tests_properties(winand.app_icon PROPERTIES TIMEOUT 30)
 
 add_executable(winand_typed_cli_tests tests/cli.cpp)
 winand_apply_defaults(winand_typed_cli_tests)

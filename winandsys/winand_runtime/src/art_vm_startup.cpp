@@ -1269,6 +1269,239 @@ void JavaVmSession::SetActivityObjects(void* activity_thread, void* system_conte
 void JavaVmSession::SetAppObjects(void* class_loader, void* launcher_activity) noexcept {
     app_class_loader_ = class_loader;
     launcher_activity_ = launcher_activity;
+    activity_generation_ = 1;
+}
+
+bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view class_name,
+                                 std::wstring& error) {
+    error.clear();
+    if (!env_ || !activity_thread_ || !system_context_ || !app_class_loader_ ||
+        !launcher_activity_ || package.empty() || class_name.empty()) {
+        error = L"Android Activity launch is missing its bound application state.";
+        return false;
+    }
+    static_assert(sizeof(wchar_t) == sizeof(char16_t));
+    const auto* table = *static_cast<void***>(env_);
+    using PushLocalFrame = int (BIONIC_CALL *)(void*, int);
+    using PopLocalFrame = void* (BIONIC_CALL *)(void*, void*);
+    if (reinterpret_cast<PushLocalFrame>(table[19])(env_, 64) != 0) {
+        error = L"ART could not allocate local references for the Activity launch.";
+        return false;
+    }
+    struct LocalFrame final {
+        void* env;
+        ~LocalFrame() {
+            const auto* functions = *static_cast<void***>(env);
+            reinterpret_cast<PopLocalFrame>(functions[20])(env, nullptr);
+        }
+    } frame{env_};
+
+    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
+    using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using GetField = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using GetObjectField = void* (BIONIC_CALL *)(void*, void*, void*);
+    using GetIntField = int (BIONIC_CALL *)(void*, void*, void*);
+    using SetObjectField = void (BIONIC_CALL *)(void*, void*, void*, void*);
+    using NewString = void* (BIONIC_CALL *)(void*, const uint16_t*, int);
+    using NewObject = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
+    using CallObject = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
+    using CallVoid = void (BIONIC_CALL *)(void*, void*, void*, const JValue*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+    using NewGlobal = void* (BIONIC_CALL *)(void*, void*);
+    using DeleteGlobal = void (BIONIC_CALL *)(void*, void*);
+    const auto find_class = reinterpret_cast<FindClass>(table[6]);
+    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
+    const auto get_field = reinterpret_cast<GetField>(table[94]);
+    const auto get_object_field = reinterpret_cast<GetObjectField>(table[95]);
+    const auto get_int_field = reinterpret_cast<GetIntField>(table[100]);
+    const auto set_object_field = reinterpret_cast<SetObjectField>(table[104]);
+    const auto new_string = reinterpret_cast<NewString>(table[163]);
+    const auto new_object = reinterpret_cast<NewObject>(table[30]);
+    const auto call_object = reinterpret_cast<CallObject>(table[36]);
+    const auto call_void = reinterpret_cast<CallVoid>(table[63]);
+    const auto has_exception = reinterpret_cast<ExceptionCheck>(table[228]);
+    const auto delete_global = reinterpret_cast<DeleteGlobal>(table[22]);
+    const auto make_string = [&](std::wstring_view text) -> void* {
+        return new_string(env_, reinterpret_cast<const uint16_t*>(text.data()),
+                          static_cast<int>(text.size()));
+    };
+    const auto failed = [&](std::wstring_view operation) {
+        if (!has_exception(env_)) return false;
+        auto detail = TakeJavaException(env_);
+        error.assign(operation);
+        if (!detail.empty()) {
+            error.append(L": ");
+            error.append(detail);
+        }
+        return true;
+    };
+    const auto call = [&](void* object, void* method, const JValue* args = nullptr) {
+        return object && method ? call_object(env_, object, method, args) : nullptr;
+    };
+
+    auto* activity_type = find_class(env_, "android/app/Activity");
+    auto* old_activity = launcher_activity_;
+    auto* base_context_method = activity_type
+        ? get_method(env_, activity_type, "getBaseContext", "()Landroid/content/Context;") : nullptr;
+    auto* application_method = activity_type
+        ? get_method(env_, activity_type, "getApplication", "()Landroid/app/Application;") : nullptr;
+    auto* old_context = call(old_activity, base_context_method);
+    auto* application = call(old_activity, application_method);
+    auto* instrumentation_field = activity_type
+        ? get_field(env_, activity_type, "mInstrumentation", "Landroid/app/Instrumentation;") : nullptr;
+    auto* activity_info_field = activity_type
+        ? get_field(env_, activity_type, "mActivityInfo", "Landroid/content/pm/ActivityInfo;") : nullptr;
+    auto* instrumentation = instrumentation_field
+        ? get_object_field(env_, old_activity, instrumentation_field) : nullptr;
+    auto* old_activity_info = activity_info_field
+        ? get_object_field(env_, old_activity, activity_info_field) : nullptr;
+    if (failed(L"Reading the current Activity launch state") || !activity_type || !old_context ||
+        !application || !instrumentation || !old_activity_info) {
+        if (error.empty()) error = L"The current Activity is missing its context or lifecycle state.";
+        return false;
+    }
+
+    auto* loader_type = find_class(env_, "java/lang/ClassLoader");
+    auto* load_class = loader_type
+        ? get_method(env_, loader_type, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+    auto* target_name = make_string(class_name);
+    JValue load_args[1]{};
+    load_args[0].value.l = target_name;
+    auto* target_type = call(app_class_loader_, load_class, load_args);
+    if (failed(L"Loading the requested Activity class") || !target_type) {
+        if (error.empty()) error = L"The requested Activity class is unavailable in the APK class loader.";
+        return false;
+    }
+
+    auto* intent_type = find_class(env_, "android/content/Intent");
+    auto* intent_constructor = intent_type ? get_method(env_, intent_type, "<init>",
+        "(Landroid/content/Context;Ljava/lang/Class;)V") : nullptr;
+    JValue intent_args[2]{};
+    intent_args[0].value.l = old_context;
+    intent_args[1].value.l = target_type;
+    auto* intent = intent_constructor ? new_object(env_, intent_type, intent_constructor, intent_args) : nullptr;
+    if (failed(L"Constructing the Activity Intent") || !intent) {
+        if (error.empty()) error = L"Android could not construct the requested Activity Intent.";
+        return false;
+    }
+
+    auto* activity_info_type = find_class(env_, "android/content/pm/ActivityInfo");
+    auto* info_constructor = activity_info_type ? get_method(env_, activity_info_type, "<init>",
+        "(Landroid/content/pm/ActivityInfo;)V") : nullptr;
+    JValue info_args[1]{};
+    info_args[0].value.l = old_activity_info;
+    auto* activity_info = info_constructor
+        ? new_object(env_, activity_info_type, info_constructor, info_args) : nullptr;
+    auto* package_field = activity_info_type
+        ? get_field(env_, activity_info_type, "packageName", "Ljava/lang/String;") : nullptr;
+    auto* name_field = activity_info_type
+        ? get_field(env_, activity_info_type, "name", "Ljava/lang/String;") : nullptr;
+    auto* theme_field = activity_info_type
+        ? get_field(env_, activity_info_type, "theme", "I") : nullptr;
+    auto* package_string = make_string(package);
+    auto* class_string = make_string(class_name);
+    if (!activity_info || !package_field || !name_field || !theme_field ||
+        !package_string || !class_string) {
+        if (failed(L"Preparing ActivityInfo")) return false;
+        error = L"Android ActivityInfo is missing the fields required for a same-package launch.";
+        return false;
+    }
+    set_object_field(env_, activity_info, package_field, package_string);
+    set_object_field(env_, activity_info, name_field, class_string);
+    if (failed(L"Configuring ActivityInfo")) return false;
+    const int theme = get_int_field(env_, old_activity_info, theme_field);
+
+    auto* new_activity_method = instrumentation
+        ? get_method(env_, find_class(env_, "android/app/Instrumentation"), "newActivity",
+            "(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Activity;")
+        : nullptr;
+    JValue new_activity_args[3]{};
+    new_activity_args[0].value.l = app_class_loader_;
+    new_activity_args[1].value.l = class_string;
+    new_activity_args[2].value.l = intent;
+    auto* activity = call(instrumentation, new_activity_method, new_activity_args);
+    if (failed(L"Instantiating the requested Activity") || !activity) {
+        if (error.empty()) error = L"Instrumentation could not instantiate the requested Activity.";
+        return false;
+    }
+
+    constexpr const char* attach_signature =
+        "(Landroid/content/Context;Landroid/app/ActivityThread;Landroid/app/Instrumentation;Landroid/os/IBinder;ILandroid/app/Application;Landroid/content/Intent;Landroid/content/pm/ActivityInfo;Ljava/lang/CharSequence;Landroid/app/Activity;Ljava/lang/String;Landroid/app/Activity$NonConfigurationInstances;Landroid/content/res/Configuration;Ljava/lang/String;Lcom/android/internal/app/IVoiceInteractor;Landroid/view/Window;Landroid/view/ViewRootImpl$ActivityConfigCallback;Landroid/os/IBinder;Landroid/os/IBinder;)V";
+    auto* attach = get_method(env_, activity_type, "attach", attach_signature);
+    auto* configuration_type = find_class(env_, "android/content/res/Configuration");
+    auto* configuration_constructor = configuration_type
+        ? get_method(env_, configuration_type, "<init>", "()V") : nullptr;
+    auto* configuration = configuration_constructor
+        ? new_object(env_, configuration_type, configuration_constructor, nullptr) : nullptr;
+    auto* title = make_string(package);
+    if (!attach || !configuration || !title) {
+        if (failed(L"Preparing Activity attachment")) return false;
+        error = L"Android Activity.attach or launch Configuration is unavailable.";
+        return false;
+    }
+    JValue attach_args[20]{};
+    attach_args[0].value.l = old_context;
+    attach_args[1].value.l = activity_thread_;
+    attach_args[2].value.l = instrumentation;
+    attach_args[5].value.l = application;
+    attach_args[6].value.l = intent;
+    attach_args[7].value.l = activity_info;
+    attach_args[8].value.l = title;
+    attach_args[12].value.l = configuration;
+    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+        env_, activity, attach, attach_args);
+    if (failed(L"Attaching the requested Activity")) return false;
+
+    auto* set_theme = get_method(env_, activity_type, "setTheme", "(I)V");
+    if (set_theme) {
+        JValue theme_args[1]{};
+        theme_args[0].value.i = theme;
+        reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+            env_, activity, set_theme, theme_args);
+    }
+    auto* instrumentation_type = find_class(env_, "android/app/Instrumentation");
+    auto* pause = instrumentation_type ? get_method(env_, instrumentation_type,
+        "callActivityOnPause", "(Landroid/app/Activity;)V") : nullptr;
+    auto* stop = instrumentation_type ? get_method(env_, instrumentation_type,
+        "callActivityOnStop", "(Landroid/app/Activity;)V") : nullptr;
+    auto* create = instrumentation_type ? get_method(env_, instrumentation_type,
+        "callActivityOnCreate", "(Landroid/app/Activity;Landroid/os/Bundle;)V") : nullptr;
+    auto* start = instrumentation_type ? get_method(env_, instrumentation_type,
+        "callActivityOnStart", "(Landroid/app/Activity;)V") : nullptr;
+    auto* resume = instrumentation_type ? get_method(env_, instrumentation_type,
+        "callActivityOnResume", "(Landroid/app/Activity;)V") : nullptr;
+    if (!pause || !stop || !create || !start || !resume) {
+        error = L"Android Instrumentation lifecycle methods are unavailable.";
+        return false;
+    }
+    JValue lifecycle_args[2]{};
+    lifecycle_args[0].value.l = old_activity;
+    call_void(env_, instrumentation, pause, lifecycle_args);
+    if (failed(L"Pausing the previous Activity")) return false;
+    call_void(env_, instrumentation, stop, lifecycle_args);
+    if (failed(L"Stopping the previous Activity")) return false;
+    lifecycle_args[0].value.l = activity;
+    lifecycle_args[1].value.l = nullptr;
+    call_void(env_, instrumentation, create, lifecycle_args);
+    if (failed(L"Running the requested Activity onCreate")) return false;
+    lifecycle_args[1].value.l = activity;
+    call_void(env_, instrumentation, start, lifecycle_args);
+    if (failed(L"Running the requested Activity onStart")) return false;
+    call_void(env_, instrumentation, resume, lifecycle_args);
+    if (failed(L"Running the requested Activity onResume")) return false;
+
+    auto* retained = reinterpret_cast<NewGlobal>(table[21])(env_, activity);
+    if (!retained) {
+        if (failed(L"Retaining the new Activity")) return false;
+        error = L"ART could not retain the requested Activity.";
+        return false;
+    }
+    launcher_activity_ = retained;
+    ++activity_generation_;
+    delete_global(env_, old_activity);
+    const std::wstring logged_class(class_name);
+    std::fwprintf(stderr, L"[WinAnd ART] Activity launched: %ls\n", logged_class.c_str());
+    return true;
 }
 
 bool JavaVmSession::SetMainLooperObjects(void* looper, void* handler, void* looper_class,

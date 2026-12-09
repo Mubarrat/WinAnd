@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, and a software frame uploaded to the Win32 host. Launch shows the packaged app icon centered in a full-size splash window before handing off at the same position to the native host. ART JIT remains disabled because JIT-generated x86-64 code has not yet been routed through FS/GS/syscall translation; AOSP's x86-64 JIT emits GS-relative accesses. Direct Android GPU rendering, real WindowManager/Surface integration, continued frame scheduling, native Looper polling/Choreographer, complete framework window services, and live input remain incomplete |
+| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, and a software frame uploaded to the Win32 host. One full-size app window displays the packaged round icon during ART startup and fades in the first Android frame. Win32 pointer events now use Android `SOURCE_MOUSE` and `TOOL_TYPE_MOUSE`; pointer, keyboard, and committed IME text events are still dispatched directly to the launcher Activity. The Breezy Weather search-screen click gate remains unpassed. Full Android InputChannel/ViewRootImpl delivery is not implemented. The host redraws on a 16 ms Win32 timer and presents with vsync; frame production and upload still block the host message thread, and Android Choreographer/native Looper polling is not integrated. ART JIT remains disabled because JIT-generated x86-64 code has not yet been routed through FS/GS/syscall translation; AOSP's x86-64 JIT emits GS-relative accesses. Direct Android GPU rendering and real WindowManager/Surface integration remain incomplete |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. APK native-library integration remains incomplete |
 
 ## Release CRT packaging
@@ -275,7 +275,7 @@ arguments after the first literal `--` are passed through to the guest.
 
 The Windows build produces `winand_runtime.dll`, `winand_framework.dll`,
 `winand_art_bridge.dll`, and `libbionic-win.dll`. The runtime accepts an existing package launch
-ABI and exports `WinAndLaunchV1` as well. The framework DLL owns the HWND, DirectComposition swapchain, message loop, and normalized mouse and keyboard events. It opens the host window after the engine reports a successful session start.
+ABI and exports `WinAndLaunchV1` as well. The framework DLL owns the HWND, DirectComposition swapchain, message loop, and normalized mouse and keyboard events. It opens that window before ART startup so the round-icon splash and Android frame share the same HWND.
 
 The framework loads `winand_art_bridge.dll` from the runtime folder using
 `WinAndGetAndroidEngineV1`. The contract in

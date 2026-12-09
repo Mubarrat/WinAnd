@@ -47,7 +47,11 @@ void TestServices(const fs::path& cli, const fs::path& worker, const fs::path& b
     };
 
     command(one, {L"add", worker.wstring(), L"--name", L"shared"});
-    Require(command(two, {L"list"}).empty(), "Service leaked across installations");
+    auto isolated_list = command(two, {L"list", L"--json"});
+    const auto last_content = isolated_list.find_last_not_of("\r\n");
+    if (last_content != std::string::npos) isolated_list.resize(last_content + 1);
+    if (isolated_list != "{\"services\":[]}")
+        throw std::runtime_error("Unexpected service list for isolated runtime: " + isolated_list);
     command(two, {L"add", worker.wstring(), L"--name", L"shared", L"--manual"});
     wait_for(one, L"shared", "\tstopped");
     command(one, {L"add", worker.wstring(), L"--name", L"trigger", L"--manual"});

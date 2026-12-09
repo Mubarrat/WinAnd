@@ -117,7 +117,11 @@ void TestJsonCommands(const std::filesystem::path& cli, const std::filesystem::p
     Require(inspect.code == 0 && parse(inspect).string({L"package"}).has_value(),
         "Inspect shortcut did not emit its structured package document");
     Require(version.code == 0 && parse(version).string({L"version"}) == L"0.1.0", "Version was not structured");
-    Require(help.code == 0 && parse(help).string({}).has_value(), "Help was not emitted through structured output");
+    const auto help_document = parse(help);
+    Require(help.code == 0 && help_document.string({L"usage"}).has_value() &&
+        help_document.array_size({L"parameters"}) == 5 &&
+        help_document.array_size({L"global_options"}).has_value(),
+        "Help did not emit a structured command schema");
     Require(bad.code != 0 && bad.output.find("not-an-option") != std::string::npos,
         "Parse error did not reach the diagnostic output");
     Require(doctor.code == 0 && parse(doctor).boolean({L"runtimes", L"0", L"package_abi_v1"}) == true,
@@ -257,6 +261,7 @@ void TestLauncherActivity(const std::filesystem::path& cli, const std::filesyste
 
 void TestAdaptiveIcon(const std::filesystem::path& cli, const std::filesystem::path& work) {
     // Arrange
+    std::filesystem::create_directories(work);
     const auto apk = work / L"adaptive.apk";
     const auto exe = work / L"adaptive.exe";
     WriteIconApk(apk);
@@ -277,11 +282,20 @@ void TestAdaptiveIcon(const std::filesystem::path& cli, const std::filesystem::p
         LockResource(LoadResource(image, group))) : nullptr;
     const bool has_large_icon = group_data && SizeofResource(image, group) >= 20 &&
         group_data[6] == 0 && group_data[7] == 0;
+    const auto icon = image ? FindResourceW(image, MAKEINTRESOURCEW(1), RT_ICON) : nullptr;
+    const auto icon_data = icon ? static_cast<const unsigned char*>(
+        LockResource(LoadResource(image, icon))) : nullptr;
+    constexpr std::size_t center_pixel = 40 + ((256 - 1 - 128) * 256 + 128) * 4;
+    constexpr std::size_t corner_pixel = 40 + ((256 - 1) * 256) * 4;
+    const bool round_icon_was_selected = icon_data && SizeofResource(image, icon) > center_pixel + 3 &&
+        icon_data[center_pixel] < 8 && icon_data[center_pixel + 1] < 8 &&
+        icon_data[center_pixel + 2] > 247 && icon_data[center_pixel + 3] > 247 &&
+        icon_data[corner_pixel + 3] == 0;
     if (image)
         FreeLibrary(image);
 
     // Assert
-    Require(build.code == 0 && has_large_icon,
+    Require(build.code == 0 && has_large_icon && round_icon_was_selected,
         "Adaptive or round icon was not embedded at the expected 256x256 resolution");
     const winand::PackageFile after(exe);
     Require(executable.find("WINANDEX") != std::string::npos, "Expanded package section missing");

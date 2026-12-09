@@ -17,6 +17,7 @@
 #include "winand/binder/services/activity_manager.hpp"
 #include "winand/binder/services/locale_manager.hpp"
 #include "winand/binder/services/input_method_manager.hpp"
+#include "winand/binder/services/content_service.hpp"
 
 #include <winsock2.h>
 #include <afunix.h>
@@ -169,6 +170,8 @@ using BuiltinServiceRegistry = binder::ServiceMap<
         &ReplyBuiltinService<binder::BuiltinActivityClientController>}>,
     binder::ServiceEntry<"connectivity", BuiltinServiceDefinition{
         &ReplyBuiltinService<binder::BuiltinConnectivityManager>, nullptr}>,
+    binder::ServiceEntry<"content", BuiltinServiceDefinition{
+        &ReplyBuiltinService<binder::BuiltinContentService>, nullptr}>,
     binder::ServiceEntry<"display", BuiltinServiceDefinition{
         &ReplyBuiltinService<binder::BuiltinDisplayManager>, nullptr}>,
     binder::ServiceEntry<"SurfaceFlingerAIDL", BuiltinServiceDefinition{
@@ -619,6 +622,7 @@ bool BinderBrokerState::CreateDisplayEventChannel(uint32_t caller_pid,
 
     metadata.data_size = parcel.size();
     metadata.offsets_size = 2 * sizeof(uint64_t);
+    while (parcel.size() % alignof(uint64_t)) parcel.push_back(std::byte{0});
     metadata.offsets_offset = parcel.size();
     append_u64(parcel, first_object);
     append_u64(parcel, second_object);

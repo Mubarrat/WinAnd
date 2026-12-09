@@ -485,7 +485,7 @@ int RunLldbSession(SOCKET socket, const std::filesystem::path& executable) {
         SourcePresentation sources;
         SessionIds ids;
         DWORD pid = 0;
-        bool stopped = false, initialized = false;
+        bool stopped = false, initialized = false, initialized_event_sent = false;
         std::optional<uint32_t> disconnect, launch_request;
         bool managed_launch = false, waiting_reported = false;
         uint64_t launched_at = 0;
@@ -537,7 +537,10 @@ int RunLldbSession(SOCKET socket, const std::filesystem::path& executable) {
                 bool native_continued = false;
                 if (type == L"event") {
                     const auto event = view.string({L"event"});
-                    if (event == L"output") {
+                    if (event == L"initialized") {
+                        if (initialized_event_sent) continue;
+                        initialized_event_sent = true;
+                    } else if (event == L"output") {
                         const auto body_it = message.find(L"body");
                         auto* body = body_it == message.end() ? nullptr : std::get_if<Object>(&body_it->second.data);
                         const auto output = view.string({L"body",L"output"});
@@ -621,6 +624,12 @@ int RunLldbSession(SOCKET socket, const std::filesystem::path& executable) {
                 }
                 message[L"seq"] = Value{double(type == L"request" ? router.Reverse(Number(view,{L"seq"})) : router.Next())};
                 send(std::move(message));
+                if (type == L"response" && view.string({L"command"}) == L"initialize" &&
+                    view.boolean({L"success"}).value_or(false) && !initialized_event_sent) {
+                    initialized_event_sent = true;
+                    send({{L"seq", Value{double(router.Next())}}, {L"type", Text(L"event")},
+                        {L"event", Text(L"initialized")}});
+                }
                 if (native_continued) managed.NativeContinued();
                 if (type == L"response" && disconnect && view.number({L"request_seq"}) == double(*disconnect)) {
                     if (view.boolean({L"success"}).value_or(false)) return 0;
