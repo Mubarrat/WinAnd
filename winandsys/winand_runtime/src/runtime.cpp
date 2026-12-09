@@ -44,6 +44,11 @@ using winand::framework::Session;
 int Launch(const WinAndGuestV1& guest) {
     if (!guest.runtime_folder || !guest.host_exe)
         return ERROR_INVALID_PARAMETER;
+    winand::framework::StartupWindow startup_window;
+    auto title = std::filesystem::path(guest.host_exe).stem().wstring();
+    if (title.empty()) title = L"Starting Android app";
+    startup_window.Start(std::move(title), guest.host_exe);
+
     const auto bionic_path = std::filesystem::path(guest.runtime_folder) / L"libbionic-win.dll";
     const auto bionic = LoadLibraryExW(bionic_path.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
@@ -55,10 +60,6 @@ int Launch(const WinAndGuestV1& guest) {
         HMODULE module;
         ~BionicLifetime() { FreeLibrary(module); }
     } lifetime{bionic};
-    winand::framework::StartupWindow startup_window;
-    auto title = std::filesystem::path(guest.host_exe).stem().wstring();
-    if (title.empty()) title = L"Starting Android app";
-    startup_window.Start(std::move(title), L"Starting Android runtime");
     Session session;
     std::wstring error;
     if (const auto status = session.Start(guest, error)) {

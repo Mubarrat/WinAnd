@@ -28,13 +28,18 @@ public:
         if (icon_) DestroyIcon(icon_);
     }
 
-    HRESULT Initialize(const wchar_t* executable) {
+    HRESULT Initialize(const wchar_t* executable, const RECT* placement) {
         ExtractIconExW(executable, 0, &icon_, nullptr, 1);
         const auto title = std::filesystem::path(executable).stem().wstring();
         if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, window_class, &module_))
             return HRESULT_FROM_WIN32(::GetLastError());
-        if (!Create(module_, title.c_str(), 1024, 768)) {
+        const bool created = placement && placement->right > placement->left &&
+                placement->bottom > placement->top
+            ? Create(module_, title.c_str(), placement->left, placement->top,
+                     placement->right - placement->left, placement->bottom - placement->top)
+            : Create(module_, title.c_str(), 1024, 768);
+        if (!created) {
             const auto error = ::GetLastError();
             return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
         }
@@ -265,7 +270,8 @@ int Session::RunWindow(const wchar_t* host_exe, std::wstring& error,
         return apartment.status;
     }
     NativeHost window(*this);
-    const auto status = window.Initialize(host_exe);
+    const RECT placement = startup_window ? startup_window->Bounds() : RECT{};
+    const auto status = window.Initialize(host_exe, &placement);
     if (FAILED(status)) {
         error = L"Cannot initialize the Win32 DirectComposition window (HRESULT " +
             std::to_wstring(static_cast<unsigned>(status)) + L").";

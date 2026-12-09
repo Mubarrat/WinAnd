@@ -562,10 +562,12 @@ integration, complete window services, live input, and
 ongoing lifecycle behavior remain incomplete. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).
 
-The launcher now creates a separate native loading window before synchronous
-ART startup, so launch feedback appears immediately while class loading and
-Activity initialization continue. This is a progress shell, not the Android
-Activity frame. ART still runs with `-Xint`: the AOSP x86-64 JIT emits GS-based
+The launcher now creates a full-size app window with the packaged Android
+`roundIcon` centered on a splash background (falling back to `icon`) before
+synchronous ART startup. The Android host replaces the splash at the same
+screen position after class loading and Activity initialization. This is a
+launch splash, not the Android Activity frame. ART
+still runs with `-Xint`: the AOSP x86-64 JIT emits GS-based
 thread accesses, but generated code does not pass through the staged ELF
 FS/GS/syscall translator. Runtime JIT code publication and verified
 translation are required before enabling JIT. JIT would improve hot-method

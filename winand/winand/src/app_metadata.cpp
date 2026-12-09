@@ -68,10 +68,13 @@ void ReadArchive(std::span<const char> bytes, AppMetadata& metadata, IconReferen
             references.icon = parsed.icon_id.empty() ? parsed.icon : parsed.icon_id;
         if (references.round_icon.empty())
             references.round_icon = parsed.round_icon_id.empty() ? parsed.round_icon : parsed.round_icon_id;
-        if (metadata.icon.empty())
-            metadata.icon = FindPackageIcon(archive, parsed.icon, bundle, resources, false);
+        // Android launchers prefer roundIcon when a package declares one. Use
+        // that resource for the Windows host too, so the startup splash keeps
+        // the app's intended circular artwork instead of clipping a square icon.
         if (metadata.icon.empty() && !parsed.round_icon.empty())
             metadata.icon = FindPackageIcon(archive, parsed.round_icon, bundle, resources, false);
+        if (metadata.icon.empty())
+            metadata.icon = FindPackageIcon(archive, parsed.icon, bundle, resources, false);
         if (metadata.icon.empty() && !references.icon.empty() && references.icon != parsed.icon)
             metadata.icon = FindPackageIcon(archive, references.icon, bundle, resources, false);
         if (metadata.icon.empty() && !references.round_icon.empty() && references.round_icon != parsed.round_icon)

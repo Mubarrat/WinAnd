@@ -2,7 +2,7 @@
 
 #include "window_impl.h"
 
-#include <algorithm>
+#include <shellapi.h>
 #include <system_error>
 #include <utility>
 
@@ -10,12 +10,10 @@ namespace winand::framework {
 namespace detail {
 
 constexpr wchar_t window_class[] = L"WinAnd.StartupWindow.V1";
-constexpr UINT_PTR animation_timer = 1;
 
 struct WindowState {
-    std::wstring_view title;
-    std::wstring_view detail;
-    unsigned animation = 0;
+    HICON large_icon = nullptr;
+    HICON small_icon = nullptr;
 };
 
 class LoadingWindow;
@@ -24,21 +22,7 @@ class LoadingWindow;
 
 template<>
 struct WndStyleTraits<detail::LoadingWindow> {
-    static constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-};
-
-template<>
-struct WndExStyleTraits<detail::LoadingWindow> {
-    static constexpr DWORD ex_style = WS_EX_APPWINDOW;
-};
-
-template<>
-struct WndClassTraits<detail::LoadingWindow> {
-    static constexpr UINT class_style = CS_HREDRAW | CS_VREDRAW;
-    static inline HBRUSH background = nullptr;
-    static inline LPCWSTR cursor = IDC_ARROW;
-    static inline LPCWSTR icon = nullptr;
-    static inline LPCWSTR icon_sm = nullptr;
+    static constexpr DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 };
 
 namespace detail {
@@ -52,45 +36,21 @@ public:
     void OnPaint(CWnd, HDC dc, const RECT&) {
         RECT bounds{};
         GetClientRect(handle, &bounds);
-        const auto background = CreateSolidBrush(RGB(24, 28, 38));
+        const auto background = CreateSolidBrush(RGB(250, 250, 250));
         FillRect(dc, &bounds, background);
         DeleteObject(background);
-        SetBkMode(dc, TRANSPARENT);
-
-        DrawLabel(dc, state_.title, RGB(242, 244, 248), -25, FW_SEMIBOLD,
-                  {28, 30, bounds.right - 28, 72});
-        DrawLabel(dc, state_.detail, RGB(169, 177, 192), -16, FW_NORMAL,
-                  {28, 76, bounds.right - 28, 105});
-
-        RECT track{36, bounds.bottom - 37, bounds.right - 36, bounds.bottom - 31};
-        const auto track_brush = CreateSolidBrush(RGB(54, 62, 78));
-        FillRect(dc, &track, track_brush);
-        DeleteObject(track_brush);
-
-        const int width = track.right - track.left;
-        const int segment = std::max(36, width / 4);
-        const int start = track.left + static_cast<int>(state_.animation % (width + segment)) - segment;
-        RECT progress{(std::max)(track.left, static_cast<LONG>(start)), track.top,
-                      (std::min)(track.right, static_cast<LONG>(start + segment)), track.bottom};
-        const auto progress_brush = CreateSolidBrush(RGB(88, 156, 255));
-        FillRect(dc, &progress, progress_brush);
-        DeleteObject(progress_brush);
-    }
-
-    void OnTimer(CWnd, UINT_PTR id) {
-        if (id != animation_timer) return;
-        RECT bounds{};
-        GetClientRect(handle, &bounds);
-        state_.animation = (state_.animation + 7) % static_cast<unsigned>(bounds.right + 120);
-        InvalidateRect(handle, nullptr, FALSE);
+        const int icon_size = 256;
+        const int x = (bounds.right - icon_size) / 2;
+        const int y = (bounds.bottom - icon_size) / 2;
+        if (state_.large_icon)
+            DrawIconEx(dc, x, y, state_.large_icon, icon_size, icon_size, 0, nullptr, DI_NORMAL);
     }
 
     void OnClose(CWnd window) {
         DestroyWindow(window.handle);
     }
 
-    void OnDestroy(CWnd window) {
-        KillTimer(window.handle, animation_timer);
+    void OnDestroy(CWnd) {
         closed_ = true;
         PostQuitMessage(0);
     }
@@ -98,19 +58,6 @@ public:
     bool closed() const noexcept { return closed_; }
 
 private:
-    static void DrawLabel(HDC dc, std::wstring_view text, COLORREF color, int height,
-                          int weight, RECT area) {
-        const auto font = CreateFontW(height, 0, 0, 0, weight, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        const auto old_font = SelectObject(dc, font);
-        SetTextColor(dc, color);
-        DrawTextW(dc, text.data(), static_cast<int>(text.size()), &area,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        SelectObject(dc, old_font);
-        DeleteObject(font);
-    }
-
     WindowState& state_;
     bool closed_ = false;
 };
@@ -121,19 +68,27 @@ StartupWindow::~StartupWindow() {
     Stop();
 }
 
-bool StartupWindow::Start(std::wstring title, std::wstring detail) {
+bool StartupWindow::Start(std::wstring title, std::wstring icon_source) {
     std::unique_lock lock(mutex_);
     if (thread_.joinable())
         return created_;
     try {
         title_ = std::move(title);
-        detail_ = std::move(detail);
+        icon_source_ = std::move(icon_source);
         thread_ = std::thread(&StartupWindow::Run, this);
     } catch (...) {
         return false;
     }
     ready_event_.wait(lock, [this] { return ready_; });
     return created_;
+}
+
+RECT StartupWindow::Bounds() const noexcept {
+    std::lock_guard lock(mutex_);
+    RECT bounds{};
+    if (window_)
+        GetWindowRect(window_, &bounds);
+    return bounds;
 }
 
 void StartupWindow::Stop() noexcept {
@@ -159,20 +114,24 @@ void StartupWindow::Stop() noexcept {
 
 void StartupWindow::Run() noexcept {
     const auto thread_id = GetCurrentThreadId();
-    detail::WindowState state{title_, detail_};
+    detail::WindowState state{};
+    UINT icon_resource = 0;
+    PrivateExtractIconsW(icon_source_.c_str(), 0, 256, 256,
+                         &state.large_icon, &icon_resource, 1, LR_DEFAULTCOLOR);
+    if (!state.large_icon)
+        ExtractIconExW(icon_source_.c_str(), 0, &state.large_icon, &state.small_icon, 1);
+    else
+        ExtractIconExW(icon_source_.c_str(), 0, nullptr, &state.small_icon, 1);
+    if (!state.large_icon)
+        state.large_icon = LoadIconW(nullptr, IDI_APPLICATION);
+    if (!state.small_icon)
+        state.small_icon = LoadIconW(nullptr, IDI_APPLICATION);
     detail::LoadingWindow window(state);
-    RECT bounds{0, 0, 480, 180};
-    const auto style = WndStyleTraits<detail::LoadingWindow>::style;
-    const auto ex_style = WndExStyleTraits<detail::LoadingWindow>::ex_style;
-    AdjustWindowRectEx(&bounds, style, FALSE, ex_style);
-    const int width = bounds.right - bounds.left;
-    const int height = bounds.bottom - bounds.top;
-    const int x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
-    const int y = (GetSystemMetrics(SM_CYSCREEN) - height) / 2;
     const auto instance = GetModuleHandleW(nullptr);
-    const bool created = window.Create(instance, title_.c_str(), x, y, width, height);
+    const bool created = window.Create(instance, title_.c_str(), 1024, 768);
     if (created) {
-        SetTimer(window.handle, detail::animation_timer, 16, nullptr);
+        window.Window().SendMessage(WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(state.large_icon));
+        window.Window().SendMessage(WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(state.small_icon));
         window.Window().Show(SW_SHOWNORMAL);
         UpdateWindow(window.handle);
     }
@@ -200,6 +159,10 @@ void StartupWindow::Run() noexcept {
         window_ = nullptr;
         thread_id_ = 0;
     }
+    if (state.large_icon && state.large_icon != LoadIconW(nullptr, IDI_APPLICATION))
+        DestroyIcon(state.large_icon);
+    if (state.small_icon && state.small_icon != LoadIconW(nullptr, IDI_APPLICATION))
+        DestroyIcon(state.small_icon);
 }
 
 } // namespace winand::framework

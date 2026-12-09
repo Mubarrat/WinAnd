@@ -145,7 +145,8 @@ void WriteIconApk(const std::filesystem::path& path, bool oversized = false) {
     const std::pair<std::string_view, std::string_view> files[] = {
         {"AndroidManifest.xml", R"(<manifest xmlns:android="http://schemas.android.com/apk/res/android"
             package="org.winand.icon"><uses-sdk android:targetSdkVersion="35"/><application
-            android:name=".WeatherApp" android:theme="@0x7f010001" android:icon="@mipmap/pick">
+            android:name=".WeatherApp" android:theme="@0x7f010001" android:icon="@mipmap/pick"
+            android:roundIcon="@drawable/round">
                 <provider android:name="androidx.startup.InitializationProvider"
                     android:authorities="org.winand.icon.androidx-startup" android:exported="false">
                     <meta-data android:name="androidx.work.WorkManagerInitializer"
@@ -168,6 +169,9 @@ void WriteIconApk(const std::filesystem::path& path, bool oversized = false) {
         {"res/drawable/mark.xml", R"(<vector xmlns:android="http://schemas.android.com/apk/res/android"
             android:viewportWidth="108" android:viewportHeight="108"><path android:pathData="M35,26 L82,54 L35,82 Z"
             android:fillColor="#19a454"/></vector>)"},
+        {"res/drawable/round.xml", R"(<vector xmlns:android="http://schemas.android.com/apk/res/android"
+            android:viewportWidth="108" android:viewportHeight="108"><path android:pathData="M54,0 A54,54 0,1,0 54,108 A54,54 0,1,0 54,0 Z"
+            android:fillColor="#ff0000"/></vector>)"},
     };
     for (const auto& [name, bytes] : files) {
         const auto offset = static_cast<std::uint32_t>(archive.size());
@@ -266,14 +270,19 @@ void TestAdaptiveIcon(const std::filesystem::path& cli, const std::filesystem::p
     const auto failed = Run(cli, {L"app", L"build", oversized.wstring(), L"-o", exe.wstring()}, work / L"zip.log");
     const auto bypass = Run(cli, {L"build", oversized.wstring(), L"--no-scan", L"-o", exe.wstring()},
                             work / L"zip.log");
-    HICON icon = nullptr;
-    const auto extracted = ExtractIconExW(exe.c_str(), 0, nullptr, &icon, 1);
-    const bool has_icon = icon != nullptr;
-    if (icon)
-        DestroyIcon(icon);
+    const auto image = LoadLibraryExW(exe.c_str(), nullptr,
+        LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    const auto group = image ? FindResourceW(image, MAKEINTRESOURCEW(1), RT_GROUP_ICON) : nullptr;
+    const auto group_data = group ? static_cast<const unsigned char*>(
+        LockResource(LoadResource(image, group))) : nullptr;
+    const bool has_large_icon = group_data && SizeofResource(image, group) >= 20 &&
+        group_data[6] == 0 && group_data[7] == 0;
+    if (image)
+        FreeLibrary(image);
 
     // Assert
-    Require(build.code == 0 && extracted == 1 && has_icon, "Adaptive icon was not embedded in the executable");
+    Require(build.code == 0 && has_large_icon,
+        "Adaptive or round icon was not embedded at the expected 256x256 resolution");
     const winand::PackageFile after(exe);
     Require(executable.find("WINANDEX") != std::string::npos, "Expanded package section missing");
     Require(failed.code != 0 && failed.output.find("ZIP expansion exceeds") != std::string::npos &&
@@ -289,6 +298,10 @@ int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 5 && std::wstring_view(argv[4]) == L"--app-metadata") {
             TestLauncherActivity(argv[1], argv[3]);
+            return 0;
+        }
+        if (argc == 5 && std::wstring_view(argv[4]) == L"--adaptive-icon") {
+            TestAdaptiveIcon(argv[1], argv[3]);
             return 0;
         }
         Require(argc == 4, "Expected CLI, runtime directory, and fixture directory");

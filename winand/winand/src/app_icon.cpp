@@ -20,7 +20,7 @@
 namespace winand::cli {
 namespace {
 
-constexpr UINT side = 48;
+constexpr UINT side = 256;
 constexpr size_t icon_limit = 8 * 1024 * 1024;
 using Pixel = std::array<BYTE, 4>;
 using Raster = std::vector<Pixel>;
@@ -43,7 +43,9 @@ void Number(std::vector<char>& bytes, unsigned value, unsigned width) {
 std::vector<char> Ico(const Raster& pixels) {
     constexpr unsigned mask_stride = (side + 31) / 32 * 4;
     constexpr unsigned image_size = 40 + side * side * 4 + side * mask_stride;
-    std::vector<char> ico{0, 0, 1, 0, 1, 0, side, side, 0, 0};
+    std::vector<char> ico{0, 0, 1, 0, 1, 0,
+        static_cast<char>(side == 256 ? 0 : side),
+        static_cast<char>(side == 256 ? 0 : side), 0, 0};
     Number(ico, 1, 2);
     Number(ico, 32, 2);
     Number(ico, image_size, 4);

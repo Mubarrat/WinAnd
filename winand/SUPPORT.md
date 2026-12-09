@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, and a software frame uploaded to the Win32 host. Launch now displays a native loading window while ART starts. ART JIT remains disabled because JIT-generated x86-64 code has not yet been routed through FS/GS/syscall translation; AOSP's x86-64 JIT emits GS-relative accesses. Direct Android GPU rendering, real WindowManager/Surface integration, continued frame scheduling, native Looper polling/Choreographer, complete framework window services, and live input remain incomplete |
+| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, and a software frame uploaded to the Win32 host. Launch shows the packaged app icon centered in a full-size splash window before handing off at the same position to the native host. ART JIT remains disabled because JIT-generated x86-64 code has not yet been routed through FS/GS/syscall translation; AOSP's x86-64 JIT emits GS-relative accesses. Direct Android GPU rendering, real WindowManager/Surface integration, continued frame scheduling, native Looper polling/Choreographer, complete framework window services, and live input remain incomplete |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. APK native-library integration remains incomplete |
 
 ## Release CRT packaging
@@ -284,8 +284,10 @@ covers startup, the Activity lifecycle, rendering, and event translation.
 The current bridge implements ELF dependency inspection and loading up to
 the VM startup boundary. The host reports an error if the bridge is unavailable.
 
-The package builder reads PNG and WIC-supported raster icons, plus adaptive
-icons composed from raster, solid-color, or simple vector layers. The
+The package builder prefers the manifest's `roundIcon` when present, then
+falls back to `icon`. It embeds supported icons at 256×256 resolution and reads
+PNG and WIC-supported raster icons, plus adaptive icons composed from raster,
+solid-color, or simple vector layers. The
 vector renderer supports basic filled paths. Gradients, clipping groups,
 and theme-dependent drawables may still require a raster icon in the APK or
 its density split. WebP decoding depends on the Windows WIC codec.
