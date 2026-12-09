@@ -25,15 +25,15 @@ explicitly selects software. The manual JSONC config can inherit from a parent
 chain. Saving updates the requested value in place while retaining the
 document's comments, structure, encoding, and indentation; newly created
 configs use tabs. The current build has no Android EGL/GLES-to-D3D surface
-bridge, so GPU requests select the legacy Bitmap path. The renderer draws the
-Activity's DecorView directly into a software Canvas and avoids constructing a
-partial `ViewRootImpl`; the previous path attempted a private field lookup that
-the running framework rejected. The source change compiles, but a post-change
-DevTools launch has not verified a presented frame. The normal WindowManager
-path still needs a Gralloc mapper. The legacy Bitmap path copies pixels to CPU
-memory and uploads them to D3D, so it does not meet the direct-rendering
-requirement. Binder transport and Android display/window/graphics support
-remain partial.
+bridge, so GPU requests select the Bitmap software path. DevTools verifies a
+1008x729 Breezy Weather Activity frame uploaded to the visible Win32 host
+window. The renderer constructs `ViewRootImpl`, obtains its `AttachInfo`, and
+dispatches DecorView attachment before drawing into a software Canvas. This
+fallback reads Bitmap pixels to CPU memory and uploads them to D3D. It does not
+use the normal Android WindowManager/Surface pipeline. A permission-dialog
+attach still logs `DeadSystemException` during display-listener registration.
+Direct Android GPU rendering, continued Choreographer-driven frame scheduling,
+and complete display/window support remain unimplemented.
 
 | Area | Current state |
 | --- | --- |
@@ -43,10 +43,10 @@ remain partial.
 | App configuration and graphics policy | Implemented in the existing per-app JSONC config. A valid `--config <file>` overrides automatic discovery; otherwise the working-directory app config takes precedence over the config beside the app, and its `parent` chain supplies inherited values. Saving changes only the selected string value and preserves comments and existing formatting. New config files use tabs. `graphics.renderer` accepts `gpu` or `software` and defaults to `gpu`; unavailable GPU support falls back to software. |
 | Android native linker namespaces | Partially implemented in `libbionic-win.dll` and the ART bridge. Namespace creation/linking and `android_dlopen_ext` are routed through the active runtime backend; isolated namespace search roots translate guest `/mnt/<drive>/...` paths to host paths, exported system/APEX namespaces are supported, and linked SONAMEs are restricted to declared links. Backend registration is process-wide so ART worker threads can use it, while `dlerror()` state remains thread-local. Other Android namespace flags and permitted absolute paths beyond the supported guest-drive mapping are not fully implemented. |
 | App data and SQLite file locks | App data is package-scoped under `%LOCALAPPDATA%\\WinAnd\\data\\<package>` by default, or under `WINAND_DATA\\<package>` when set. Startup creates `files`, `cache`, `code_cache`, `databases`, `no_backup`, and `shared_prefs` before building the app context. `ApplicationInfo.dataDir` is `/data/user/0/<package>`, and the VFS maps it through the configured data mount. `realpath()` translates canonical host paths back to their guest mount when the target remains within that mount, preventing host `/mnt/<drive>` aliases from leaking into app data paths. Bionic `open` accepts `O_LARGEFILE`, `O_NOFOLLOW`, `O_CLOEXEC`, and `O_DIRECTORY`; `F_SETLK`/`F_SETLKW` use process-scoped Windows byte-range locks. `F_GETLK` currently reports no conflict because Windows does not expose the conflicting Linux lock owner/type through this backend. DevTools confirms WorkManager and Breezy Weather database initialization pass the previous lock failure. |
-| Observed startup blocker | DevTools verifies ART initialization, framework JNI registration, main-thread setup, and Breezy Weather's Activity `onCreate`, `onStart`, and `onResume`. Software rendering now targets the Activity DecorView without a partial `ViewRootImpl`, avoiding the failing private-field lookup. This compiles, but the latest launch has not verified a presented frame. Normal WindowManager attachment still requires a Gralloc mapper. |
+| Observed startup and rendering state | DevTools verifies ART initialization, framework JNI registration, main-thread setup, Breezy Weather's Activity `onCreate`, `onStart`, and `onResume`, and a software Activity frame uploaded to the visible Win32 host window. DecorView attachment uses a constructed `ViewRootImpl`'s `AttachInfo`; it bypasses the normal `WindowManager`/`Surface` pipeline. A permission-dialog attach still encounters a display-listener `DeadSystemException`. |
 | Runtime identity and private namespace | Implemented in the `winandsys_ipc` C++ support target: it resolves the directory path, derives the SHA-256 alias, creates/opens a user-SID private namespace, and writes/verifies RuntimeInfo. Namespace initialization is deferred until the guest first opens `/dev/binder`, `/dev/hwbinder`, or `/dev/vndbinder`. |
 | Out-of-process broker | Partially implemented. Release builds install `winandsys.exe`; Binder open starts or attaches to one broker for the selected runtime, registers a client slot, and uses bounded Section/Event request and reply records. Broker startup, per-runtime isolation, parent/child exchange, service registry, peer transaction, Binder object transfer, peer death, and death notifications have Windows tests. Crash recovery during broker initialization and concurrent Binder dispatch have not been verified. |
-| APK Activity launch | Partially implemented. Packaged builds retain package ID, launcher Activity, and AndroidX Startup initializer names; startup extracts APKs, creates the app class loader, invokes the app component factory hook, creates package-scoped app data directories, and creates an app `ContextImpl` and Application object. AndroidX Startup completes four initializers after skipping `ProcessLifecycleInitializer`. Breezy Weather's launcher Activity is created and resumed. Software DecorView drawing is implemented as a fallback but a presented frame is not verified. Direct Android GPU rendering into the Win32 surface remains unimplemented. |
+| APK Activity launch | Partially implemented. Packaged builds retain package ID, launcher Activity, and AndroidX Startup initializer names; startup extracts APKs, creates the app class loader, invokes the app component factory hook, creates package-scoped app data directories, and creates an app `ContextImpl` and Application object. AndroidX Startup completes four initializers after skipping `ProcessLifecycleInitializer`. Breezy Weather's launcher Activity is created and resumed; a software DecorView frame is uploaded to the Win32 host window. Direct Android GPU rendering, real Android `WindowManager`/`Surface` integration, display-listener reliability, continued frame scheduling, and live input remain incomplete. |
 
 The design is driven by the observed service lookup and by the requirement for
 IPC between Android apps running in separate Windows processes. It also allows

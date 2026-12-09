@@ -26,6 +26,7 @@
 #include <bcrypt.h>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -1834,10 +1835,22 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
     frame->row_bytes = software_frame.row_bytes;
     frame->format = WinAndPixelFormatV1::Bgra8;
     if (!runtime.first_frame_logged) {
+        const auto pixel_count = software_frame.byte_count / sizeof(std::uint32_t);
+        const auto corner_rgb = software_frame.pixels[0] & UINT32_C(0x00ffffff);
+        std::uint64_t non_black_pixels = 0;
+        std::uint64_t pixels_different_from_corner = 0;
+        for (std::uint64_t index = 0; index < pixel_count; ++index) {
+            const auto rgb = software_frame.pixels[index] & UINT32_C(0x00ffffff);
+            non_black_pixels += rgb != 0;
+            pixels_different_from_corner += rgb != corner_rgb;
+        }
         RecordDiagnostic(L"app.frame.rendered", L"activity.render", L"information",
             L"Rendered the Android Activity through the software fallback at " +
             std::to_wstring(frame->width) + L"x" + std::to_wstring(frame->height) +
-            L"; the frame is uploaded to the Win32 D3D swap chain.");
+            L"; the frame is uploaded to the Win32 D3D swap chain; non-black pixels=" +
+            std::to_wstring(non_black_pixels) + L"/" + std::to_wstring(pixel_count) +
+            L", pixels differing from corner color=" +
+            std::to_wstring(pixels_different_from_corner) + L".");
         runtime.first_frame_logged = true;
     }
     runtime.frame_error_logged = false;

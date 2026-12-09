@@ -153,10 +153,12 @@ private:
         if (id == 1 && !minimized_) {
             WinAndFrameV1 frame{};
             result_ = session_.Frame(frame);
-            if (!result_ && frame.pixels) result_ = Present(frame);
-            if (!result_) {
-                const auto presented = swap_chain_->Present(1, 0);
-                if (FAILED(presented)) result_ = presented;
+            if (!result_ && frame.pixels) {
+                result_ = Present(frame);
+                if (!result_) {
+                    const auto presented = swap_chain_->Present(1, 0);
+                    if (FAILED(presented)) result_ = presented;
+                }
             }
         }
         if (result_) ::DestroyWindow(handle);

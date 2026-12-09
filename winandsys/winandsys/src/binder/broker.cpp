@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cwchar>
 #include <cstring>
 #include <deque>
@@ -1038,6 +1039,12 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                     } else if (target_handle != 0) {
                         const auto* target = state.resolve_handle(caller_pid, target_handle);
                         if (!target) {
+#if !defined(NDEBUG)
+                            std::fprintf(stderr,
+                                "[WinAnd Binder] dead reply: unresolved handle=%u code=0x%08x pid=%u\n",
+                                target_handle, transaction_code, caller_pid);
+                            std::fflush(stderr);
+#endif
                             append_u32(commands, binder::kernel::br_dead_reply);
                         } else if (target->builtin_reply) {
                             const auto parcel = request.subspan(static_cast<size_t>(transaction.buffer),
@@ -1059,6 +1066,14 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                                 }
                                 builtin_ping = transaction_code == binder::ping_transaction;
                             } else {
+#if !defined(NDEBUG)
+                                std::fprintf(stderr,
+                                    "[WinAnd Binder] failed reply: builtin handle=%u node=%llu code=0x%08x pid=%u data=%llu\n",
+                                    target_handle, static_cast<unsigned long long>(target->id),
+                                    transaction_code, caller_pid,
+                                    static_cast<unsigned long long>(transaction.data_size));
+                                std::fflush(stderr);
+#endif
                                 append_u32(commands, binder::kernel::br_failed_reply);
                             }
                         } else {

@@ -3160,6 +3160,37 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                         reinterpret_cast<const void*>(write_read.write_buffer),
                         packet.data() + sizeof(header), static_cast<SIZE_T>(write_read.write_size),
                         &copied) || copied != write_read.write_size)) return fail(14);
+#if !defined(NDEBUG)
+                {
+                    size_t trace_cursor = sizeof(header);
+                    const size_t trace_end = sizeof(header) +
+                        static_cast<size_t>(write_read.write_size);
+                    while (trace_cursor < trace_end) {
+                        uint32_t command{};
+                        std::memcpy(&command, packet.data() + trace_cursor, sizeof(command));
+                        trace_cursor += sizeof(command);
+                        const size_t payload_size =
+                            winand::ipc::binder::kernel::PayloadSize(command);
+                        if (payload_size > trace_end - trace_cursor) break;
+                        if ((command == winand::ipc::binder::kernel::bc_transaction ||
+                             command == winand::ipc::binder::kernel::bc_reply) &&
+                            payload_size == sizeof(
+                                winand::ipc::binder::kernel::BinderTransactionData64)) {
+                            winand::ipc::binder::kernel::BinderTransactionData64 transaction{};
+                            std::memcpy(&transaction, packet.data() + trace_cursor,
+                                        sizeof(transaction));
+                            if (transaction.offsets_size) {
+                                std::fprintf(stderr,
+                                    "[WinAnd Binder] tx has objects handle=%u code=0x%08x offsets=%llu\n",
+                                    transaction.target_handle, transaction.code,
+                                    static_cast<unsigned long long>(transaction.offsets_size));
+                                std::fflush(stderr);
+                            }
+                        }
+                        trace_cursor += payload_size;
+                    }
+                }
+#endif
                 release_binder_buffers(file, std::span<const std::byte>(
                     packet.data() + sizeof(header), static_cast<size_t>(write_read.write_size)));
                 const size_t command_end = packet.size();
@@ -3200,57 +3231,75 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                     cursor += command_size;
                 }
 #if !defined(NDEBUG)
-                if (write_read.write_size >= 68 &&
-                    *reinterpret_cast<const uint32_t*>(packet.data() + sizeof(header)) ==
-                        winand::ipc::binder::kernel::bc_transaction) {
-                    const auto* transaction = packet.data() + sizeof(header) + sizeof(uint32_t);
-                    char diagnostic[160]{};
-                    std::snprintf(diagnostic, sizeof(diagnostic),
-                        "[WinAnd Binder] tx handle=%u code=0x%08x bytes=%llu\n",
-                        *reinterpret_cast<const uint32_t*>(transaction),
-                        *reinterpret_cast<const uint32_t*>(transaction + 16),
-                        static_cast<unsigned long long>(write_read.write_size));
-                    std::fprintf(stderr, "%s", diagnostic);
-                    std::fflush(stderr);
-                    if (*reinterpret_cast<const uint32_t*>(transaction) == 0 &&
-                        *reinterpret_cast<const uint32_t*>(transaction + 16) == 4) {
-                        uint64_t data_size{};
-                        uint64_t data_offset{};
-                        std::memcpy(&data_size, transaction + offsetof(
-                            winand::ipc::binder::kernel::BinderTransactionData64, data_size),
-                            sizeof(data_size));
-                        std::memcpy(&data_offset, transaction + offsetof(
-                            winand::ipc::binder::kernel::BinderTransactionData64, buffer),
-                            sizeof(data_offset));
-                        if (data_offset <= packet.size() && data_size <= packet.size() - data_offset) {
-                            const auto parcel = std::span<const std::byte>(packet).subspan(
-                                static_cast<size_t>(data_offset), static_cast<size_t>(data_size));
-                            size_t offset = 3 * sizeof(uint32_t);
-                            auto print_string = [&](bool label) {
-                                uint32_t length{};
-                                if (offset > parcel.size() || parcel.size() - offset < sizeof(length))
-                                    return false;
-                                std::memcpy(&length, parcel.data() + offset, sizeof(length));
-                                offset += sizeof(length);
-                                if (length > (parcel.size() - offset) / sizeof(char16_t)) return false;
-                                if (label) std::fprintf(stderr, "[WinAnd Binder] lookup service=");
-                                for (uint32_t i = 0; i < length; ++i) {
-                                    char16_t character{};
-                                    std::memcpy(&character, parcel.data() + offset + i * sizeof(character),
-                                                sizeof(character));
-                                    if (label) std::fputc(character >= 0x20 && character <= 0x7e
-                                        ? static_cast<int>(character) : '?', stderr);
-                                }
-                                offset += (static_cast<size_t>(length) + 1) * sizeof(char16_t);
-                                offset = (offset + 3) & ~size_t{3};
-                                return offset <= parcel.size();
-                            };
-                            if (print_string(false) && print_string(true)) {
-                                std::fputc('\n', stderr);
-                                std::fflush(stderr);
+                {
+                    size_t log_cursor = sizeof(header);
+                    const size_t commands_end = sizeof(header) +
+                        static_cast<size_t>(write_read.write_size);
+                    while (log_cursor < commands_end) {
+                        uint32_t command{};
+                        std::memcpy(&command, packet.data() + log_cursor, sizeof(command));
+                        log_cursor += sizeof(command);
+                        const size_t payload_size =
+                            winand::ipc::binder::kernel::PayloadSize(command);
+                        if (payload_size > commands_end - log_cursor) break;
+                        if (command == winand::ipc::binder::kernel::bc_transaction &&
+                            payload_size == sizeof(winand::ipc::binder::kernel::BinderTransactionData64)) {
+                            const auto* transaction = packet.data() + log_cursor;
+                            uint32_t target_handle{};
+                            uint32_t transaction_code{};
+                            uint64_t data_size{};
+                            uint64_t data_offset{};
+                            std::memcpy(&target_handle, transaction, sizeof(target_handle));
+                            std::memcpy(&transaction_code, transaction + 16, sizeof(transaction_code));
+                            std::memcpy(&data_size, transaction + offsetof(
+                                winand::ipc::binder::kernel::BinderTransactionData64, data_size),
+                                sizeof(data_size));
+                            std::memcpy(&data_offset, transaction + offsetof(
+                                winand::ipc::binder::kernel::BinderTransactionData64, buffer),
+                                sizeof(data_offset));
+                            char diagnostic[160]{};
+                            std::snprintf(diagnostic, sizeof(diagnostic),
+                                "[WinAnd Binder] tx handle=%u code=0x%08x bytes=%llu\n",
+                                target_handle, transaction_code,
+                                static_cast<unsigned long long>(write_read.write_size));
+                            std::fprintf(stderr, "%s", diagnostic);
+                            if (target_handle == 0 && transaction_code == 4 &&
+                                data_offset <= packet.size() &&
+                                data_size <= packet.size() - data_offset) {
+                                const auto parcel = std::span<const std::byte>(packet).subspan(
+                                    static_cast<size_t>(data_offset), static_cast<size_t>(data_size));
+                                size_t offset = 3 * sizeof(uint32_t);
+                                auto print_string = [&](bool label) {
+                                    uint32_t length{};
+                                    if (offset > parcel.size() ||
+                                        parcel.size() - offset < sizeof(length)) return false;
+                                    std::memcpy(&length, parcel.data() + offset, sizeof(length));
+                                    offset += sizeof(length);
+                                    if (length > (parcel.size() - offset) / sizeof(char16_t))
+                                        return false;
+                                    if (label)
+                                        std::fprintf(stderr, "[WinAnd Binder] lookup service=");
+                                    for (uint32_t i = 0; i < length; ++i) {
+                                        char16_t character{};
+                                        std::memcpy(&character,
+                                            parcel.data() + offset + i * sizeof(character),
+                                            sizeof(character));
+                                        if (label) std::fputc(
+                                            character >= 0x20 && character <= 0x7e
+                                                ? static_cast<int>(character) : '?', stderr);
+                                    }
+                                    offset += (static_cast<size_t>(length) + 1) *
+                                        sizeof(char16_t);
+                                    offset = (offset + 3) & ~size_t{3};
+                                    return offset <= parcel.size();
+                                };
+                                if (print_string(false) && print_string(true))
+                                    std::fputc('\n', stderr);
                             }
                         }
+                        log_cursor += payload_size;
                     }
+                    std::fflush(stderr);
                 }
 #endif
 
