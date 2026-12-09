@@ -64,6 +64,10 @@ bool BuiltinDisplayManager::HandleRaw(uint32_t code, ParcelReader& reader,
                                       ParcelWriter& writer) {
     static_cast<void>(reader);
     switch (code) {
+    case 4: // registerCallback: the virtual display is static for the app session.
+    case 5: // registerCallbackWithEventMask: no changes can occur without a display backend.
+        writer.WriteU32(0); // AIDL no-exception reply; listener callbacks are not retained.
+        return true;
     case 53: // setDisplayIdToMirror: mirroring is owned by the desktop host.
     case 62: // requestDisplayModes: no guest display mode policy yet.
         writer.WriteU32(0);

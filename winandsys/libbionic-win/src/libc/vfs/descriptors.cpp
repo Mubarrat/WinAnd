@@ -595,18 +595,21 @@ bool trace_database_open(std::string_view path) noexcept {
     constexpr std::string_view suffixes[] = {".db", ".db-wal", ".db-shm", ".db-journal",
                                               "-wal", "-shm", "-journal"};
     const bool database_file = std::any_of(std::begin(suffixes), std::end(suffixes),
-        [path](std::string_view suffix) { return path.ends_with(suffix); });
+        [path](std::string_view suffix) { return path.ends_with(suffix); }) ||
+        path.find("/databases/") != path.npos || path.find("/no_backup/") != path.npos;
     if (!database_file) return false;
     wchar_t enabled[2]{};
     return GetEnvironmentVariableW(L"WINAND_VFS_TRACE", enabled, 2) == 1 && enabled[0] == L'1';
 }
 
-void report_database_open(std::string_view path, int flags, DWORD access,
+void report_database_open(std::string_view path, std::wstring_view host_path,
+                          int flags, DWORD access,
                           DWORD disposition, DWORD error) noexcept {
     if (!trace_database_open(path)) return;
     std::fprintf(stderr,
-        "[WinAnd VFS] database open path=%.*s flags=0x%08x access=0x%08lx disposition=%lu result=%s win32=%lu\n",
-        static_cast<int>(path.size()), path.data(), static_cast<unsigned>(flags),
+        "[WinAnd VFS] database open path=%.*s host=%.*ls flags=0x%08x access=0x%08lx disposition=%lu result=%s win32=%lu\n",
+        static_cast<int>(path.size()), path.data(), static_cast<int>(host_path.size()), host_path.data(),
+        static_cast<unsigned>(flags),
         static_cast<unsigned long>(access), static_cast<unsigned long>(disposition),
         error ? "failed" : "ok", static_cast<unsigned long>(error));
     std::fflush(stderr);
@@ -719,7 +722,7 @@ int open_path(int dirfd, const char* path, int flags, uint32_t mode) {
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                disposition, attributes, nullptr);
     const DWORD open_error = file->handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-    report_database_open(file->guest_path, flags, desired, disposition, open_error);
+    report_database_open(file->guest_path, routed->host, flags, desired, disposition, open_error);
     if (open_error != ERROR_SUCCESS) return fail(windows_error(open_error));
 
     BY_HANDLE_FILE_INFORMATION info{};

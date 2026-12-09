@@ -59,16 +59,14 @@ when the backend is unavailable or the app config sets `graphics.renderer` to
 inherit through a `parent` chain. Saving a setting updates only its value and
 preserves the existing document's comments and formatting; new config files
 use tabs. The current build has no Android EGL/GLES-to-D3D surface bridge, so
-GPU requests select a legacy Bitmap software path. That path calls
-`ViewRootImpl` for attachment state; AOSP starts
-`ThreadedRenderer.preInitBufferAllocator()` asynchronously from its constructor.
-The worker reaches `GraphicBufferAllocator`, whose `GraphicBufferMapper`
-constructor aborts with `gralloc-mapper is missing` because no mapper HAL is
-available. The process exits before the host receives a frame. The legacy
-fallback also reads Bitmap pixels back to the CPU and uploads them with
-`UpdateSubresource`, which does not meet the direct-rendering requirement and
-must not be treated as the target backend. No Windows frame has been verified. The
-previous `NativeDisplayEventReceiver` null-VM and `ArtMethod` failures no longer
+GPU requests select a legacy Bitmap software path. The renderer draws the
+Activity's DecorView directly into a software Canvas and avoids constructing a
+partial `ViewRootImpl`; the previous private-field lookup failed against the
+running Android framework. This source change compiles. A DevTools launch
+after the change has not confirmed a presented Android frame. The fallback
+reads Bitmap pixels to CPU memory and uploads them with `UpdateSubresource`,
+so it does not meet the direct-rendering requirement. The previous
+`NativeDisplayEventReceiver` null-VM and `ArtMethod` failures no longer
 reproduce in the latest launch path.
 
 ## Future Windows desktop integration
@@ -551,12 +549,15 @@ and initializes its databases. AndroidX Startup skips the optional
 `ProcessLifecycleInitializer` when provider discovery is unavailable and
 completes four other initializers. A DevTools launch creates and resumes
 Breezy Weather's launcher Activity and opens the Win32 host window, which
-currently remains black. The CPU Bitmap readback and upload path has been
-removed. Android `ViewRootImpl` attachment still aborts because no gralloc
-mapper is available, while detached Compose content cannot find a window
-recomposer. The Android `ANativeWindow`/BufferQueue and EGL path must produce
-GPU resources interoperable with the Windows D3D surface before Android
-content can be presented. No Android frame has been rendered or presented.
+currently remains black. The legacy Bitmap renderer still reads pixels into
+CPU memory and uploads them to D3D; it does not meet the direct-rendering
+requirement. The software path now skips AOSP's hardware allocator
+pre-initialization, but root construction has not been verified after that
+change. Android `ViewRootImpl` and detached Compose content still lack a
+working host-compatible surface/window path. The Android
+`ANativeWindow`/BufferQueue and EGL path must produce GPU resources
+interoperable with the Windows D3D surface before Android content can be
+presented. No Android frame has been rendered or presented.
 Native-poll/Choreographer integration, window services, live input, and
 ongoing lifecycle behavior remain incomplete. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).
@@ -593,13 +594,13 @@ selected when GPU rendering is unavailable or disabled by setting
 `graphics.renderer` to `"software"` in the app's JSONC config. The current
 build has no Android `ANativeWindow`, gralloc allocator/mapper, BufferQueue, or
 EGL/GLES implementation that renders into a shareable D3D texture. The legacy
-Bitmap fallback currently enters `ViewRootImpl` construction, where AOSP
-asynchronously initializes the gralloc allocator and terminates the process
-because no mapper HAL is available. If it reaches frame extraction, it copies
-Bitmap pixels to CPU memory and uploads them to D3D; that path violates the
-direct-rendering requirement and is not a valid fallback. The graphics backend
-must give Android rendering a host-compatible surface and let the host present
-GPU resources without CPU pixel readback or upload.
+Bitmap fallback now skips `ViewRootImpl`'s eager hardware allocator
+pre-initialization because it renders into a software Bitmap; root construction
+and frame production have not yet been verified with this change. The fallback
+still copies Bitmap pixels to CPU memory and uploads them to D3D, so it does not
+meet the direct-rendering requirement. The graphics backend must give Android
+rendering a host-compatible surface and let the host present GPU resources
+without CPU pixel readback or upload.
 
 Full Android graphics and media compatibility requires additional work.
 

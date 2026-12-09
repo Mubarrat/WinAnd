@@ -43,6 +43,7 @@ private:
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
     bool attached_ = false;
+    bool allocator_preinit_disabled_ = false;
 };
 
 } // namespace winand::runtime

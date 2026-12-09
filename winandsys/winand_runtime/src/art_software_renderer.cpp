@@ -45,6 +45,14 @@ private:
     bool active_ = false;
 };
 
+struct NativeMethod {
+    const char* name;
+    const char* signature;
+    void* function;
+};
+
+void BIONIC_CALL SkipHardwareBufferAllocatorPreinit(void*, void*) noexcept {}
+
 bool HasException(void* env) {
     const auto* table = *static_cast<void***>(env);
     using Check = unsigned char (BIONIC_CALL *)(void*);
@@ -57,6 +65,48 @@ void ClearException(void* env) {
     reinterpret_cast<Clear>(table[17])(env);
 }
 
+std::wstring FormatJavaExceptionStack(void* env, void* throwable) {
+    const auto* table = *static_cast<void***>(env);
+    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
+    using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using CallStaticObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using GetChars = const char* (BIONIC_CALL *)(void*, void*, unsigned char*);
+    using ReleaseChars = void (BIONIC_CALL *)(void*, void*, const char*);
+    using DeleteReference = void (BIONIC_CALL *)(void*, void*);
+
+    const auto find_class = reinterpret_cast<FindClass>(table[6]);
+    const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
+    const auto call_static_object = reinterpret_cast<CallStaticObject>(table[116]);
+    const auto delete_reference = reinterpret_cast<DeleteReference>(table[23]);
+
+    auto* log_class = find_class(env, "android/util/Log");
+    auto* get_stack_trace = log_class
+        ? get_static_method(env, log_class, "getStackTraceString",
+            "(Ljava/lang/Throwable;)Ljava/lang/String;") : nullptr;
+    if (HasException(env) || !get_stack_trace) {
+        if (HasException(env)) ClearException(env);
+        if (log_class) delete_reference(env, log_class);
+        return {};
+    }
+
+    JValue stack_arguments[1]{};
+    stack_arguments[0].value.l = throwable;
+    auto* text = call_static_object(env, log_class, get_stack_trace, stack_arguments);
+    std::wstring result;
+    if (text && !HasException(env)) {
+        const auto* chars = reinterpret_cast<GetChars>(table[169])(env, text, nullptr);
+        if (chars) {
+            result = winand::decode_text(chars);
+            reinterpret_cast<ReleaseChars>(table[170])(env, text, chars);
+        }
+    }
+    if (HasException(env)) ClearException(env);
+
+    if (text) delete_reference(env, text);
+    delete_reference(env, log_class);
+    return result;
+}
+
 std::wstring TakeJavaException(void* env) {
     const auto* table = *static_cast<void***>(env);
     using GetException = void* (BIONIC_CALL *)(void*);
@@ -67,12 +117,18 @@ std::wstring TakeJavaException(void* env) {
     using GetChars = const char* (BIONIC_CALL *)(void*, void*, unsigned char*);
     using ReleaseChars = void (BIONIC_CALL *)(void*, void*, const char*);
     using DeleteReference = void (BIONIC_CALL *)(void*, void*);
+    using NewLocalReference = void* (BIONIC_CALL *)(void*, void*);
+    using Throw = int (BIONIC_CALL *)(void*, void*);
+    using DescribeException = void (BIONIC_CALL *)(void*);
 
     const auto clear = reinterpret_cast<Clear>(table[17]);
     const auto delete_reference = reinterpret_cast<DeleteReference>(table[23]);
     auto* exception = reinterpret_cast<GetException>(table[15])(env);
     clear(env);
     if (!exception) return {};
+    auto* diagnostic_exception = reinterpret_cast<NewLocalReference>(table[25])(
+        env, exception);
+    clear(env);
 
     const auto get_class = reinterpret_cast<GetClass>(table[31]);
     const auto get_method = reinterpret_cast<GetMethod>(table[33]);
@@ -102,6 +158,21 @@ std::wstring TakeJavaException(void* env) {
         exception = cause;
     }
     if (exception) delete_reference(env, exception);
+    if (diagnostic_exception) {
+        const auto stack = FormatJavaExceptionStack(env, diagnostic_exception);
+        if (!stack.empty()) {
+            if (!detail.empty()) detail.append(L"\n");
+            detail.append(stack);
+        }
+    }
+    if (detail.empty() && diagnostic_exception) {
+        // Preserve ART's own report if the Java-level formatting path also fails.
+        if (reinterpret_cast<Throw>(table[13])(env, diagnostic_exception) == 0) {
+            reinterpret_cast<DescribeException>(table[16])(env);
+            clear(env);
+        }
+    }
+    if (diagnostic_exception) delete_reference(env, diagnostic_exception);
     return detail;
 }
 
@@ -178,7 +249,7 @@ void ArtSoftwareRenderer::Reset(JavaVmSession& vm) noexcept {
 }
 
 bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* decor_view,
-                                           std::wstring& error) {
+                                         std::wstring& error) {
     auto* env = vm.env();
     LocalFrame locals(env);
     if (!locals) {
@@ -187,62 +258,72 @@ bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* decor_view,
     }
 
     const auto* table = *static_cast<void***>(env);
+    using RegisterNatives = int (BIONIC_CALL *)(void*, void*, const NativeMethod*, int);
     using GetObjectField = void* (BIONIC_CALL *)(void*, void*, void*);
     using GetField = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
     using NewObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
     using CallVoidMethod = void (BIONIC_CALL *)(void*, void*, void*, const void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
 
-    const auto failed = [&](std::wstring_view operation) {
+    const auto fail = [&](std::wstring_view operation) {
         error.assign(L"Android ");
         error.append(operation);
-        error.append(L" failed while preparing the software ViewRootImpl.");
+        error.append(L" failed while attaching the Activity DecorView.");
         if (reinterpret_cast<ExceptionCheck>(table[228])(env)) {
             const auto detail = TakeJavaException(env);
-            if (!detail.empty()) error.append(L" " + detail);
+            if (!detail.empty()) {
+                error.append(L" Java exception:\n");
+                error.append(detail);
+            }
         }
         return false;
     };
 
+    if (!allocator_preinit_disabled_) {
+        // ViewRootImpl warms the process-wide Gralloc allocator before first
+        // traversal. This host is using a software Canvas fallback and has no
+        // Android Gralloc mapper, so replace only that unused warm-up entry
+        // point before constructing ViewRootImpl.
+        auto* renderer_class = FindClass(env, "android/graphics/HardwareRenderer");
+        if (!renderer_class || HasException(env))
+            return fail(L"HardwareRenderer class lookup");
+        const NativeMethod method{
+            "preInitBufferAllocator", "()V",
+            reinterpret_cast<void*>(&SkipHardwareBufferAllocatorPreinit)};
+        const int registered = reinterpret_cast<RegisterNatives>(table[215])(
+            env, renderer_class, &method, 1);
+        if (registered != 0 || HasException(env))
+            return fail(L"software Gralloc warm-up override");
+        allocator_preinit_disabled_ = true;
+    }
+
     auto* activity_class = FindClass(env, "android/app/Activity");
-    if (!activity_class) return failed(L"Activity class lookup");
     auto* get_window_manager = activity_class
         ? GetMethod(env, activity_class, "getWindowManager", "()Landroid/view/WindowManager;")
         : nullptr;
-    if (!get_window_manager) return failed(L"Activity.getWindowManager lookup");
     auto* window_manager = get_window_manager
         ? CallObject(env, vm.launcher_activity(), get_window_manager, nullptr) : nullptr;
-    if (!window_manager) return failed(L"Activity.getWindowManager");
     auto* window_manager_class = window_manager
         ? FindClass(env, "android/view/WindowManager") : nullptr;
-    if (!window_manager_class) return failed(L"WindowManager class lookup");
     auto* get_display = window_manager_class
         ? GetMethod(env, window_manager_class, "getDefaultDisplay", "()Landroid/view/Display;")
         : nullptr;
-    if (!get_display) return failed(L"WindowManager.getDefaultDisplay lookup");
     auto* display = get_display
         ? CallObject(env, window_manager, get_display, nullptr) : nullptr;
-    if (!display) return failed(L"WindowManager.getDefaultDisplay");
-    auto* root_class = FindClass(env, "android/view/ViewRootImpl");
-    if (!root_class) return failed(L"ViewRootImpl class lookup");
+    auto* root_class = display ? FindClass(env, "android/view/ViewRootImpl") : nullptr;
     auto* constructor = root_class
         ? GetMethod(env, root_class, "<init>",
             "(Landroid/content/Context;Landroid/view/Display;)V") : nullptr;
-    if (!constructor) return failed(L"ViewRootImpl constructor lookup");
+    if (HasException(env) || !activity_class || !get_window_manager || !window_manager ||
+        !window_manager_class || !get_display || !display || !root_class || !constructor)
+        return fail(L"ViewRootImpl setup");
+
     JValue root_arguments[2]{};
     root_arguments[0].value.l = vm.launcher_activity();
     root_arguments[1].value.l = display;
-    auto* root = constructor
-        ? reinterpret_cast<NewObject>(table[30])(env, root_class, constructor, root_arguments)
-        : nullptr;
-    if (ExceptionCheck(env) || !root) {
-        const bool pending_exception = ExceptionCheck(env) != 0;
-        failed(L"ViewRootImpl constructor");
-        error.append(pending_exception
-            ? L" A Java exception was pending, but ART did not expose its message."
-            : L" JNI returned a null root without a pending Java exception.");
-        return false;
-    }
+    auto* root = reinterpret_cast<NewObject>(table[30])(
+        env, root_class, constructor, root_arguments);
+    if (HasException(env) || !root) return fail(L"ViewRootImpl construction");
 
     auto* attach_info_field = reinterpret_cast<GetField>(table[94])(
         env, root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;");
@@ -252,22 +333,19 @@ bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* decor_view,
     auto* attach = view_class
         ? GetMethod(env, view_class, "dispatchAttachedToWindow",
             "(Landroid/view/View$AttachInfo;I)V") : nullptr;
-    if (ExceptionCheck(env) || !attach_info || !attach) {
-        return failed(L"ViewRootImpl AttachInfo lookup");
-    }
+    if (HasException(env) || !attach_info || !attach)
+        return fail(L"ViewRootImpl AttachInfo lookup");
 
     JValue attach_arguments[2]{};
     attach_arguments[0].value.l = attach_info;
     attach_arguments[1].value.i = 0; // View.VISIBLE.
     reinterpret_cast<CallVoidMethod>(table[63])(
         env, decor_view, attach, attach_arguments);
-    if (ExceptionCheck(env)) {
-        return failed(L"DecorView attachment");
-    }
+    if (HasException(env)) return fail(L"DecorView attachment");
 
     view_root_ = vm.NewGlobalReference(root);
     if (!view_root_) {
-        error = L"ART could not retain the software ViewRootImpl.";
+        error = L"ART could not retain the ViewRootImpl for the attached Activity DecorView.";
         return false;
     }
     attached_ = true;

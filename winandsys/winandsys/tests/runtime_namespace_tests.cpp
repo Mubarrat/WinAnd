@@ -3,6 +3,7 @@
 #include "winand/runtime_namespace.h"
 #include "winand/binder_transport.h"
 #include "winand/binder/services/job_scheduler.hpp"
+#include "winand/binder/services/display_manager.hpp"
 #include "winand/binder/services/notification_manager.hpp"
 #include "winand/binder/services/window_manager.hpp"
 #include "winand/binder/services/user_manager.hpp"
@@ -496,6 +497,20 @@ bool typed_service_replies_match_aidl_wire_layout() {
     std::memcpy(&has_navigation_bar, window_reply.data() + sizeof(exception_marker),
                 sizeof(has_navigation_bar));
     if (exception_marker != 0 || has_navigation_bar != 0) return false;
+
+    const auto display_request = request_for(u"android.hardware.display.IDisplayManager");
+    for (const uint32_t code : {4u, 5u}) {
+        std::vector<std::byte> display_reply;
+        if (!BuiltinDisplayManager::Reply(code, display_request, display_reply) ||
+            display_reply.size() != sizeof(uint32_t)) {
+            std::cerr << "Display listener registration did not return an AIDL status for transaction "
+                      << code << '\n';
+            return false;
+        }
+        uint32_t display_status{};
+        std::memcpy(&display_status, display_reply.data(), sizeof(display_status));
+        if (display_status != 0) return false;
+    }
 
     auto recents_visibility_request = request_for(u"android.view.IWindowManager");
     ParcelWriter recents_visibility_writer(recents_visibility_request);
