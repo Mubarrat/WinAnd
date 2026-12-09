@@ -1089,6 +1089,9 @@ void translated_guest_gs_keeps_windows_teb() {
         require(syscall(158, 0x1001, uintptr_t{0x12345000}) == 0);
         require(syscall(158, 0x1004, &base) == 0 && base == 0x12345000);
         const auto layout = winand_guest_gs_static_tls_layout();
+        const auto fs_layout = winand_guest_fs_static_tls_layout();
+        require((layout >> 32) == (fs_layout >> 32) &&
+                static_cast<uint32_t>(layout) == static_cast<uint32_t>(fs_layout) + 88);
         const auto* blocks = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58));
         const auto* slot = reinterpret_cast<const uintptr_t*>(
             blocks[layout >> 32] + static_cast<uint32_t>(layout));

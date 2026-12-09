@@ -1352,6 +1352,7 @@ public:
         using Key = std::tuple<size_t, std::string_view, std::string_view>;
         std::map<Key, std::span<const char>> artifacts;
         std::set<std::wstring> names;
+        std::vector<std::wstring> package_digests(packages.size());
         for (const auto& record : records) {
             if (!record.name.starts_with(".winand/prepared/")) continue;
             if (!artifacts.emplace(Key{record.package_index, record.container, record.name}, record.bytes).second)
@@ -1381,9 +1382,10 @@ public:
             if (!tls || !!syscall != !!translated)
                 throw std::runtime_error("Missing embedded native plans. Rebuild the APK package.");
             if (syscall) {
-                const auto digest = TranslationDigest(packages[record.package_index].bytes);
                 constexpr std::wstring_view hex = L"0123456789abcdef";
                 if (syscall->size() < 120) throw std::runtime_error("Truncated embedded syscall plan");
+                auto& digest = package_digests[record.package_index];
+                if (digest.empty()) digest = TranslationDigest(packages[record.package_index].bytes);
                 for (size_t i = 0; i < 32; ++i) {
                     const auto byte = static_cast<unsigned char>((*syscall)[56 + i]);
                     if (digest[2 * i] != hex[byte >> 4] || digest[2 * i + 1] != hex[byte & 15])

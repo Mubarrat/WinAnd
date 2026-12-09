@@ -13,11 +13,11 @@ from the Microsoft Store on March 5, 2025. WinAnd is building an independent,
 open-source way to bring Android apps to the Windows desktop.
 [Microsoft Support](https://support.microsoft.com/en-us/windows/apps/mobileapps/install-mobile-apps-and-the-amazon-appstore-on-windows)
 
-The goal is to package an APK as an EXE, open it from Explorer or the Start menu,
-and interact with the app in its own Windows window. WinAndSys runs guest code
-inside the Windows process without a separate Android virtual machine. The
-packager and launcher already work. Running and interacting with a real Android
-Activity is the next milestone. Think of it as Wine for Android on Windows.
+WinAnd packages an APK as an EXE that can open from Explorer or the Start menu
+and run in a Windows window. WinAndSys runs Android x86-64 guest code in the
+Windows process without a separate Android virtual machine. Breezy Weather has
+reached its first visible Activity frame; broad app compatibility and the full
+Android window, graphics, and input pipelines remain in development.
 
 - **Run Android code in a Windows process.** WinAndSys maps x86-64 Android ELF
   libraries from a staged AOSP build and supplies Windows-backed Bionic
@@ -40,37 +40,44 @@ Activity is the next milestone. Think of it as Wine for Android on Windows.
 
 ## Project status
 
-**Breezy Weather now renders its first Activity frame in a Win32 window. Startup still takes many seconds; a native loading window appears while ART and the app initialize.**
+**Milestone reached:** DevTools verifies Breezy Weather creating and resuming its
+launcher Activity and rendering a 1008×729 software frame into the visible
+Win32 window. One full-size window displays the packaged round icon while ART
+starts, then fades to the app frame. Startup still takes many seconds.
 
 | Area | Current result |
 | --- | --- |
-| Windows launcher | Inspect and package APKs and bundles, select a runtime, and open the Win32 host. |
-| Android native code | ELF fixtures cover relocations, dynamic TLS, unwinding, guest GS translation, and inline Linux syscalls. Bionic coverage is partial and includes Windows-backed IPv4 and IPv6 interface enumeration. |
-| Stock ART | The packaged Breezy Weather launch resolves the staged ART and framework ELF dependency graphs and starts the Android 17 x86-64 VM in interpreter-only mode. ART JIT remains disabled until runtime-generated code receives the same verified FS/GS/syscall handling as staged ELF code. |
-| VM and app launch | Packaged launches read manifest metadata from the PE version resource. Direct `winand app run` launches pass package identity and launcher metadata through the versioned runtime ABI and stage APK bytes. The ART bridge creates the app class loader, `LoadedApk`, and app `ContextImpl`; APK native libraries are prepared and mapped. ART worker-thread linker namespace APIs are routed through the runtime backend. Package data directories are created under the configured data mount, and `ApplicationInfo.dataDir` uses `/data/user/0/<package>`. `realpath()` keeps resolved paths inside their guest mount. DevTools confirms database initialization, AndroidX Startup, and the launcher Activity reaching resume. The software path renders and uploads a Breezy Weather Activity frame. A single full-size app window shows the packaged round icon during ART startup; its first Android frame fades in over the splash. |
-| Binder and display | The out-of-process broker supports a tested subset of ServiceManager and Binder transport. A split C++20 AIDL engine uses compile-time service registration and named, layout-checked Binder command definitions for partial typed display, locale, sensor, activity, notification, PackageManager, ActivityClientController, Connectivity, JobScheduler, and SurfaceComposer implementations. SurfaceComposer transfers display-event sockets as correctly typed Binder FD objects; the runtime imports them and receives a `requestNextVsync` transaction. A first software frame is verified, while complete Binder driver semantics, Android service coverage, real WindowManager/InputChannel delivery, direct Android GPU rendering, and Choreographer-driven redraw scheduling remain incomplete. |
+| Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
+| ART and app launch | Staged Android 17 x86-64 ART starts in interpreter mode. The bridge loads the APK class loader and supported app native libraries, creates the app context, runs AndroidX Startup (skipping unavailable provider discovery), and resumes Breezy Weather's launcher Activity. This is verified for Breezy Weather, not arbitrary apps. |
+| Rendering and input | The software Bitmap/Canvas path uploads the first Activity frame to the Win32 host. The current renderer constructs `ViewRootImpl` attachment state and dispatches input directly to the Activity; it does not implement Android's normal WindowManager/Surface/InputChannel pipeline. Breezy Weather's search interaction gate remains unverified. |
+| Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
+| GPU and JIT | Direct Android GPU rendering is not implemented. ART JIT remains disabled because generated code does not yet receive verified WinAnd FS/GS/syscall handling. |
 
-See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import checks, and DevTools launch setup.
+See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics), the
+[Binder design](docs/design/2-nt-namespace-binder.md), and the
+[roadmap](docs/ROADMAP.md) for evidence and remaining work.
 
-The standard Windows CMake build downloads the current x86-64 AOSP Cuttlefish image from `aosp-android-latest-release` and stages its libraries under `build/winand/winandsys/bin/android`; a local `system.img` can override the download. Raw extraction and verified prepared plans are cached under `%LOCALAPPDATA%/WinAnd/aosp-cache` by default, survive CMake clean, and are shared between Debug and Release (`WINAND_AOSP_CACHE_DIR` changes the location). Staging uses the native C++ preparer to emit packed binary syscall, FS/GS TLS, and BoringCrypto plans before publishing the runtime tree. No Python preparation source or JSON plan intermediary is used. Packed plans are checked against original and translated hashes. Fused `mov eax, imm32; syscall` sites use direct-call bridges; standalone syscall sites retain the `ud2` VEH path. At startup, the runtime selects direct `%fs` execution with WRFSBASE only when CPUID and a Windows thread-switch round-trip both pass; otherwise it binds the offline FS thunks. GS always uses AOT thunks with VEH recovery. BoringCrypto binary plans carry expected hashes for both FS modes. `winand app build` embeds prepared application-native artifacts, and packaged startup loads supported x86-64 ELF libraries before VM startup; Java class-loader integration and application JNI loading remain incomplete. See the [native translation design](docs/design/1-AOT-Translation.md) for the current boundary and remaining work.
+The Windows CMake build downloads the x86-64 AOSP Cuttlefish image from
+`aosp-android-latest-release` and stages it under
+`build/winand/winandsys/bin/android`; a local `system.img` can override the
+download. Raw extraction and verified prepared plans use a persistent cache
+under `%LOCALAPPDATA%/WinAnd/aosp-cache` by default, shared across Debug and
+Release and preserved by CMake clean (`WINAND_AOSP_CACHE_DIR` changes it).
+The native C++ preparer writes packed binary syscall, FS/GS TLS, and
+BoringCrypto plans. There is no JSON plan fallback. Fused
+`mov eax, imm32; syscall` sites use direct-call bridges; standalone syscall
+sites keep the `ud2` VEH path. `%fs` uses WRFSBASE only after CPU and Windows
+thread-switch checks pass; otherwise the runtime binds AOT thunks. `%gs` uses
+AOT thunks with VEH recovery. AOSP libc/libm are provided by `libbionic-win.dll`
+and are not loaded as guest ELF files. See the
+[native translation design](docs/design/1-AOT-Translation.md) for limits and
+integrity details.
 
-Native staging skips AOSP `libc.so`, `libm.so`, and the other libraries routed
-through `libbionic-win.dll`, because the ART loader never maps those ELF copies.
-Other libraries with unsupported indexed `%fs` instructions still stop
-preparation with a diagnostic naming the library and instruction address; a
-non-WRFSBASE fallback for those forms remains unimplemented.
-
-ART is currently started with `-Xint`. Removing that option alone is unsafe:
-the AOSP x86-64 JIT emits GS-relative accesses, while WinAnd's verified FS/GS
-translation currently applies to staged ELF images, not memory generated by
-the JIT. Runtime code publication, decoding, and translation for generated
-code must be implemented before JIT is enabled. JIT is also not a fix for the
-measured cold class-loading delay; it compiles hot methods after execution.
-
-
-Packed TLS plans reduced translation-plan handling from **179.25 s to 25.89 s** across 296 library loads in a Breezy Weather Debug launch through DevTools. The loader still verifies the source ELF and prepared artifacts. TLS records now use inline fixed-size buffers and linear overlap validation; this change has not yet been measured in a full launch. The versioned `/dev/ashmem<boot_id>` path is recognized, and DevTools captures successful notification channel Binder replies. Android linker namespace calls route through a process-wide backend so ART worker threads can use it. Startup now pre-creates standard package data directories and Bionic maps POSIX byte-range lock calls to Windows file locks. A DevTools CFI abort was traced to a loaded `libhwui.so` without `__cfi_check`; matching AOSP's unchecked-library handling lets startup proceed. AndroidX skips `ProcessLifecycleInitializer` when provider discovery is unavailable and completes four other initializers. DevTools later confirms Activity creation, attachment, and resume. The current software renderer still needs to pass View measurement/layout/drawing and present a frame in the Windows host. See the Binder design for the current service and runtime boundary.
-
-The ART bridge now discovers each ELF dependency graph before mapping. Independent libraries map and relocate in dependency-depth waves on a bounded worker pool; ELF initializers still run sequentially in dependency-first order. The loader emits an `elf.dependency_graph.mapped` event and `WINAND_PROFILE_ELF=1` reports mapping and initializer timings. The first adapter-driven Breezy Weather verification did not complete successfully, so the parallel path's runtime correctness and speedup remain unverified.
+The current launch uses `-Xint`. Enabling ART JIT requires a compatible AOSP
+emitter and verified handling for JIT-generated FS/GS/syscall instructions.
+JIT primarily improves hot methods after warm-up; it does not remove cold
+class-loading work. Native staging also rejects unsupported indexed `%fs`
+instruction forms rather than silently leaving them untranslated.
 
 ## Build and test on Windows
 
@@ -144,9 +151,11 @@ registration and lookup, Android 17 kernel Parcel headers and `Service` typed
 return objects, `listServices`, service-notification registration and callback
 delivery, `isDeclared`, synchronous transactions between Windows processes,
 Binder-object handle translation, and death notifications.
-The mmap area and Binder command set are still partial; file descriptors,
-complete reference semantics, Android framework services, and full Activity
-window lifecycle are not implemented. See the
+The mmap area and Binder command set are still partial; general file descriptor
+transfer, complete reference semantics, Android framework services, and the
+normal Activity window lifecycle are not implemented. A software first-frame
+path exists, but it bypasses Android's regular WindowManager/Surface pipeline.
+See the
 [NT namespace and Binder design](docs/design/2-nt-namespace-binder.md) for the
 supported protocol and remaining gaps.
 

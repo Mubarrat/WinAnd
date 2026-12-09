@@ -163,7 +163,12 @@ identified. Guest JIT code and self-modifying code need separate treatment.
 ART currently starts with `-Xint`. AOSP's x86-64 JIT emits GS-relative thread
 accesses, including runtime entry-point and exception-state accesses. Staged
 ELF thunk records do not cover executable memory emitted after startup, and
-the Bionic `mprotect` path is not a JIT publication translator. Therefore
+the Bionic `mprotect` path is not a JIT publication translator. ART's
+`JitMemoryRegion::CommitCode` can copy generated method bytes through a
+writable alias of an existing executable mapping. A page protection hook
+alone cannot identify or intercept each method publication. Translation
+needs the exact instruction range before the method entry point is installed.
+Therefore
 removing `-Xint` before adding a runtime code-cache publication hook, a
 validated decoder/translator, and regression coverage would allow generated
 code to read or write Windows' GS-based TEB instead of guest ART thread state.
@@ -171,6 +176,34 @@ Generated-code syscall sites also need explicit translation and verification.
 The JIT remains disabled until these paths are implemented. Enabling JIT alone
 would not eliminate cold class-loading time because compilation is triggered
 after methods become hot.
+
+### ART source patch for direct TLS emission
+
+[`art-winand.patch`](../../art-winand.patch) applies from the root of
+AOSP's `platform/art` repository. Its base commit is
+`b753cf97923c3695338d21466fa14c57b480a59a`. The local AOSP checkout's
+`platform/manifest` revision was `4d72de2fe043005a7b716283d562c4211bd9f02c`.
+
+The patch adds an opt-in x86-64 emitter mode shared by the optimizing
+compiler, JNI stub compiler, intrinsics, and compiler-generated trampolines.
+Set `WINAND_ART_EMIT_FS_TLS=1` in the compilation process before compiler
+initialization to select it. Default builds still generate normal Android GS
+instructions. In the opt-in mode, generated code loads the emulated ART
+thread base from WinAnd Bionic's `FS:[88]` slot and addresses fields relative
+to that pointer. The slot is updated by the existing guest `ARCH_SET_GS`
+implementation and is also the source for the existing GS thunks.
+
+The opt-in output requires WinAnd's hardware FS path and the matching TLS
+slot layout. AOT products using this ABI must be kept separate from ordinary
+Android OAT products and excluded from runtimes that cannot provide that
+layout. The runtime does not yet select this mode, enable JIT, or accept those
+OAT products. The patch does not change prebuilt ART runtime assembly.
+
+Soong verification in Ubuntu is still pending. A targeted `m libart dex2oat`
+attempt with `ALLOW_MISSING_DEPENDENCIES=true` passed missing-default analysis
+but stopped during graph generation on a reported cycle:
+`libbase -> fmtlib -> aidl-cpp -> libaidl-common -> libbase`. No ART source was
+compiled, so the patch is not build- or runtime-verified yet.
 
 ## Integrity and trust
 
@@ -248,15 +281,16 @@ plus VEH dispatch. Startup diagnostics and `winand doctor --json` report
 `winand app build` embeds packed FS/GS plans for x86-64 APK libraries and
 syscall artifacts where needed. It uses `winand_native_prep.exe` beside the
 CLI and requires LLVM objdump for native preparation. At packaged startup
-the bridge reads the expanded records, checks the launch packages, and
-stages the original ELF and binary plans in a temporary directory for the
-existing ELF loader. It maps app libraries and runs ELF constructors before
-creating the VM. App dependencies are searched after system directories.
-Rebuild older packages that contain native libraries without TLS plans.
-Java class loading, JNI registration through ART, and APK FIPS preparation
-remain unimplemented.
+the bridge reads the expanded records, checks the launch packages, and stages
+the original ELF and binary plans in a temporary directory for the existing
+ELF loader. It maps supported app libraries and runs ELF constructors before
+creating the VM. App dependencies are searched after system directories. The
+APK `DexClassLoader` receives the app native-library directory; actual app
+JNI/native loading remains dependent on supported linker namespace behavior
+and the libraries' prepared plans. Rebuild older packages that contain native
+libraries without TLS plans. APK-specific FIPS preparation is not supported.
 `winand app run` forwards manifest launch metadata using the V2 runtime ABI
-and stages the APK bytes, but does not yet prepare or load application-native
+and stages the APK bytes, but does not prepare or load application-native
 libraries on demand. The former standalone APK preparation tool has been
 removed. Packaged-startup preparation is implemented; direct-run native
 preparation remains planned.

@@ -100,10 +100,13 @@ ThreadState& thread_state() {
     thread_local ThreadState state;
     return state;
 }
-alignas(16) thread_local uintptr_t guest_slots[11]{};
+// Keep the Bionic slots at their existing offsets. The optional WinAnd ART
+// compiler uses the following slot to load the emulated GS base via FS.
+constexpr size_t art_thread_base_slot = 11;
+static_assert(art_thread_base_slot * sizeof(uintptr_t) == 88);
+alignas(16) thread_local uintptr_t guest_slots[art_thread_base_slot + 1]{};
 thread_local unsigned guest_fs_depth;
 thread_local unsigned guest_gs_translation_depth;
-thread_local uintptr_t guest_gs_base;
 
 LONG CALLBACK recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
     const auto& fault = *pointers->ExceptionRecord;
@@ -239,13 +242,12 @@ void winand_leave_guest_gs_translation() {
 }
 
 uintptr_t winand_guest_gs_base() {
-    return guest_gs_base;
+    return guest_slots[art_thread_base_slot];
 }
 
 // The packed layout uses a TLS vector index in the upper half and a byte
 // offset within the module TLS block in the lower half.
 uint64_t winand_guest_fs_static_tls_layout() {
-    static_assert(sizeof(guest_slots) == 88);
     const auto* blocks = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58));
     if (!blocks || !blocks[_tls_index]) return UINT64_MAX;
     const auto address = reinterpret_cast<uintptr_t>(guest_slots);
@@ -257,7 +259,8 @@ uint64_t winand_guest_fs_static_tls_layout() {
 
 uint64_t winand_guest_gs_static_tls_layout() {
     const auto* blocks = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58));
-    const auto offset = reinterpret_cast<uintptr_t>(&guest_gs_base) - blocks[_tls_index];
+    const auto offset = reinterpret_cast<uintptr_t>(&guest_slots[art_thread_base_slot]) -
+                        blocks[_tls_index];
     return (uint64_t{_tls_index} << 32) | static_cast<uint32_t>(offset);
 }
 
@@ -293,7 +296,7 @@ int winand_guest_arch_prctl(int operation, uintptr_t argument) {
                     errno = 1;
                     return -1;
                 }
-                guest_gs_base = argument;
+                guest_slots[art_thread_base_slot] = argument;
                 return 0;
             }
             __try {

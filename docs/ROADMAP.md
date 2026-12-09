@@ -1,87 +1,92 @@
 # WinAnd roadmap
 
-See the [README](../README.md#project-status) for current capabilities and app-launch milestones.
+See the [README](../README.md#project-status) for the concise capability
+snapshot. This roadmap separates milestones already reached from current
+engineering priorities and longer-term directions.
 
-## Ahead-of-time native translation
+## Milestones reached
 
-AOSP staging prepares verified syscall images and supported FS/GS templates
-before publishing the system tree. Standard Windows CMake builds download the
-x86-64 Cuttlefish image from `aosp-android-latest-release` unless a local system
-image is provided; staged libraries and binary plans are copied under
-`build/winand/winandsys/bin/android`. Preparation uses a native C++ tool and
-packed binary plans. Runtime `%fs` execution uses WRFSBASE when CPUID and a Windows
-thread-switch round-trip pass, with AOT thunks as fallback. `%gs` always uses
-AOT thunks and VEH recovery. Fused syscalls use direct-call bridges; standalone
-sites retain VEH dispatch. BoringCrypto preparation verifies protected ranges
-and emits mode-specific binary integrity hashes. APK-to-EXE builds embed syscall
-artifacts. Remaining work includes broader TLS instruction coverage and
-on-demand native-library preparation for direct `winand app run`. That path now
-forwards package ID and launcher metadata through the versioned runtime ABI and
-stages supplied APK bytes; it does not yet prepare or load APK native libraries.
+### AOT preparation and runtime loading
 
-Raw AOSP extraction is content-keyed in a persistent cache under
-`%LOCALAPPDATA%/WinAnd/aosp-cache` by default. The cache survives CMake clean
-and includes both raw extraction and verified prepared plans. It is independent
-of Debug or Release helper executable bytes; set `WINAND_AOSP_CACHE_DIR` to
-move it.
+AOSP staging downloads the x86-64 Cuttlefish image from
+`aosp-android-latest-release` unless a local image is provided. It prepares
+verified syscall images and supported FS/GS templates with the native C++ tool
+and packed binary plans. The persistent content-keyed cache under
+`%LOCALAPPDATA%/WinAnd/aosp-cache` survives CMake clean and is shared across
+Debug and Release; `WINAND_AOSP_CACHE_DIR` changes its location. Runtime `%fs`
+uses WRFSBASE only when CPU and Windows thread-switch checks pass, with AOT
+thunks as fallback. `%gs` uses AOT thunks and VEH recovery. Fused syscalls use
+direct-call bridges, while standalone sites retain VEH dispatch. BoringCrypto
+plans include mode-specific integrity hashes. APK-to-EXE builds embed prepared
+application-native artifacts, and packaged startup loads supported x86-64 APK
+libraries through the ELF loader. See the [native translation design](design/1-AOT-Translation.md)
+for coverage, hashes, and remaining unsupported instruction forms.
 
-See the [native translation design](design/1-AOT-Translation.md) for the current
-implementation, integrity model, and planned loader boundary.
+### First visible Android Activity
 
-Packed TLS loading now avoids per-record heap allocations and uses linear-time
-ordered overlap validation without changing the binary plan format. Its
-end-to-end startup impact still needs measurement. SIMD byte scanning is not a
-replacement for instruction decoding because prefix bytes may be embedded in
-other instructions. ART ELF mapping and relocation now use dependency-depth
-waves with bounded workers, synchronized TLS/image registration, and sequential
-dependency-first constructors. A successful full ART launch and a comparative
-performance measurement remain to be verified.
+The packaged Breezy Weather path starts Android 17 x86-64 ART in interpreter
+mode, creates app-scoped data directories, initializes the app context, runs
+available AndroidX Startup initializers, resumes the launcher Activity, and
+renders a 1008×729 software frame into the visible Win32 host. One full-size
+window shows the package's round icon during startup and fades to the first app
+frame. This path uses a constructed `ViewRootImpl` attachment state and a
+software Bitmap/Canvas; it does not yet provide Android's normal
+WindowManager/Surface pipeline or direct GPU rendering. Input currently goes
+directly to the Activity. The Breezy Weather search-screen interaction gate
+has not passed.
 
-App startup creates package-private directories under the configured Bionic
-data mount and exposes `/data/user/0/<package>` to Android as
-`ApplicationInfo.dataDir`. Runtime app data resolves from the same host root as
-the Bionic `/data` mount: `WINAND_DATA`, or `%LOCALAPPDATA%\WinAnd\data` by
-default. It creates `no_backup` and `databases` before `Application.onCreate()`
-and fails startup if it cannot determine the mounted root. The Bionic VFS accepts
-x86-64 Android's automatically added `O_LARGEFILE` bit; SQLite record locks use
-Windows byte-range locks. `realpath()` now maps canonical host paths back into
-their original guest mount when they remain below that mount, avoiding leaked
-`/mnt/<drive>` paths for app data. DevTools now confirms WorkManager and
-Breezy Weather database initialization pass the earlier SQLite lock failure.
-ART also reaches AndroidX startup after the Bionic CFI dispatcher was aligned
-with AOSP's behavior for DSOs without `__cfi_check`. The optional
-`ProcessLifecycleInitializer` is skipped because APK provider discovery is
-unavailable; the remaining four Startup initializers complete. A later
-DevTools run creates, attaches, and resumes Breezy Weather's launcher
-Activity. Rendering defaults to GPU per app, with a software fallback selected
-when the backend is unavailable or the app config sets `graphics.renderer` to
-`"software"`. The setting lives in the app's manual JSONC config, which can
-inherit through a `parent` chain. Saving a setting updates only its value and
-preserves the existing document's comments and formatting; new config files
-use tabs. The current build has no Android EGL/GLES-to-D3D surface bridge, so
-GPU requests select a Bitmap software fallback. DevTools now confirms that
-Breezy Weather renders an Activity frame at 1008x729 and uploads it to the
-visible 1024x768 Win32 host window. The fallback attaches DecorView through a
-constructed `ViewRootImpl`'s `AttachInfo`, draws into a software Canvas, reads
-Bitmap pixels to CPU memory, and uploads them with `UpdateSubresource`. The host
-releases the borrowed frame buffer after that upload, before waiting for the
-vsynced swap-chain present. This is a working first-frame path, not Android's
-normal WindowManager/Surface pipeline. DevTools showed a display
-callback/event-mask request on `IDisplayManager` transaction 7; the broker now
-replies successfully to that transaction and a CTest regression covers it. The
-subsequent dialog/search click has not yet been verified. Win32 mouse, wheel,
-keyboard, text, and IME
-events are translated to Activity input callbacks; losing mouse capture sends
-`ACTION_CANCEL`. The Breezy Weather search-screen click gate remains unverified.
-The broker also resolves `content` to a typed AOSP `IContentService` handler for
-observer registration and unregistration. It does not retain subscriptions or
-deliver provider change notifications.
-Direct Android GPU rendering into the Win32 surface and invalidation-driven
-Android frame scheduling remain unimplemented. The previous
-`NativeDisplayEventReceiver` null-VM and `ArtMethod` failures no longer
-reproduce in the latest launch path.
+### Per-runtime broker and diagnostics
 
-## Future Windows desktop integration
+The lazy out-of-process broker has a tested subset of ServiceManager and Binder
+transport, per-runtime isolation, service lookup/registration, synchronous
+cross-process transactions, object translation, selected death notifications,
+and the SurfaceComposer BitTube FD handoff. DevTools verifies JDWP connectivity
+and captures startup events. Complete Binder semantics, broader Android service
+coverage, and reliable window/input lifecycle remain open. See the
+[Binder design](design/2-nt-namespace-binder.md).
+
+### Runtime and startup measurements
+
+Packed TLS plans reduced translation-plan handling from **179.25 s to 25.89 s**
+across 296 library loads in one Breezy Weather Debug launch. The ART bridge
+maps and relocates independent ELF dependencies in bounded dependency-depth
+waves and runs initializers sequentially in dependency order. A full-launch
+performance comparison for parallel mapping remains to be measured. In one
+Debug DevTools launch, Activity `onCreate()` took 20.8 s of the 22.7 s reported
+by launcher loading, while APK class-loader setup took 62 ms. The cold launch
+latency is still a major gap.
+
+## Current priorities
+
+1. **Use Android's window and surface path.** Implement the services and
+   `WindowManager`/`Surface` integration needed to replace the constructed
+   `ViewRootImpl` attachment and Bitmap upload with a real host-backed surface.
+   Direct Android GPU rendering into a shareable D3D resource is not implemented.
+2. **Drive frames and input through Android.** Integrate native MessageQueue
+   polling, Choreographer/vsync scheduling, and `InputChannel` delivery. The
+   current 16 ms Win32 timer and direct Activity input route are temporary
+   compatibility paths; verify the Breezy Weather search-screen interaction.
+3. **Reduce cold startup time.** Profile Activity initialization and its Binder,
+   storage, and framework calls; optimize the measured `onCreate()` work. ART
+   JIT helps hot methods after warm-up, so it is not by itself a cold-start fix.
+4. **Enable ART JIT safely.** The experimental
+   [`art-winand.patch`](../art-winand.patch) changes AOSP x86-64 TLS emission,
+   but has not compiled against the current AOSP checkout and is not enabled by
+   WinAnd. JIT-generated code still needs verified FS/GS/syscall behavior and
+   publication-time integrity checks before runtime enablement. See the AOT
+   design's patch status.
+5. **Expand compatibility from observed app needs.** Add Binder services,
+   framework behavior, input, storage, and rendering APIs as compatibility
+   tests expose requirements. Current service handlers and framework behavior
+   are partial, not a complete Android system server.
+
+## Longer-term roadmap
+
+The following sections describe broader directions beyond the immediate
+first-frame and interaction work. Their design notes are not claims that these
+features are implemented.
+
+### Windows desktop integration
 
 WinAnd is intended to provide more than a Windows window containing an Android application. Its long-term desktop integration goal is to make Android applications behave naturally within the Windows environment while retaining their Android application semantics.
 
@@ -229,7 +234,7 @@ Application data should remain separate from ordinary shared storage, and the ru
 
 The filesystem abstraction should make Windows storage available through Android-compatible interfaces without pretending that Windows permissions provide Android-style application isolation.
 
-## Android application diagnostics and Developer Tools
+### Android application diagnostics and Developer Tools
 
 The headless adapter captures packaged launches over DAP and exposes structured startup events to clients. VS Code can start diagnostic launches through the local extension. The adapter supports native instruction stepping, disassembly, and one-shot source breakpoints. An opt-in ART socket agent returned a JDWP 1.8 version reply in a Breezy Weather launch. The DevTools guide records the current LLDB, DEX, and Java debugging support and distinguishes protocol coverage from Windows ART integration tests. Coordinated mixed Java/native debugging, a loopback HTTP API, and a future GUI remain planned. The previous workbench is archived. [Developer Tools setup and protocol](../devtools/README.md).
 
@@ -489,7 +494,7 @@ Potential optimization techniques include buffered asynchronous events, compact 
 
 The actual performance impact of each diagnostic feature must be measured rather than assumed to be negligible.
 
-## Future WinAnd Task Manager
+### WinAnd Task Manager
 
 A dedicated WinAnd Task Manager is another long-term ambition.
 
@@ -520,7 +525,7 @@ The interface should expose Android application information while retaining the 
 
 This is a later-stage project and depends on the runtime providing reliable process and resource information.
 
-## Future Android framework and application services
+### Android framework and application services
 
 Completing ART initialization is only one part of Android compatibility.
 
@@ -595,12 +600,19 @@ Locations screen. The search-screen interaction gate has not passed. See the
 The native host creates its app window before synchronous ART startup, so the
 packaged Android `roundIcon` (falling back to `icon`) stays in the same HWND as
 the runtime initializes. The first Android frame fades over the splash after it
-arrives. This is a launch splash, not the Android Activity frame. ART
+arrives. DirectComposition initialization overlaps ART startup, and the
+worker waits for a surface before requesting a frame. During package startup,
+all syscall plans from the same APK share one source hash calculation and
+still check their individual expected hashes. ART
 still runs with `-Xint`: the AOSP x86-64 JIT emits GS-based
 thread accesses, but generated code does not pass through the staged ELF
 FS/GS/syscall translator. Runtime JIT code publication and verified
 translation are required before enabling JIT. JIT would improve hot-method
-execution after warm-up; it does not remove cold DEX/class loading work.
+execution after warm-up. Startup diagnostics split the app preparation time
+into typefaces, class loader setup, Application binding and callbacks,
+AndroidX initialization, and Activity lifecycle calls. In one Debug DevTools
+launch of Breezy Weather, Activity.onCreate took 20.8 seconds of the 22.7
+seconds reported by LoadLauncherClass. APK class loader setup took 62 ms.
 
 After a successful VM boot, WinAnd needs to progressively implement the framework functionality required by real applications.
 
@@ -624,9 +636,12 @@ Potential areas include:
 
 The implementation should be driven by actual application requirements and compatibility tests rather than assuming that loading ART alone provides a usable Android environment.
 
-A small offline application is an appropriate early target because it can exercise the framework and Activity lifecycle without immediately depending on remote services or Google Play.
+The Breezy Weather first-frame path is the current compatibility proof point.
+Next, broaden the same startup, interaction, and rendering checks to additional
+apps, including offline apps that do not immediately depend on remote services
+or Google Play.
 
-## Future graphics and media integration
+### Graphics and media integration
 
 The current Windows runtime provides Win32 window, DirectComposition, and D3D
 swap-chain infrastructure. Rendering defaults to GPU per app, with software
@@ -662,7 +677,7 @@ Media integration may use Windows-native facilities such as:
 
 These APIs are potential implementation backends, not replacements for the Android-facing APIs themselves. WinAnd would still need to implement the required Android behavior and lifecycle semantics.
 
-## Future application identity and desktop integration
+### Application identity and desktop integration
 
 WinAnd is intended to support configurable translation between selected Android package identities and Windows applications.
 
@@ -683,7 +698,7 @@ Package-level substitution and intent-level translation must remain distinct bec
 
 A Windows application that replaces an Android package launch does not automatically implement every Android API, intent, permission, or result callback.
 
-## Future compatibility profiles and device configuration
+### Compatibility profiles and device configuration
 
 Android applications sometimes depend on device properties, platform configuration, hardware capabilities, or system-reported environment information.
 
@@ -704,7 +719,7 @@ Related properties should remain internally consistent. For example, reported de
 
 Profiles should be intended for legitimate compatibility testing and application behavior configuration. WinAnd cannot guarantee that a Windows execution environment is indistinguishable from a physical Android device because the host operating system, hardware, timing, graphics, sensors, and platform services differ.
 
-## Project scope
+### Project scope
 
 WinAnd packages existing Android binaries for local Windows use. Android packages keep their compiled code and remain in Android formats inside the EXE.
 

@@ -49,6 +49,10 @@ public:
     explicit NativeHost(Session& session) : session_(session) {}
     ~NativeHost() {
         if (handle) ::DestroyWindow(handle);
+        if (worker_.joinable()) {
+            RequestStop();
+            worker_.join();
+        }
         if (module_) ::UnregisterClassW(window_class, module_);
         if (icon_) DestroyIcon(icon_);
     }
@@ -133,6 +137,16 @@ public:
                 std::to_wstring(failure.code().value()) + L").";
             return failure.code().value() ? failure.code().value() : ERROR_NOT_ENOUGH_MEMORY;
         }
+        // ART does not need the host swap chain until it draws its first frame.
+        // Create it on the window thread while the runtime worker starts ART.
+        const auto graphics = InitializeGraphics();
+        if (FAILED(graphics)) {
+            KillTimer(handle, 1);
+            RequestStop();
+            worker_.join();
+            error = L"Cannot initialize DirectComposition for the Android application window.";
+            return graphics;
+        }
         Window().Show(SW_SHOW);
         MSG message{};
         int message_result = 0;
@@ -160,10 +174,6 @@ public:
 private:
     void AttachSurface() {
         const WinAndSurfaceV1 surface{handle, device_.Get(), swap_chain_.Get(), width_, height_};
-        {
-            std::lock_guard lock(work_mutex_);
-            surface_ = surface;
-        }
         attached_ = true;
         QueueSurface(&surface);
     }
@@ -235,19 +245,10 @@ private:
                 session_.Stop();
                 return;
             }
-            WinAndSurfaceV1 initial_surface{};
-            {
-                std::lock_guard lock(work_mutex_);
-                initial_surface = surface_;
-            }
-            session_.Surface(&initial_surface);
-            {
-                std::lock_guard lock(work_mutex_);
-                frame_requested_ = true;
-            }
             PostRuntimeEvent(runtime_ready_event);
 
             bool active = true;
+            bool has_surface = false;
             for (;;) {
                 std::deque<WorkItem> work;
                 bool render = false;
@@ -271,11 +272,13 @@ private:
                         if (active) render = true;
                         break;
                     case WorkKind::Surface:
-                        session_.Surface(item.has_surface ? &item.surface : nullptr);
+                        has_surface = item.has_surface;
+                        session_.Surface(has_surface ? &item.surface : nullptr);
+                        if (has_surface) render = true;
                         break;
                     }
                 }
-                if (!render || !active) continue;
+                if (!render || !active || !has_surface) continue;
 
                 WinAndFrameV1 frame{};
                 const auto status = session_.Frame(frame);
@@ -588,7 +591,6 @@ private:
     POINT last_pointer_{};
     UINT width_ = 0;
     UINT height_ = 0;
-    WinAndSurfaceV1 surface_{};
     int result_ = 0;
     ULONGLONG first_frame_tick_ = 0;
     float frame_opacity_ = 0.0f;
@@ -620,10 +622,6 @@ int Session::RunWindow(const WinAndGuestV1& guest, std::wstring& error) {
         error = L"Cannot initialize the Win32 application window (HRESULT " +
             std::to_wstring(static_cast<unsigned>(status)) + L").";
         return status;
-    }
-    if (FAILED(window.InitializeGraphics())) {
-        error = L"Cannot initialize DirectComposition for the Android application window.";
-        return E_FAIL;
     }
     return window.Run(guest, error);
 }

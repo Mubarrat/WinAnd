@@ -343,7 +343,15 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
         return L" APK launcher metadata or APK files are unavailable.";
     if (app.apk_files.size() > 64)
         return L" Too many APK splits were supplied for class loading.";
+    auto phase_start = ::GetTickCount64();
+    const auto log_phase = [&](const char* phase) {
+        const auto now = ::GetTickCount64();
+        std::fprintf(stderr, "[WinAnd ART] %s: %llu ms\n", phase,
+            static_cast<unsigned long long>(now - phase_start));
+        phase_start = now;
+    };
     if (auto error = InitializeSystemTypefaces(session); !error.empty()) return error;
+    log_phase("System typefaces");
 
     std::wstring dex_path;
     for (const auto& apk : app.apk_files) {
@@ -473,6 +481,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     auto* app_loader = refs.Keep(new_object(env, dex_loader_class, dex_constructor, dex_arguments));
     if (auto error = failed(L"Creating the APK DexClassLoader"); !error.empty()) return error;
     if (!app_loader) return L" APK DexClassLoader construction failed.";
+    log_phase("APK class loader setup");
 
     auto* class_name = make_string(app.launcher_activity);
     if (!class_name) return L" Cannot create the launcher Activity class name.";
@@ -688,6 +697,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     std::wstring bind_error;
     if (!session.BindApplication(loaded_apk, app_context, application, bind_error))
         return L" " + bind_error;
+    log_phase("Application construction and binding");
 
     if (!app.startup_initializers.empty()) {
         using CallIntA = int (BIONIC_CALL *)(void*, void*, void*, const void*);
@@ -852,6 +862,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
                      initialized.size());
     }
 
+    log_phase("AndroidX Startup");
     auto* application_on_create = get_method(env, instrumentation_class, "callApplicationOnCreate",
         "(Landroid/app/Application;)V");
     if (!application_on_create) return L" Instrumentation.callApplicationOnCreate is unavailable.";
@@ -859,6 +870,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
         env, instrumentation, application_on_create, single_argument);
     if (auto error = failed(L"Running Application.onCreate"); !error.empty()) return error;
+    log_phase("Application.onCreate");
 
     auto* intent_class = refs.Keep(find_class(env, "android/content/Intent"));
     auto* intent_constructor = intent_class ? get_method(env, intent_class, "<init>", "()V") : nullptr;
@@ -979,9 +991,11 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     if (!call_create || !call_start || !call_resume) return L" Instrumentation lifecycle methods are unavailable.";
     JValue lifecycle_arguments[2]{};
     lifecycle_arguments[0].value.l = activity;
+    log_phase("Activity construction and attachment");
     reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
         env, instrumentation, call_create, lifecycle_arguments);
     if (auto error = failed(L"Running Activity.onCreate"); !error.empty()) return error;
+    log_phase("Activity.onCreate");
     single_argument[0].value.l = activity;
     reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
         env, instrumentation, call_start, single_argument);
@@ -989,6 +1003,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
         env, instrumentation, call_resume, single_argument);
     if (auto error = failed(L"Running Activity.onResume"); !error.empty()) return error;
+    log_phase("Activity.onStart and onResume");
 
     // Do not attach the DecorView through WindowManager yet. That path requires
     // a gralloc mapper, BufferQueue, and EGL/GPU backend interoperable with the

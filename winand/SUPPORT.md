@@ -15,8 +15,8 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | Native x86-64 ELF fixtures execute on the Windows host. DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, and a software frame uploaded to the Win32 host. One full-size app window displays the packaged round icon during ART startup and fades in the first Android frame. Win32 pointer events now use Android `SOURCE_MOUSE` and `TOOL_TYPE_MOUSE`; pointer, keyboard, and committed IME text events are still dispatched directly to the launcher Activity. The Breezy Weather search-screen click gate remains unpassed. Full Android InputChannel/ViewRootImpl delivery is not implemented. The host redraws on a 16 ms Win32 timer and presents with vsync; frame production and upload still block the host message thread, and Android Choreographer/native Looper polling is not integrated. ART JIT remains disabled because JIT-generated x86-64 code has not yet been routed through FS/GS/syscall translation; AOSP's x86-64 JIT emits GS-relative accesses. Direct Android GPU rendering and real WindowManager/Surface integration remain incomplete |
-| Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. APK native-library integration remains incomplete |
+| Android compatibility | DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, and a 1008×729 software frame uploaded to the visible Win32 host. A single full-size window shows the packaged round icon during startup, then fades to the first frame. Input is dispatched directly to the launcher Activity; the search-screen interaction gate remains unpassed. Android InputChannel/ViewRootImpl delivery, Choreographer scheduling, direct Android GPU rendering, and real WindowManager/Surface integration remain incomplete. ART JIT is disabled pending verified translation of generated code |
+| Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. `app build` prepares and embeds supported x86-64 APK libraries; packaged startup verifies and loads them through the ELF loader. Direct `app run` does not prepare APK native plans on demand |
 
 ## Release CRT packaging
 
@@ -65,9 +65,9 @@ constructs independent dependency-depth waves, and maps/relocates each wave on
 up to eight workers (bounded by host hardware concurrency). Audit mode stays
 serial. ELF initializers run sequentially in dependency-first order. Successful
 graph mapping emits `elf.dependency_graph.mapped` with image/wave/worker and
-elapsed-time details. This code builds and the focused runtime C++ tests pass,
-but the attempted Breezy Weather DAP launch did not complete, so a full ART
-launch and measured speedup have not been verified.
+elapsed-time details. A later Breezy Weather DAP launch completed Activity
+resume and rendered a software frame; the parallel mapper's performance
+benefit has not been isolated in a comparative measurement.
 Set `WINAND_PROFILE_ELF=1` to capture sidecar mapping, binary record reading,
 CNG SHA-256, and the remaining validation time in microseconds. Mapped-page
 faults can be charged to the phase that first touches those pages.
@@ -133,17 +133,17 @@ the earlier SQLite locking failure. After the Bionic CFI dispatcher was
 aligned with AOSP behavior for libraries without `__cfi_check`, startup
 reaches AndroidX initialization; it skips `ProcessLifecycleInitializer`
 because APK provider discovery is unavailable, then completes four other
-initializers. The latest run creates and resumes the launcher Activity. The
-first render attempt constructs a detached `ViewRootImpl`, which starts AOSP's
-gralloc allocator initialization on a worker. `GraphicBufferMapper` aborts
-because no mapper HAL is available; the process exits with status 134 and no
-Android frame is verified. The frame callback can dispatch one Android
-main-Looper message per Windows tick, but Android surface integration,
-Choreographer/vsync, real display/window services, and input delivery remain
-incomplete.
-`winand app run` forwards package ID and
-launcher metadata through the V2 runtime ABI and stages APK bytes directly;
-APK native-library AOT plans are still prepared only by `winand app build`.
+initializers. Breezy Weather's launcher Activity reaches resume, and the
+software fallback constructs `ViewRootImpl` attachment state, draws a 1008×729
+Bitmap frame, and uploads it to the visible Win32 host. This bypasses AOSP's
+gralloc path; Android WindowManager/Surface integration, direct GPU rendering,
+Choreographer/vsync, complete display/window services, and Android input
+channels remain incomplete. The frame callback can dispatch one Android
+main-Looper message per Windows tick.
+`winand app run` forwards package ID and launcher metadata through the V2
+runtime ABI and stages APK bytes directly; APK native-library preparation is
+currently available through `winand app build`, not on-demand direct-run
+preparation.
 
 Runtime launch failures are written to inherited standard error when it is
 available and otherwise sent to the Windows debugger output stream. They do
@@ -426,12 +426,12 @@ initialization pass. The Bionic CFI dispatcher now treats DSOs without
 inside `__cfi_slowpath_diag`. AndroidX Startup skips
 `ProcessLifecycleInitializer` because APK provider discovery is unavailable
 and completes four other initializers. Breezy Weather's launcher Activity is
-created and resumed. On the first frame attempt, AOSP's asynchronous
-`ThreadedRenderer.preInitBufferAllocator()` reaches `GraphicBufferMapper` and
-aborts because no mapper HAL is available. The process exits with status 134;
-no Android frame is verified. Native MessageQueue polling,
-Choreographer/vsync integration, full ActivityThread binding/lifecycle,
-display/window services, and a DevTools-verified Android-to-DXGI frame remain
+created and resumed. The current software fallback attaches DecorView using
+`ViewRootImpl` attachment state, draws to a software Bitmap, and uploads a
+1008×729 frame to the visible Win32 host. It is not a real Android
+WindowManager/Surface path and does not provide direct GPU rendering. Native
+MessageQueue polling, Choreographer/vsync scheduling, full ActivityThread
+binding/lifecycle, display/window services, and ongoing frame scheduling remain
 incomplete.
 See the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md)
 for the tested boundary and remaining work.
@@ -452,10 +452,10 @@ WorkManager and Breezy Weather database initialization pass. The Bionic CFI
 dispatcher now treats DSOs without `__cfi_check` as unchecked, matching AOSP;
 this removed the reproduced abort inside `__cfi_slowpath_diag`. The latest run
 skips AndroidX `ProcessLifecycleInitializer` because APK provider discovery is
-unavailable, then completes four other initializers. ART next receives an
-address in its executable code where an `ArtMethod` object is expected and
-faults in `ArtMethod::ThrowInvocationTimeError`. Activity resume and frame
-presentation remain open.
+unavailable, then completes four other initializers. Breezy Weather's launcher
+Activity reaches resume, and the software fallback renders and uploads a frame
+to the Win32 host. This does not verify normal Android surface attachment,
+continued frame scheduling, or interactive screen transitions.
 Earlier captures showed a null ServiceManager result caused by
 an incorrectly encoded Android 17 `Service` AIDL typed-object envelope. The
 statsd APEX staging includes
