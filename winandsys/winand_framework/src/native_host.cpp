@@ -1,4 +1,5 @@
 #include "framework_session.h"
+#include "startup_window.h"
 #include "window_impl.h"
 
 #include <filesystem>
@@ -251,7 +252,8 @@ private:
 
 } // namespace
 
-int Session::RunWindow(const wchar_t* host_exe, std::wstring& error) {
+int Session::RunWindow(const wchar_t* host_exe, std::wstring& error,
+                       StartupWindow* startup_window) {
     struct ComApartment {
         HRESULT status = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         ~ComApartment() {
@@ -269,6 +271,8 @@ int Session::RunWindow(const wchar_t* host_exe, std::wstring& error) {
             std::to_wstring(static_cast<unsigned>(status)) + L").";
         return status;
     }
+    if (startup_window)
+        startup_window->Stop();
     return window.Run();
 }
 

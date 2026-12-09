@@ -1,4 +1,5 @@
 #include "framework_session.h"
+#include "startup_window.h"
 
 #include "encoding.h"
 #include "package_file.h"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace winand::runtime {
@@ -53,13 +55,17 @@ int Launch(const WinAndGuestV1& guest) {
         HMODULE module;
         ~BionicLifetime() { FreeLibrary(module); }
     } lifetime{bionic};
+    winand::framework::StartupWindow startup_window;
+    auto title = std::filesystem::path(guest.host_exe).stem().wstring();
+    if (title.empty()) title = L"Starting Android app";
+    startup_window.Start(std::move(title), L"Starting Android runtime");
     Session session;
     std::wstring error;
     if (const auto status = session.Start(guest, error)) {
         Report(error);
         return status;
     }
-    const int status = session.RunWindow(guest.host_exe, error);
+    const int status = session.RunWindow(guest.host_exe, error, &startup_window);
     if (!error.empty()) Report(error);
     return status;
 }

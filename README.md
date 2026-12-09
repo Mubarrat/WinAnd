@@ -4,7 +4,7 @@ WinAnd packages Android apps as Windows executables and provides a Windows-nativ
 
 ## Very First Screenshot
 
-![Very First Screenshot](VeryFirstScreenshot.png)
+![Very First Screenshot](docs/images/screenshots/Screenshot%202026-12-09%20082006.png)
 
 ## Why WinAnd
 
@@ -40,15 +40,15 @@ Activity is the next milestone. Think of it as Wine for Android on Windows.
 
 ## Project status
 
-**APK packaging and the Win32 host work. Breezy Weather reaches Activity resume; its first Windows frame is not yet verified.**
+**Breezy Weather now renders its first Activity frame in a Win32 window. Startup still takes many seconds; a native loading window appears while ART and the app initialize.**
 
 | Area | Current result |
 | --- | --- |
 | Windows launcher | Inspect and package APKs and bundles, select a runtime, and open the Win32 host. |
 | Android native code | ELF fixtures cover relocations, dynamic TLS, unwinding, guest GS translation, and inline Linux syscalls. Bionic coverage is partial and includes Windows-backed IPv4 and IPv6 interface enumeration. |
-| Stock ART | The packaged Breezy Weather launch resolves the staged ART and framework ELF dependency graphs, starts the interpreted Android 17 x86-64 VM, and retains it for the native window session. |
-| VM and app launch | Packaged launches read manifest metadata from the PE version resource. Direct `winand app run` launches pass package identity and launcher metadata through the versioned runtime ABI and stage APK bytes. The ART bridge creates the app class loader, `LoadedApk`, and app `ContextImpl`; APK native libraries are prepared and mapped. ART worker-thread linker namespace APIs are routed through the runtime backend. Package data directories are created under the configured data mount, and `ApplicationInfo.dataDir` uses `/data/user/0/<package>`. `realpath()` keeps resolved paths inside their guest mount. DevTools confirms WorkManager and Breezy Weather database initialization now pass the previous SQLite lock failure. AndroidX Startup skips `ProcessLifecycleInitializer` when APK provider discovery is unavailable and completes four other initializers. A later run creates, attaches, and resumes the launcher Activity; the software renderer's View measure/layout/draw path is under investigation. |
-| Binder and display | The out-of-process broker supports a tested subset of ServiceManager and Binder transport. A split C++20 AIDL engine uses compile-time service registration and named, layout-checked Binder command definitions for partial typed display, locale, sensor, activity, notification, PackageManager, ActivityClientController, Connectivity, JobScheduler, and SurfaceComposer implementations. SurfaceComposer transfers display-event sockets as correctly typed Binder FD objects; the runtime imports them and receives a `requestNextVsync` transaction. Complete Binder driver semantics, Android service coverage, WindowManager session operations, and a presented frame remain incomplete. |
+| Stock ART | The packaged Breezy Weather launch resolves the staged ART and framework ELF dependency graphs and starts the Android 17 x86-64 VM in interpreter-only mode. ART JIT remains disabled until runtime-generated code receives the same verified FS/GS/syscall handling as staged ELF code. |
+| VM and app launch | Packaged launches read manifest metadata from the PE version resource. Direct `winand app run` launches pass package identity and launcher metadata through the versioned runtime ABI and stage APK bytes. The ART bridge creates the app class loader, `LoadedApk`, and app `ContextImpl`; APK native libraries are prepared and mapped. ART worker-thread linker namespace APIs are routed through the runtime backend. Package data directories are created under the configured data mount, and `ApplicationInfo.dataDir` uses `/data/user/0/<package>`. `realpath()` keeps resolved paths inside their guest mount. DevTools confirms database initialization, AndroidX Startup, and the launcher Activity reaching resume. The software path renders and uploads a Breezy Weather Activity frame. A separate native loading window is shown before ART startup so users get immediate launch feedback; it is replaced after the Android host is ready. |
+| Binder and display | The out-of-process broker supports a tested subset of ServiceManager and Binder transport. A split C++20 AIDL engine uses compile-time service registration and named, layout-checked Binder command definitions for partial typed display, locale, sensor, activity, notification, PackageManager, ActivityClientController, Connectivity, JobScheduler, and SurfaceComposer implementations. SurfaceComposer transfers display-event sockets as correctly typed Binder FD objects; the runtime imports them and receives a `requestNextVsync` transaction. A first software frame is verified, while complete Binder driver semantics, Android service coverage, WindowManager session operations, direct Android GPU rendering, and ongoing frame scheduling remain incomplete. |
 
 See the [ART diagnostics](winand/SUPPORT.md#art-startup-diagnostics) for the staged image, import checks, and DevTools launch setup.
 
@@ -59,6 +59,13 @@ through `libbionic-win.dll`, because the ART loader never maps those ELF copies.
 Other libraries with unsupported indexed `%fs` instructions still stop
 preparation with a diagnostic naming the library and instruction address; a
 non-WRFSBASE fallback for those forms remains unimplemented.
+
+ART is currently started with `-Xint`. Removing that option alone is unsafe:
+the AOSP x86-64 JIT emits GS-relative accesses, while WinAnd's verified FS/GS
+translation currently applies to staged ELF images, not memory generated by
+the JIT. Runtime code publication, decoding, and translation for generated
+code must be implemented before JIT is enabled. JIT is also not a fix for the
+measured cold class-loading delay; it compiles hot methods after execution.
 
 
 Packed TLS plans reduced translation-plan handling from **179.25 s to 25.89 s** across 296 library loads in a Breezy Weather Debug launch through DevTools. The loader still verifies the source ELF and prepared artifacts. TLS records now use inline fixed-size buffers and linear overlap validation; this change has not yet been measured in a full launch. The versioned `/dev/ashmem<boot_id>` path is recognized, and DevTools captures successful notification channel Binder replies. Android linker namespace calls route through a process-wide backend so ART worker threads can use it. Startup now pre-creates standard package data directories and Bionic maps POSIX byte-range lock calls to Windows file locks. A DevTools CFI abort was traced to a loaded `libhwui.so` without `__cfi_check`; matching AOSP's unchecked-library handling lets startup proceed. AndroidX skips `ProcessLifecycleInitializer` when provider discovery is unavailable and completes four other initializers. DevTools later confirms Activity creation, attachment, and resume. The current software renderer still needs to pass View measurement/layout/drawing and present a frame in the Windows host. See the Binder design for the current service and runtime boundary.

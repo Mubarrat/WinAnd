@@ -562,6 +562,15 @@ integration, complete window services, live input, and
 ongoing lifecycle behavior remain incomplete. See the
 [NT namespace and Binder design](design/2-nt-namespace-binder.md).
 
+The launcher now creates a separate native loading window before synchronous
+ART startup, so launch feedback appears immediately while class loading and
+Activity initialization continue. This is a progress shell, not the Android
+Activity frame. ART still runs with `-Xint`: the AOSP x86-64 JIT emits GS-based
+thread accesses, but generated code does not pass through the staged ELF
+FS/GS/syscall translator. Runtime JIT code publication and verified
+translation are required before enabling JIT. JIT would improve hot-method
+execution after warm-up; it does not remove cold DEX/class loading work.
+
 After a successful VM boot, WinAnd needs to progressively implement the framework functionality required by real applications.
 
 Potential areas include:

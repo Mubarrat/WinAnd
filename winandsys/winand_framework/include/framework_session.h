@@ -12,6 +12,8 @@
 
 namespace winand::framework {
 
+class StartupWindow;
+
 class WINAND_FRAMEWORK_API Session {
 public:
     Session();
@@ -24,7 +26,8 @@ public:
     void Activity(WinAndActivityV1 state) const;
     void Input(const WinAndInputV1& input) const;
     int Frame(WinAndFrameV1& frame) const;
-    int RunWindow(const wchar_t* host_exe, std::wstring& error);
+    int RunWindow(const wchar_t* host_exe, std::wstring& error,
+                  StartupWindow* startup_window = nullptr);
 
 private:
     HMODULE module_ = nullptr;

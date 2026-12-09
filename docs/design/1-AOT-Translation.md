@@ -160,6 +160,17 @@ plan or the existing FS and GS recovery mechanisms.
 The disassembly-based preparation is not a proof that every executable
 byte is reachable code or that all runtime-generated instructions have been
 identified. Guest JIT code and self-modifying code need separate treatment.
+ART currently starts with `-Xint`. AOSP's x86-64 JIT emits GS-relative thread
+accesses, including runtime entry-point and exception-state accesses. Staged
+ELF thunk records do not cover executable memory emitted after startup, and
+the Bionic `mprotect` path is not a JIT publication translator. Therefore
+removing `-Xint` before adding a runtime code-cache publication hook, a
+validated decoder/translator, and regression coverage would allow generated
+code to read or write Windows' GS-based TEB instead of guest ART thread state.
+Generated-code syscall sites also need explicit translation and verification.
+The JIT remains disabled until these paths are implemented. Enabling JIT alone
+would not eliminate cold class-loading time because compilation is triggered
+after methods become hot.
 
 ## Integrity and trust
 
