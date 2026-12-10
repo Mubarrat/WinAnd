@@ -4,7 +4,10 @@
 
 #include "libc/sys/socket.h"
 #include "libc/unistd.h"
+#include "libc/errno.h"
+#include "winand/guest_syscall.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdio>
@@ -97,8 +100,34 @@ bool run_fixed_record_socket_test() {
         if (received < 0) Sleep(1);
     }
     passed = passed && received == static_cast<int64_t>(actual.size()) && actual == expected;
+
+    std::array<std::byte, 100> first{};
+    std::array<std::byte, 124> second{};
+    iovec vectors[]{{first.data(), first.size()}, {second.data(), second.size()}};
+    bionic_msghdr message{nullptr, 0, vectors, 2, nullptr, 0, 0};
+    if (!passed || native_send(sockets.client,
+            reinterpret_cast<const char*>(expected.data()), 80, 0) != 80)
+        return fail("MSG_DONTWAIT test setup");
+    const auto partial_message = winand_guest_raw_syscall(47, guest_fd,
+        reinterpret_cast<uintptr_t>(&message), BIONIC_MSG_DONTWAIT, 0, 0, 0);
+    if (partial_message != -11)
+        return fail("MSG_DONTWAIT partial record handling");
+    if (native_send(sockets.client,
+            reinterpret_cast<const char*>(expected.data() + 80), 144, 0) != 144)
+        return fail("MSG_DONTWAIT test completion send");
+    const ULONGLONG message_deadline = GetTickCount64() + 1000;
+    int64_t message_received = -1;
+    while (passed && message_received < 0 && GetTickCount64() < message_deadline) {
+        message_received = winand_guest_raw_syscall(47, guest_fd,
+            reinterpret_cast<uintptr_t>(&message), BIONIC_MSG_DONTWAIT, 0, 0, 0);
+        if (message_received < 0) Sleep(1);
+    }
+    if (message_received != static_cast<int64_t>(expected.size()))
+        return fail("recvmsg fixed record completion");
+    passed = std::equal(first.begin(), first.end(), expected.begin()) &&
+        std::equal(second.begin(), second.end(), expected.begin() + first.size());
     const int close_status = close(guest_fd);
-    if (!passed) return fail("fragmented record receive");
+    if (!passed) return fail("fragmented recv/recvmsg record receive");
     if (close_status != 0) return fail("Bionic close");
     return true;
 }

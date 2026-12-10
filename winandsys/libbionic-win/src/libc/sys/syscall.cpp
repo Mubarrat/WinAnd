@@ -7,6 +7,7 @@
 #include "libc/sys/eventfd.h"
 #include "libc/sys/mman.h"
 #include "libc/sys/pidfd.h"
+#include "libc/sys/socket.h"
 #include "libc/sys/random.h"
 #include "libc/sys/resource.h"
 #include "libc/sys/stat.h"
@@ -29,6 +30,14 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
     case 0: return read(fd, reinterpret_cast<void*>(b), c);
     case 1: return write(fd, reinterpret_cast<const void*>(b), c);
     case 3: return close(fd);
+    case 44: return bionic_sendto(fd, reinterpret_cast<const void*>(b), c,
+        static_cast<int>(d), reinterpret_cast<const bionic_sockaddr*>(e),
+        static_cast<bionic_socklen_t>(f));
+    case 45: return bionic_recvfrom(fd, reinterpret_cast<void*>(b), c, static_cast<int>(d),
+        reinterpret_cast<bionic_sockaddr*>(e), reinterpret_cast<bionic_socklen_t*>(f));
+    case 46: return bionic_sendmsg(fd, reinterpret_cast<const bionic_msghdr*>(b),
+        static_cast<int>(c));
+    case 47: return bionic_recvmsg(fd, reinterpret_cast<bionic_msghdr*>(b), static_cast<int>(c));
     case 5: return fstat(fd, reinterpret_cast<struct stat*>(b));
     case 8: return lseek64(fd, static_cast<int64_t>(b), static_cast<int>(c));
     case 9: return reinterpret_cast<int64_t>(mmap64(reinterpret_cast<void*>(a), b,

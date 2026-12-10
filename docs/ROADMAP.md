@@ -28,15 +28,15 @@ for coverage, hashes, and remaining unsupported instruction forms.
 
 The packaged Breezy Weather path starts Android 17 x86-64 ART in interpreter
 mode, creates app-scoped data directories, initializes the app context, runs
-available AndroidX Startup initializers, resumes the launcher Activity, and
-renders a 1008×729 software frame into the visible Win32 host. One full-size
-window shows the package's round icon during startup and fades to the first app
-frame. The DevTools click gate sends Win32 mouse messages to the host HWND,
-routes them through `ViewRootImpl.processRawInputEvent`, opens Breezy Weather's
-location-search Activity, and verifies a changed software-frame fingerprint.
-The broker does not provide a native Android InputChannel; broader input
-coverage and Activity/window lifecycle remain incomplete. Same-process Activity
-transitions reuse the attached Window.
+available AndroidX Startup initializers, and resumes the launcher Activity.
+The detached software fallback renders a 1008×729 software frame into the
+visible Win32 host, and `art_first_frame` passes. The interaction test dispatches
+the “Add a new location” click, launches Breezy Weather's location-search
+Activity, and verifies a changed software-frame fingerprint. It still fails
+because no newer Choreographer `doFrame` is recorded after the click. The broker
+does not provide a native Android InputChannel; broader input coverage and
+Activity/window lifecycle remain incomplete. Same-process Activity transitions
+reuse the attached Window.
 Frames use Bitmap/Canvas and CPU pixel extraction. The normal
 WindowManager/Surface/gralloc pipeline and direct GPU rendering are not
 implemented.
@@ -64,18 +64,22 @@ latency is still a major gap.
 
 ## Current priorities
 
-1. **Complete Android input and verify the Phase 1 CTest boundary.**
-   Add a Windows-compatible InputChannel path, complete the ViewRootImpl input
-   stages, verify wheel/key/text/IME behavior, and rerun the full suite. The
-   focused Breezy interaction and ActivityTaskManager parcel regression tests
-   pass. The latest full Windows Debug CTest suite with the opt-in ANGLE probe
-   configuration passes 55/55.
+1. **Complete the Breezy interaction frame loop.** The latest focused Windows
+   run passes `art_first_frame`. `art_interaction` verifies click dispatch,
+   SearchActivity launch, and a changed software-frame fingerprint, then fails
+   because Choreographer does not complete a newer `doFrame`. Android 17's
+   attached ViewRootImpl creates a SurfaceControl and BLASTBufferQueue during
+   traversal; WinAnd's software WindowSession does not yet provide that
+   compositor-backed surface. Complete the window/surface boundary before
+   claiming continuous Android redraw. The full suite passes 53/54; this is
+   the sole failing test.
 2. **Present Android HWUI through ANGLE and D3D11.** Validate the guest EGL/GLES
    ABI bridge, pin and stage Windows ANGLE, implement host-backed native-window
-   buffers, and present D3D resources without CPU readback. SurfaceComposer now
+   buffers, and present D3D resources without CPU readback. ANGLE is not staged
+   in the current build, so GPU requests still select software. SurfaceComposer
    returns client and limited layer Binder identities, but WindowSession still
    supplies no SurfaceControl or GraphicBufferProducer. Preserve the software
-   fallback and reliable Phase 1 behavior.
+   fallback after restoring Phase 1.
 3. **Complete Android's window contract.** Replace the one-Window Activity
    transition workaround with correct WindowManager/Surface lifecycle support.
    The existing window route lacks an Android InputChannel.
@@ -577,8 +581,9 @@ Its BitTube FD objects use the AOSP `BINDER_TYPE_FD` value, and the
 `stealReceiveChannel` reply includes the non-null Parcelable marker before the
 FD objects. `winandsys.runtime_namespace` verifies their offsets, import, and
 VSync socket delivery. With a writable `WINAND_DATA` mount, the DevTools DAP
-`app.frame.rendered` check passes for packaged Breezy Weather after the
-runtime-thread handoff. AndroidX Startup skips the optional
+`app.frame.rendered` check passed for packaged Breezy Weather in the last green
+baseline after the runtime-thread handoff. The latest full test run stops at the
+first-frame gate. AndroidX Startup skips the optional
 `ProcessLifecycleInitializer` when provider discovery is unavailable and
 completes four other initializers. A DevTools launch creates and resumes
 Breezy Weather's launcher Activity, renders a 1008x729 software frame, and
@@ -597,9 +602,9 @@ presentation still run on the window thread.
 The V2 path pumps the main Looper from the synthetic display-vsync source and
 requests an immediate software frame after input instead of using the legacy
 16 ms timer. Win32 pointer, wheel, key, character, and IME events become
-Android event objects. The verified Breezy click enters ViewRootImpl input
-stages through `processRawInputEvent` when no receiver exists and presents the
-location search screen; native Android InputChannel transport remains
+Android event objects. The detached software fallback dispatches the verified
+Breezy click directly to DecorView and presents the location search screen;
+native Android InputChannel and ViewRootImpl input-stage delivery remain
 unimplemented. Same-process
 Activity transitions reuse one attached Window;
 general Activity lifecycle and complete window services remain incomplete.

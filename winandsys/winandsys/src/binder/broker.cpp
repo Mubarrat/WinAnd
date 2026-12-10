@@ -480,10 +480,10 @@ struct BinderBrokerState : binder::BuiltinReplyContext {
                 else ++iterator;
             }
         }
-        next_handle.erase(pid);
         std::erase_if(display_event_channels, [pid](const auto& channel) {
             return channel->owner_pid == pid;
         });
+        next_handle.erase(pid);
     }
 
     void enqueue(BinderDelivery delivery, uint32_t recipient_pid) {
@@ -585,6 +585,7 @@ void start_vsync_source(const std::shared_ptr<BinderDisplayEventChannel>& channe
             const int64_t timestamp = static_cast<int64_t>(monotonic_now_ns());
             const uint32_t timeline_count = 1;
             const int64_t deadline = timestamp + frame_interval;
+            const int64_t expected_present = deadline;
             std::memcpy(event.data(), &type, sizeof(type));
             std::memcpy(event.data() + 16, &timestamp, sizeof(timestamp));
             std::memcpy(event.data() + 24, &sequence, sizeof(uint32_t));
@@ -592,9 +593,11 @@ void start_vsync_source(const std::shared_ptr<BinderDisplayEventChannel>& channe
             const uint32_t preferred_timeline = 0;
             std::memcpy(event.data() + 40, &preferred_timeline, sizeof(preferred_timeline));
             std::memcpy(event.data() + 44, &timeline_count, sizeof(timeline_count));
+            const uint32_t queued_buffers = 0;
+            std::memcpy(event.data() + 48, &queued_buffers, sizeof(queued_buffers));
             std::memcpy(event.data() + 56, &sequence, sizeof(sequence));
             std::memcpy(event.data() + 64, &deadline, sizeof(deadline));
-            std::memcpy(event.data() + 72, &deadline, sizeof(deadline));
+            std::memcpy(event.data() + 72, &expected_present, sizeof(expected_present));
             const int sent = send(source->sender,
                 reinterpret_cast<const char*>(event.data()), static_cast<int>(event.size()), 0);
             if (sequence == 0) {
@@ -617,6 +620,7 @@ void start_vsync_source(const std::shared_ptr<BinderDisplayEventChannel>& channe
 
 bool BinderBrokerState::CreateDisplayEventChannel(uint32_t caller_pid,
     std::vector<std::byte>& parcel, BuiltinReplyMetadata& metadata) {
+    if (!caller_pid) return false;
     UnixSocketPair sockets;
     if (!create_unix_socket_pair(sockets)) return false;
 

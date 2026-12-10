@@ -28,9 +28,13 @@ explicitly selects software. The manual JSONC config can inherit from a parent
 chain. Saving updates the requested value in place while retaining the
 document's comments, structure, encoding, and indentation; newly created
 configs use tabs. The current build has no Android EGL/GLES-to-D3D surface
-bridge, so GPU requests select the Bitmap software path. DevTools verifies a
-1008x729 Breezy Weather Activity frame uploaded to the visible Win32 host
-window. The renderer constructs `ViewRootImpl`, obtains its `AttachInfo`, and
+bridge, so GPU requests select the Bitmap software path. The latest Windows
+Debug CTest run passes 53/54: `art_first_frame` passes, and `art_interaction`
+launches the location-search Activity and presents a changed software frame,
+but fails its post-input Choreographer `doFrame` assertion. The last known
+green baseline uploaded a 1008x729 Breezy Weather Activity frame to the visible
+Win32 host window.
+The renderer constructs `ViewRootImpl`, obtains its `AttachInfo`, and
 dispatches DecorView attachment before drawing into a software Canvas. This
 fallback reads Bitmap pixels to CPU memory and uploads them to D3D. It does not
 use the normal Android WindowManager/Surface pipeline. A permission-dialog
@@ -38,7 +42,8 @@ attach previously logged `DeadSystemException` during display-listener
 registration. DevTools showed an `IDisplayManager` transaction 7 carrying the
 callback/event-mask request; the broker now returns the AIDL success header for
 transaction 7 as well as 4 and 5, with a regression test. The Breezy click gate
-verifies the location-search Activity and a changed presented frame.
+verifies the location-search Activity and a changed presented frame; the
+remaining failure is the post-input `doFrame` assertion.
 ART startup, main-Looper pumping, input callbacks, and software drawing execute
 on a dedicated Android runtime thread; the native host queues Win32 events and
 frame requests and presents uploaded frames on its window thread. Once D3D has
@@ -47,13 +52,12 @@ releases the borrowed Android pixel buffer before waiting for the vsynced
 `Present(1)` call. The V2 host requests subsequent frames after presentation;
 the broker supplies synthetic display-vsync ticks. Native Android
 `InputChannel` transport remains incomplete. The runtime samples Choreographer
-frame timestamps and emits advancing `doFrame` diagnostics after main-Looper
-dispatch, including a frame after Breezy input. Win32 mouse, wheel, keyboard,
-text, and IME events are
+frame timestamps before the first main-Looper wait; advancing `doFrame`
+diagnostics after dispatch are not currently observed. Win32 mouse, wheel,
+keyboard, text, and IME events are
 translated to Activity input callbacks; loss of mouse capture sends Android
-`ACTION_CANCEL` so a pressed view is not left stuck. The Breezy Weather
-search-screen interaction gate passes through
-`ViewRootImpl.processRawInputEvent`. The runtime emits
+`ACTION_CANCEL` so a pressed view is not left stuck. The Breezy Weather click
+gate passes through `ViewRootImpl.processRawInputEvent`. The runtime emits
 one structured `app.input.dispatched` event per event kind, including whether
 the Android dispatch method reported the event handled. Direct Android
 GPU rendering and complete display/window support also remain unimplemented.
@@ -67,7 +71,7 @@ GPU rendering and complete display/window support also remain unimplemented.
 | App configuration and graphics policy | Implemented in the existing per-app JSONC config. A valid `--config <file>` overrides automatic discovery; otherwise the working-directory app config takes precedence over the config beside the app, and its `parent` chain supplies inherited values. Saving changes only the selected string value and preserves comments and existing formatting. New config files use tabs. `graphics.renderer` accepts `gpu` or `software` and defaults to `gpu`; unavailable GPU support falls back to software. |
 | Android native linker namespaces | Partially implemented in `libbionic-win.dll` and the ART bridge. Namespace creation/linking and `android_dlopen_ext` are routed through the active runtime backend; isolated namespace search roots translate guest `/mnt/<drive>/...` paths to host paths, exported system/APEX namespaces are supported, and linked SONAMEs are restricted to declared links. Backend registration is process-wide so ART worker threads can use it, while `dlerror()` state remains thread-local. Other Android namespace flags and permitted absolute paths beyond the supported guest-drive mapping are not fully implemented. |
 | App data and SQLite file locks | App data is package-scoped under `%LOCALAPPDATA%\\WinAnd\\data\\<package>` by default, or under `WINAND_DATA\\<package>` when set. Startup creates `files`, `cache`, `code_cache`, `databases`, `no_backup`, and `shared_prefs` before building the app context. `ApplicationInfo.dataDir` is `/data/user/0/<package>`, and the VFS maps it through the configured data mount. `realpath()` translates canonical host paths back to their guest mount when the target remains within that mount, preventing host `/mnt/<drive>` aliases from leaking into app data paths. Bionic `open` accepts `O_LARGEFILE`, `O_NOFOLLOW`, `O_CLOEXEC`, and `O_DIRECTORY`; `F_SETLK`/`F_SETLKW` use process-scoped Windows byte-range locks. `F_GETLK` currently reports no conflict because Windows does not expose the conflicting Linux lock owner/type through this backend. DevTools confirms WorkManager and Breezy Weather database initialization pass the previous lock failure. |
-| Observed startup and rendering state | After the runtime-thread handoff, the DevTools DAP `app.frame.rendered` check passes for the packaged Breezy Weather EXE with a writable `WINAND_DATA` root. The display-event reply includes the non-null `BitTube` parcelable marker and returns its FD objects at aligned Parcel offsets 8 and 32; `winandsys.runtime_namespace` verifies FD import and VSync event delivery. The renderer uploads a software Activity frame to the visible Win32 host window. DecorView attachment still uses a constructed `ViewRootImpl`'s `AttachInfo`, bypassing the normal `WindowManager`/`Surface` pipeline. DevTools verifies that `ViewRootImpl.processRawInputEvent` opens the location search Activity and presents a changed frame. The broker's WindowSession still supplies no native InputChannel. |
+| Observed startup and rendering state | The latest Windows Debug CTest run passes 53/54. `art_first_frame` passes. `art_interaction` launches Breezy Weather's location-search Activity and presents a changed software frame, but fails its post-input Choreographer `doFrame` assertion. DecorView attachment still uses a constructed `ViewRootImpl`'s `AttachInfo`, bypassing the normal `WindowManager`/`Surface` pipeline. The broker's WindowSession still supplies no native InputChannel. |
 | Runtime identity and private namespace | Implemented in the `winandsys_ipc` C++ support target: it resolves the directory path, derives the SHA-256 alias, creates/opens a user-SID private namespace, and writes/verifies RuntimeInfo. Namespace initialization is deferred until the guest first opens `/dev/binder`, `/dev/hwbinder`, or `/dev/vndbinder`. |
 | Out-of-process broker | Partially implemented. Release builds install `winandsys.exe`; Binder open starts or attaches to one broker for the selected runtime, registers a client slot, and uses bounded Section/Event request and reply records. Broker startup, per-runtime isolation, parent/child exchange, service registry, peer transaction, Binder object transfer, peer death, and death notifications have Windows tests. Crash recovery during broker initialization and concurrent Binder dispatch have not been verified. |
 | APK Activity launch | Partially implemented. Packaged builds retain package ID, launcher Activity, and AndroidX Startup initializer names; startup extracts APKs, creates the app class loader, invokes the app component factory hook, creates package-scoped app data directories, and creates an app `ContextImpl` and Application object. AndroidX Startup completes four initializers after skipping `ProcessLifecycleInitializer`. Breezy Weather's launcher Activity is created and resumed; a software DecorView frame is uploaded to the Win32 host window. Direct Android GPU rendering, real Android `WindowManager`/`Surface` integration, display-listener reliability, continued frame scheduling, and live input remain incomplete. |

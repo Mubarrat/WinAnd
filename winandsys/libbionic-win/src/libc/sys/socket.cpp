@@ -255,6 +255,7 @@ bool socket_option(int level, int option, int& native_level, int& native_option)
 
 constexpr int guest_send_flags = 0x4000 | MSG_OOB | MSG_DONTROUTE;
 constexpr int guest_receive_flags = MSG_OOB | MSG_PEEK | 0x100;
+constexpr int guest_msg_dontwait = 0x40;
 
 int receive_flags(int flags) {
     return (flags & (MSG_OOB | MSG_PEEK)) | (flags & 0x100 ? MSG_WAITALL : 0);
@@ -321,10 +322,13 @@ int64_t socket_send(const Socket& socket, const void* buffer, size_t length, int
 }
 
 int64_t socket_receive(const Socket& socket, void* buffer, size_t length, int flags) {
-    if (flags & ~guest_receive_flags) return fail(95);
+    const int supported_flags = guest_receive_flags |
+        (socket.fixed_224_byte_records ? guest_msg_dontwait : 0);
+    if (flags & ~supported_flags) return fail(95);
     if (!buffer && length) return fail(14);
     const int capacity = static_cast<int>((std::min)(length, size_t{INT_MAX}));
     if (socket.fixed_224_byte_records) {
+        flags &= ~guest_msg_dontwait; // Imported display-event sockets are already nonblocking.
         if (capacity < static_cast<int>(socket.receive_record.size())) return fail(90);
         if (flags & MSG_PEEK) return fail(95);
         std::lock_guard lock(socket.receive_mutex);
@@ -903,10 +907,31 @@ int64_t bionic_recvmsg(int fd, bionic_msghdr* message, int flags) {
     const auto socket = bionic::vfs::lookup_socket(fd);
     if (!socket) return -1;
     if (!message) return fail(14);
-    if (flags & ~guest_receive_flags) return fail(95);
+    const int supported_flags = guest_receive_flags |
+        (socket->fixed_224_byte_records ? guest_msg_dontwait : 0);
+    if (flags & ~supported_flags) return fail(95);
     try {
         MessageBuffers buffers;
         if (!buffers.load(*message)) return -1;
+        if (socket->fixed_224_byte_records) {
+            if (buffers.capacity < socket->receive_record.size()) return fail(90);
+            std::array<std::byte, 224> record{};
+            const auto received = bionic::vfs::socket_receive(
+                *socket, record.data(), record.size(), flags);
+            if (received < 0) return -1;
+            size_t copied = 0;
+            for (const auto& buffer : buffers.buffers) {
+                const auto remaining = static_cast<size_t>(received) - copied;
+                const auto count = (std::min)(remaining, static_cast<size_t>(buffer.len));
+                if (!count) break;
+                std::memcpy(buffer.buf, record.data() + copied, count);
+                copied += count;
+            }
+            if (message->msg_name) message->msg_namelen = 0;
+            message->msg_controllen = 0;
+            message->msg_flags = 0;
+            return received;
+        }
         DWORD received = 0;
         DWORD native_flags = receive_flags(flags);
         sockaddr_storage address{};

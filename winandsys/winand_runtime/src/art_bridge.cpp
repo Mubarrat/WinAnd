@@ -1926,9 +1926,8 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
     try {
         const bool render_invalidated = runtime.render_invalidated.exchange(
             false, std::memory_order_acq_rel);
-        // The first software render must attach the Activity's DecorView before
-        // waiting in Looper.loopOnce; otherwise no ViewRoot traversal exists to
-        // request the first Choreographer vsync and this callback never returns.
+        // The first software render skips the blocking Looper pump so it can
+        // attach and present a bitmap before waiting for Android's next message.
         const bool skip_initial_looper_pump = !runtime.initial_looper_pump_skipped;
         runtime.initial_looper_pump_skipped = true;
         if (!render_invalidated && !skip_initial_looper_pump &&
@@ -2026,9 +2025,8 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
         }
         return 0;
     }
-    // WindowManager.addView schedules the first ViewRootImpl traversal. Until
-    // that main-Looper callback attaches the DecorView, Render reports success
-    // with an empty frame so the host keeps its current surface contents.
+    // The detached software fallback can defer its first frame until Android
+    // marks the DecorView attached.
     if (!software_frame.pixels || !software_frame.byte_count ||
         !software_frame.width || !software_frame.height) {
         return 0;

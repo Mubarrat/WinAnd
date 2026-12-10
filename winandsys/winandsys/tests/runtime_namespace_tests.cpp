@@ -14,6 +14,7 @@
 #include "winand/binder/services/content_service.hpp"
 #include "winand/binder/services/activity_task_manager.hpp"
 #include "winand/binder/activity_launch.hpp"
+#include "winand/binder/services/package_manager.hpp"
 
 #include <array>
 #include <cstddef>
@@ -571,17 +572,23 @@ bool broker_provides_surface_composer_event_channel(const winand::ipc::BrokerLea
     int64_t previous_timestamp{};
     for (size_t index = 0; index < events.size(); ++index) {
         const auto& event = events[index];
-        uint32_t event_type{}, sequence{}, timeline_count{};
-        int64_t timestamp{}, frame_interval{};
-        uint64_t vsync_id{};
+        uint32_t event_type{}, sequence{}, preferred_timeline{}, timeline_count{};
+        uint32_t queued_buffers{};
+        int64_t timestamp{}, frame_interval{}, vsync_id{};
+        int64_t deadline{}, expected_present{};
         std::memcpy(&event_type, event.data(), sizeof(event_type));
         std::memcpy(&timestamp, event.data() + 16, sizeof(timestamp));
         std::memcpy(&sequence, event.data() + 24, sizeof(sequence));
         std::memcpy(&frame_interval, event.data() + 32, sizeof(frame_interval));
+        std::memcpy(&preferred_timeline, event.data() + 40, sizeof(preferred_timeline));
         std::memcpy(&timeline_count, event.data() + 44, sizeof(timeline_count));
+        std::memcpy(&queued_buffers, event.data() + 48, sizeof(queued_buffers));
         std::memcpy(&vsync_id, event.data() + 56, sizeof(vsync_id));
+        std::memcpy(&deadline, event.data() + 64, sizeof(deadline));
+        std::memcpy(&expected_present, event.data() + 72, sizeof(expected_present));
         if (event_type != UINT32_C(0x7673796e) || frame_interval != 16'666'667 ||
-            timeline_count != 1 || vsync_id != sequence ||
+            preferred_timeline != 0 || timeline_count != 1 || vsync_id != sequence ||
+            queued_buffers != 0 || deadline <= timestamp || expected_present <= timestamp ||
             (index && (sequence != previous_sequence + 1 || timestamp <= previous_timestamp)))
             return fail("VSync sequence, timestamp, or payload is invalid");
         previous_sequence = sequence;
@@ -725,6 +732,31 @@ bool typed_service_replies_match_aidl_wire_layout() {
     if (!check_reply(16, request_for(jobs_descriptor), {0, 0}) ||
         !check_reply(17, request_for(jobs_descriptor), {0, 1, 0})) return false;
 
+    auto property_request = request_for(u"android.content.pm.IPackageManager");
+    ParcelWriter property_writer(property_request);
+    property_writer.WriteString16(
+        u"android.view.PROPERTY_COMPAT_ALLOW_SANDBOXING_VIEW_BOUNDS_APIS");
+    property_writer.WriteU32(0); // PackageManager.Property.TYPE_APPLICATION.
+    std::vector<std::byte> property_reply;
+    if (!BuiltinPackageManager::Reply(0xd3, property_request, property_reply) ||
+        property_reply.size() != 3 * sizeof(uint32_t)) {
+        std::cerr << "PackageManager queryProperty did not return an empty list slice\n";
+        return false;
+    }
+    uint32_t property_result[3]{};
+    std::memcpy(property_result, property_reply.data(), sizeof(property_result));
+    if (property_result[0] != 0 || property_result[1] != 1 || property_result[2] != 0) {
+        std::cerr << "PackageManager queryProperty returned an invalid empty list slice\n";
+        return false;
+    }
+    auto malformed_property_request = request_for(u"android.content.pm.IPackageManager");
+    ParcelWriter malformed_property_writer(malformed_property_request);
+    malformed_property_writer.WriteString16(u"example.property");
+    if (BuiltinPackageManager::Reply(0xd3, malformed_property_request, property_reply)) {
+        std::cerr << "PackageManager queryProperty accepted a truncated component type\n";
+        return false;
+    }
+
     auto notification_request = request_for(u"android.app.INotificationManager");
     ParcelWriter notification_writer(notification_request);
     notification_writer.WriteString16(u"example.app");
@@ -740,13 +772,33 @@ bool typed_service_replies_match_aidl_wire_layout() {
     ParcelWriter window_writer(window_request);
     window_writer.WriteU32(0);
     std::vector<std::byte> window_reply;
-    if (!BuiltinWindowManager::Reply(74, window_request, window_reply) ||
-        window_reply.size() != 2 * sizeof(uint32_t)) return false;
+    if (!BuiltinWindowManager::Reply(67, window_request, window_reply) || !window_reply.empty() ||
+        !BuiltinWindowManager::Reply(68, window_request, window_reply) || !window_reply.empty()) {
+        std::cerr << "IWindowManager one-way methods did not match Android 17 transaction codes\n";
+        return false;
+    }
+    if (!BuiltinWindowManager::Reply(71, window_request, window_reply) ||
+        window_reply.size() != 2 * sizeof(uint32_t)) {
+        std::cerr << "IWindowManager.hasNavigationBar did not reply at the Android 17 transaction code\n";
+        return false;
+    }
     uint32_t exception_marker{}, has_navigation_bar{};
     std::memcpy(&exception_marker, window_reply.data(), sizeof(exception_marker));
     std::memcpy(&has_navigation_bar, window_reply.data() + sizeof(exception_marker),
                 sizeof(has_navigation_bar));
     if (exception_marker != 0 || has_navigation_bar != 0) return false;
+    if (BuiltinWindowManager::Reply(74, window_request, window_reply)) {
+        std::cerr << "IWindowManager.hasNavigationBar incorrectly replied at transaction 74\n";
+        return false;
+    }
+    uint64_t window_data_size{}, window_offsets_size{}, window_offsets_offset{};
+    if (!BuiltinWindowManager::ReplyWithController(71, window_request, 0, window_reply,
+            window_data_size, window_offsets_size, window_offsets_offset) ||
+        window_data_size != 2 * sizeof(uint32_t) || window_offsets_size != 0 ||
+        window_offsets_offset != 0 || window_reply.size() != window_data_size) {
+        std::cerr << "IWindowManager.hasNavigationBar did not publish its synchronous reply size\n";
+        return false;
+    }
 
     const auto display_request = request_for(u"android.hardware.display.IDisplayManager");
     const auto display_info = BuiltinDisplayManager::Handle(GetDisplayInfo{}, 0);
@@ -771,7 +823,7 @@ bool typed_service_replies_match_aidl_wire_layout() {
     ParcelWriter recents_visibility_writer(recents_visibility_request);
     recents_visibility_writer.WriteU32(1);
     std::vector<std::byte> recents_visibility_reply;
-    if (!BuiltinWindowManager::Reply(71, recents_visibility_request,
+    if (!BuiltinWindowManager::Reply(68, recents_visibility_request,
                                      recents_visibility_reply) ||
         !recents_visibility_reply.empty()) {
         std::cerr << "WindowManager.setRecentsVisibility one-way dispatch failed\n";
@@ -779,7 +831,7 @@ bool typed_service_replies_match_aidl_wire_layout() {
     }
 
     auto malformed_recents_request = request_for(u"android.view.IWindowManager");
-    if (BuiltinWindowManager::Reply(71, malformed_recents_request,
+    if (BuiltinWindowManager::Reply(68, malformed_recents_request,
                                     recents_visibility_reply)) {
         std::cerr << "WindowManager accepted a truncated one-way request\n";
         return false;
@@ -1756,6 +1808,26 @@ bool broker_exposes_package_manager(const winand::ipc::BrokerLease& lease) {
         package_reply.read_bytes, sizeof(package_result));
     if (package_reply.status || package_reply.read_bytes != 72 ||
         package_reply.payload_bytes != 8 || package_result[0] != 0 || package_result[1] != 0)
+        return false;
+
+    std::vector<std::byte> property_request;
+    append_test_u32(property_request, 0);
+    append_test_u32(property_request, UINT32_MAX);
+    append_test_interface_token(property_request, descriptor);
+    append_test_string16(property_request,
+        u"android.view.PROPERTY_COMPAT_ALLOW_SANDBOXING_VIEW_BOUNDS_APIS");
+    append_test_u32(property_request, 0); // Application properties.
+    const auto property_query = lease.Exchange(
+        service_manager_transaction(0xd3, property_request, {}, handle));
+    if (property_query.size() != sizeof(BinderTransportReply) + 72 + 12) return false;
+    BinderTransportReply property_query_reply{};
+    std::memcpy(&property_query_reply, property_query.data(), sizeof(property_query_reply));
+    uint32_t property_result[3]{};
+    std::memcpy(property_result, property_query.data() + sizeof(property_query_reply) +
+        property_query_reply.read_bytes, sizeof(property_result));
+    if (property_query_reply.status || property_query_reply.read_bytes != 72 ||
+        property_query_reply.payload_bytes != sizeof(property_result) ||
+        property_result[0] != 0 || property_result[1] != 1 || property_result[2] != 0)
         return false;
 
     const auto service_info = component_arguments(14);

@@ -2,16 +2,23 @@
 
 ## Status
 
-**Phase 1 is implemented for the verified Breezy touch route and synthetic
-vsync path; broader input coverage and Phase 2 remain incomplete.** The Windows
-DevTools gate clicks Breezy Weather's “Add a new location,” routes the event through
-`ViewRootImpl.processRawInputEvent` and its input stages, observes
-`SearchActivity`, and confirms a newly presented search frame. This fallback
-is used when the minimal WindowSession has not supplied an `InputChannel`; it
-does not create or exercise a native Android `InputChannel`. The Phase 1
-boundary passed 53/53 CTest tests. With Phase 2 EGL probes enabled, the current
-Windows Debug suite passes 55/55. Wheel, keyboard,
-character, IME, and general window lifecycle coverage remains incomplete.
+**Phase 1 is partially implemented.** The focused `art_first_frame` gate
+passes. `art_interaction` dispatches “Add a new location,” launches
+`SearchActivity`, and observes a changed software-frame fingerprint, but fails
+because Choreographer does not complete a newer `doFrame` after input. The
+detached software fallback dispatches to DecorView when ViewRootImpl has no
+input pipeline; it does not create or exercise a native Android `InputChannel`.
+The full Windows Debug CTest suite passes 53/54, with `art_interaction` as the
+sole failure. Wheel, keyboard, character, IME, and general window lifecycle
+coverage remains incomplete.
+
+Android 17 source confirms the missing boundary: attached
+`ViewRootImpl.updateBlastSurfaceIfNeeded()` creates or updates a
+`BLASTBufferQueue` against its `SurfaceControl` during traversal. WinAnd's
+minimal `WindowSession` does not return a compositor-backed `SurfaceControl`
+or producer. The detached root avoids blocking on that unsupported path, but
+manual Bitmap drawing does not make Choreographer advance as it does for a
+real attached window.
 Phase 2 has an opt-in pinned ANGLE/D3D11 package, an ART symbol resolver hook,
 and guest-ABI probes:
 `AngleEglBridge` maps EGL display/config/context/pbuffer, D3D texture client
@@ -59,10 +66,11 @@ CPU memory.
   wheel, keyboard, character, and IME messages are queued to that worker.
 - `winand_art_bridge.dll` converts Win32 pointer, wheel, keyboard, character,
   and IME input to Android `MotionEvent` and `KeyEvent` objects. When a
-  a `WindowInputEventReceiver` exists it queues through `ViewRootImpl`; when
-  the minimal WindowSession has no `InputChannel` receiver, the verified
-  Breezy pointer route calls `ViewRootImpl.processRawInputEvent`, entering its
-  input stages rather than calling DecorView dispatch methods directly.
+  `WindowInputEventReceiver` exists it queues through `ViewRootImpl`; in the
+  detached software fallback, which has no ViewRoot input pipeline, the
+  runtime dispatches the Android event directly to DecorView. This path is
+  verified for the Breezy search click but is not native
+  `InputChannel`/ViewRoot input-stage delivery.
   Printable text is committed through the focused View's `InputConnection`
   when available. The DevTools click gate passes through this fallback.
 - Same-process Activity transitions reuse the attached Window because a
@@ -172,14 +180,15 @@ target architecture.
   is available.
 - Keep host window procedures non-blocking. Do not run Java callbacks or wait
   for frame presentation in the Win32 message handler.
-- **Implemented and verified:** the focused real-window gate posts mouse
+- **Previously verified:** the focused real-window gate posted mouse
   messages to the real Win32 HWND, observes the ViewRootImpl raw-input route,
-  the `SearchActivity` launch, and a changed software-frame fingerprint. The
-  `IActivityTaskManager.startActivity` parser now follows the serialized
-  Intent field order used by the verified request.
-- **Partial:** the broker returns no native Android `InputChannel`, so the
-  runtime enters ViewRootImpl input stages with `processRawInputEvent`
-  directly. This is not native InputChannel transport. Wheel, keyboard,
+  and the `SearchActivity` launch with a changed software-frame fingerprint.
+  That behavior is not passing in the latest checkout. The
+  `IActivityTaskManager.startActivity` parser follows the serialized Intent
+  field order used by the verified request.
+- **Partial:** the broker returns no native Android `InputChannel`, and the
+  detached software fallback dispatches directly to DecorView. This is not
+  native InputChannel transport or ViewRootImpl input-stage delivery. Wheel, keyboard,
   character, IME composition, arbitrary Activity stacks, and normal window
   lifecycle are not covered by the search click gate.
 
@@ -189,13 +198,12 @@ target architecture.
   display-event channel supplies `DISPLAY_EVENT_VSYNC`; the V2 host waits on
   Android main-Looper work between frame requests and does not use the legacy
   16 ms host timer. Input invalidation triggers a frame request.
-- **Implemented and verified:** the runtime samples
-  `Choreographer.getLastFrameTimeNanos()` after main-Looper dispatch, emits
-  advancing `doFrame` sequences, and confirms the location-search Activity
-  frame follows newer Choreographer work. Diagnostics sample the first three
-  frames and each 60th frame to avoid per-refresh logging overhead. The
-  software renderer draws the DecorView into a Bitmap and is not a GPU surface
-  renderer.
+- **Not currently verified:** software Bitmap frames are produced and the
+  Breezy search click changes the Activity and frame fingerprint, but the
+  interaction test observes no newer Choreographer `doFrame` afterward. The
+  detached root has no attached Surface/BLAST queue, and manual Bitmap drawing
+  does not complete Android's frame callback. The software renderer is not a
+  GPU surface renderer.
 - The Android worker queues each completed frame to the host and resumes after
   the host consumes the software buffer, before the host's vsynced `Present(1)`
   call. A blocked
@@ -237,18 +245,21 @@ target architecture.
 
 ### Phase 1
 
-- [x] Build with the documented `build-ninja-clang-debug` preset and run the
-  full `ctest --test-dir build/winand --output-on-failure` suite.
-- [x] Add focused tests for input ordering/coalescing, pointer capture cancellation,
+- [ ] Build with the documented `build-ninja-clang-debug` preset and pass the
+  full `ctest --test-dir build/winand --output-on-failure` suite. The latest
+  focused run passes `art_first_frame`; `art_interaction` reaches the changed
+  SearchActivity frame but fails its post-input `doFrame` assertion; it is the
+  sole failure in the full 54-test suite.
+- [ ] Add focused tests for input ordering/coalescing, pointer capture cancellation,
   wheel axes, key repeat/up state, UTF-16/IME commit, frame-request wakeups,
   and frame ownership across resize and shutdown.
-- [x] Add and pass a Windows DevTools/UI integration test that launches Breezy Weather,
+- [ ] Pass the Windows DevTools/UI integration test that launches Breezy Weather,
   posts click messages to the actual Win32 host HWND, observes Android input
   dispatch and SearchActivity launch, verifies advancing Choreographer
   `doFrame` timestamps, and confirms a changed software-frame fingerprint for
   the new Activity. The test does not depend on desktop
   occlusion or window activation.
-- [x] Re-run the existing Breezy Weather first-frame check and compare its window
+- [ ] Re-run the existing Breezy Weather first-frame check and compare its window
   size, launcher Activity, and rendered baseline with the recorded pre-change
   result.
 
@@ -279,9 +290,10 @@ design index when this proposal is accepted.
   interfaces. A small Windows build/runtime spike must prove the guest-to-host
   EGL boundary before the full renderer is implemented.
 - Android's current WindowSession reply returns no `InputChannel`. The
-  `ViewRootImpl.processRawInputEvent` route passes the Compose click gate, but keyboard
-  focus, IME composition, additional windows, and general Activity lifecycle
-  still need tests before treating it as a complete input/window path.
+  detached software fallback's direct DecorView route passes the Compose click
+  gate, but it is not ViewRoot input-stage delivery. Keyboard focus, IME
+  composition, additional windows, and general Activity lifecycle still need
+  tests before treating it as a complete input/window path.
 - A shared D3D resource must be synchronized across the ANGLE and WinAnd host
   threads without retaining a borrowed resource past its producer lifetime.
 - The current repository has pre-existing working-tree edits in unrelated

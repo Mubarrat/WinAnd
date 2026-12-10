@@ -134,7 +134,8 @@ bool FinishCall(void* env, std::wstring& error, const wchar_t* message) {
     error = message;
     return false;
 }
-void* CurrentViewRoot(void* env, void* activity, std::wstring& error) {
+void* CurrentViewRoot(void* env, void* activity, void*& decor, std::wstring& error) {
+    decor = nullptr;
     auto* activity_class = FindClass(env, "android/app/Activity");
     auto* get_window = activity_class
         ? GetMethod(env, activity_class, "getWindow", "()Landroid/view/Window;") : nullptr;
@@ -148,23 +149,54 @@ void* CurrentViewRoot(void* env, void* activity, std::wstring& error) {
     auto* window_class = FindClass(env, "android/view/Window");
     auto* get_decor = window_class
         ? GetMethod(env, window_class, "getDecorView", "()Landroid/view/View;") : nullptr;
-    auto* decor = get_decor ? CallObject(env, window, get_decor, nullptr) : nullptr;
+    auto* decor_view = get_decor ? CallObject(env, window, get_decor, nullptr) : nullptr;
     if (!FinishCall(env, error, L"Android could not get the launcher DecorView.") ||
-        !window_class || !get_decor || !decor) {
+        !window_class || !get_decor || !decor_view) {
         if (error.empty()) error = L"The launcher Activity DecorView is unavailable.";
         return nullptr;
     }
+    decor = decor_view;
 
     auto* view_class = FindClass(env, "android/view/View");
     auto* get_root = view_class
         ? GetMethod(env, view_class, "getViewRootImpl", "()Landroid/view/ViewRootImpl;") : nullptr;
-    auto* root = get_root ? CallObject(env, decor, get_root, nullptr) : nullptr;
+    auto* root = get_root ? CallObject(env, decor_view, get_root, nullptr) : nullptr;
     if (!FinishCall(env, error, L"Android could not get the attached ViewRootImpl.") ||
         !view_class || !get_root || !root) {
         if (error.empty()) error = L"The launcher DecorView has no attached ViewRootImpl.";
         return nullptr;
     }
     return root;
+}
+
+bool HasViewRootInputPipeline(void* env, void* root, std::wstring& error) {
+    auto* root_class = FindClass(env, "android/view/ViewRootImpl");
+    auto* view_field = root_class
+        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(
+            (*static_cast<void***>(env))[94])(env, root_class, "mView", "Landroid/view/View;")
+        : nullptr;
+    auto* view = view_field
+        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, void*)>(
+            (*static_cast<void***>(env))[95])(env, root, view_field)
+        : nullptr;
+    if (!FinishCall(env, error, L"Android ViewRootImpl content view inspection failed."))
+        return false;
+    return view != nullptr;
+}
+
+bool DispatchToDecor(void* env, void* decor, void* event, const char* method_name,
+                     const char* signature, std::wstring& error) {
+    auto* view_class = FindClass(env, "android/view/View");
+    auto* dispatch = view_class ? GetMethod(env, view_class, method_name, signature) : nullptr;
+    if (!dispatch || !decor) {
+        if (HasException(env)) ClearException(env);
+        error = L"Android DecorView input dispatch is unavailable.";
+        return false;
+    }
+    JValue arguments[1]{};
+    arguments[0].value.l = event;
+    (void)CallBoolean(env, decor, dispatch, arguments);
+    return FinishCall(env, error, L"Android DecorView input dispatch raised a Java exception.");
 }
 
 bool QueueInputEvent(JavaVmSession& vm, void* root, void* event,
@@ -383,13 +415,29 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
         if (error.empty()) error = L"Android could not construct a mouse MotionEvent.";
         return false;
     }
-    auto* root = CurrentViewRoot(env, vm.launcher_activity(), error);
-    if (!root || !QueueInputEvent(vm, root, event,
-            last_used_view_root_raw_dispatch_, error)) {
+    void* decor = nullptr;
+    auto* root = CurrentViewRoot(env, vm.launcher_activity(), decor, error);
+    if (!root) {
         Recycle(env, event, motion_class);
         return false;
     }
-    // ViewRootImpl owns queued events and recycles them after input dispatch.
+    const bool has_root_input = HasViewRootInputPipeline(env, root, error);
+    if (!error.empty()) {
+        Recycle(env, event, motion_class);
+        return false;
+    }
+    const bool dispatched = has_root_input
+        ? QueueInputEvent(vm, root, event, last_used_view_root_raw_dispatch_, error)
+        : DispatchToDecor(env, decor, event,
+            pointer_event.generic ? "dispatchGenericMotionEvent" : "dispatchTouchEvent",
+            pointer_event.generic ? "(Landroid/view/MotionEvent;)Z"
+                                  : "(Landroid/view/MotionEvent;)Z", error);
+    if (!dispatched) {
+        Recycle(env, event, motion_class);
+        return false;
+    }
+    // ViewRootImpl owns queued events; direct DecorView dispatch leaves ownership here.
+    if (!has_root_input) Recycle(env, event, motion_class);
     last_event_dispatched_ = true;
 
     if (input.kind == WinAndInputKindV1::PointerButton && input.value == -1) {
@@ -508,12 +556,26 @@ bool ArtInputDispatcher::DispatchWheel(JavaVmSession& vm, const WinAndInputV1& i
         error = L"Android could not create a mouse wheel MotionEvent.";
         return false;
     }
-    auto* root = CurrentViewRoot(env, vm.launcher_activity(), error);
-    if (!root || !QueueInputEvent(vm, root, event,
-            last_used_view_root_raw_dispatch_, error)) {
+    void* decor = nullptr;
+    auto* root = CurrentViewRoot(env, vm.launcher_activity(), decor, error);
+    if (!root) {
         CallVoid(env, event, recycle, nullptr);
         return false;
     }
+    const bool has_root_input = HasViewRootInputPipeline(env, root, error);
+    if (!error.empty()) {
+        CallVoid(env, event, recycle, nullptr);
+        return false;
+    }
+    const bool dispatched = has_root_input
+        ? QueueInputEvent(vm, root, event, last_used_view_root_raw_dispatch_, error)
+        : DispatchToDecor(env, decor, event, "dispatchGenericMotionEvent",
+            "(Landroid/view/MotionEvent;)Z", error);
+    if (!dispatched) {
+        CallVoid(env, event, recycle, nullptr);
+        return false;
+    }
+    if (!has_root_input) CallVoid(env, event, recycle, nullptr);
     last_event_dispatched_ = true;
     return true;
 }
@@ -564,12 +626,31 @@ bool ArtInputDispatcher::DispatchKey(JavaVmSession& vm, const WinAndInputV1& inp
         if (error.empty()) error = L"Android key event methods are unavailable.";
         return false;
     }
-    auto* root = CurrentViewRoot(env, vm.launcher_activity(), error);
-    if (!root || !QueueInputEvent(vm, root, event,
-            last_used_view_root_raw_dispatch_, error)) {
+    void* decor = nullptr;
+    auto* root = CurrentViewRoot(env, vm.launcher_activity(), decor, error);
+    if (!root) {
         auto* recycle = GetMethod(env, key_class, "recycle", "()V");
         if (recycle) CallVoid(env, event, recycle, nullptr);
         return false;
+    }
+    const bool has_root_input = HasViewRootInputPipeline(env, root, error);
+    if (!error.empty()) {
+        auto* recycle = GetMethod(env, key_class, "recycle", "()V");
+        if (recycle) CallVoid(env, event, recycle, nullptr);
+        return false;
+    }
+    const bool dispatched = has_root_input
+        ? QueueInputEvent(vm, root, event, last_used_view_root_raw_dispatch_, error)
+        : DispatchToDecor(env, decor, event, "dispatchKeyEvent",
+            "(Landroid/view/KeyEvent;)Z", error);
+    if (!dispatched) {
+        auto* recycle = GetMethod(env, key_class, "recycle", "()V");
+        if (recycle) CallVoid(env, event, recycle, nullptr);
+        return false;
+    }
+    if (!has_root_input) {
+        auto* recycle = GetMethod(env, key_class, "recycle", "()V");
+        if (recycle) CallVoid(env, event, recycle, nullptr);
     }
     last_event_dispatched_ = true;
     return true;
@@ -643,12 +724,31 @@ bool ArtInputDispatcher::DispatchText(JavaVmSession& vm, const WinAndInputV1& in
         if (error.empty()) error = L"Android text dispatch methods are unavailable.";
         return false;
     }
-    auto* root = CurrentViewRoot(env, vm.launcher_activity(), error);
-    if (!root || !QueueInputEvent(vm, root, event,
-            last_used_view_root_raw_dispatch_, error)) {
+    void* decor = nullptr;
+    auto* root = CurrentViewRoot(env, vm.launcher_activity(), decor, error);
+    if (!root) {
         auto* recycle = GetMethod(env, key_class, "recycle", "()V");
         if (recycle) CallVoid(env, event, recycle, nullptr);
         return false;
+    }
+    const bool has_root_input = HasViewRootInputPipeline(env, root, error);
+    if (!error.empty()) {
+        auto* recycle = GetMethod(env, key_class, "recycle", "()V");
+        if (recycle) CallVoid(env, event, recycle, nullptr);
+        return false;
+    }
+    const bool dispatched = has_root_input
+        ? QueueInputEvent(vm, root, event, last_used_view_root_raw_dispatch_, error)
+        : DispatchToDecor(env, decor, event, "dispatchKeyEvent",
+            "(Landroid/view/KeyEvent;)Z", error);
+    if (!dispatched) {
+        auto* recycle = GetMethod(env, key_class, "recycle", "()V");
+        if (recycle) CallVoid(env, event, recycle, nullptr);
+        return false;
+    }
+    if (!has_root_input) {
+        auto* recycle = GetMethod(env, key_class, "recycle", "()V");
+        if (recycle) CallVoid(env, event, recycle, nullptr);
     }
     last_event_dispatched_ = true;
     return true;

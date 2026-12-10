@@ -23,6 +23,7 @@
 #define BIONIC_SO_KEEPALIVE 9
 #define BIONIC_SO_ACCEPTCONN 30
 #define BIONIC_MSG_TRUNC 0x20
+#define BIONIC_MSG_DONTWAIT 0x40
 
 struct bionic_sockaddr {
     uint16_t sa_family;

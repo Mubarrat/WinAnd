@@ -28,13 +28,13 @@ public:
     void Reset(JavaVmSession& vm) noexcept;
 
 private:
-    bool AttachDecorView(JavaVmSession& vm, void* window, void* decor_view,
+    bool AttachDecorView(JavaVmSession& vm, void* decor_view,
                          std::wstring& error);
     bool CacheDecorView(JavaVmSession& vm, std::wstring& error);
     bool Resize(JavaVmSession& vm, std::uint32_t width, std::uint32_t height,
                 std::wstring& error);
 
-    void* window_manager_ = nullptr;
+    void* view_root_ = nullptr;
     void* decor_view_ = nullptr;
     void* bitmap_ = nullptr;
     void* canvas_ = nullptr;

@@ -13,3 +13,6 @@ milestones, current priorities, and longer-term work.
 - [Interactive Android input and GPU presentation](3-interactive-rendering-and-gpu-presentation.md):
   verified ViewRoot input and vsync-driven software rendering, with the ANGLE
   D3D11 presentation design and current implementation boundary.
+- [Android 16 desktop windowing for WinAnd](4-android16-desktop-windowing.md):
+  proposed multi-task desktop architecture, process boundaries, Section/Event
+  IPC safety, independent configuration, and implementation gates.

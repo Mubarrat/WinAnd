@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, a 1008×729 software frame, and the “Add a new location” click opening and presenting location search. When ViewRootImpl has no receiver, events enter its input stages through `processRawInputEvent`; sampled Choreographer timestamps advance after input. Native Android `InputChannel`, broad input coverage, and full Activity/window lifecycle remain incomplete. Same-process Activity transitions reuse the attached Window. Software redraw uses the synthetic display-vsync source. ANGLE's pinned DLLs and a typed EGL/GLES subset can be optionally staged and resolved, but Android's normal WindowManager/Surface/gralloc path, HWUI rendering, and DirectComposition GPU presentation remain incomplete. ART JIT is disabled pending verified translation of generated code |
+| Android compatibility | DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, a 1008×729 software frame, and the “Add a new location” click opening location search with a changed software-frame fingerprint. The focused first-frame test passes; the interaction test still fails because no newer Choreographer `doFrame` follows the click. The detached software fallback dispatches directly to DecorView when ViewRootImpl has no input pipeline. Android 17's normal attached ViewRootImpl requires a SurfaceControl/BLASTBufferQueue path that the current WindowSession does not provide. Native Android `InputChannel`, broad input coverage, continuous Choreographer redraw, and full Activity/window lifecycle remain incomplete. Same-process Activity transitions reuse the attached Window. ANGLE's pinned DLLs and a typed EGL/GLES subset can be optionally staged and resolved, but Android's normal WindowManager/Surface/gralloc path, HWUI rendering, and DirectComposition GPU presentation remain incomplete. ART JIT is disabled pending verified translation of generated code |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. `app build` prepares and embeds supported x86-64 APK libraries; packaged startup verifies and loads them through the ELF loader. Direct `app run` does not prepare APK native plans on demand |
 
 ## Release CRT packaging
@@ -209,14 +209,14 @@ the earlier SQLite locking failure. After the Bionic CFI dispatcher was
 aligned with AOSP behavior for libraries without `__cfi_check`, startup
 reaches AndroidX initialization; it skips `ProcessLifecycleInitializer`
 because APK provider discovery is unavailable, then completes four other
-initializers. Breezy Weather's launcher Activity reaches resume, and the
-software fallback draws a 1008×729 Bitmap frame and uploads it to the visible
-Win32 host. The focused DevTools interaction gate clicks “Add a new location,”
-observes `SearchActivity`, and confirms a presented search frame. When
-ViewRootImpl has no `WindowInputEventReceiver`, input events use
-`ViewRootImpl.processRawInputEvent` and its input stages; the runtime does not
-create a native `InputChannel`. Mouse wheel, text, IME, and general Activity input
-remain unverified. The runtime pumps the main Looper from synthetic
+initializers. Breezy Weather's launcher Activity reaches resume. The focused
+first-frame gate draws a 1008×729 Bitmap frame and uploads it to the visible
+Win32 host. The interaction gate dispatches the click, opens `SearchActivity`,
+and observes a changed frame fingerprint, but fails because a newer
+Choreographer `doFrame` is not recorded. The detached software fallback
+dispatches input directly to DecorView when ViewRootImpl has no input pipeline;
+it does not create a native `InputChannel`. Mouse wheel, text, IME, and general
+Activity input remain unverified. The runtime pumps the main Looper from synthetic
 display-vsync events and requests a software redraw after input. The host copies completed
 pixels before presenting, so its `Present(1)` does not hold the Android runtime
 worker. Same-process Activity transitions reuse one attached Window. This
@@ -529,13 +529,18 @@ initialization pass. The Bionic CFI dispatcher now treats DSOs without
 inside `__cfi_slowpath_diag`. AndroidX Startup skips
 `ProcessLifecycleInitializer` because APK provider discovery is unavailable
 and completes four other initializers. Breezy Weather's launcher Activity is
-created and resumed. The current software fallback attaches DecorView using
-`ViewRootImpl` state, draws to a software Bitmap, and uploads a 1008×729 frame
-to the visible Win32 host. It is not a real Android WindowManager/Surface path
-and does not provide direct GPU rendering. The focused Breezy location-search
-interaction gate and the full Windows Debug CTest suite pass. The fallback
-does not create a native Android InputChannel; full ActivityThread binding/lifecycle
-and complete display/window services remain incomplete.
+created and resumed. The detached software fallback draws DecorView to a
+software Bitmap and uploads a 1008×729 frame to the visible Win32 host. The
+focused `art_first_frame` test passes. `art_interaction` dispatches the click,
+launches SearchActivity, and observes a changed frame fingerprint, but fails
+because no newer Choreographer `doFrame` is recorded afterward. Android 17's
+attached ViewRootImpl creates/updates a SurfaceControl and BLASTBufferQueue
+during traversal; WinAnd's WindowSession does not provide a compositor-backed
+SurfaceControl or producer. This fallback does not create a native Android
+InputChannel or a real WindowManager/Surface path and does not provide direct
+GPU rendering. The full Windows Debug CTest suite passes 53/54; the interaction
+gate is the sole failure. Full ActivityThread binding/lifecycle and complete
+display/window services remain incomplete.
 See the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md)
 for the tested boundary and remaining work.
 The Binder observer reads a UUID from `/proc/sys/kernel/random/boot_id`.
@@ -556,10 +561,15 @@ dispatcher now treats DSOs without `__cfi_check` as unchecked, matching AOSP;
 this removed the reproduced abort inside `__cfi_slowpath_diag`. The latest run
 skips AndroidX `ProcessLifecycleInitializer` because APK provider discovery is
 unavailable, then completes four other initializers. Breezy Weather's launcher
-Activity reaches resume, and the software fallback renders and uploads a frame
-to the Win32 host. The later `art_interaction` DevTools gate verifies the
-“Add a new location” click and the presented search-screen frame. This does not
-verify normal Android surface attachment or direct GPU rendering.
+Activity reaches resume. The focused `art_first_frame` test passes.
+`art_interaction` dispatches the click, launches SearchActivity, and observes a
+changed software-frame fingerprint, but fails because no newer Choreographer
+`doFrame` is recorded afterward. Android 17's normal attached ViewRootImpl
+traversal updates a SurfaceControl and its BLASTBufferQueue; the current
+WindowSession has no compositor-backed SurfaceControl or producer. The
+software fallback does not verify normal Android surface attachment or direct
+GPU rendering. The full Windows Debug CTest suite passes 53/54; the interaction
+gate is the sole failure.
 Earlier captures showed a null ServiceManager result caused by
 an incorrectly encoded Android 17 `Service` AIDL typed-object envelope. The
 statsd APEX staging includes

@@ -1164,7 +1164,7 @@ void BreezyInteraction(const std::filesystem::path& adapter,
     RECT client{};
     Check(::GetClientRect(window, &client) != FALSE, "Read Breezy Weather client area");
     const int x = (client.right - client.left) / 2;
-    const int clicked_y = (client.bottom - client.top) * 44 / 100;
+    const int clicked_y = (client.bottom - client.top) * 48 / 100;
     const LPARAM click_position = MAKELPARAM(static_cast<short>(x),
         static_cast<short>(clicked_y));
     Check(::PostMessageW(window, WM_MOUSEMOVE, 0, click_position) != FALSE,
@@ -1195,8 +1195,12 @@ void BreezyInteraction(const std::filesystem::path& adapter,
         }
         if (String(event, {L"event"}) == L"output") {
             output += String(event, {L"body", L"output"});
-            button_down_dispatched = output.find(L"Win32 input kind 1 at (") != std::wstring::npos &&
-                output.find(L"value=1 via ViewRootImpl.processRawInputEvent") != std::wstring::npos;
+            const bool input_event_seen =
+                output.find(L"Win32 input kind 1 at (") != std::wstring::npos;
+            const bool input_was_dispatched =
+                output.find(L"value=1 via ViewRootImpl.processRawInputEvent") != std::wstring::npos ||
+                output.find(L"value=1 via Android input dispatch") != std::wstring::npos;
+            button_down_dispatched = input_event_seen && input_was_dispatched;
             search_activity_launched = output.find(
                 L"Activity launched: org.breezyweather.ui.search.SearchActivity") != std::wstring::npos;
             search_activity_frame_produced = frame_fingerprint(2).has_value();

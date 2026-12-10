@@ -34,7 +34,14 @@ bool BuiltinWindowManager::ReplyWithController(
     uint32_t code, std::span<const std::byte> parcel, uint32_t session_handle,
     std::vector<std::byte>& result, uint64_t& data_size, uint64_t& offsets_size,
     uint64_t& offsets_offset) {
-    if (code != 4) return Reply(code, parcel, result);
+    data_size = 0;
+    offsets_size = 0;
+    offsets_offset = 0;
+    if (code != 4) {
+        const bool replied = Reply(code, parcel, result);
+        if (replied) data_size = result.size();
+        return replied;
+    }
     if (!session_handle) return false;
 
     ParcelReader reader(parcel);
