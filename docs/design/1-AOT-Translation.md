@@ -19,11 +19,14 @@ integrity adjustment remains an explicit compatibility mechanism.
 
 ## Combined staged preparation
 
-The standard Windows CMake presets download the image ZIP from the
-`aosp_cf_x86_64_only_phone-userdebug` target on `aosp-android-latest-release`
-when no local `WINAND_AOSP_SYSTEM_IMAGE` is configured, then extract its
-`system.img` or `super.img`. The image and extraction tools stay in the build
-tree. Raw extracted system files are cached by content under
+The standard Windows CMake presets default to AOSP CI build `17087704`, the
+Android 17 image last tested with Breezy Weather, for target
+`aosp_cf_x86_64_only_phone-userdebug` on `aosp-android-latest-release`. Set
+`WINAND_AOSP_CI_BUILD_ID` to another numeric ID to select a submitted build, or
+to an empty string to query the latest completed build on that branch. When no
+local `WINAND_AOSP_SYSTEM_IMAGE` is configured, CMake downloads the image ZIP
+and extracts its `system.img` or `super.img`. The image and extraction tools
+stay in the build tree. Raw extracted system files are cached by content under
 `%LOCALAPPDATA%/WinAnd/aosp-cache` by default; `WINAND_AOSP_CACHE_DIR` can
 select another persistent location. This cache survives CMake clean and is
 shared across Debug and Release configurations. The extraction key includes

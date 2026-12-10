@@ -8,8 +8,9 @@ engineering priorities and longer-term directions.
 
 ### AOT preparation and runtime loading
 
-AOSP staging downloads the x86-64 Cuttlefish image from
-`aosp-android-latest-release` unless a local image is provided. It prepares
+AOSP staging defaults to pinned Android 17 Cuttlefish build `17087704` from
+`aosp-android-latest-release`, with a CMake override to select another build or
+the current branch-latest build; a local image can also be provided. It prepares
 verified syscall images and supported FS/GS templates with the native C++ tool
 and packed binary plans, including plans for staged framework/APEX `.odex`
 ELF files. The persistent content-keyed cache under

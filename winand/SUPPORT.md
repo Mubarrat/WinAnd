@@ -398,17 +398,24 @@ Android toolchain archive and stages its notice beside the ELF. Set
 `WINAND_ANDROID_UNWIND_ARCHIVE` to use a local x86-64
 `libunwind-exported.a`.
 
-The standard CMake presets automatically download the latest completed
-`aosp_cf_x86_64_only_phone-userdebug` image from the
+The standard CMake presets default to the last Breezy Weather tested Android 17
+image, AOSP CI build `17087704`, for target
+`aosp_cf_x86_64_only_phone-userdebug` on the
 [`aosp-android-latest-release` AOSP CI branch](https://ci.android.com/builds/branches/aosp-android-latest-release/grid?target=aosp_cf_x86_64_only_phone-userdebug&legacy=1).
-Google updates this branch at the Q2 and Q4 Android releases; `aosp-main` no
-longer receives new CI builds. The matching Cuttlefish artifact is a ZIP named
-`aosp_cf_x86_64_only_phone-img-<build-id>.zip` ([Cuttlefish build guide](https://source.android.com/docs/devices/cuttlefish/get-started)). CMake downloads that archive
-from the same CI build and extracts `system.img` (or `super.img` when provided).
+The image is pinned because the branch status endpoint can temporarily return
+no targets. Set `WINAND_AOSP_CI_BUILD_ID` to another numeric build ID to select
+a different submitted build; set it to an empty string to query the latest
+completed branch build. Google updates this branch at the Q2 and Q4 Android
+releases; `aosp-main` no longer receives new CI builds. The matching
+Cuttlefish artifact is a ZIP named
+`aosp_cf_x86_64_only_phone-img-<build-id>.zip` ([Cuttlefish build guide](https://source.android.com/docs/devices/cuttlefish/get-started)).
+CMake downloads that archive from the same CI build and extracts `system.img`
+(or `super.img` when provided).
 The normal build prepares supported native libraries and binary plans and copies them to
 `build/winand/winandsys/bin/android`. It caches the image at
 `build/winand/winandsys/aosp-downloads/<branch>/<target>/system.img` and reuses
-it on later builds; remove that specific image to fetch a newer CI build.
+it on later builds; change `WINAND_AOSP_CI_BUILD_ID` and reconfigure to fetch a
+different build. The cache metadata is checked against the configured build ID.
 The raw extracted system tree has a content-keyed cache in
 `%LOCALAPPDATA%/WinAnd/aosp-cache` (override it with
 `WINAND_AOSP_CACHE_DIR`). It is shared across Debug and Release build trees

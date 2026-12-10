@@ -60,7 +60,29 @@ documentation rules apply in either mode.
    source changes to the repository. Direct remote edits are allowed only when
    the user explicitly asks for the repository to be edited directly.
 
+8. **Never publish a branch other than `main`.** Feature branches and their
+   worktrees are local integration tools. Do not push them, create pull
+   requests from them, or otherwise publish them remotely. Publish only `main`,
+   and only when the user explicitly authorizes publication; merge local work
+   into `main` first.
+
 ## 2. Required implementation workflow
+
+### Parallel AI work
+
+- Use the repo-local [parallel worktrees skill](Skills/parallel-worktrees/SKILL.md)
+  when the user requests parallel agents or the approved plan has two or more
+  independent workstreams. Keep dependent work sequential.
+- Give each agent a separate Git worktree and branch at the same recorded base
+  commit. Assign non-overlapping files or an explicit API boundary, plus concrete
+  acceptance criteria and checks.
+- Keep one integration owner responsible for reviewing each commit, resolving
+  conflicts, and running checks on the combined result. Do not assume that
+  separate passing tests prove the combined change works.
+- Create branches and worktrees only when the user has requested parallel work
+  or otherwise authorized the Git operation. Preserve dirty worktrees until
+  their unique changes are committed or the user explicitly chooses to discard
+  them.
 
 For every non-trivial code task:
 

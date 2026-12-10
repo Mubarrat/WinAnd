@@ -3,6 +3,8 @@ include(FetchContent)
 set(WINAND_AOSP_IMAGE_NOTICES "" CACHE FILEPATH "Optional notices from the AOSP image build")
 set(WINAND_AOSP_CI_BRANCH "aosp-android-latest-release" CACHE STRING "AOSP CI branch used for automatic image downloads")
 set(WINAND_AOSP_CI_TARGET "aosp_cf_x86_64_only_phone-userdebug" CACHE STRING "AOSP CI x86-64 Cuttlefish build target")
+set(WINAND_AOSP_CI_BUILD_ID "17087704" CACHE STRING
+    "Pinned Android 17 AOSP CI build ID; empty selects the latest completed branch build")
 if(DEFINED ENV{LOCALAPPDATA} AND NOT "$ENV{LOCALAPPDATA}" STREQUAL "")
     set(aosp_cache_default "$ENV{LOCALAPPDATA}/WinAnd/aosp-cache")
 else()
@@ -23,18 +25,30 @@ if(WINAND_AOSP_SYSTEM_IMAGE)
     set(aosp_download_metadata_dependency "")
 else()
     set(aosp_download_dir "${CMAKE_CURRENT_BINARY_DIR}/aosp-downloads")
+    file(MAKE_DIRECTORY "${aosp_download_dir}")
     set(aosp_image "${aosp_download_dir}/${WINAND_AOSP_CI_BRANCH}/${WINAND_AOSP_CI_TARGET}/system.img")
+    set(aosp_image_request "${aosp_download_dir}/requested-image.txt")
+    set(aosp_image_request_content
+        "${WINAND_AOSP_CI_BRANCH}\n${WINAND_AOSP_CI_TARGET}\n${WINAND_AOSP_CI_BUILD_ID}\n")
+    set(aosp_existing_image_request "")
+    if(EXISTS "${aosp_image_request}")
+        file(READ "${aosp_image_request}" aosp_existing_image_request)
+    endif()
+    if(NOT "${aosp_existing_image_request}" STREQUAL "${aosp_image_request_content}")
+        file(WRITE "${aosp_image_request}" "${aosp_image_request_content}")
+    endif()
     set(aosp_download_metadata_argument "-DIMAGE_SHA256_FILE=${aosp_image}.sha256")
     set(aosp_download_metadata_dependency "${aosp_image}.download.stamp")
     add_custom_command(OUTPUT "${aosp_download_metadata_dependency}"
         COMMAND "${CMAKE_COMMAND}"
             "-DBRANCH=${WINAND_AOSP_CI_BRANCH}"
             "-DTARGET=${WINAND_AOSP_CI_TARGET}"
+            "-DBUILD_ID=${WINAND_AOSP_CI_BUILD_ID}"
             "-DOUTPUT=${aosp_image}"
             -P "${CMAKE_CURRENT_LIST_DIR}/DownloadAospSystemImage.cmake"
         COMMAND "${CMAKE_COMMAND}" -E touch "${aosp_download_metadata_dependency}"
-        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/DownloadAospSystemImage.cmake"
-        COMMENT "Downloading the latest x86-64 AOSP Cuttlefish image from ${WINAND_AOSP_CI_BRANCH}"
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/DownloadAospSystemImage.cmake" "${aosp_image_request}"
+        COMMENT "Downloading x86-64 AOSP Cuttlefish image ${WINAND_AOSP_CI_BUILD_ID} from ${WINAND_AOSP_CI_BRANCH}"
         VERBATIM)
 endif()
 if(WINAND_AOSP_IMAGE_NOTICES AND (NOT EXISTS "${WINAND_AOSP_IMAGE_NOTICES}" OR
