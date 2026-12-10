@@ -25,16 +25,25 @@ bool SkipNullableString8(ParcelReader& reader) {
 bool ReadExplicitActivityLaunch(ParcelReader& reader,
                                 std::u16string& package,
                                 std::u16string& class_name) {
-    if (!reader.Skip(sizeof(kernel::FlatBinderObject64))) return false;
+    // Kernel Binder preserves a stability metadata word after the strong
+    // IApplicationThread object before the generated AIDL fields.
+    if (!reader.Skip(sizeof(kernel::FlatBinderObject64)) || !reader.ReadU32()) return false;
     const auto calling_package = reader.ReadString16();
     const auto calling_feature = reader.ReadNullableString16();
     const auto intent_present = reader.ReadU32();
     if (!calling_package || !calling_feature || !intent_present ||
         *intent_present.value != 1 || !SkipNullableString8(reader)) return false;
 
+    // Intent parcel order: action, typed Uri, type, identifier, flags,
+    // extended flags, package, and nullable ComponentName strings.
     const auto uri_type = reader.ReadU32();
-    if (!uri_type || *uri_type.value != 0 || !SkipNullableString8(reader) ||
-        !SkipNullableString8(reader)) return false;
+    if (!uri_type) return false;
+    if (*uri_type.value == 1) {
+        if (!SkipNullableString8(reader)) return false; // Uri.StringUri
+    } else if (*uri_type.value != 0) {
+        return false; // Opaque and hierarchical Uri encodings are not needed here.
+    }
+    if (!SkipNullableString8(reader) || !SkipNullableString8(reader)) return false;
     const auto flags = reader.ReadU32();
     const auto extended_flags = reader.ReadU32();
     if (!flags || !extended_flags || !SkipNullableString8(reader)) return false;
@@ -64,7 +73,9 @@ bool BuiltinActivityTaskManager::ReplyWithController(
     uint32_t code, std::span<const std::byte> parcel, uint32_t controller_handle,
     std::vector<std::byte>& result, uint64_t& data_size, uint64_t& offsets_size,
     uint64_t& offsets_offset) {
-    if (code == 2) {
+    // Android 17's IActivityTaskManager transaction table assigns code 1 to
+    // startActivity. Do not treat code 2 (startActivities) as a single Intent.
+    if (code == 1) {
         ParcelReader reader(parcel);
         std::u16string package;
         std::u16string class_name;

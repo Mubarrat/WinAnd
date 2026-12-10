@@ -1,6 +1,26 @@
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
 
+# ANGLE is opt-in until the Android native-window/HWUI path is complete.
+# Package bits come from the pinned manifest under angle/; ordinary CMake
+# configure never downloads or resolves this dependency.
+set(WINAND_ANGLE_PACKAGE_ROOT "" CACHE PATH
+    "Optional x64 vcpkg ANGLE installed root for runtime staging and EGL tests")
+if(WINAND_ANGLE_PACKAGE_ROOT)
+    foreach(angle_file IN ITEMS
+            "${WINAND_ANGLE_PACKAGE_ROOT}/bin/libEGL.dll"
+            "${WINAND_ANGLE_PACKAGE_ROOT}/bin/libGLESv2.dll"
+            "${WINAND_ANGLE_PACKAGE_ROOT}/bin/libz.dll"
+            "${WINAND_ANGLE_PACKAGE_ROOT}/debug/bin/libEGL.dll"
+            "${WINAND_ANGLE_PACKAGE_ROOT}/debug/bin/libGLESv2.dll"
+            "${WINAND_ANGLE_PACKAGE_ROOT}/debug/bin/libzd.dll"
+            "${WINAND_ANGLE_PACKAGE_ROOT}/share/angle/copyright")
+        if(NOT EXISTS "${angle_file}")
+            message(FATAL_ERROR "WINAND_ANGLE_PACKAGE_ROOT is missing ${angle_file}")
+        endif()
+    endforeach()
+endif()
+
 if(MSVC)
     # Keep every WinAndSys DLL on the same dynamic Release CRT. Debug uses its
     # normal debug CRT locally and is never included by the Release install.
@@ -54,6 +74,15 @@ if(MSVC)
     install(FILES ${winand_release_crt_files}
         DESTINATION winandsys/bin
         CONFIGURATIONS Release)
+    if(WINAND_ANGLE_PACKAGE_ROOT)
+        install(FILES
+            "${WINAND_ANGLE_PACKAGE_ROOT}/bin/libEGL.dll"
+            "${WINAND_ANGLE_PACKAGE_ROOT}/bin/libGLESv2.dll"
+            "${WINAND_ANGLE_PACKAGE_ROOT}/bin/libz.dll"
+            "${WINAND_ANGLE_PACKAGE_ROOT}/share/angle/copyright"
+            DESTINATION winandsys/bin/angle
+            CONFIGURATIONS Release)
+    endif()
 
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
         add_test(NAME winandsys.release_crt_install

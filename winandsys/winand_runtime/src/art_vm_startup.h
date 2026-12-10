@@ -43,6 +43,9 @@ public:
     void* launcher_activity() const noexcept { return launcher_activity_; }
     uint64_t activity_generation() const noexcept { return activity_generation_; }
     bool PumpMainLooper(std::wstring& error) const;
+    bool ReadChoreographerFrameTimeNanos(std::int64_t& frame_time_nanos,
+                                        std::wstring& error) const;
+    bool WakeMainLooper(std::wstring& error) const;
     bool StartActivity(std::wstring_view package, std::wstring_view class_name,
                        std::wstring& error);
     void SetActivityObjects(void* activity_thread, void* system_context) noexcept;

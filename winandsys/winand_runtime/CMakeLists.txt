@@ -10,6 +10,9 @@ target_link_libraries(winand_engine_fixture PRIVATE winand_framework)
 set(test_runtime_dir "${CMAKE_CURRENT_BINARY_DIR}/test-runtime")
 set_target_properties(winand_engine_fixture PROPERTIES OUTPUT_NAME winand_art_bridge
     RUNTIME_OUTPUT_DIRECTORY "${test_runtime_dir}" ARCHIVE_OUTPUT_DIRECTORY "${test_runtime_dir}")
+add_dependencies(winand_framework_tests winand_engine_fixture)
+add_test(NAME winand_runtime.framework_wake
+    COMMAND winand_framework_tests --wake "$<TARGET_FILE_DIR:winand_engine_fixture>")
 
 add_executable(winand_runtime_tests tests/runtime_tests.cpp ../winand_framework/src/menu.cpp)
 winand_apply_defaults(winand_runtime_tests)
@@ -99,11 +102,28 @@ add_test(NAME winand_runtime.art_guest_oat_paths COMMAND winand_runtime_art_gues
 
 add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_input_dispatcher.cpp
     src/art_software_renderer.cpp src/app_config.cpp src/app_dex_file.cpp src/guest_fips.cpp
-    src/art_runtime_properties.cpp src/art_vm_startup.cpp)
+    src/art_runtime_properties.cpp src/art_vm_startup.cpp src/angle_egl_bridge.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common
     winandsys_ipc libbionic-win bcrypt version)
 add_dependencies(winand_runtime winand_art_bridge)
+if(WINAND_ANGLE_PACKAGE_ROOT)
+    add_custom_command(TARGET winand_art_bridge POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:winand_art_bridge>/angle"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<IF:$<CONFIG:Debug>,${WINAND_ANGLE_PACKAGE_ROOT}/debug/bin/libEGL.dll,${WINAND_ANGLE_PACKAGE_ROOT}/bin/libEGL.dll>"
+            "$<TARGET_FILE_DIR:winand_art_bridge>/angle/libEGL.dll"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<IF:$<CONFIG:Debug>,${WINAND_ANGLE_PACKAGE_ROOT}/debug/bin/libGLESv2.dll,${WINAND_ANGLE_PACKAGE_ROOT}/bin/libGLESv2.dll>"
+            "$<TARGET_FILE_DIR:winand_art_bridge>/angle/libGLESv2.dll"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<IF:$<CONFIG:Debug>,${WINAND_ANGLE_PACKAGE_ROOT}/debug/bin/libzd.dll,${WINAND_ANGLE_PACKAGE_ROOT}/bin/libz.dll>"
+            "$<TARGET_FILE_DIR:winand_art_bridge>/angle/$<IF:$<CONFIG:Debug>,libzd.dll,libz.dll>"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${WINAND_ANGLE_PACKAGE_ROOT}/share/angle/copyright"
+            "$<TARGET_FILE_DIR:winand_art_bridge>/angle/ANGLE-COPYRIGHT"
+        VERBATIM)
+endif()
 
 add_executable(winand_native_prep tools/prepare_aot.cpp tools/aosp_symbol_archive.cpp
     src/guest_fips.cpp
@@ -196,6 +216,70 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
         target_link_libraries(winand_elf_tests PRIVATE winand_elf winand_common libbionic-win bcrypt)
         add_dependencies(winand_elf_tests winand_elf_fixture)
         add_test(NAME winand_runtime.elf_execution COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}")
+
+        set(guest_abi_bridge_fixture "${CMAKE_CURRENT_BINARY_DIR}/guest_abi_bridge_fixture.so")
+        add_custom_command(OUTPUT "${guest_abi_bridge_fixture}"
+            COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
+                "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
+                -fPIC -fvisibility=hidden -nostdlib -shared
+                "-Wl,--hash-style=sysv,-z,separate-code"
+                -o "${guest_abi_bridge_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_abi_bridge_fixture.c"
+            DEPENDS tests/guest_abi_bridge_fixture.c VERBATIM)
+        add_custom_target(winand_guest_abi_bridge_fixture DEPENDS "${guest_abi_bridge_fixture}")
+        add_executable(winand_guest_abi_bridge_tests tests/guest_abi_bridge_tests.cpp)
+        winand_apply_defaults(winand_guest_abi_bridge_tests)
+        target_include_directories(winand_guest_abi_bridge_tests PRIVATE include)
+        target_link_libraries(winand_guest_abi_bridge_tests PRIVATE winand_elf)
+        add_dependencies(winand_guest_abi_bridge_tests winand_guest_abi_bridge_fixture)
+        add_test(NAME winand_runtime.guest_abi_bridge
+            COMMAND winand_guest_abi_bridge_tests "${guest_abi_bridge_fixture}")
+
+        if(WINAND_ANGLE_PACKAGE_ROOT)
+            foreach(angle_file IN ITEMS
+                    "${WINAND_ANGLE_PACKAGE_ROOT}/bin/libEGL.dll"
+                    "${WINAND_ANGLE_PACKAGE_ROOT}/bin/libGLESv2.dll"
+                    "${WINAND_ANGLE_PACKAGE_ROOT}/bin/libz.dll"
+                    "${WINAND_ANGLE_PACKAGE_ROOT}/debug/bin/libEGL.dll"
+                    "${WINAND_ANGLE_PACKAGE_ROOT}/debug/bin/libGLESv2.dll"
+                    "${WINAND_ANGLE_PACKAGE_ROOT}/debug/bin/libzd.dll")
+                if(NOT EXISTS "${angle_file}")
+                    message(FATAL_ERROR "WINAND_ANGLE_PACKAGE_ROOT is missing ${angle_file}")
+                endif()
+            endforeach()
+            set(guest_angle_egl_fixture "${CMAKE_CURRENT_BINARY_DIR}/guest_angle_egl_fixture.so")
+            add_custom_command(OUTPUT "${guest_angle_egl_fixture}"
+                COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
+                    "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
+                    -fPIC -fvisibility=hidden -nostdlib -shared
+                    "-Wl,--hash-style=sysv,-z,separate-code"
+                    -o "${guest_angle_egl_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_angle_egl_fixture.c"
+                DEPENDS tests/guest_angle_egl_fixture.c VERBATIM)
+            add_custom_target(winand_guest_angle_egl_fixture DEPENDS "${guest_angle_egl_fixture}")
+            set(guest_angle_provider_fixture "${CMAKE_CURRENT_BINARY_DIR}/guest_angle_provider_fixture.so")
+            add_custom_command(OUTPUT "${guest_angle_provider_fixture}"
+                COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
+                    "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
+                    -fPIC -fvisibility=hidden -nostdlib -shared
+                    "-Wl,--hash-style=sysv,-z,separate-code"
+                    -o "${guest_angle_provider_fixture}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_angle_provider_fixture.c"
+                DEPENDS tests/guest_angle_provider_fixture.c VERBATIM)
+            add_custom_target(winand_guest_angle_provider_fixture DEPENDS "${guest_angle_provider_fixture}")
+            add_executable(winand_guest_angle_egl_tests tests/guest_angle_egl_tests.cpp
+                src/angle_egl_bridge.cpp)
+            winand_apply_defaults(winand_guest_angle_egl_tests)
+            target_include_directories(winand_guest_angle_egl_tests PRIVATE include src
+                "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include")
+            target_link_libraries(winand_guest_angle_egl_tests PRIVATE winand_elf libbionic-win d3d11)
+            add_dependencies(winand_guest_angle_egl_tests winand_guest_angle_egl_fixture
+                winand_guest_angle_provider_fixture)
+            add_test(NAME winand_runtime.guest_angle_egl
+                COMMAND winand_guest_angle_egl_tests "${guest_angle_egl_fixture}"
+                    "${guest_angle_provider_fixture}"
+                    "$<IF:$<CONFIG:Debug>,${WINAND_ANGLE_PACKAGE_ROOT}/debug/bin,${WINAND_ANGLE_PACKAGE_ROOT}/bin>")
+            set_tests_properties(winand_runtime.guest_angle_egl PROPERTIES TIMEOUT 30)
+        endif()
+
         find_program(WINAND_FS_OBJDUMP NAMES llvm-objdump HINTS "${compiler_dir}")
         if(WINAND_FS_OBJDUMP)
             add_dependencies(winand_elf_tests winand winand_native_prep)

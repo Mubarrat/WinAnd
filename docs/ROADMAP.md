@@ -23,18 +23,22 @@ application-native artifacts, and packaged startup loads supported x86-64 APK
 libraries through the ELF loader. See the [native translation design](design/1-AOT-Translation.md)
 for coverage, hashes, and remaining unsupported instruction forms.
 
-### First visible Android Activity
+### Partially interactive software-rendered Android Activity
 
 The packaged Breezy Weather path starts Android 17 x86-64 ART in interpreter
 mode, creates app-scoped data directories, initializes the app context, runs
 available AndroidX Startup initializers, resumes the launcher Activity, and
 renders a 1008×729 software frame into the visible Win32 host. One full-size
 window shows the package's round icon during startup and fades to the first app
-frame. This path uses a constructed `ViewRootImpl` attachment state and a
-software Bitmap/Canvas; it does not yet provide Android's normal
-WindowManager/Surface pipeline or direct GPU rendering. Input currently goes
-directly to the Activity. The Breezy Weather search-screen interaction gate
-has not passed.
+frame. The DevTools click gate sends Win32 mouse messages to the host HWND,
+routes them through `ViewRootImpl.processRawInputEvent`, opens Breezy Weather's
+location-search Activity, and verifies a changed software-frame fingerprint.
+The broker does not provide a native Android InputChannel; broader input
+coverage and Activity/window lifecycle remain incomplete. Same-process Activity
+transitions reuse the attached Window.
+Frames use Bitmap/Canvas and CPU pixel extraction. The normal
+WindowManager/Surface/gralloc pipeline and direct GPU rendering are not
+implemented.
 
 ### Per-runtime broker and diagnostics
 
@@ -59,25 +63,32 @@ latency is still a major gap.
 
 ## Current priorities
 
-1. **Use Android's window and surface path.** Implement the services and
-   `WindowManager`/`Surface` integration needed to replace the constructed
-   `ViewRootImpl` attachment and Bitmap upload with a real host-backed surface.
-   Direct Android GPU rendering into a shareable D3D resource is not implemented.
-2. **Drive frames and input through Android.** Integrate native MessageQueue
-   polling, Choreographer/vsync scheduling, and `InputChannel` delivery. The
-   current 16 ms Win32 timer and direct Activity input route are temporary
-   compatibility paths; verify the Breezy Weather search-screen interaction.
-3. **Reduce cold startup time.** Profile Activity initialization and its Binder,
+1. **Complete Android input and verify the Phase 1 CTest boundary.**
+   Add a Windows-compatible InputChannel path, complete the ViewRootImpl input
+   stages, verify wheel/key/text/IME behavior, and rerun the full suite. The
+   focused Breezy interaction and ActivityTaskManager parcel regression tests
+   pass. The latest full Windows Debug CTest suite with the opt-in ANGLE probe
+   configuration passes 55/55.
+2. **Present Android HWUI through ANGLE and D3D11.** Validate the guest EGL/GLES
+   ABI bridge, pin and stage Windows ANGLE, implement host-backed native-window
+   buffers, and present D3D resources without CPU readback. SurfaceComposer now
+   returns client and limited layer Binder identities, but WindowSession still
+   supplies no SurfaceControl or GraphicBufferProducer. Preserve the software
+   fallback and reliable Phase 1 behavior.
+3. **Complete Android's window contract.** Replace the one-Window Activity
+   transition workaround with correct WindowManager/Surface lifecycle support.
+   The existing window route lacks an Android InputChannel.
+4. **Reduce cold startup time.** Profile Activity initialization and its Binder,
    storage, and framework calls; optimize the measured `onCreate()` work. ART
    JIT helps hot methods after warm-up, so it is not by itself a cold-start fix.
-4. **Build and enable patched ART JIT safely.** A pinned WSL build script and
+5. **Build and enable patched ART JIT safely.** A pinned WSL build script and
    manual GitHub Actions workflow are in place to produce the patched x86-64
    `libart.so` and Linux-host `dex2oat`; CMake can validate and stage those
    artifacts. The Soong build and runtime selection are not verified yet. WinAnd still
    starts ART in interpreter mode; generated code needs verified FS/GS/syscall
    behavior and publication-time integrity checks before JIT is enabled. See
    the [AOT design](design/1-AOT-Translation.md) for provenance and limits.
-5. **Expand compatibility from observed app needs.** Add Binder services,
+6. **Expand compatibility from observed app needs.** Add Binder services,
    framework behavior, input, storage, and rendering APIs as compatibility
    tests expose requirements. Current service handlers and framework behavior
    are partial, not a complete Android system server.
@@ -571,33 +582,27 @@ runtime-thread handoff. AndroidX Startup skips the optional
 completes four other initializers. A DevTools launch creates and resumes
 Breezy Weather's launcher Activity, renders a 1008x729 software frame, and
 uploads it to the visible Win32 host window. The fallback reads Bitmap pixels
-into CPU memory and uploads them to D3D. It manually dispatches DecorView
-attachment using a constructed `ViewRootImpl`'s `AttachInfo`; it does not
-implement a real Android `WindowManager`/`Surface` pipeline. Permission-dialog
+into CPU memory and uploads them to D3D. It does not implement a real Android
+`WindowManager`/`Surface` pipeline. Permission-dialog
 attachment still encounters a display-listener `DeadSystemException`. Direct
 GPU rendering through Android `ANativeWindow`/BufferQueue and EGL/GLES into a
-shareable D3D resource remains unimplemented. The native host redraws through a
-16 ms Win32 timer and presents through the vsynced swap chain. ART startup,
-main-Looper pumping, input dispatch, and software drawing run on a dedicated
-Android runtime thread. The host queues Win32 input and frame requests, then
-borrows the renderer's persistent software pixel buffer until the window
-thread uploads or drops it. The runtime waits for this acknowledgement before
+shareable D3D resource remains unimplemented. ART startup, main-Looper
+pumping, input dispatch, and software drawing run on a dedicated Android
+runtime thread. The host queues Win32 input and frame requests, then borrows
+the renderer's persistent software pixel buffer until the window thread
+uploads or drops it. The runtime waits for this acknowledgement before
 rendering again, removing one full-frame host copy; swap-chain upload and
-presentation still run on the window thread. Frames remain
-timer-requested rather than scheduled from Choreographer invalidations.
-Native-poll/Choreographer integration, complete window services, Android
-`InputChannel`/`ViewRootImpl` input delivery, and ongoing lifecycle behavior
-remain incomplete. The native host converts pointer events to Android
-mouse-source `MotionEvent`s with mouse pointer properties, then dispatches
-them directly to the launcher Activity. It maps common Windows keys to Android `KeyEvent`s, preserving
-modifier state, source, repeat count, scan code, and press/release timing.
-`WM_CHAR` text and committed `WM_IME_COMPOSITION` result strings are forwarded
-through the Activity's focused View `InputConnection` when available. This
-direct Activity dispatch is an initial interaction path, not the Android input
-channel pipeline. A DevTools click on “Add a new location” is handled and reaches
-the app's content-observer Binder calls, but the captured frame remains on the
-Locations screen. The search-screen interaction gate has not passed. See the
-[NT namespace and Binder design](design/2-nt-namespace-binder.md).
+presentation still run on the window thread.
+The V2 path pumps the main Looper from the synthetic display-vsync source and
+requests an immediate software frame after input instead of using the legacy
+16 ms timer. Win32 pointer, wheel, key, character, and IME events become
+Android event objects. The verified Breezy click enters ViewRootImpl input
+stages through `processRawInputEvent` when no receiver exists and presents the
+location search screen; native Android InputChannel transport remains
+unimplemented. Same-process
+Activity transitions reuse one attached Window;
+general Activity lifecycle and complete window services remain incomplete.
+See the [NT namespace and Binder design](design/2-nt-namespace-binder.md).
 
 The native host creates its app window before synchronous ART startup, so the
 packaged Android `roundIcon` (falling back to `icon`) stays in the same HWND as
@@ -648,9 +653,12 @@ or Google Play.
 The current Windows runtime provides Win32 window, DirectComposition, and D3D
 swap-chain infrastructure. Rendering defaults to GPU per app, with software
 selected when GPU rendering is unavailable or disabled by setting
-`graphics.renderer` to `"software"` in the app's JSONC config. The current
-build has no Android `ANativeWindow`, gralloc allocator/mapper, BufferQueue, or
-EGL/GLES implementation that renders into a shareable D3D texture. The legacy
+`graphics.renderer` to `"software"` in the app's JSONC config. The repository
+pins ANGLE chromium_7258#3 and can optionally stage its x64 runtime DLLs; a
+typed EGL/GLES subset is connected to the ART relocation resolver and passes
+guest-ELF probes. The runtime does not initialize ANGLE for app rendering. It
+still has no Android `ANativeWindow`, gralloc allocator/mapper, BufferQueue, or
+complete EGL/GLES implementation that renders Android HWUI into a D3D texture. The legacy
 Bitmap fallback now skips `ViewRootImpl`'s eager hardware allocator
 pre-initialization because it renders into a software Bitmap. DevTools confirms
 that this path produces a Breezy Weather Activity frame and uploads it to the

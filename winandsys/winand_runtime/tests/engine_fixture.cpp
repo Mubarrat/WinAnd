@@ -1,14 +1,21 @@
 #include "android_engine.h"
 
+#include <Windows.h>
+
 #ifdef WINAND_TEST_ELF_ENGINE
 #include "elf_image.h"
 #include <memory>
 #endif
+#include <atomic>
 #include <cstdint>
 #include <string_view>
 #include <vector>
 
 namespace {
+
+struct WakeTestSession {};
+WakeTestSession wake_test_session;
+std::atomic<LONG> wake_count{};
 
 #ifdef WINAND_TEST_ELF_ENGINE
 void* ResolveBionic(std::string_view name) {
@@ -44,6 +51,10 @@ struct NativeGuest {
 int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t*, std::uint32_t) {
     if (guest->package_count != 1)
         return 91;
+    if (std::wstring_view(guest->packages[0].name) == L"wake-test.apk") {
+        *session = &wake_test_session;
+        return 0;
+    }
     if (guest->app_metadata && guest->app_metadata->package_id &&
         std::wstring_view(guest->app_metadata->package_id) == L"org.winand.fixture" &&
         guest->app_metadata->launcher_activity &&
@@ -100,15 +111,27 @@ int WINAPI Frame(void* session, WinAndFrameV1* frame) {
 #endif
 }
 void WINAPI Stop(void* session) {
+    if (session == &wake_test_session) return;
 #ifdef WINAND_TEST_ELF_ENGINE
     delete static_cast<NativeGuest*>(session);
 #endif
 }
 
+void WINAPI Wake(void*) { wake_count.fetch_add(1, std::memory_order_relaxed); }
+
 const WinAndAndroidEngineV1 engine{sizeof(engine), Start, Surface, Activity, Input, Frame, Stop};
+const WinAndAndroidEngineV2 engine_v2{sizeof(engine_v2), &engine, Wake};
 
 } // namespace
 
 extern "C" __declspec(dllexport) const WinAndAndroidEngineV1* WINAPI WinAndGetAndroidEngineV1() {
     return &engine;
+}
+
+extern "C" __declspec(dllexport) const WinAndAndroidEngineV2* WINAPI WinAndGetAndroidEngineV2() {
+    return &engine_v2;
+}
+
+extern "C" __declspec(dllexport) LONG WINAPI WinAndTestGetWakeCountV1() {
+    return wake_count.load(std::memory_order_relaxed);
 }

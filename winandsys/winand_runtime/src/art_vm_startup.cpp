@@ -94,11 +94,18 @@ std::wstring TakeJavaException(void* env) {
     using GetChars = const char* (BIONIC_CALL *)(void*, void*, unsigned char*);
     using ReleaseChars = void (BIONIC_CALL *)(void*, void*, const char*);
     using DeleteRef = void (BIONIC_CALL *)(void*, void*);
+    using NewLocalRef = void* (BIONIC_CALL *)(void*, void*);
+    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
+    using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using CallStaticObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
     const auto clear = reinterpret_cast<Clear>(table[17]);
     const auto delete_ref = reinterpret_cast<DeleteRef>(table[23]);
     auto* exception = reinterpret_cast<GetException>(table[15])(env);
     clear(env);
     if (!exception) return {};
+    auto* diagnostic_exception = reinterpret_cast<NewLocalRef>(table[25])(env, exception);
+    clear(env);
 
     const auto call = reinterpret_cast<CallObject>(table[36]);
     const auto get_method = reinterpret_cast<GetMethod>(table[33]);
@@ -124,6 +131,40 @@ std::wstring TakeJavaException(void* env) {
         exception = cause;
     }
     if (exception) delete_ref(env, exception);
+
+    if (diagnostic_exception) {
+        const auto find_class = reinterpret_cast<FindClass>(table[6]);
+        const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
+        const auto call_static_object = reinterpret_cast<CallStaticObject>(table[116]);
+        const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+        auto* log_class = find_class(env, "android/util/Log");
+        auto* get_stack_trace = log_class
+            ? get_static_method(env, log_class, "getStackTraceString",
+                "(Ljava/lang/Throwable;)Ljava/lang/String;") : nullptr;
+        if (exception_check(env)) clear(env);
+        if (get_stack_trace) {
+            JValue arguments[1]{};
+            arguments[0].value.l = diagnostic_exception;
+            auto* stack_text = call_static_object(env, log_class, get_stack_trace, arguments);
+            if (stack_text && !exception_check(env)) {
+                const auto* chars = reinterpret_cast<GetChars>(table[169])(
+                    env, stack_text, nullptr);
+                if (chars) {
+                    const auto stack = winand::decode_text(chars);
+                    reinterpret_cast<ReleaseChars>(table[170])(
+                        env, stack_text, chars);
+                    if (!stack.empty()) {
+                        if (!detail.empty()) detail.push_back(L'\n');
+                        detail.append(stack);
+                    }
+                }
+            }
+            if (stack_text) delete_ref(env, stack_text);
+        }
+        if (exception_check(env)) clear(env);
+        if (log_class) delete_ref(env, log_class);
+        delete_ref(env, diagnostic_exception);
+    }
     return detail;
 }
 
@@ -1364,6 +1405,8 @@ bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view c
     auto* application = call(old_activity, application_method);
     auto* instrumentation_field = activity_type
         ? get_field(env_, activity_type, "mInstrumentation", "Landroid/app/Instrumentation;") : nullptr;
+    auto* activity_window_field = activity_type
+        ? get_field(env_, activity_type, "mWindow", "Landroid/view/Window;") : nullptr;
     auto* activity_info_field = activity_type
         ? get_field(env_, activity_type, "mActivityInfo", "Landroid/content/pm/ActivityInfo;") : nullptr;
     auto* instrumentation = instrumentation_field
@@ -1371,7 +1414,7 @@ bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view c
     auto* old_activity_info = activity_info_field
         ? get_object_field(env_, old_activity, activity_info_field) : nullptr;
     if (failed(L"Reading the current Activity launch state") || !activity_type || !old_context ||
-        !application || !instrumentation || !old_activity_info) {
+        !application || !instrumentation || !old_activity_info || !activity_window_field) {
         if (error.empty()) error = L"The current Activity is missing its context or lifecycle state.";
         return false;
     }
@@ -1413,9 +1456,18 @@ bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view c
         ? get_field(env_, activity_info_type, "name", "Ljava/lang/String;") : nullptr;
     auto* theme_field = activity_info_type
         ? get_field(env_, activity_info_type, "theme", "I") : nullptr;
+    auto* application_info_field = activity_info_type
+        ? get_field(env_, activity_info_type, "applicationInfo",
+            "Landroid/content/pm/ApplicationInfo;") : nullptr;
+    auto* old_application_info = application_info_field
+        ? get_object_field(env_, old_activity_info, application_info_field) : nullptr;
+    auto* application_info_type = find_class(env_, "android/content/pm/ApplicationInfo");
+    auto* application_theme_field = application_info_type
+        ? get_field(env_, application_info_type, "theme", "I") : nullptr;
     auto* package_string = make_string(package);
     auto* class_string = make_string(class_name);
     if (!activity_info || !package_field || !name_field || !theme_field ||
+        !application_info_field || !old_application_info || !application_theme_field ||
         !package_string || !class_string) {
         if (failed(L"Preparing ActivityInfo")) return false;
         error = L"Android ActivityInfo is missing the fields required for a same-package launch.";
@@ -1424,7 +1476,13 @@ bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view c
     set_object_field(env_, activity_info, package_field, package_string);
     set_object_field(env_, activity_info, name_field, class_string);
     if (failed(L"Configuring ActivityInfo")) return false;
-    const int theme = get_int_field(env_, old_activity_info, theme_field);
+    const int previous_activity_theme = get_int_field(env_, old_activity_info, theme_field);
+    const int application_theme = get_int_field(env_, old_application_info,
+                                                application_theme_field);
+    const int theme = application_theme ? application_theme : previous_activity_theme;
+    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, int)>(table[109])(
+        env_, activity_info, theme_field, theme);
+    if (failed(L"Configuring the target Activity theme")) return false;
 
     auto* new_activity_method = instrumentation
         ? get_method(env_, find_class(env_, "android/app/Instrumentation"), "newActivity",
@@ -1495,6 +1553,26 @@ bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view c
     if (failed(L"Pausing the previous Activity")) return false;
     call_void(env_, instrumentation, stop, lifecycle_args);
     if (failed(L"Stopping the previous Activity")) return false;
+
+    // WinAnd owns one attached Android ViewRootImpl and one Win32 host window.
+    // Reuse that Window for same-process Activity transitions so ComposeView
+    // receives normal attach callbacks instead of attempting to create a
+    // second WindowRoot against the deliberately minimal WindowSession.
+    auto* window = get_object_field(env_, old_activity, activity_window_field);
+    auto* window_type = find_class(env_, "android/view/Window");
+    auto* set_window_callback = window_type
+        ? get_method(env_, window_type, "setCallback", "(Landroid/view/Window$Callback;)V") : nullptr;
+    if (!window || !set_window_callback) {
+        if (failed(L"Preparing the shared Activity Window")) return false;
+        error = L"Android could not reuse the attached Window for the requested Activity.";
+        return false;
+    }
+    set_object_field(env_, activity, activity_window_field, window);
+    JValue callback_args[1]{};
+    callback_args[0].value.l = activity;
+    call_void(env_, window, set_window_callback, callback_args);
+    if (failed(L"Attaching the requested Activity to the shared Window")) return false;
+
     lifecycle_args[0].value.l = activity;
     lifecycle_args[1].value.l = nullptr;
     call_void(env_, instrumentation, create, lifecycle_args);
@@ -1547,27 +1625,13 @@ bool JavaVmSession::SetMainLooperObjects(void* looper, void* handler, void* loop
 
 bool JavaVmSession::PumpMainLooper(std::wstring& error) const {
     error.clear();
-    if (!env_ || !main_looper_ || !main_handler_ || !looper_class_ || !loop_once_ || !enqueue_message_) {
+    if (!env_ || !main_looper_ || !looper_class_ || !loop_once_) {
         error = L"Android main Looper integration is unavailable.";
         return false;
     }
     const auto* table = *static_cast<void***>(env_);
-    using CallBoolean = unsigned char (BIONIC_CALL *)(void*, void*, void*, const void*);
     using CallStaticBoolean = unsigned char (BIONIC_CALL *)(void*, void*, void*, const void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-    JValue message_arguments[1]{};
-    message_arguments[0].value.i = 0;
-    const bool queued = reinterpret_cast<CallBoolean>(table[39])(
-        env_, main_handler_, enqueue_message_, message_arguments) != 0;
-    if (reinterpret_cast<ExceptionCheck>(table[228])(env_)) {
-        const auto detail = TakeJavaException(env_);
-        error = detail.empty() ? L"Posting a main-Looper frame tick raised a Java exception." : detail;
-        return false;
-    }
-    if (!queued) {
-        error = L"Android's main MessageQueue rejected a frame tick.";
-        return false;
-    }
     JValue loop_arguments[3]{};
     loop_arguments[0].value.l = main_looper_;
     loop_arguments[1].value.j = looper_identity_;
@@ -1581,6 +1645,118 @@ bool JavaVmSession::PumpMainLooper(std::wstring& error) const {
     }
     if (!keep_running) error = L"Android's main Looper has quit.";
     return keep_running;
+}
+
+bool JavaVmSession::ReadChoreographerFrameTimeNanos(
+    std::int64_t& frame_time_nanos, std::wstring& error) const {
+    frame_time_nanos = 0;
+    error.clear();
+    if (!env_) {
+        error = L"Android has no JNI environment for Choreographer diagnostics.";
+        return false;
+    }
+    const auto* table = *static_cast<void***>(env_);
+    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
+    using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using CallStaticObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using GetObjectClass = void* (BIONIC_CALL *)(void*, void*);
+    using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using CallLong = std::int64_t (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+    const auto find_class = reinterpret_cast<FindClass>(table[6]);
+    const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
+    const auto call_static_object = reinterpret_cast<CallStaticObject>(table[116]);
+    const auto get_object_class = reinterpret_cast<GetObjectClass>(table[31]);
+    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
+    // JNI table slot 54 is CallLongMethodA; slot 55 is CallFloatMethod.
+    const auto call_long = reinterpret_cast<CallLong>(table[54]);
+    const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
+    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+    auto* choreographer_class = find_class(env_, "android/view/Choreographer");
+    auto* get_instance = choreographer_class ? get_static_method(env_, choreographer_class,
+        "getInstance", "()Landroid/view/Choreographer;") : nullptr;
+    auto* choreographer = get_instance
+        ? call_static_object(env_, choreographer_class, get_instance, nullptr) : nullptr;
+    auto* instance_class = choreographer ? get_object_class(env_, choreographer) : nullptr;
+    auto* get_last_frame_time = instance_class ? get_method(env_, instance_class,
+        "getLastFrameTimeNanos", "()J") : nullptr;
+    const bool failed = !choreographer_class || !get_instance || !choreographer ||
+        !instance_class || !get_last_frame_time || exception_check(env_);
+    if (!failed) frame_time_nanos = call_long(env_, choreographer, get_last_frame_time, nullptr);
+    const bool raised = exception_check(env_) != 0;
+    if (failed || raised) {
+        error = TakeJavaException(env_);
+        if (error.empty())
+            error = L"Android Choreographer does not expose its last frame timestamp.";
+    }
+    if (instance_class) delete_local(env_, instance_class);
+    if (choreographer) delete_local(env_, choreographer);
+    if (choreographer_class) delete_local(env_, choreographer_class);
+    return !failed && !raised;
+}
+
+bool JavaVmSession::WakeMainLooper(std::wstring& error) const {
+    error.clear();
+    if (!vm_ || !main_handler_ || !enqueue_message_) {
+        error = L"Android main Looper wake integration is unavailable.";
+        return false;
+    }
+    const winand::GuestFsScope fs;
+    const winand::GuestGsTranslationScope gs;
+    if (!fs.active()) {
+        error = L"The guest FS context is unavailable for waking Android's main Looper.";
+        return false;
+    }
+
+    const auto* vm_table = *static_cast<void***>(vm_);
+    using GetEnv = int (BIONIC_CALL *)(void*, void**, int);
+    using AttachCurrentThread = int (BIONIC_CALL *)(void*, void**, void*);
+    using DetachCurrentThread = int (BIONIC_CALL *)(void*);
+    constexpr int jni_version_1_6 = 0x00010006;
+    constexpr int jni_e_detached = -2;
+    void* current_env = nullptr;
+    const int env_status = reinterpret_cast<GetEnv>(vm_table[6])(
+        vm_, &current_env, jni_version_1_6);
+    bool attached_here = false;
+    if (env_status == jni_e_detached) {
+        const int attach_status = reinterpret_cast<AttachCurrentThread>(vm_table[4])(
+            vm_, &current_env, nullptr);
+        if (attach_status != 0 || !current_env) {
+            error = L"The host wake thread could not attach to Android's JavaVM.";
+            return false;
+        }
+        attached_here = true;
+    } else if (env_status != 0 || !current_env) {
+        error = L"The host wake thread could not acquire Android's JNIEnv.";
+        return false;
+    }
+
+    bool success = false;
+    const auto* table = *static_cast<void***>(current_env);
+    using CallBoolean = unsigned char (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+    JValue message_arguments[1]{};
+    message_arguments[0].value.i = 0;
+    const bool queued = reinterpret_cast<CallBoolean>(table[39])(
+        current_env, main_handler_, enqueue_message_, message_arguments) != 0;
+    if (reinterpret_cast<ExceptionCheck>(table[228])(current_env)) {
+        const auto detail = TakeJavaException(current_env);
+        error = detail.empty() ? L"Waking Android's main Looper raised a Java exception." : detail;
+    } else if (!queued) {
+        error = L"Android's main MessageQueue rejected the host wake message.";
+    } else {
+        success = true;
+    }
+
+    if (attached_here) {
+        const int detach_status = reinterpret_cast<DetachCurrentThread>(vm_table[5])(vm_);
+        if (detach_status != 0) {
+            error = L"The host wake thread could not detach from Android's JavaVM.";
+            success = false;
+        }
+    }
+    return success;
 }
 
 int JavaVmSession::Destroy() noexcept {

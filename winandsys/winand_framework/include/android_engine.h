@@ -59,6 +59,15 @@ struct WinAndAndroidEngineV1 {
     void (WINAPI* stop)(void* session);
 };
 
+// V2 adds a thread-safe wake hook. It may enqueue a Looper message but must
+// not dispatch Android application callbacks on the caller's thread.
+struct WinAndAndroidEngineV2 {
+    std::uint32_t size;
+    const WinAndAndroidEngineV1* engine_v1;
+    void (WINAPI* wake)(void* session);
+};
+
 // A future Android engine supplies this entry point in winand_art_bridge.dll.
 // All callbacks are synchronous. A successful start returns a non-null session.
 using WinAndGetAndroidEngineV1Fn = const WinAndAndroidEngineV1* (WINAPI*)();
+using WinAndGetAndroidEngineV2Fn = const WinAndAndroidEngineV2* (WINAPI*)();

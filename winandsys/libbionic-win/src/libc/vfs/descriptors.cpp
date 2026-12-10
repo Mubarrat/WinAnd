@@ -80,8 +80,9 @@ struct DIR {
 namespace {
 
 thread_local int guest_errno;
-thread_local std::u16string pending_activity_package;
-thread_local std::u16string pending_activity_class;
+std::mutex pending_activity_mutex;
+std::u16string pending_activity_package;
+std::u16string pending_activity_class;
 
 bool capture_activity_launch(std::span<const std::byte> parcel) {
     using namespace winand::ipc::binder;
@@ -106,7 +107,7 @@ bool capture_activity_launch(std::span<const std::byte> parcel) {
         value.assign(text, text + length);
         cursor += static_cast<size_t>(length) * sizeof(char16_t);
         if (parcel.size() - cursor < sizeof(uint32_t)) return false;
-        uint32_t terminator{};
+        char16_t terminator{};
         std::memcpy(&terminator, parcel.data() + cursor, sizeof(terminator));
         if (terminator != 0) return false;
         cursor += sizeof(terminator);
@@ -118,8 +119,11 @@ bool capture_activity_launch(std::span<const std::byte> parcel) {
     std::u16string class_name;
     if (!read_string16(header.package_units, package) ||
         !read_string16(header.class_units, class_name)) return false;
-    pending_activity_package = std::move(package);
-    pending_activity_class = std::move(class_name);
+    {
+        std::lock_guard lock(pending_activity_mutex);
+        pending_activity_package = std::move(package);
+        pending_activity_class = std::move(class_name);
+    }
     return true;
 }
 
@@ -1603,6 +1607,7 @@ extern "C" BIONIC_API int* __errno(void) {
 extern "C" BIONIC_API int WinAndTakePendingActivityLaunchV1(
     wchar_t* package, uint32_t package_capacity,
     wchar_t* class_name, uint32_t class_capacity) {
+    std::lock_guard lock(pending_activity_mutex);
     if (pending_activity_package.empty() || pending_activity_class.empty()) return 0;
     if (!package || !class_name || package_capacity <= pending_activity_package.size() ||
         class_capacity <= pending_activity_class.size()) return -1;
@@ -3167,7 +3172,11 @@ extern "C" BIONIC_CALL int bionic_fcntl_impl(int fd, int command, uintptr_t argu
             constexpr int mutable_flags = O_APPEND | O_NONBLOCK;
             int current = file->flags.load();
             do {
-                if (file->socket && ((current ^ static_cast<int>(argument)) & O_NONBLOCK)) return fail(95);
+                if (file->socket &&
+                    ((current ^ static_cast<int>(argument)) & O_NONBLOCK) &&
+                    bionic::vfs::socket_set_nonblocking(
+                        *file->socket, (static_cast<int>(argument) & O_NONBLOCK) != 0) != 0)
+                    return -1;
             } while (!file->flags.compare_exchange_weak(
                 current, (current & ~mutable_flags) | (static_cast<int>(argument) & mutable_flags)));
             return 0;
@@ -3553,11 +3562,8 @@ extern "C" BIONIC_CALL int bionic_ioctl_impl(int fd, int request, uintptr_t argu
                                     static_cast<size_t>(data_offset);
                                 const auto* parcel_offsets = static_cast<const std::byte*>(reply_allocation) +
                                     static_cast<size_t>(offsets_offset);
-                                uint32_t reply_code{};
-                                std::memcpy(&reply_code, response.data() + transaction_offset + 16,
-                                            sizeof(reply_code));
                                 if (command == winand::ipc::binder::kernel::br_reply &&
-                                    reply_code == 2 && data_size >= 2 * sizeof(uint32_t) +
+                                    data_size >= 2 * sizeof(uint32_t) +
                                         sizeof(winand::ipc::binder::ActivityLaunchReplyHeader)) {
                                     uint32_t launch_magic{};
                                     std::memcpy(&launch_magic, parcel_data + 2 * sizeof(uint32_t),

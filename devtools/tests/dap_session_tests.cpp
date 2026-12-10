@@ -7,10 +7,12 @@
 #include <set>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -218,12 +220,32 @@ public:
         Check(Number(Event(L"process"), {L"body", L"systemProcessId"}) == pid, "Process event PID");
         return pid;
     }
-    double Stop(std::wstring_view reason) {
-        const auto event = Take([](const Value& value) {
-            if (value.string({L"type"}) != L"event") return false;
-            const auto name = value.string({L"event"});
-            return name == L"stopped" || name == L"exited" || name == L"terminated";
-        });
+    double Stop(std::wstring_view reason, bool ignore_initial_loader_breakpoint = false,
+                bool accept_initial_loader_breakpoint_as_entry = false) {
+        Value event;
+        for (;;) {
+            event = Take([](const Value& value) {
+                if (value.string({L"type"}) != L"event") return false;
+                const auto name = value.string({L"event"});
+                return name == L"stopped" || name == L"exited" || name == L"terminated";
+            });
+            if (!ignore_initial_loader_breakpoint ||
+                String(event, {L"event"}) != L"stopped" ||
+                String(event, {L"body", L"reason"}) != L"exception" ||
+                !String(event, {L"body", L"description"}).starts_with(L"Exception 0x80000003"))
+                break;
+            const auto thread = Number(event, {L"body", L"threadId"});
+            const auto frames = Items(Call(L"stackTrace", {{L"threadId", Value{thread}}}),
+                                      {L"stackFrames"});
+            const bool loader_breakpoint = !frames.empty() &&
+                String(frames.front(), {L"name"}) == L"RtlFindSetBitsAndClearEx" &&
+                String(frames.front(), {L"source", L"path"}).find(L"\\ntdll") !=
+                    std::wstring::npos;
+            if (!loader_breakpoint) break;
+            if (accept_initial_loader_breakpoint_as_entry && reason == L"entry")
+                return thread;
+            Call(L"continue", {{L"threadId", Value{thread}}});
+        }
         if (String(event, {L"event"}) != L"stopped") {
             auto detail = winand::JsonSerializer::Serialize(event);
             for (const auto& pending : pending_) {
@@ -818,11 +840,16 @@ void ArtStartup(const std::filesystem::path& adapter, const std::filesystem::pat
     DapSession session(adapter, tcp, 90s);
     session.Call(L"initialize",{{L"adapterID",Text(L"winand")},{L"linesStartAt1",Value{true}},
         {L"columnsStartAt1",Value{true}},{L"pathFormat",Text(L"path")}});
+    session.Event(L"initialized");
+    // Breezy's startup probes optional Conscrypt classes with Class.forName;
+    // keep this VM/JDWP connectivity test focused on VMStart rather than
+    // stopping on that expected class-loader probe.
+    session.Call(L"setExceptionBreakpoints", {{L"filters", Value{Array{}}}});
     session.Call(L"launch",{{L"program",Text(program.wstring())},{L"stopOnEntry",Value{true}}});
-    session.Event(L"initialized"); session.Call(L"configurationDone");
-    const auto native = session.Stop(L"entry");
+    session.Call(L"configurationDone");
+    const auto native = session.Stop(L"entry", true, true);
     session.Call(L"continue", Thread(native));
-    const auto java = session.Stop(L"entry");
+    const auto java = session.Stop(L"entry", true);
     Check(java != native, "Expected Java VMStart after LLDB native entry");
     const auto sizes = session.Call(L"winand/jdwpIdSizes");
     for (const auto* key : {L"field", L"method", L"object", L"referenceType", L"frame"}) {
@@ -865,6 +892,11 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
         if (name == L"output") {
             const auto chunk = String(event, {L"body", L"output"});
             output += chunk;
+            if (output.find(L"Android WindowManager.addView failed while attaching") !=
+                std::wstring::npos) {
+                throw std::runtime_error("Android WindowManager rejected the first window: " +
+                    winand::encode_text(output, winand::Encoding::Utf8));
+            }
             if (chunk.find(L"Rendered the Android Activity through the software fallback at ") !=
                 std::wstring::npos) {
                 std::wcerr << L"Observed app.frame.rendered for process " << pid << L"\n";
@@ -880,11 +912,342 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
     }
 }
 
+struct WindowSearch {
+    DWORD process = 0;
+    HWND result = nullptr;
+};
+
+BOOL CALLBACK FindProcessWindow(HWND window, LPARAM parameter) {
+    auto& search = *reinterpret_cast<WindowSearch*>(parameter);
+    DWORD process = 0;
+    ::GetWindowThreadProcessId(window, &process);
+    RECT client{};
+    if (process == search.process && ::IsWindowVisible(window) &&
+        ::GetClientRect(window, &client) && client.right >= 900 && client.bottom >= 650)
+        search.result = window;
+    return search.result ? FALSE : TRUE;
+}
+
+HWND WaitForProcessWindow(DWORD process) {
+    const auto deadline = std::chrono::steady_clock::now() + 60s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        WindowSearch search{process};
+        ::EnumWindows(FindProcessWindow, reinterpret_cast<LPARAM>(&search));
+        if (search.result) return search.result;
+        ::Sleep(100);
+    }
+    return nullptr;
+}
+
+struct ClientCapture {
+    int width = 0;
+    int height = 0;
+    std::vector<std::uint32_t> pixels;
+};
+
+ClientCapture CaptureClient(HWND window, const std::filesystem::path& save_to = {}) {
+    RECT client{};
+    if (!::IsWindow(window) || !::GetClientRect(window, &client)) return {};
+    POINT origin{0, 0};
+    if (!::ClientToScreen(window, &origin)) return {};
+    const int width = client.right - client.left;
+    const int height = client.bottom - client.top;
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return {};
+    HDC screen = ::GetDC(nullptr);
+    if (!screen) return {};
+    HDC memory = ::CreateCompatibleDC(screen);
+    HBITMAP bitmap = memory ? ::CreateCompatibleBitmap(screen, width, height) : nullptr;
+    if (!memory || !bitmap) {
+        if (bitmap) ::DeleteObject(bitmap);
+        if (memory) ::DeleteDC(memory);
+        ::ReleaseDC(nullptr, screen);
+        return {};
+    }
+    const auto previous = ::SelectObject(memory, bitmap);
+    const bool copied = ::BitBlt(memory, 0, 0, width, height, screen,
+        origin.x, origin.y, SRCCOPY | CAPTUREBLT) != FALSE;
+    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width) * height);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    ::SelectObject(memory, previous);
+    const int lines = copied ? ::GetDIBits(memory, bitmap, 0, height, pixels.data(), &info,
+        DIB_RGB_COLORS) : 0;
+    ::DeleteObject(bitmap);
+    ::DeleteDC(memory);
+    ::ReleaseDC(nullptr, screen);
+    if (lines != height) return {};
+    if (!save_to.empty()) {
+        BITMAPFILEHEADER file_header{};
+        file_header.bfType = 0x4d42;
+        file_header.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+        file_header.bfSize = file_header.bfOffBits +
+            static_cast<DWORD>(pixels.size() * sizeof(std::uint32_t));
+        std::ofstream output(save_to, std::ios::binary | std::ios::trunc);
+        if (output) {
+            output.write(reinterpret_cast<const char*>(&file_header), sizeof(file_header));
+            output.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(info.bmiHeader));
+            output.write(reinterpret_cast<const char*>(pixels.data()),
+                static_cast<std::streamsize>(pixels.size() * sizeof(std::uint32_t)));
+            if (!output) return {};
+        } else return {};
+    }
+    return {width, height, std::move(pixels)};
+}
+
+[[maybe_unused]] std::size_t ChangedPixels(const ClientCapture& first, const ClientCapture& second) {
+    if (!first.width || first.width != second.width || first.height != second.height ||
+        first.pixels.size() != second.pixels.size()) return 0;
+    std::size_t changed = 0;
+    for (std::size_t index = 0; index < first.pixels.size(); ++index)
+        changed += first.pixels[index] != second.pixels[index];
+    return changed;
+}
+
+[[maybe_unused]] std::size_t ChangedPixelsInTopBand(const ClientCapture& first, const ClientCapture& second) {
+    if (!first.width || first.width != second.width || first.height != second.height ||
+        first.pixels.size() != second.pixels.size()) return 0;
+    const int band_height = (std::min)(first.height / 4, 160);
+    std::size_t changed = 0;
+    for (int y = 0; y < band_height; ++y) {
+        const auto start = static_cast<std::size_t>(y) * first.width;
+        for (int x = 0; x < first.width; ++x)
+            changed += first.pixels[start + x] != second.pixels[start + x];
+    }
+    return changed;
+}
+
+[[maybe_unused]] bool IsLightContentCenter(const ClientCapture& capture) {
+    if (!capture.width || !capture.height || capture.pixels.empty()) return false;
+    const auto center = capture.pixels[static_cast<std::size_t>(capture.height / 2) *
+        capture.width + capture.width / 2];
+    return (center & 0xff) > 230 && ((center >> 8) & 0xff) > 230 &&
+        ((center >> 16) & 0xff) > 230;
+}
+
+[[maybe_unused]] ClientCapture WaitForStableCapture(HWND window, std::chrono::seconds timeout = 8s,
+                                   bool wait_for_content = false) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    ClientCapture previous;
+    unsigned stable_samples = 0;
+    while (std::chrono::steady_clock::now() < deadline) {
+        ::Sleep(100);
+        auto current = CaptureClient(window);
+        if (current.pixels.empty()) return {};
+        if (current.width == previous.width && current.height == previous.height &&
+            current.pixels == previous.pixels) {
+            if (++stable_samples >= 3 && (!wait_for_content || IsLightContentCenter(current)))
+                return current;
+        } else {
+            stable_samples = 0;
+        }
+        previous = std::move(current);
+    }
+    return previous;
+}
+
+void BreezyInteraction(const std::filesystem::path& adapter,
+                       const std::filesystem::path& program, bool tcp) {
+    const auto data_root = std::filesystem::temp_directory_path() /
+        (L"winand-art-interaction-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+         std::to_wstring(::GetTickCount64()));
+    const DWORD previous_data_length = ::GetEnvironmentVariableW(L"WINAND_DATA", nullptr, 0);
+    std::wstring previous_data(previous_data_length, L'\0');
+    if (previous_data_length) {
+        const DWORD copied = ::GetEnvironmentVariableW(L"WINAND_DATA",
+            previous_data.data(), previous_data_length);
+        Check(copied > 0 && copied < previous_data_length, "Read prior WINAND_DATA");
+        previous_data.resize(copied);
+    }
+    const bool had_previous_data = previous_data_length != 0;
+    std::filesystem::create_directories(data_root);
+    Check(::SetEnvironmentVariableW(L"WINAND_DATA", data_root.c_str()) != FALSE,
+        "Set isolated WINAND_DATA");
+
+    DapSession session(adapter, tcp, 30s);
+    session.Initialize();
+    session.Call(L"launch", {{L"program", Text(std::filesystem::absolute(program).wstring())},
+        {L"noDebug", Value{true}}, {L"stopOnEntry", Value{false}}});
+    session.Call(L"configurationDone");
+    const auto pid = static_cast<DWORD>(Number(session.Event(L"process"),
+        {L"body", L"systemProcessId"}));
+    Handle target(::OpenProcess(SYNCHRONIZE, FALSE, pid));
+    Check(target.value != nullptr, "Open Breezy Weather process");
+    HWND window = WaitForProcessWindow(pid);
+    Check(window != nullptr, "Find visible Breezy Weather host window");
+
+    std::wstring output;
+    const auto startup_deadline = std::chrono::steady_clock::now() + 180s;
+    for (;;) {
+        if (std::chrono::steady_clock::now() >= startup_deadline) {
+            throw std::runtime_error(
+                "Timed out waiting for Breezy Weather's first frame. Output: " +
+                winand::encode_text(output, winand::Encoding::Utf8));
+        }
+        Value event;
+        try {
+            event = session.NextEvent(5s);
+        } catch (const std::runtime_error& failure) {
+            if (std::string_view(failure.what()).starts_with("DAP message timeout")) continue;
+            throw;
+        }
+        if (String(event, {L"event"}) == L"output") {
+            output += String(event, {L"body", L"output"});
+            if (output.find(L"Android WindowManager.addView failed while attaching") !=
+                std::wstring::npos) {
+                throw std::runtime_error("Android WindowManager rejected the first window: " +
+                    winand::encode_text(output, winand::Encoding::Utf8));
+            }
+            if (output.find(L"Rendered the Android Activity through the software fallback at ") !=
+                std::wstring::npos) break;
+        } else if (String(event, {L"event"}) == L"exited" ||
+                   String(event, {L"event"}) == L"terminated") {
+            throw std::runtime_error("Breezy Weather exited before its first frame: " +
+                winand::encode_text(output, winand::Encoding::Utf8));
+        }
+    }
+
+    if (!::IsWindow(window)) {
+        DWORD exit_code = 0;
+        ::GetExitCodeProcess(target.value, &exit_code);
+        throw std::runtime_error("Breezy Weather host HWND closed before capture (pid " +
+            std::to_string(pid) + ", exit " + std::to_string(exit_code) + "). Output: " +
+            winand::encode_text(output, winand::Encoding::Utf8));
+    }
+    const auto frame_fingerprint = [&output](std::uint64_t generation)
+        -> std::optional<std::uint64_t> {
+        const auto prefix = L"Produced a software frame for Activity generation " +
+            std::to_wstring(generation) + L"; fingerprint=";
+        const auto start = output.find(prefix);
+        if (start == std::wstring::npos) return std::nullopt;
+        const auto digits = start + prefix.size();
+        const auto end = output.find(L';', digits);
+        if (end == std::wstring::npos) return std::nullopt;
+        try {
+            return std::stoull(output.substr(digits, end - digits));
+        } catch (...) {
+            return std::nullopt;
+        }
+    };
+    const auto frame_metric = [&output](std::uint64_t generation,
+                                        std::wstring_view metric)
+        -> std::optional<std::uint64_t> {
+        const auto prefix = L"Produced a software frame for Activity generation " +
+            std::to_wstring(generation) + L"; fingerprint=";
+        const auto frame = output.find(prefix);
+        if (frame == std::wstring::npos) return std::nullopt;
+        const auto metric_start = output.find(metric, frame + prefix.size());
+        if (metric_start == std::wstring::npos) return std::nullopt;
+        const auto digits = metric_start + metric.size();
+        const auto end = output.find_first_not_of(L"0123456789", digits);
+        if (digits == end) return std::nullopt;
+        try {
+            return std::stoull(output.substr(digits,
+                (end == std::wstring::npos ? output.size() : end) - digits));
+        } catch (...) {
+            return std::nullopt;
+        }
+    };
+    const auto initial_fingerprint = frame_fingerprint(1);
+    Check(initial_fingerprint.has_value(),
+        "Breezy Weather's initial Activity software frame was not fingerprinted");
+    const auto initial_do_frame_count = frame_metric(1, L"doFrameCount=");
+    Check(initial_do_frame_count.has_value(),
+        "Breezy Weather's initial Activity frame did not report Choreographer progress");
+    const auto initial_frame_time = frame_metric(1, L"frameTimeNanos=");
+    Check(initial_frame_time.has_value(),
+        "Breezy Weather's initial Activity frame did not report its Choreographer timestamp");
+    RECT client{};
+    Check(::GetClientRect(window, &client) != FALSE, "Read Breezy Weather client area");
+    const int x = (client.right - client.left) / 2;
+    const int clicked_y = (client.bottom - client.top) * 44 / 100;
+    const LPARAM click_position = MAKELPARAM(static_cast<short>(x),
+        static_cast<short>(clicked_y));
+    Check(::PostMessageW(window, WM_MOUSEMOVE, 0, click_position) != FALSE,
+        "Post Breezy Weather pointer move to the host window");
+    Check(::PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, click_position) != FALSE,
+        "Post Breezy Weather mouse down to the host window");
+    ::Sleep(150);
+    Check(::PostMessageW(window, WM_LBUTTONUP, 0, click_position) != FALSE,
+        "Post Breezy Weather mouse up to the host window");
+    ::Sleep(500);
+    const auto interaction_deadline = std::chrono::steady_clock::now() + 15s;
+    bool button_down_dispatched = false;
+    bool search_activity_launched = false;
+    bool search_activity_frame_produced = false;
+    bool later_choreographer_frame_seen = false;
+    const auto later_choreographer_sequence =
+        L"Choreographer completed doFrame sequence " +
+        std::to_wstring(*initial_do_frame_count + 1);
+    while ((!button_down_dispatched || !search_activity_launched ||
+            !search_activity_frame_produced || !later_choreographer_frame_seen) &&
+           std::chrono::steady_clock::now() < interaction_deadline) {
+        Value event;
+        try {
+            event = session.NextEvent(2s);
+        } catch (const std::runtime_error& failure) {
+            if (std::string_view(failure.what()).starts_with("DAP message timeout")) continue;
+            throw;
+        }
+        if (String(event, {L"event"}) == L"output") {
+            output += String(event, {L"body", L"output"});
+            button_down_dispatched = output.find(L"Win32 input kind 1 at (") != std::wstring::npos &&
+                output.find(L"value=1 via ViewRootImpl.processRawInputEvent") != std::wstring::npos;
+            search_activity_launched = output.find(
+                L"Activity launched: org.breezyweather.ui.search.SearchActivity") != std::wstring::npos;
+            search_activity_frame_produced = frame_fingerprint(2).has_value();
+            later_choreographer_frame_seen = output.find(later_choreographer_sequence) !=
+                std::wstring::npos;
+        } else if (String(event, {L"event"}) == L"exited" ||
+                   String(event, {L"event"}) == L"terminated") {
+            break;
+        }
+    }
+
+    const auto search_fingerprint = frame_fingerprint(2);
+    const auto search_do_frame_count = frame_metric(2, L"doFrameCount=");
+    session.Finish();
+    Check(::WaitForSingleObject(target.value, 10000) == WAIT_OBJECT_0,
+        "Breezy Weather did not stop after DAP disconnect");
+    ::SetEnvironmentVariableW(L"WINAND_DATA",
+        had_previous_data ? previous_data.c_str() : nullptr);
+    std::filesystem::remove_all(data_root);
+    {
+        std::wofstream transcript(std::filesystem::temp_directory_path() /
+            L"winand-breezy-interaction-output.txt", std::ios::trunc);
+        transcript << output;
+    }
+    Check(button_down_dispatched && search_activity_launched && search_fingerprint.has_value() &&
+          search_do_frame_count.has_value(), ("Breezy Weather did not report the Android button dispatch, location-search Activity launch, and new Activity frame production. Output: " +
+        winand::encode_text(output, winand::Encoding::Utf8)).c_str());
+    Check(*initial_fingerprint != *search_fingerprint,
+        "Location search Activity frame fingerprint did not change from the launcher frame");
+    Check(later_choreographer_frame_seen,
+        "Choreographer did not complete a newer doFrame after the Breezy input transition");
+    const auto next_sequence_at = output.find(later_choreographer_sequence);
+    const auto next_time_at = output.find(L" at frameTimeNanos=", next_sequence_at);
+    Check(next_time_at != std::wstring::npos,
+        "The post-input Choreographer frame did not report its vsync timestamp");
+    const auto next_time_begin = next_time_at + std::wstring_view(L" at frameTimeNanos=").size();
+    const auto next_time_end = output.find_first_not_of(L"0123456789", next_time_begin);
+    const auto next_frame_time = std::stoull(output.substr(next_time_begin,
+        (next_time_end == std::wstring::npos ? output.size() : next_time_end) - next_time_begin));
+    Check(next_frame_time > *initial_frame_time,
+        "Choreographer's post-input frame timestamp did not advance");
+    std::wcerr << L"Observed Breezy Weather click at client (" << x << L"," << clicked_y
+               << L") in " << client.right - client.left << L"x" << client.bottom - client.top
+               << L", Android ViewRootImpl dispatch, SearchActivity launch, and changed software-frame fingerprint.\n";
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        Check(argc >= 3, "Usage: dap_session_tests adapter program [--native|--stop|--source-step|--inspection|--exception|--jdwp|--art|--wait-event name] [--tcp] [--source path] [expected-event]");
+        Check(argc >= 3, "Usage: dap_session_tests adapter program [--native|--stop|--source-step|--inspection|--exception|--jdwp|--art|--wait-event name|--breezy-interaction] [--tcp] [--source path] [expected-event]");
         Winsock winsock;
         const auto adapter = std::filesystem::absolute(argv[1]);
         const auto program = std::filesystem::absolute(argv[2]);
@@ -914,6 +1277,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (mode == L"--inspection") NativeInspection(adapter, program, source, tcp);
         else if (mode == L"--exception") UnhandledException(adapter, program, tcp);
         else if (mode == L"--wait-event") WaitForRuntimeEvent(adapter, program, expected, tcp);
+        else if (mode == L"--breezy-interaction") BreezyInteraction(adapter, program, tcp);
         else { Check(mode.empty() || mode == L"--native", "Unknown test mode"); Diagnostic(adapter, program, source, mode == L"--native", tcp, expected); }
         return 0;
     } catch (const std::exception& failure) { std::cerr << failure.what() << '\n'; return 1; }

@@ -143,6 +143,14 @@ constexpr int AndroidPointerToolType(const MousePointerEvent& event) noexcept {
     return event.generic ? 3 : 1; // MOUSE / FINGER.
 }
 
+constexpr int AndroidWheelAxis(bool horizontal) noexcept {
+    return horizontal ? 10 : 9; // AXIS_HSCROLL / AXIS_VSCROLL.
+}
+
+constexpr float AndroidWheelDistance(int windows_delta) noexcept {
+    return static_cast<float>(windows_delta) / 120.0f;
+}
+
 class MousePointerState final {
 public:
     MousePointerEvent Move(std::uint64_t event_time) const noexcept {

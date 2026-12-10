@@ -324,6 +324,154 @@ bool broker_provides_surface_composer_event_channel(const winand::ipc::BrokerLea
     if (connection_exception || connection_type != 0x73682a85 || connection_handle == 0)
         return fail("display event connection Binder was not returned");
 
+    std::vector<std::byte> composer_client_request;
+    append_test_u32(composer_client_request, 0);
+    append_test_u32(composer_client_request, UINT32_MAX);
+    append_test_interface_token(composer_client_request, u"android.gui.ISurfaceComposer");
+    const auto composer_client_reply = lease.Exchange(service_manager_transaction(
+        3, composer_client_request, {}, composer_handle));
+    if (composer_client_reply.size() < sizeof(BinderTransportReply) + 72 + 28)
+        return fail("createConnection reply was truncated");
+    BinderTransportReply composer_client_header{};
+    std::memcpy(&composer_client_header, composer_client_reply.data(),
+                sizeof(composer_client_header));
+    const size_t composer_client_parcel = sizeof(composer_client_header) +
+        composer_client_header.read_bytes;
+    uint32_t composer_client_exception{}, composer_client_type{}, composer_client_handle{};
+    std::memcpy(&composer_client_exception,
+                composer_client_reply.data() + composer_client_parcel, 4);
+    std::memcpy(&composer_client_type,
+                composer_client_reply.data() + composer_client_parcel + 4, 4);
+    std::memcpy(&composer_client_handle,
+                composer_client_reply.data() + composer_client_parcel + 12, 4);
+    if (composer_client_header.status || composer_client_header.payload_bytes < 28 ||
+        composer_client_exception || composer_client_type != 0x73682a85 ||
+        !composer_client_handle) {
+        std::cerr << "createConnection status=" << composer_client_header.status
+                  << " bytes=" << composer_client_header.payload_bytes
+                  << " exception=" << composer_client_exception
+                  << " object=0x" << std::hex << composer_client_type
+                  << " handle=0x" << composer_client_handle << std::dec << '\n';
+        return fail("createConnection did not return an ISurfaceComposerClient Binder");
+    }
+
+    const auto client_descriptor_reply = lease.Exchange(service_manager_transaction(
+        UINT32_C(0x5f4e5446), {}, {}, composer_client_handle));
+    if (client_descriptor_reply.size() < sizeof(BinderTransportReply) + 72 + 4)
+        return fail("ISurfaceComposerClient descriptor reply was truncated");
+    BinderTransportReply client_descriptor_header{};
+    std::memcpy(&client_descriptor_header, client_descriptor_reply.data(),
+                sizeof(client_descriptor_header));
+    const size_t client_descriptor_parcel = sizeof(client_descriptor_header) +
+        client_descriptor_header.read_bytes;
+    const auto descriptor_size = client_descriptor_header.payload_bytes;
+    if (client_descriptor_header.status || descriptor_size < 4)
+        return fail("ISurfaceComposerClient descriptor query failed");
+    uint32_t descriptor_characters{};
+    std::memcpy(&descriptor_characters,
+                client_descriptor_reply.data() + client_descriptor_parcel, 4);
+    constexpr std::u16string_view client_descriptor = u"android.gui.ISurfaceComposerClient";
+    if (descriptor_characters != client_descriptor.size())
+        return fail("createConnection returned a Binder with the wrong interface descriptor");
+    std::u16string actual_descriptor(descriptor_characters, u'\0');
+    std::memcpy(actual_descriptor.data(),
+                client_descriptor_reply.data() + client_descriptor_parcel + 4,
+                actual_descriptor.size() * sizeof(char16_t));
+    if (actual_descriptor != client_descriptor)
+        return fail("createConnection returned a Binder with the wrong interface descriptor");
+
+    std::vector<std::byte> create_surface;
+    append_test_u32(create_surface, 0);
+    append_test_u32(create_surface, UINT32_MAX);
+    append_test_interface_token(create_surface, client_descriptor);
+    append_test_string16(create_surface, u"WinAnd root"); // writeUtf8AsUtf16 surface name.
+    append_test_u32(create_surface, 0); // Surface flags.
+    const uint64_t parent_offset = create_surface.size();
+    append_test_u32(create_surface, 0x73622a85); // Nullable parent Binder.
+    append_test_u32(create_surface, 0);
+    append_test_u64(create_surface, 0);
+    append_test_u64(create_surface, 0);
+    append_test_u32(create_surface, 0); // Null Binder stability.
+    append_test_u32(create_surface, 1); // Non-null LayerMetadata parcelable marker.
+    append_test_u32(create_surface, 1); // One LayerMetadata entry.
+    append_test_u32(create_surface, 2); // METADATA_WINDOW_TYPE.
+    append_test_u32(create_surface, 4); // Byte-vector length.
+    append_test_u32(create_surface, 1); // Window type value.
+    const std::array<uint64_t, 1> parent_offsets{parent_offset};
+    auto truncated_create_surface = create_surface;
+    truncated_create_surface.pop_back();
+    const auto truncated_create_surface_reply = lease.Exchange(service_manager_transaction(
+        1, truncated_create_surface, parent_offsets, composer_client_handle));
+    if (truncated_create_surface_reply.size() < sizeof(BinderTransportReply))
+        return fail("truncated createSurface request returned no Binder response");
+    BinderTransportReply truncated_create_surface_header{};
+    std::memcpy(&truncated_create_surface_header, truncated_create_surface_reply.data(),
+                sizeof(truncated_create_surface_header));
+    if (truncated_create_surface_header.status ||
+        truncated_create_surface_header.payload_bytes != 0)
+        return fail("truncated createSurface request produced a successful layer reply");
+    const auto create_surface_reply = lease.Exchange(service_manager_transaction(
+        1, create_surface, parent_offsets, composer_client_handle));
+    if (create_surface_reply.size() < sizeof(BinderTransportReply) + 72 + 84)
+        return fail("createSurface reply was truncated");
+    BinderTransportReply create_surface_header{};
+    std::memcpy(&create_surface_header, create_surface_reply.data(),
+                sizeof(create_surface_header));
+    const size_t create_surface_parcel = sizeof(create_surface_header) +
+        create_surface_header.read_bytes;
+    if (create_surface_header.status || create_surface_header.payload_bytes < 84)
+        return fail("ISurfaceComposerClient.createSurface failed");
+    uint32_t create_surface_exception{}, parcelable_present{}, parcelable_size{}, layer_handle_type{},
+        layer_handle{}, layer_id{};
+    std::memcpy(&create_surface_exception,
+                create_surface_reply.data() + create_surface_parcel, 4);
+    std::memcpy(&parcelable_present,
+                create_surface_reply.data() + create_surface_parcel + 4, 4);
+    std::memcpy(&parcelable_size,
+                create_surface_reply.data() + create_surface_parcel + 8, 4);
+    std::memcpy(&layer_handle_type,
+                create_surface_reply.data() + create_surface_parcel + 12, 4);
+    std::memcpy(&layer_handle,
+                create_surface_reply.data() + create_surface_parcel + 20, 4);
+    std::memcpy(&layer_id,
+                create_surface_reply.data() + create_surface_parcel + 40, 4);
+    if (create_surface_exception || parcelable_present != 1 || parcelable_size != 68 ||
+        layer_handle_type != 0x73682a85 || !layer_handle || layer_id == 0) {
+        std::cerr << "createSurface parcel exception=" << create_surface_exception
+                  << " present=" << parcelable_present
+                  << " size=" << parcelable_size
+                  << " payload=" << create_surface_header.payload_bytes
+                  << " object=0x" << std::hex << layer_handle_type
+                  << " handle=0x" << layer_handle << std::dec
+                  << " layerId=" << layer_id << '\n';
+        return fail("createSurface did not return a valid layer handle and id");
+    }
+    const auto layer_descriptor_reply = lease.Exchange(service_manager_transaction(
+        UINT32_C(0x5f4e5446), {}, {}, layer_handle));
+    if (layer_descriptor_reply.size() < sizeof(BinderTransportReply) + 72 + 4)
+        return fail("SurfaceFlinger layer-handle descriptor reply was truncated");
+    BinderTransportReply layer_descriptor_header{};
+    std::memcpy(&layer_descriptor_header, layer_descriptor_reply.data(),
+                sizeof(layer_descriptor_header));
+    const size_t layer_descriptor_parcel = sizeof(layer_descriptor_header) +
+        layer_descriptor_header.read_bytes;
+    if (layer_descriptor_header.status || layer_descriptor_header.payload_bytes < 4)
+        return fail("SurfaceFlinger layer-handle descriptor query failed");
+    uint32_t layer_descriptor_characters{};
+    std::memcpy(&layer_descriptor_characters,
+                layer_descriptor_reply.data() + layer_descriptor_parcel, 4);
+    constexpr std::u16string_view expected_layer_descriptor =
+        u"android.Layer.LayerHandle";
+    if (layer_descriptor_characters != expected_layer_descriptor.size() ||
+        layer_descriptor_header.payload_bytes <
+            4 + (expected_layer_descriptor.size() + 1) * sizeof(char16_t))
+        return fail("SurfaceFlinger returned the wrong layer-handle descriptor length");
+    std::u16string actual_layer_descriptor(layer_descriptor_characters, u'\0');
+    std::memcpy(actual_layer_descriptor.data(),
+        layer_descriptor_reply.data() + layer_descriptor_parcel + 4,
+        actual_layer_descriptor.size() * sizeof(char16_t));
+    if (actual_layer_descriptor != expected_layer_descriptor)
+        return fail("SurfaceFlinger returned the wrong layer-handle descriptor");
     std::vector<std::byte> steal_channel;
     append_test_u32(steal_channel, 0);
     append_test_u32(steal_channel, UINT32_MAX);
@@ -396,21 +544,50 @@ bool broker_provides_surface_composer_event_channel(const winand::ipc::BrokerLea
         return fail("WSASocket could not import receiver");
     }
     WSAPOLLFD wait{receiver, POLLRDNORM, 0};
-    const int ready = WSAPoll(&wait, 1, 2000);
-    std::array<std::byte, 224> event{};
-    const int received = ready > 0
-        ? recv(receiver, reinterpret_cast<char*>(event.data()), static_cast<int>(event.size()), 0)
-        : SOCKET_ERROR;
+    std::array<std::array<std::byte, 224>, 3> events{};
+    bool received_all = true;
+    for (auto& event : events) {
+        const int ready = WSAPoll(&wait, 1, 2000);
+        size_t received = 0;
+        while (ready > 0 && received < event.size()) {
+            const int result = recv(receiver,
+                reinterpret_cast<char*>(event.data() + received),
+                static_cast<int>(event.size() - received), 0);
+            if (result <= 0) {
+                received_all = false;
+                break;
+            }
+            received += static_cast<size_t>(result);
+        }
+        if (ready <= 0 || received != event.size()) {
+            received_all = false;
+            break;
+        }
+    }
     closesocket(receiver);
     WSACleanup();
-    if (received != static_cast<int>(event.size())) return fail("VSync event was not delivered");
-    uint32_t event_type{}, timeline_count{};
-    int64_t frame_interval{};
-    std::memcpy(&event_type, event.data(), sizeof(event_type));
-    std::memcpy(&frame_interval, event.data() + 32, sizeof(frame_interval));
-    std::memcpy(&timeline_count, event.data() + 44, sizeof(timeline_count));
-    return event_type == UINT32_C(0x7673796e) && frame_interval == 16'666'667 &&
-        timeline_count == 1 ? true : fail("VSync event payload is invalid");
+    if (!received_all) return fail("three consecutive VSync events were not delivered");
+    uint32_t previous_sequence{};
+    int64_t previous_timestamp{};
+    for (size_t index = 0; index < events.size(); ++index) {
+        const auto& event = events[index];
+        uint32_t event_type{}, sequence{}, timeline_count{};
+        int64_t timestamp{}, frame_interval{};
+        uint64_t vsync_id{};
+        std::memcpy(&event_type, event.data(), sizeof(event_type));
+        std::memcpy(&timestamp, event.data() + 16, sizeof(timestamp));
+        std::memcpy(&sequence, event.data() + 24, sizeof(sequence));
+        std::memcpy(&frame_interval, event.data() + 32, sizeof(frame_interval));
+        std::memcpy(&timeline_count, event.data() + 44, sizeof(timeline_count));
+        std::memcpy(&vsync_id, event.data() + 56, sizeof(vsync_id));
+        if (event_type != UINT32_C(0x7673796e) || frame_interval != 16'666'667 ||
+            timeline_count != 1 || vsync_id != sequence ||
+            (index && (sequence != previous_sequence + 1 || timestamp <= previous_timestamp)))
+            return fail("VSync sequence, timestamp, or payload is invalid");
+        previous_sequence = sequence;
+        previous_timestamp = timestamp;
+    }
+    return true;
 }
 
 void append_test_u32(std::vector<std::byte>& data, uint32_t value) {
@@ -451,16 +628,17 @@ bool typed_service_replies_match_aidl_wire_layout() {
         append_test_u32(request, 0);
         append_test_u64(request, 1);
         append_test_u64(request, 0);
+        append_test_u32(request, 12); // Binder stability metadata word.
         append_test_string16(request, package);
         append_test_u32(request, UINT32_MAX); // Null calling feature ID.
         append_test_u32(request, 1); // Non-null Intent.
-        append_test_u32(request, UINT32_MAX); // Null action.
-        append_test_u32(request, 0); // Null Uri.
-        append_test_u32(request, UINT32_MAX); // Null MIME type.
-        append_test_u32(request, UINT32_MAX); // Null identifier.
+        append_test_u32(request, UINT32_MAX); // Null action String8.
+        append_test_u32(request, 0); // Uri.NULL_TYPE_ID.
+        append_test_u32(request, UINT32_MAX); // Null MIME type String8.
+        append_test_u32(request, UINT32_MAX); // Null identifier String8.
         append_test_u32(request, 0); // Intent flags.
         append_test_u32(request, 0); // Extended flags.
-        append_test_u32(request, UINT32_MAX); // Null package override.
+        append_test_u32(request, UINT32_MAX); // Null Intent package String8.
         append_test_string16(request, package);
         append_test_string16(request, component);
         return request;
@@ -473,7 +651,7 @@ bool typed_service_replies_match_aidl_wire_layout() {
         uint64_t offsets_size = 0;
         uint64_t offsets_offset = 0;
         if (!BuiltinActivityTaskManager::ReplyWithController(
-                2, request, 0, reply, data_size, offsets_size, offsets_offset) ||
+                1, request, 0, reply, data_size, offsets_size, offsets_offset) ||
             data_size != reply.size() || offsets_size != 0 ||
             reply.size() < sizeof(winand::ipc::binder::ActivityLaunchReplyHeader) +
                 2 * sizeof(uint32_t)) {
@@ -497,7 +675,7 @@ bool typed_service_replies_match_aidl_wire_layout() {
         uint64_t offsets_size = 0;
         uint64_t offsets_offset = 0;
         if (BuiltinActivityTaskManager::ReplyWithController(
-                2, request, 0, reply, data_size, offsets_size, offsets_offset)) {
+                1, request, 0, reply, data_size, offsets_size, offsets_offset)) {
             std::cerr << "ActivityTaskManager accepted an out-of-package Activity launch\n";
             return false;
         }

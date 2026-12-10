@@ -258,6 +258,8 @@ struct BinderBrokerState : binder::BuiltinReplyContext {
     std::map<std::pair<uint32_t, uint64_t>, uint32_t> node_handles;
     std::map<std::pair<uint32_t, uint32_t>, uint64_t> handles;
     std::map<std::pair<uint32_t, uint32_t>, BinderDeathRegistration> death_notifications;
+    std::map<uint32_t, uint64_t> surface_composer_clients;
+    uint32_t next_surface_layer_id{1};
     std::map<std::u16string, std::vector<BinderServiceNotification>, std::less<>> notifications;
     std::map<uint32_t, uint32_t> next_handle;
     std::map<uint32_t, std::deque<BinderDelivery>> incoming;
@@ -268,6 +270,11 @@ struct BinderBrokerState : binder::BuiltinReplyContext {
 
     bool CreateDisplayEventChannel(uint32_t caller_pid,
         std::vector<std::byte>& parcel, BuiltinReplyMetadata& metadata) override;
+    bool CreateSurfaceComposerClient(uint32_t caller_pid,
+        std::vector<std::byte>& parcel, BuiltinReplyMetadata& metadata) override;
+    bool CreateSurfaceComposerLayer(uint32_t caller_pid, uint32_t client_handle,
+        std::string_view name, std::vector<std::byte>& parcel,
+        BuiltinReplyMetadata& metadata) override;
 
     const BinderServiceNode* local_node(uint32_t pid, uint64_t binder, uint64_t cookie,
                                         uint32_t flags, uint32_t stability = 12) {
@@ -365,6 +372,7 @@ struct BinderBrokerState : binder::BuiltinReplyContext {
     }
 
     void remove_process(uint32_t pid) {
+        surface_composer_clients.erase(pid);
         std::vector<uint64_t> dead_nodes;
         for (const auto& [node_id, node] : nodes) {
             if (node.owner_pid == pid) dead_nodes.push_back(node_id);
@@ -631,6 +639,96 @@ bool BinderBrokerState::CreateDisplayEventChannel(uint32_t caller_pid,
         sockets.first.release(), caller_pid);
     start_vsync_source(channel);
     display_event_channels.push_back(std::move(channel));
+    return true;
+}
+
+bool BinderBrokerState::CreateSurfaceComposerClient(uint32_t caller_pid,
+    std::vector<std::byte>& parcel, BuiltinReplyMetadata& metadata) {
+    if (!caller_pid) return false;
+    uint64_t node_id{};
+    if (const auto existing = surface_composer_clients.find(caller_pid);
+        existing != surface_composer_clients.end()) {
+        node_id = existing->second;
+    } else {
+        if (next_node_id == UINT64_MAX) return false;
+        BinderServiceNode client{};
+        client.id = next_node_id++;
+        client.owner_pid = caller_pid;
+        client.builtin_reply = &ReplyBuiltinService<binder::BuiltinSurfaceComposerClient>;
+        client.related_node_id = client.id;
+        node_id = client.id;
+        nodes.emplace(client.id, std::move(client));
+        surface_composer_clients.emplace(caller_pid, node_id);
+    }
+    const uint32_t client_handle = handle_for(caller_pid, node_id);
+    parcel.clear();
+    append_u32(parcel, 0); // AIDL no-exception marker.
+    const uint64_t object_position = parcel.size();
+    append_u32(parcel, binder::kernel::handle_object_type);
+    append_u32(parcel, 0);
+    append_u64(parcel, client_handle);
+    append_u64(parcel, 0);
+    append_u32(parcel, 12); // SYSTEM Binder stability.
+    metadata.data_size = parcel.size();
+    metadata.offsets_size = sizeof(uint64_t);
+    while (parcel.size() % alignof(uint64_t)) parcel.push_back(std::byte{0});
+    metadata.offsets_offset = parcel.size();
+    append_u64(parcel, object_position);
+    return true;
+}
+
+bool BinderBrokerState::CreateSurfaceComposerLayer(uint32_t caller_pid,
+    uint32_t client_handle, std::string_view name, std::vector<std::byte>& parcel,
+    BuiltinReplyMetadata& metadata) {
+    const auto client = surface_composer_clients.find(caller_pid);
+    if (!caller_pid || client == surface_composer_clients.end() ||
+        handle_for(caller_pid, client->second) != client_handle ||
+        next_node_id == UINT64_MAX || next_surface_layer_id == 0 ||
+        next_surface_layer_id > static_cast<uint32_t>(INT32_MAX) || name.empty() ||
+        name.size() > 1024)
+        return false;
+
+    const int utf16_size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+        name.data(), static_cast<int>(name.size()), nullptr, 0);
+    if (utf16_size <= 0) return false;
+    std::wstring converted_name(static_cast<size_t>(utf16_size), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(),
+            static_cast<int>(name.size()), converted_name.data(), utf16_size) != utf16_size)
+        return false;
+
+    BinderServiceNode layer{};
+    layer.id = next_node_id++;
+    layer.owner_pid = caller_pid;
+    layer.builtin_reply = &ReplyBuiltinService<binder::BuiltinSurfaceLayer>;
+    const uint32_t layer_id = next_surface_layer_id++;
+    const uint32_t layer_handle = handle_for(caller_pid, layer.id);
+    nodes.emplace(layer.id, std::move(layer));
+
+    parcel.clear();
+    binder::ParcelWriter writer(parcel);
+    writer.WriteU32(0); // AIDL no-exception marker.
+    writer.WriteU32(1); // Non-null CreateSurfaceResult parcelable.
+    const size_t parcelable_start = parcel.size();
+    writer.WriteU32(0); // Generated CreateSurfaceResult parcelable size.
+    const uint64_t object_position = parcel.size();
+    writer.WriteU32(binder::kernel::handle_object_type);
+    writer.WriteU32(0);
+    writer.WriteU64(layer_handle);
+    writer.WriteU64(0);
+    writer.WriteU32(12); // SYSTEM Binder stability.
+    writer.WriteU32(layer_id);
+    writer.WriteString16(std::u16string_view(
+        reinterpret_cast<const char16_t*>(converted_name.data()), converted_name.size()));
+    writer.WriteU32(0); // transformHint
+    const auto parcelable_size = static_cast<uint32_t>(parcel.size() - parcelable_start);
+    std::memcpy(parcel.data() + parcelable_start, &parcelable_size,
+                sizeof(parcelable_size));
+
+    metadata.data_size = parcel.size();
+    metadata.offsets_size = sizeof(uint64_t);
+    while (parcel.size() % alignof(uint64_t)) parcel.push_back(std::byte{0});
+    metadata.offsets_offset = parcel.size();
+    append_u64(parcel, object_position);
     return true;
 }
 

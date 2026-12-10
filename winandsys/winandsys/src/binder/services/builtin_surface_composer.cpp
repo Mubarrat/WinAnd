@@ -2,7 +2,10 @@
 
 #include "winand/binder/commands.hpp"
 
+#include <Windows.h>
+
 #include <chrono>
+#include <set>
 
 namespace winand::ipc::binder {
 namespace {
@@ -23,6 +26,59 @@ bool verify_token(std::span<const std::byte> parcel, uint32_t code,
     return false;
 }
 
+bool read_surface_request(std::span<const std::byte> parcel,
+                          std::string& name) {
+    ParcelReader reader(parcel);
+    if (!reader.VerifyInterfaceToken<"android.gui.ISurfaceComposerClient">())
+        return false;
+    const auto requested_name = reader.ReadString16();
+    const auto flags = reader.ReadI32();
+    if (!requested_name || requested_name.value->empty() ||
+        requested_name.value->size() > 1024 || !flags || reader.Remaining() < 28)
+        return false;
+    const int utf8_size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+        reinterpret_cast<const wchar_t*>(requested_name.value->data()),
+        static_cast<int>(requested_name.value->size()), nullptr, 0, nullptr, nullptr);
+    if (utf8_size <= 0) return false;
+    name.resize(static_cast<size_t>(utf8_size));
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+            reinterpret_cast<const wchar_t*>(requested_name.value->data()),
+            static_cast<int>(requested_name.value->size()), name.data(), utf8_size,
+            nullptr, nullptr) != utf8_size)
+        return false;
+
+    const auto binder_type = reader.ReadU32();
+    const auto binder_flags = reader.ReadU32();
+    const auto binder_value = reader.ReadU64();
+    const auto binder_cookie = reader.ReadU64();
+    const auto binder_stability = reader.ReadU32();
+    // Root surfaces currently have no parent. Reject non-null parents rather
+    // than returning a layer that silently loses its requested hierarchy.
+    if (!binder_type || !binder_flags || !binder_value || !binder_cookie ||
+        !binder_stability || *binder_type.value != kernel::binder_object_type ||
+        *binder_value.value != 0 || *binder_cookie.value != 0)
+        return false;
+
+    const auto metadata_present = reader.ReadU32();
+    if (!metadata_present || *metadata_present.value != 1) return false;
+    const auto metadata_count = reader.ReadI32();
+    if (!metadata_count || *metadata_count.value < 0 || *metadata_count.value > 256)
+        return false;
+    std::set<uint32_t> metadata_keys;
+    for (int32_t index = 0; index < *metadata_count.value; ++index) {
+        const auto key = reader.ReadU32();
+        const auto byte_count = reader.ReadI32();
+        if (!key || !byte_count || *byte_count.value < 0 ||
+            *byte_count.value > 65536 || !metadata_keys.insert(*key.value).second ||
+            !reader.Skip(static_cast<size_t>(*byte_count.value)))
+            return false;
+        const size_t padding = (4 - (static_cast<size_t>(*byte_count.value) & 3)) & 3;
+        if (!reader.Skip(padding)) return false;
+    }
+    if (reader.Remaining() != 0) return false;
+    return true;
+}
+
 } // namespace
 
 bool BuiltinSurfaceComposer::ReplyWithContext(uint32_t code,
@@ -37,6 +93,13 @@ bool BuiltinSurfaceComposer::ReplyWithContext(uint32_t code,
         return true;
     }
     if (code == UINT32_C(0x5f504e47)) return true;
+    if (code == 3) {
+        if (!verify_token(parcel, code, u"android.gui.ISurfaceComposer")) return false;
+        ParcelReader reader(parcel);
+        if (!reader.VerifyInterfaceToken<"android.gui.ISurfaceComposer">() ||
+            reader.Remaining() != 0) return false;
+        return context.CreateSurfaceComposerClient(caller_pid, result, metadata);
+    }
     if (code != 2 || !connection_handle ||
         !verify_token(parcel, code, u"android.gui.ISurfaceComposer")) return false;
 
@@ -118,6 +181,42 @@ bool BuiltinDisplayEventConnection::ReplyWithContext(uint32_t code,
         return true;
     }
     return false;
+}
+
+bool BuiltinSurfaceComposerClient::ReplyWithContext(uint32_t code,
+    std::span<const std::byte> parcel, std::vector<std::byte>& result,
+    uint32_t related_handle, uint32_t caller_pid, BuiltinReplyContext& context,
+    BuiltinReplyMetadata& metadata) {
+    result.clear();
+    if (code == UINT32_C(0x5f504e47)) return true;
+    if (code == UINT32_C(0x5f4e5446)) {
+        if (!parcel.empty()) return false;
+        ParcelWriter writer(result);
+        writer.WriteString16("android.gui.ISurfaceComposerClient");
+        metadata.data_size = result.size();
+        return true;
+    }
+    if (code != 1 || !related_handle) return false;
+    std::string name;
+    if (!read_surface_request(parcel, name)) return false;
+    return context.CreateSurfaceComposerLayer(caller_pid, related_handle, name,
+        result, metadata);
+}
+
+bool BuiltinSurfaceLayer::ReplyWithContext(uint32_t code,
+    std::span<const std::byte> parcel, std::vector<std::byte>& result,
+    uint32_t related_handle, uint32_t caller_pid, BuiltinReplyContext& context,
+    BuiltinReplyMetadata& metadata) {
+    static_cast<void>(related_handle);
+    static_cast<void>(caller_pid);
+    static_cast<void>(context);
+    result.clear();
+    if (code == UINT32_C(0x5f504e47)) return true;
+    if (code != UINT32_C(0x5f4e5446) || !parcel.empty()) return false;
+    ParcelWriter writer(result);
+    writer.WriteString16("android.Layer.LayerHandle");
+    metadata.data_size = result.size();
+    return true;
 }
 
 } // namespace winand::ipc::binder

@@ -108,6 +108,15 @@ void TestMousePointerState() {
         "A new pointer gesture did not complete with its matching up event");
 }
 
+void TestWheelAxes() {
+    using winand::runtime::AndroidWheelAxis;
+    using winand::runtime::AndroidWheelDistance;
+    Require(AndroidWheelAxis(false) == 9 && AndroidWheelAxis(true) == 10,
+        "vertical and horizontal Windows wheel input used the wrong Android axes");
+    Require(AndroidWheelDistance(120) == 1.0f && AndroidWheelDistance(-240) == -2.0f,
+        "wheel delta normalization lost Windows direction or notch magnitude");
+}
+
 } // namespace
 
 int main() {
@@ -116,6 +125,7 @@ int main() {
         TestKeyDownTimes();
         TestUtf16Input();
         TestMousePointerState();
+        TestWheelAxes();
     } catch (const std::exception& failure) {
         std::cerr << failure.what() << '\n';
         return EXIT_FAILURE;

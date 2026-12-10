@@ -41,21 +41,29 @@ Android window, graphics, and input pipelines remain in development.
 ## Project status
 
 **Milestone reached:** DevTools verifies Breezy Weather creating and resuming its
-launcher Activity and rendering a 1008×729 software frame into the visible
-Win32 window. One full-size window displays the packaged round icon while ART
-starts, then fades to the app frame. Startup still takes many seconds.
+launcher Activity, rendering a 1008×729 software frame, and opening the location
+search screen after a click on “Add a new location.” One full-size window
+displays the packaged round icon while ART starts, then fades to the app frame.
+Startup still takes many seconds.
 
 | Area | Current result |
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
 | ART and app launch | Staged Android 17 x86-64 ART starts in interpreter mode. The bridge loads the APK class loader and supported app native libraries, creates the app context, runs AndroidX Startup (skipping unavailable provider discovery), and resumes Breezy Weather's launcher Activity. The ELF loader has guarded dispatch for OAT `.odex` paths, but app OAT generation and translation plans are not yet produced or packaged. This is verified for Breezy Weather, not arbitrary apps. |
-| Rendering and input | The software Bitmap/Canvas path uploads the first Activity frame to the Win32 host. The current renderer constructs `ViewRootImpl` attachment state and dispatches input directly to the Activity; it does not implement Android's normal WindowManager/Surface/InputChannel pipeline. Breezy Weather's search interaction gate remains unverified. |
+| Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input is converted to Android events. When ViewRootImpl has no receiver, events enter its input stages through `processRawInputEvent`; the Breezy Weather click gate opens and presents location search, and sampled Choreographer timestamps advance after input. Native Android `InputChannel` transport, broad input coverage, and full Activity/window lifecycle remain incomplete. Same-process Activity transitions reuse one attached Window. Frames still use Bitmap/Canvas and CPU pixel extraction before D3D upload. Software redraw uses the synthetic display-vsync source. |
 | Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
-| GPU and JIT | Direct Android GPU rendering is not implemented. ART JIT remains disabled because generated code does not yet receive verified WinAnd FS/GS/syscall handling. |
+| GPU and JIT | ANGLE chromium_7258#3 can be pinned and optionally staged beside the runtime; a typed EGL/GLES subset is available as an ART unresolved-symbol fallback and passes guest-ELF D3D11 probes. Existing Android `libEGL.so`/GLES exports retain precedence, so this does not forward HWUI rendering calls. Android native-window/HWUI integration and DirectComposition GPU presentation are not implemented, and GPU requests still select software. ART JIT remains disabled because generated code does not yet receive verified WinAnd FS/GS/syscall handling. |
 
 See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics), the
-[Binder design](docs/design/2-nt-namespace-binder.md), and the
+[Binder design](docs/design/2-nt-namespace-binder.md),
+[interactive rendering design](docs/design/3-interactive-rendering-and-gpu-presentation.md), and the
 [roadmap](docs/ROADMAP.md) for evidence and remaining work.
+
+ANGLE is optional and is not fetched by normal CMake configure. Its x64 vcpkg
+manifest and exact revision are in [winandsys/angle](winandsys/angle/README.md).
+After installing that manifest, set `WINAND_ANGLE_PACKAGE_ROOT` to its
+installed root to stage ANGLE DLLs and the license notice. This enables the
+EGL bridge probes; it does not enable GPU rendering.
 
 The Windows CMake build downloads the x86-64 AOSP Cuttlefish image from
 `aosp-android-latest-release` and stages it under
@@ -230,23 +238,23 @@ supported protocol and remaining gaps.
 ## Current runtime work
 
 The current Breezy Weather path creates the app context and launcher Activity,
-resumes it, and uploads software-rendered frames into the Win32 window. Mouse,
-keyboard, and committed IME text are queued to the Android runtime thread and
-sent directly to the launcher Activity. ART startup, main-Looper dispatch,
-input handling, and software rendering run off the Win32 message thread.
-Completed software frames are borrowed until the UI thread uploads or drops
-them; the runtime waits for that acknowledgement before rendering into the same
-buffer again. D3D still uploads software-rendered pixels, so this removes one
-host copy but is not the direct-GPU rendering path.
-This is not yet the normal Android window/input pipeline: Android
-`InputChannel`/`ViewRootImpl` delivery and invalidation-driven Choreographer
-scheduling are incomplete. A 16 ms Win32 timer still requests frames, and
-swap-chain upload/presentation remains on the window thread. The search-screen
-interaction gate has not been verified.
+resumes it, and uploads software-rendered frames into the Win32 window. Win32
+mouse, wheel, keyboard, character, and IME events are converted to Android
+events. When ViewRootImpl has no receiver, the verified click path dispatches
+through the attached DecorView. The DevTools interaction gate clicks “Add a
+new location,” observes the SearchActivity launch, and confirms a newly
+presented frame containing the search UI. The runtime pumps
+the main Looper from the synthetic display-vsync source and requests an
+immediate software redraw after input. Completed frames are copied by the host
+before presentation, so `Present(1)` does not hold the Android runtime worker.
+The software path still uses Bitmap/Canvas and CPU pixel extraction. Same-
+process Activity transitions reuse one attached Window because the full
+WindowManager/Surface path is unavailable. Android `InputChannel` and gralloc
+integration are not implemented.
 
-Remaining work includes moving frame scheduling to Android Choreographer,
-implementing Android's input-channel pipeline, validating interactive input
-with Breezy Weather, implementing direct GPU presentation, generating and
+Remaining work includes completing Android's InputChannel and
+WindowManager/Surface integration, implementing direct GPU presentation,
+generating and
 translating app OAT files before adding a hash-keyed ART AOT cache, and safely
 translating JIT-generated code before enabling ART JIT. See the
 [roadmap](docs/ROADMAP.md) for current status and limitations.

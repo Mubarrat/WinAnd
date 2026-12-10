@@ -20,6 +20,7 @@ bool loop_continues = true;
 bool java_exception = false;
 int get_env_status = 0;
 int attach_status = 0;
+int detached_threads = 0;
 void* current_env = reinterpret_cast<void*>(2);
 void* expected_delete_env = nullptr;
 void* expected_vm = nullptr;
@@ -93,6 +94,12 @@ int BIONIC_CALL AttachCurrentThread(void* vm, void** env, void*) {
     return attach_status;
 }
 
+int BIONIC_CALL DetachCurrentThread(void* vm) {
+    Require(vm == expected_vm);
+    ++detached_threads;
+    return 0;
+}
+
 void* BIONIC_CALL NewGlobal(void*, void* object) { return object; }
 void BIONIC_CALL DeleteGlobal(void* env, void*) {
     Require(env == expected_delete_env);
@@ -101,7 +108,6 @@ void BIONIC_CALL DeleteGlobal(void* env, void*) {
 void BIONIC_CALL DeleteLocal(void*, void* reference) {
     Require(reference == loaded_apk_class || reference == app_context_class);
 }
-void* BIONIC_CALL GetPendingException(void*) { return nullptr; }
 void* BIONIC_CALL FindDexReporterClass(void*, const char* name) {
     Require(std::strcmp(name, "dalvik/system/BaseDexClassLoader") == 0);
     return dex_reporter_class;
@@ -237,6 +243,39 @@ unsigned char BIONIC_CALL LoopOnce(void*, void* type, void* method, const void* 
 }
 unsigned char BIONIC_CALL HasJavaException(void*) { return static_cast<unsigned char>(java_exception); }
 void BIONIC_CALL ClearJavaException(void*) { java_exception = false; }
+void* BIONIC_CALL GetPendingJavaException(void*) {
+    return java_exception ? reinterpret_cast<void*>(0x10) : nullptr;
+}
+void* BIONIC_CALL NewJavaLocalReference(void*, void* reference) { return reference; }
+void BIONIC_CALL DeleteJavaReference(void*, void*) {}
+void* BIONIC_CALL FindJavaClass(void*, const char* name) {
+    Require(std::strcmp(name, "android/util/Log") == 0);
+    return reinterpret_cast<void*>(0x20);
+}
+void* BIONIC_CALL GetJavaClass(void*, void*) { return reinterpret_cast<void*>(0x30); }
+void* BIONIC_CALL GetJavaMethod(void*, void*, const char* name, const char*) {
+    if (std::strcmp(name, "toString") == 0) return reinterpret_cast<void*>(0x40);
+    if (std::strcmp(name, "getCause") == 0) return reinterpret_cast<void*>(0x41);
+    return nullptr;
+}
+void* BIONIC_CALL GetJavaStaticMethod(void*, void*, const char* name, const char*) {
+    Require(std::strcmp(name, "getStackTraceString") == 0);
+    return reinterpret_cast<void*>(0x42);
+}
+void* BIONIC_CALL CallJavaObject(void*, void*, void* method, const void*) {
+    return method == reinterpret_cast<void*>(0x40) ? reinterpret_cast<void*>(0x50) : nullptr;
+}
+void* BIONIC_CALL CallJavaStaticObject(void*, void*, void*, const void*) {
+    return reinterpret_cast<void*>(0x51);
+}
+const char* BIONIC_CALL GetJavaStringChars(void*, void* string, unsigned char*) {
+    if (string == reinterpret_cast<void*>(0x50))
+        return "java.lang.IllegalStateException: FAILED_TRANSACTION";
+    if (string == reinterpret_cast<void*>(0x51))
+        return "java.lang.IllegalStateException: FAILED_TRANSACTION\n\tat android.view.ViewRootImpl.performTraversals";
+    return nullptr;
+}
+void BIONIC_CALL ReleaseJavaStringChars(void*, void*, const char*) {}
 
 } // namespace
 
@@ -276,6 +315,7 @@ int main() {
         void*** live_env = &current_env_functions;
         void* vm_table[8]{};
         vm_table[4] = reinterpret_cast<void*>(AttachCurrentThread);
+        vm_table[5] = reinterpret_cast<void*>(DetachCurrentThread);
         vm_table[6] = reinterpret_cast<void*>(GetEnv);
         void** vm_functions = vm_table;
         void*** vm = &vm_functions;
@@ -310,6 +350,7 @@ int main() {
         auto* env = &table_pointer;
         void* vm_table[8]{};
         vm_table[4] = reinterpret_cast<void*>(AttachCurrentThread);
+        vm_table[5] = reinterpret_cast<void*>(DetachCurrentThread);
         vm_table[6] = reinterpret_cast<void*>(GetEnv);
         void** vm_functions = vm_table;
         void*** vm = &vm_functions;
@@ -451,7 +492,17 @@ int main() {
         void* table[256]{};
         table[21] = reinterpret_cast<void*>(NewGlobal);
         table[22] = reinterpret_cast<void*>(DeleteGlobal);
-        table[15] = reinterpret_cast<void*>(GetPendingException);
+        table[15] = reinterpret_cast<void*>(GetPendingJavaException);
+        table[25] = reinterpret_cast<void*>(NewJavaLocalReference);
+        table[6] = reinterpret_cast<void*>(FindJavaClass);
+        table[31] = reinterpret_cast<void*>(GetJavaClass);
+        table[33] = reinterpret_cast<void*>(GetJavaMethod);
+        table[36] = reinterpret_cast<void*>(CallJavaObject);
+        table[113] = reinterpret_cast<void*>(GetJavaStaticMethod);
+        table[116] = reinterpret_cast<void*>(CallJavaStaticObject);
+        table[169] = reinterpret_cast<void*>(GetJavaStringChars);
+        table[170] = reinterpret_cast<void*>(ReleaseJavaStringChars);
+        table[23] = reinterpret_cast<void*>(DeleteJavaReference);
         table[39] = reinterpret_cast<void*>(SendEmptyMessage);
         table[119] = reinterpret_cast<void*>(LoopOnce);
         table[228] = reinterpret_cast<void*>(HasJavaException);
@@ -460,6 +511,7 @@ int main() {
         auto* env = &table_pointer;
         void* vm_table[8]{};
         vm_table[4] = reinterpret_cast<void*>(AttachCurrentThread);
+        vm_table[5] = reinterpret_cast<void*>(DetachCurrentThread);
         vm_table[6] = reinterpret_cast<void*>(GetEnv);
         void** vm_functions = vm_table;
         void*** vm = &vm_functions;
@@ -476,13 +528,25 @@ int main() {
         Require(session.SetMainLooperObjects(reinterpret_cast<void*>(2), reinterpret_cast<void*>(3),
             reinterpret_cast<void*>(4), reinterpret_cast<void*>(6), reinterpret_cast<void*>(5),
             0x1122334455667788LL, 17));
+        std::wstring wake_error;
+        get_env_status = 0;
+        attach_status = 0;
+        detached_threads = 0;
+        Require(session.WakeMainLooper(wake_error) && wake_error.empty());
+        Require(empty_messages == 1 && detached_threads == 0 && loop_dispatches == 0);
+        get_env_status = -2;
+        Require(session.WakeMainLooper(wake_error) && wake_error.empty());
+        Require(empty_messages == 2 && detached_threads == 1 && loop_dispatches == 0);
+        get_env_status = 0;
         Require(session.PumpMainLooper(pump_error) && pump_error.empty());
-        Require(empty_messages == 1 && loop_dispatches == 1);
+        Require(empty_messages == 2 && loop_dispatches == 1);
         loop_continues = false;
         Require(!session.PumpMainLooper(pump_error) && pump_error == L"Android's main Looper has quit.");
         Require(empty_messages == 2 && loop_dispatches == 2);
         java_exception = true;
         Require(!session.PumpMainLooper(pump_error));
         Require(!java_exception);
+        Require(pump_error.find(L"at android.view.ViewRootImpl.performTraversals") !=
+                std::wstring::npos);
     }
 }

@@ -1,0 +1,12 @@
+{
+  "name": "winand-angle-runtime",
+  "version-string": "1.0.0",
+  "dependencies": ["angle"],
+  "overrides": [
+    {
+      "name": "angle",
+      "version-string": "chromium_7258",
+      "port-version": 3
+    }
+  ]
+}

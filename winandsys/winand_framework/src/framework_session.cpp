@@ -56,7 +56,12 @@ int Session::Start(const WinAndGuestV1& guest, std::wstring& error) {
     }
     const auto get_engine = reinterpret_cast<WinAndGetAndroidEngineV1Fn>(
         GetProcAddress(module_, "WinAndGetAndroidEngineV1"));
-    engine_ = get_engine ? get_engine() : nullptr;
+    const auto get_engine_v2 = reinterpret_cast<WinAndGetAndroidEngineV2Fn>(
+        GetProcAddress(module_, "WinAndGetAndroidEngineV2"));
+    engine_v2_ = get_engine_v2 ? get_engine_v2() : nullptr;
+    if (engine_v2_ && engine_v2_->size >= sizeof(WinAndAndroidEngineV2))
+        engine_ = engine_v2_->engine_v1;
+    if (!engine_) engine_ = get_engine ? get_engine() : nullptr;
     if (!engine_ || engine_->size < sizeof(WinAndAndroidEngineV1) || !engine_->start ||
         !engine_->surface || !engine_->activity || !engine_->input || !engine_->frame || !engine_->stop) {
         error = L"The ART framework bridge does not implement the WinAnd Android engine V1 interface.";
@@ -83,6 +88,16 @@ void Session::Activity(WinAndActivityV1 state) const {
 
 void Session::Input(const WinAndInputV1& input) const {
     engine_->input(session_, &input);
+}
+
+void Session::Wake() const noexcept {
+    if (session_ && engine_v2_ && engine_v2_->size >= sizeof(WinAndAndroidEngineV2) &&
+        engine_v2_->wake)
+        engine_v2_->wake(session_);
+}
+
+bool Session::SupportsWake() const noexcept {
+    return engine_v2_ && engine_v2_->size >= sizeof(WinAndAndroidEngineV2) && engine_v2_->wake;
 }
 
 int Session::Frame(WinAndFrameV1& frame) const {

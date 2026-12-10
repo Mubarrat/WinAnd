@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include "art_input_dispatcher.h"
+#include "art_input_mapping.h"
 #include "art_vm_startup.h"
 
 #include <array>
@@ -133,7 +134,6 @@ bool FinishCall(void* env, std::wstring& error, const wchar_t* message) {
     error = message;
     return false;
 }
-
 void* CurrentViewRoot(void* env, void* activity, std::wstring& error) {
     auto* activity_class = FindClass(env, "android/app/Activity");
     auto* get_window = activity_class
@@ -167,7 +167,9 @@ void* CurrentViewRoot(void* env, void* activity, std::wstring& error) {
     return root;
 }
 
-bool QueueInputEvent(JavaVmSession& vm, void* root, void* event, std::wstring& error) {
+bool QueueInputEvent(JavaVmSession& vm, void* root, void* event,
+                     bool& used_view_root_raw_dispatch, std::wstring& error) {
+    used_view_root_raw_dispatch = false;
     auto* env = vm.env();
     const auto* table = *static_cast<void***>(env);
     auto* root_class = FindClass(env, "android/view/ViewRootImpl");
@@ -178,6 +180,15 @@ bool QueueInputEvent(JavaVmSession& vm, void* root, void* event, std::wstring& e
         ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(
             table[94])(env, root_class, "mHandler", "Landroid/view/ViewRootImpl$ViewRootHandler;")
         : nullptr;
+    auto* input_receiver_field = root_class
+        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(
+            table[94])(env, root_class, "mInputEventReceiver",
+                "Landroid/view/ViewRootImpl$WindowInputEventReceiver;")
+        : nullptr;
+    auto* input_receiver = input_receiver_field
+        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, void*)>(
+            table[95])(env, root, input_receiver_field)
+        : nullptr;
     auto* handler = handler_field
         ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, void*)>(
             table[95])(env, root, handler_field)
@@ -186,13 +197,32 @@ bool QueueInputEvent(JavaVmSession& vm, void* root, void* event, std::wstring& e
     auto* has_messages = handler_class
         ? GetMethod(env, handler_class, "hasMessages", "(I)Z") : nullptr;
     if (!FinishCall(env, error, L"Android ViewRootImpl input dispatch is unavailable.") ||
-        !root_class || !dispatch || !handler || !handler_class || !has_messages) {
+        !root_class || !dispatch || !handler || !handler_class || !has_messages ||
+        !input_receiver_field) {
         if (error.empty()) error = L"Android ViewRootImpl's input queue is unavailable.";
         return false;
     }
+    if (!input_receiver) {
+        // Keep Android's compatibility processing and ViewRootImpl stages even
+        // when WindowSession has not supplied a native InputChannel.
+        auto* process_raw = GetMethod(env, root_class, "processRawInputEvent",
+            "(Landroid/view/InputEvent;)V");
+        if (!process_raw || HasException(env)) {
+            if (HasException(env)) ClearException(env);
+            error = L"Android ViewRootImpl raw-input dispatch is unavailable.";
+            return false;
+        }
+        JValue raw_arguments[1]{};
+        raw_arguments[0].value.l = event;
+        CallVoid(env, root, process_raw, raw_arguments);
+        if (!FinishCall(env, error,
+                L"Android ViewRootImpl raw-input dispatch raised a Java exception."))
+            return false;
+        used_view_root_raw_dispatch = true;
+        return true;
+    }
     // dispatchInputEvent posts MSG_DISPATCH_INPUT_EVENT. Pump other already
-    // due main-Looper work until that exact handler message is delivered, so
-    // the frame following this input reflects its ViewRootImpl input stages.
+    // due main-Looper work until that exact handler message is delivered.
     JValue arguments[1]{};
     arguments[0].value.l = event;
     CallVoid(env, root, dispatch, arguments);
@@ -219,7 +249,6 @@ bool QueueInputEvent(JavaVmSession& vm, void* root, void* event, std::wstring& e
     }
     return true;
 }
-
 void Recycle(void* env, void* event, void* event_class) {
     if (!event) return;
     auto* recycle = GetMethod(env, event_class, "recycle", "()V");
@@ -231,6 +260,7 @@ void Recycle(void* env, void* event, void* event_class) {
 
 bool ArtInputDispatcher::Dispatch(JavaVmSession& vm, const WinAndInputV1& input,
                                   std::wstring& error) {
+    last_used_view_root_raw_dispatch_ = false;
     switch (input.kind) {
     case WinAndInputKindV1::PointerMove:
     case WinAndInputKindV1::PointerButton:
@@ -289,6 +319,8 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
     auto* tool_type_field = get_field(env, properties_class, "toolType", "I");
     auto* x_field = get_field(env, coords_class, "x", "F");
     auto* y_field = get_field(env, coords_class, "y", "F");
+    auto* pressure_field = get_field(env, coords_class, "pressure", "F");
+    auto* size_field = get_field(env, coords_class, "size", "F");
     if (properties && id_field)
         reinterpret_cast<SetIntField>(table[109])(env, properties, id_field, 0);
     if (coords && x_field)
@@ -297,6 +329,12 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
     if (coords && y_field)
         reinterpret_cast<SetFloatField>(table[111])(env, coords, y_field,
             static_cast<float>(input.y));
+    if (coords && pressure_field)
+        reinterpret_cast<SetFloatField>(table[111])(env, coords, pressure_field,
+            pointer_event.generic ? 0.0f : 1.0f);
+    if (coords && size_field)
+        reinterpret_cast<SetFloatField>(table[111])(env, coords, size_field,
+            pointer_event.generic ? 0.0f : 1.0f);
     auto* properties_array = reinterpret_cast<NewObjectArray>(table[172])(
         env, 1, properties_class, nullptr);
     auto* coords_array = reinterpret_cast<NewObjectArray>(table[172])(
@@ -307,6 +345,7 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
         reinterpret_cast<SetObjectArray>(table[174])(env, coords_array, 0, coords);
     if (!FinishCall(env, error, L"Android mouse pointer properties could not be initialized.") ||
         !properties || !coords || !id_field || !tool_type_field || !x_field || !y_field ||
+        !pressure_field || !size_field ||
         !properties_array || !coords_array) {
         if (error.empty()) error = L"Android mouse pointer properties are unavailable.";
         return false;
@@ -345,7 +384,8 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
         return false;
     }
     auto* root = CurrentViewRoot(env, vm.launcher_activity(), error);
-    if (!root || !QueueInputEvent(vm, root, event, error)) {
+    if (!root || !QueueInputEvent(vm, root, event,
+            last_used_view_root_raw_dispatch_, error)) {
         Recycle(env, event, motion_class);
         return false;
     }
@@ -363,6 +403,7 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
             std::array<wchar_t, 4097> class_name{};
             const int launch = take_launch(package.data(), static_cast<uint32_t>(package.size()),
                                            class_name.data(), static_cast<uint32_t>(class_name.size()));
+            std::fwprintf(stderr, L"[WinAnd ART] Pending Activity launch status=%d.\n", launch);
             if (launch < 0) {
                 error = L"The Android Activity launch request exceeded the supported component-name size.";
                 return false;
@@ -430,8 +471,8 @@ bool ArtInputDispatcher::DispatchWheel(JavaVmSession& vm, const WinAndInputV1& i
             static_cast<float>(input.y));
     const bool horizontal = (input.modifiers & 0x10000U) != 0;
     JValue axis_arguments[2]{};
-    axis_arguments[0].value.i = horizontal ? 10 : 9;
-    axis_arguments[1].value.f = static_cast<float>(input.value) / 120.0f;
+    axis_arguments[0].value.i = AndroidWheelAxis(horizontal);
+    axis_arguments[1].value.f = AndroidWheelDistance(input.value);
     if (coords) CallVoid(env, coords, set_axis, axis_arguments);
     auto* properties_array = reinterpret_cast<NewObjectArray>(table[172])(
         env, 1, properties_class, nullptr);
@@ -468,7 +509,8 @@ bool ArtInputDispatcher::DispatchWheel(JavaVmSession& vm, const WinAndInputV1& i
         return false;
     }
     auto* root = CurrentViewRoot(env, vm.launcher_activity(), error);
-    if (!root || !QueueInputEvent(vm, root, event, error)) {
+    if (!root || !QueueInputEvent(vm, root, event,
+            last_used_view_root_raw_dispatch_, error)) {
         CallVoid(env, event, recycle, nullptr);
         return false;
     }
@@ -523,7 +565,8 @@ bool ArtInputDispatcher::DispatchKey(JavaVmSession& vm, const WinAndInputV1& inp
         return false;
     }
     auto* root = CurrentViewRoot(env, vm.launcher_activity(), error);
-    if (!root || !QueueInputEvent(vm, root, event, error)) {
+    if (!root || !QueueInputEvent(vm, root, event,
+            last_used_view_root_raw_dispatch_, error)) {
         auto* recycle = GetMethod(env, key_class, "recycle", "()V");
         if (recycle) CallVoid(env, event, recycle, nullptr);
         return false;
@@ -601,7 +644,8 @@ bool ArtInputDispatcher::DispatchText(JavaVmSession& vm, const WinAndInputV1& in
         return false;
     }
     auto* root = CurrentViewRoot(env, vm.launcher_activity(), error);
-    if (!root || !QueueInputEvent(vm, root, event, error)) {
+    if (!root || !QueueInputEvent(vm, root, event,
+            last_used_view_root_raw_dispatch_, error)) {
         auto* recycle = GetMethod(env, key_class, "recycle", "()V");
         if (recycle) CallVoid(env, event, recycle, nullptr);
         return false;

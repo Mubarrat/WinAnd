@@ -2,9 +2,47 @@
 
 ## Status
 
-**Approved design; not implemented.** This document describes the two phase
-gates supplied for interactive rendering and hardware presentation. Approval
-does not mean either gate has passed. The mission refers to four phases,
+**Phase 1 is implemented for the verified Breezy touch route and synthetic
+vsync path; broader input coverage and Phase 2 remain incomplete.** The Windows
+DevTools gate clicks Breezy Weather's “Add a new location,” routes the event through
+`ViewRootImpl.processRawInputEvent` and its input stages, observes
+`SearchActivity`, and confirms a newly presented search frame. This fallback
+is used when the minimal WindowSession has not supplied an `InputChannel`; it
+does not create or exercise a native Android `InputChannel`. The Phase 1
+boundary passed 53/53 CTest tests. With Phase 2 EGL probes enabled, the current
+Windows Debug suite passes 55/55. Wheel, keyboard,
+character, IME, and general window lifecycle coverage remains incomplete.
+Phase 2 has an opt-in pinned ANGLE/D3D11 package, an ART symbol resolver hook,
+and guest-ABI probes:
+`AngleEglBridge` maps EGL display/config/context/pbuffer, D3D texture client
+buffer, device query, EGL current-context/config/surface/lifecycle calls,
+optional image/sync/damage entry points, and basic GLES clear/flush calls from
+real x86-64 ELF fixtures. Optional `eglGetProcAddress` pointers follow the
+extensions advertised by the active ANGLE display; the pinned D3D11 package
+does not advertise `EGL_KHR_fence_sync`. One probe creates the EGL device from a host D3D11 device, renders
+into a host-created BGRA texture, then verifies the host can enqueue a GPU copy
+and poll completion; test-only staging readback confirms the expected color.
+The fixture also renders on a worker while the host queues D3D copies on the
+same immediate context with `ID3D11Multithread` protection enabled; it passed
+ten consecutive focused runs. WinAnd's production host has not yet enabled
+and verified this protection for its runtime/window pipeline. `ArtLibraries` has
+an explicit ANGLE-first policy for supported `libhwui.so` EGL/GLES imports when
+GPU provider mode is enabled. Unsupported graphics imports fail rather than
+mixing providers; software mode and other importers retain guest dependency and
+Bionic precedence. Production GPU provider mode remains disabled until the
+native-window and complete HWUI paths are ready. GPU-requesting sessions
+initialize ANGLE against the host device after the surface callback. The bridge
+does not replace Android's exported `libEGL.so` API; full EGL/GLES forwarding,
+Android native-window integration, HWUI rendering, and DirectComposition host
+presentation are not implemented.
+The staged Android 17 `libhwui.so` has 139 distinct dynamic EGL/GLES imports;
+32 currently map to typed bridge wrappers and 107 remain unsupported. Missing
+calls include window-surface creation, native-client-buffer/fence APIs, and
+many GLES shader, buffer, framebuffer, texture, and uniform functions. The
+resolver's GPU-only `libhwui.so` policy fails closed for unsupported graphics
+imports. Production GPU provider mode remains disabled until the full import
+set and Android surface path are supported.
+The mission refers to four phases,
 but detailed requirements for Phases 3 and 4 have not been supplied; this
 design covers Phases 1 and 2 only.
 
@@ -19,21 +57,44 @@ CPU memory.
 - `winand_framework.dll` owns a Win32 window, a D3D11 composition swap chain,
   a DirectComposition visual, and a runtime worker thread. Win32 mouse,
   wheel, keyboard, character, and IME messages are queued to that worker.
-- `winand_art_bridge.dll` creates Android `MotionEvent` and `KeyEvent` objects
-  and sends them through `ViewRootImpl.dispatchInputEvent`. Text is committed
-  through the focused View's `InputConnection` when available. The dispatch
-  path does not create an Android `InputChannel`.
-- The runtime dispatches main-Looper work, uses `ViewRootImpl` state, draws the
-  DecorView to a software Bitmap, copies its pixels to a host buffer, and
-  returns that buffer to the Win32 thread for `UpdateSubresource` and
-  `Present(1)`. The host currently requests frames on a 16 ms timer.
+- `winand_art_bridge.dll` converts Win32 pointer, wheel, keyboard, character,
+  and IME input to Android `MotionEvent` and `KeyEvent` objects. When a
+  a `WindowInputEventReceiver` exists it queues through `ViewRootImpl`; when
+  the minimal WindowSession has no `InputChannel` receiver, the verified
+  Breezy pointer route calls `ViewRootImpl.processRawInputEvent`, entering its
+  input stages rather than calling DecorView dispatch methods directly.
+  Printable text is committed through the focused View's `InputConnection`
+  when available. The DevTools click gate passes through this fallback.
+- Same-process Activity transitions reuse the attached Window because a
+  second root cannot attach through the incomplete WindowSession. The runtime
+  pumps the main Looper against the synthetic display-vsync source, redraws
+  after input, draws the DecorView to a software Bitmap, and copies its pixels
+  to a host buffer. The runtime worker releases that buffer after the window
+  thread uploads it with `UpdateSubresource`, before `Present(1)`.
+- The host V2 runtime path does not use the 16 ms timer. Android input
+  invalidation requests an immediate frame; subsequent frame requests return
+  to the Looper/vsync wait. The software renderer still extracts Bitmap pixels
+  into CPU memory.
 - The Binder broker supplies a synthetic `DISPLAY_EVENT_VSYNC` stream. Its
   SurfaceComposer event channel sends ticks every 16 ms, and
-  `requestNextVsync` is accepted. WindowSession currently returns no input
-  channel. The Android WindowManager/Surface and gralloc path is incomplete.
+  `requestNextVsync` is accepted. `ISurfaceComposer.createConnection()` now
+  returns a per-caller broker-owned `ISurfaceComposerClient` endpoint. Its
+  `createSurface()` handles a null-parent request with validated
+  `LayerMetadata` and returns a broker-owned `android.Layer.LayerHandle` plus
+  layer ID. `WindowSession` still does not serialize a `SurfaceControl` in its
+  relayout result, and the layer is not attached to a compositor or buffer
+  producer; the Android `SurfaceControl`/BLAST rendering path remains
+  unavailable. WindowSession currently returns no input channel. `libbionic-win` has tested guest `AF_UNIX` `SOCK_SEQPACKET`
+  socketpair support for Android's intended transport, but no input-channel
+  endpoint is created or consumed by the runtime. The Android
+  WindowManager/Surface and gralloc path is incomplete.
 - Android 17 x86-64 EGL, GLES, `libhwui`, `libgui`, and `libnativewindow` ELF
-  files are staged. A Windows ANGLE EGL/GLES runtime is not currently wired
-  into CMake or staged beside WinAnd's Windows DLLs.
+  files are staged. The optional `WINAND_ANGLE_PACKAGE_ROOT` CMake path stages
+  the pinned ANGLE runtime DLLs and license notice beside the ART bridge. The
+  `ArtLibraries` resolver can now resolve the bridge's typed EGL/GLES subset.
+  The bridge is not initialized by normal app startup and the subset is not a
+  complete Android EGL/GLES implementation. Native-window integration, real
+  HWUI rendering, and DirectComposition GPU presentation remain unimplemented.
 
 ## Goals
 
@@ -73,9 +134,12 @@ builder-level design item to validate before committing to the backend.
 
 This route was selected by the user. It aligns with the named ANGLE/EGL to
 D3D11 path and reuses the host's existing D3D11 device and composition tree.
-It requires adding and staging the Windows ANGLE runtime and implementing the
-Android-facing window/buffer bridge; the presence of Android `*_angle.so` ELF
-files alone does not provide Windows D3D interop.
+The repository pins ANGLE chromium_7258#3 and can stage the Windows runtime
+when `WINAND_ANGLE_PACKAGE_ROOT` points at that x64 package. Typed guest
+wrappers are connected to the ART relocation resolver, but the production
+bridge is not initialized and the Android-facing window/buffer bridge is not
+implemented. Android `*_angle.so` ELF files alone do not provide Windows D3D
+interop.
 
 ### Alternative: direct shared GraphicBuffer textures
 
@@ -93,37 +157,48 @@ Bitmap readback. This is useful as the fallback and as the Phase 1 stepping
 stone, but it does not meet the Phase 2 hardware-rendering gate and is not the
 target architecture.
 
-## Phase 1 design
+## Phase 1 result and remaining limits
 
 ### Input
 
 - Keep Win32 message handling on the host window thread and queue bounded input
   records to the Android worker. Coalesce only consecutive pointer-move
   records; preserve button, key, wheel, and text ordering.
-- Continue using Android event objects with correct source, action, button
+- Android event objects carry the source, action, button
   state, timestamps, repeat count, modifier state, client coordinates, and
-  wheel axes. Deliver them on the Android thread through
-  `ViewRootImpl.dispatchInputEvent`, which enters ViewRootImpl's input-stage
-  queue. Deliver printable characters and IME result text through the focused
-  View's `InputConnection.commitText`.
+  wheel axes. They enter ViewRootImpl's input-stage queue through
+  `enqueueInputEvent` with no `InputEventReceiver`. Printable characters and
+  IME result text use the focused View's `InputConnection.commitText` when it
+  is available.
 - Keep host window procedures non-blocking. Do not run Java callbacks or wait
   for frame presentation in the Win32 message handler.
-- The automated interaction gate must exercise the real Win32 host and
-  Android dispatch path. It should click Breezy Weather's “Add a new
-  location” control, confirm input dispatch, and confirm a newly presented
-  frame whose captured content differs from the launcher frame.
+- **Implemented and verified:** the focused real-window gate posts mouse
+  messages to the real Win32 HWND, observes the ViewRootImpl raw-input route,
+  the `SearchActivity` launch, and a changed software-frame fingerprint. The
+  `IActivityTaskManager.startActivity` parser now follows the serialized
+  Intent field order used by the verified request.
+- **Partial:** the broker returns no native Android `InputChannel`, so the
+  runtime enters ViewRootImpl input stages with `processRawInputEvent`
+  directly. This is not native InputChannel transport. Wheel, keyboard,
+  character, IME composition, arbitrary Activity stacks, and normal window
+  lifecycle are not covered by the search click gate.
 
 ### Vsync and redraw
 
-- Keep the synthetic SurfaceComposer display-event channel as the source of
-  `DISPLAY_EVENT_VSYNC`; confirm event timestamps, sequence numbers, and
-  Choreographer delivery on the Android main Looper.
-- Let Android invalidation callbacks schedule `Choreographer.doFrame()` and
-  `ViewRootImpl` traversal. Do not use a periodic host timer to redraw an
-  unchanged hierarchy.
-- Replace timer-driven polling with a completed-buffer/frame-ready signal.
-  The Android worker should queue the completed frame to the host and resume
-  only after the host has safely retained or consumed the resource. A blocked
+- **Implemented for the software path:** the synthetic SurfaceComposer
+  display-event channel supplies `DISPLAY_EVENT_VSYNC`; the V2 host waits on
+  Android main-Looper work between frame requests and does not use the legacy
+  16 ms host timer. Input invalidation triggers a frame request.
+- **Implemented and verified:** the runtime samples
+  `Choreographer.getLastFrameTimeNanos()` after main-Looper dispatch, emits
+  advancing `doFrame` sequences, and confirms the location-search Activity
+  frame follows newer Choreographer work. Diagnostics sample the first three
+  frames and each 60th frame to avoid per-refresh logging overhead. The
+  software renderer draws the DecorView into a Bitmap and is not a GPU surface
+  renderer.
+- The Android worker queues each completed frame to the host and resumes after
+  the host consumes the software buffer, before the host's vsynced `Present(1)`
+  call. A blocked
   D3D `Present(1)` must not block Android input, Looper, or Choreographer
   work.
 - Keep resize, minimize, focus, detach, and teardown paths synchronized with
@@ -132,9 +207,17 @@ target architecture.
 
 ## Phase 2 design
 
-- Add a Windows ANGLE D3D11 dependency and stage the required DLLs beside the
-  runtime using the existing runtime dependency staging rules. Pin the ANGLE
-  version and document its license and architecture.
+- **Partially implemented:** pin the Windows ANGLE D3D11 dependency and stage
+  the required DLLs and copyright notice beside the runtime when explicitly
+  configured. The bridge's current typed subset resolves through `ArtLibraries`.
+  Production EGL initialization and HWUI use remain planned.
+- **Partially implemented:** `ISurfaceComposer.createConnection()` returns a
+  client Binder; `ISurfaceComposerClient.createSurface()` accepts a null-parent
+  request and returns a layer Binder identity and ID. The broker does not yet
+  create a compositor layer or a GraphicBufferProducer. Android 17
+  `ViewRootImpl` obtains its rendering `Surface` through a valid
+  `SurfaceControl` and `BLASTBufferQueue`, but WinAnd's `WindowSession` still
+  returns layout/configuration values without a window `SurfaceControl`.
 - Implement the Android-facing native-window and EGL integration required by
   the selected backend. This must connect real HWUI buffer production to a
   D3D11 resource; merely loading ANGLE or rendering an unrelated test triangle
@@ -154,16 +237,18 @@ target architecture.
 
 ### Phase 1
 
-- Build with the documented `build-ninja-clang-debug` preset and run the full
-  `ctest --test-dir build/winand --output-on-failure` suite.
-- Add focused tests for input ordering/coalescing, pointer capture cancellation,
+- [x] Build with the documented `build-ninja-clang-debug` preset and run the
+  full `ctest --test-dir build/winand --output-on-failure` suite.
+- [x] Add focused tests for input ordering/coalescing, pointer capture cancellation,
   wheel axes, key repeat/up state, UTF-16/IME commit, frame-request wakeups,
   and frame ownership across resize and shutdown.
-- Add a Windows DevTools/UI integration test that launches the Breezy Weather
-  package, captures the first visible frame, injects the click through the
-  actual Win32 host window, and verifies a changed presented frame after
-  Android input dispatch. A first-frame event alone is insufficient.
-- Re-run the existing Breezy Weather first-frame check and compare its window
+- [x] Add and pass a Windows DevTools/UI integration test that launches Breezy Weather,
+  posts click messages to the actual Win32 host HWND, observes Android input
+  dispatch and SearchActivity launch, verifies advancing Choreographer
+  `doFrame` timestamps, and confirms a changed software-frame fingerprint for
+  the new Activity. The test does not depend on desktop
+  occlusion or window activation.
+- [x] Re-run the existing Breezy Weather first-frame check and compare its window
   size, launcher Activity, and rendered baseline with the recorded pre-change
   result.
 
@@ -193,10 +278,10 @@ design index when this proposal is accepted.
 - The Windows ANGLE entry points and AOSP Android EGL/GLES ABI are different
   interfaces. A small Windows build/runtime spike must prove the guest-to-host
   EGL boundary before the full renderer is implemented.
-- Android's current WindowSession reply returns no `InputChannel`, and
-  `ViewRootImpl` attachment is partial. Confirm whether direct
-  `dispatchInputEvent` is sufficient for the Compose interaction gate or if a
-  paired InputChannel and receiver must be added.
+- Android's current WindowSession reply returns no `InputChannel`. The
+  `ViewRootImpl.processRawInputEvent` route passes the Compose click gate, but keyboard
+  focus, IME composition, additional windows, and general Activity lifecycle
+  still need tests before treating it as a complete input/window path.
 - A shared D3D resource must be synchronized across the ANGLE and WinAnd host
   threads without retaining a borrowed resource past its producer lifetime.
 - The current repository has pre-existing working-tree edits in unrelated

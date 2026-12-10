@@ -2371,6 +2371,36 @@ static void guest_socketpair_moves_data_both_directions() {
     require(close(fds[0]) == 0 && close(fds[1]) == 0);
 }
 
+static void guest_seqpacket_socketpair_preserves_messages_nonblocking() {
+    int fds[2]{-1, -1};
+    require(bionic_socketpair(BIONIC_AF_UNIX,
+        BIONIC_SOCK_SEQPACKET | BIONIC_SOCK_CLOEXEC | BIONIC_SOCK_NONBLOCK,
+        0, fds) == 0);
+    const int initial_flags = fcntl(fds[0], F_GETFL);
+    require(initial_flags >= 0 && (initial_flags & O_NONBLOCK));
+    require(fcntl(fds[0], F_SETFL, initial_flags & ~O_NONBLOCK) == 0);
+    require(fcntl(fds[0], F_SETFL, initial_flags) == 0);
+    const char first[] = "down";
+    const char second[] = "touch-move";
+    require(write(fds[0], first, sizeof(first)) == sizeof(first));
+    require(write(fds[0], second, sizeof(second)) == sizeof(second));
+
+    char received[32]{};
+    require(read(fds[1], received, sizeof(received)) == sizeof(first));
+    require(std::string_view(received, sizeof(first)) == std::string_view(first, sizeof(first)));
+    std::memset(received, 0, sizeof(received));
+    require(read(fds[1], received, sizeof(received)) == sizeof(second));
+    require(std::string_view(received, sizeof(second)) == std::string_view(second, sizeof(second)));
+    require(read(fds[1], received, sizeof(received)) == -1 && errno == 11);
+
+    int type = 0;
+    bionic_socklen_t type_size = sizeof(type);
+    require(bionic_getsockopt(fds[0], BIONIC_SOL_SOCKET, BIONIC_SO_TYPE,
+                              &type, &type_size) == 0);
+    require(type == BIONIC_SOCK_SEQPACKET && type_size == sizeof(type));
+    require(close(fds[0]) == 0 && close(fds[1]) == 0);
+}
+
 static void guest_network_resolver_uses_the_default_network_only() {
     bionic_addrinfo hints{};
     hints.ai_flags = BIONIC_AI_NUMERICHOST;
@@ -2909,6 +2939,7 @@ void run_vfs_io_tests() {
     guest_cpu_count_matches_mask_and_windows_topology();
     guest_ppoll_checks_ready_descriptors_and_invalid_timeouts();
     guest_socketpair_moves_data_both_directions();
+    guest_seqpacket_socketpair_preserves_messages_nonblocking();
     require(run_fixed_record_socket_test());
     guest_timerfd_reports_expiration_and_rearms();
     guest_inotify_reports_directory_events_and_removal();

@@ -1,11 +1,11 @@
 #include "framework_session.h"
 #include "window_impl.h"
+#include "work_queue.h"
 
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -14,6 +14,7 @@
 #include <thread>
 #include <utility>
 
+#include <windows.h>
 #include <d3d11.h>
 #include <dcomp.h>
 #include <dxgi1_2.h>
@@ -127,12 +128,9 @@ public:
     }
 
     int Run(const WinAndGuestV1& guest, std::wstring& error) {
-        if (!SetTimer(handle, 1, 16, nullptr))
-            return GetLastError() ? static_cast<int>(GetLastError()) : ERROR_INVALID_FUNCTION;
         try {
             worker_ = std::thread([this, &guest] { RuntimeMain(guest); });
         } catch (const std::system_error& failure) {
-            KillTimer(handle, 1);
             error = L"Cannot start the Android runtime worker (error " +
                 std::to_wstring(failure.code().value()) + L").";
             return failure.code().value() ? failure.code().value() : ERROR_NOT_ENOUGH_MEMORY;
@@ -141,7 +139,6 @@ public:
         // Create it on the window thread while the runtime worker starts ART.
         const auto graphics = InitializeGraphics();
         if (FAILED(graphics)) {
-            KillTimer(handle, 1);
             RequestStop();
             worker_.join();
             error = L"Cannot initialize DirectComposition for the Android application window.";
@@ -179,18 +176,23 @@ private:
     }
 
     void QueueWork(WorkItem item) {
+        bool accepted = false;
+        const bool wake = item.kind == WorkKind::Input;
         {
             std::lock_guard lock(work_mutex_);
             if (stop_requested_) return;
-            if (item.kind == WorkKind::Input && item.input.kind == WinAndInputKindV1::PointerMove &&
-                !work_queue_.empty() && work_queue_.back().kind == WorkKind::Input &&
-                work_queue_.back().input.kind == WinAndInputKindV1::PointerMove) {
-                work_queue_.back() = std::move(item);
-            } else if (work_queue_.size() < 4096) {
-                work_queue_.push_back(std::move(item));
-            }
+            accepted = work_queue_.Push(std::move(item), [](const WorkItem& candidate) {
+                return candidate.kind == WorkKind::Input &&
+                    candidate.input.kind == WinAndInputKindV1::PointerMove;
+            });
+            if (accepted && wake) wake_requested_ = true;
         }
-        work_ready_.notify_one();
+        if (!accepted) {
+            SetWorkerFailure(ERROR_NOT_ENOUGH_MEMORY,
+                L"The Android runtime work queue is full; an ordered input or lifecycle event was rejected.");
+            return;
+        }
+        work_ready_.notify_all();
     }
 
     void QueueSurface(const WinAndSurfaceV1* surface) {
@@ -205,7 +207,7 @@ private:
         {
             std::lock_guard lock(work_mutex_);
             if (stop_requested_) return;
-            frame_requested_ = true;
+            frame_requested_.Request();
         }
         work_ready_.notify_one();
     }
@@ -214,8 +216,9 @@ private:
         {
             std::lock_guard lock(work_mutex_);
             stop_requested_ = true;
+            wake_requested_ = true;
         }
-        work_ready_.notify_one();
+        work_ready_.notify_all();
     }
 
     bool PostRuntimeEvent(UINT event) noexcept {
@@ -245,6 +248,21 @@ private:
                 session_.Stop();
                 return;
             }
+            if (session_.SupportsWake()) {
+                wake_worker_ = std::thread([this] {
+                    for (;;) {
+                        {
+                            std::unique_lock lock(work_mutex_);
+                            work_ready_.wait(lock, [this] { return stop_requested_ || wake_requested_; });
+                            if (stop_requested_ && !wake_requested_) return;
+                            wake_requested_ = false;
+                        }
+                        session_.Wake();
+                        std::lock_guard lock(work_mutex_);
+                        if (stop_requested_ && !wake_requested_) return;
+                    }
+                });
+            }
             PostRuntimeEvent(runtime_ready_event);
 
             bool active = true;
@@ -255,16 +273,17 @@ private:
                 {
                     std::unique_lock lock(work_mutex_);
                     work_ready_.wait(lock, [this] {
-                        return stop_requested_ || frame_requested_ || !work_queue_.empty();
+                        return stop_requested_ || frame_requested_.pending() || !work_queue_.empty();
                     });
                     if (stop_requested_) break;
-                    work.swap(work_queue_);
-                    render = std::exchange(frame_requested_, false);
+                    work = work_queue_.TakeAll();
+                    render = frame_requested_.Consume();
                 }
                 for (const auto& item : work) {
                     switch (item.kind) {
                     case WorkKind::Input:
                         session_.Input(item.input);
+                        render = true;
                         break;
                     case WorkKind::Activity:
                         active = item.activity == WinAndActivityV1::Resume;
@@ -287,7 +306,10 @@ private:
                         std::to_wstring(static_cast<unsigned long>(status)) + L").");
                     break;
                 }
-                if (!frame.pixels || !frame.width || !frame.height) continue;
+                if (!frame.pixels || !frame.width || !frame.height) {
+                    if (session_.SupportsWake()) RequestFrame();
+                    continue;
+                }
                 const auto bytes = static_cast<std::uint64_t>(frame.row_bytes) * frame.height;
                 if (frame.format != WinAndPixelFormatV1::Bgra8 ||
                     frame.row_bytes < static_cast<std::uint64_t>(frame.width) * 4 ||
@@ -316,12 +338,23 @@ private:
                     frame_available_ = false;
                     pending_frame_ = {};
                 }
+                // The next call blocks in Android's main Looper until the
+                // framework's next display vsync. V1 engines keep the legacy
+                // host timer as their frame source.
+                if (session_.SupportsWake()) RequestFrame();
             }
         } catch (const std::exception&) {
             SetWorkerFailure(ERROR_UNHANDLED_EXCEPTION, L"Android runtime worker failed unexpectedly.");
         } catch (...) {
             SetWorkerFailure(ERROR_UNHANDLED_EXCEPTION, L"Android runtime worker failed unexpectedly.");
         }
+        {
+            std::lock_guard lock(work_mutex_);
+            stop_requested_ = true;
+            wake_requested_ = false;
+        }
+        work_ready_.notify_all();
+        if (wake_worker_.joinable()) wake_worker_.join();
         session_.Surface(nullptr);
         session_.Stop();
     }
@@ -352,6 +385,7 @@ private:
 
     void OnDestroy(CWnd window) {
         KillTimer(window.handle, 1);
+        KillTimer(window.handle, 2);
         event_window_.store(nullptr, std::memory_order_release);
         RequestStop();
         active_ = false;
@@ -390,11 +424,16 @@ private:
 
     void OnTimer(CWnd, UINT_PTR id) {
         if (id == 1 && !minimized_) RequestFrame();
+        else if (id == 2 && fade_started_) UpdateFade();
     }
 
     void OnRuntimeEvent(CWnd, UINT event) {
         if (event == runtime_ready_event) {
             runtime_ready_ = true;
+            if (!session_.SupportsWake() && !SetTimer(handle, 1, 16, nullptr)) {
+                SetWorkerFailure(GetLastError() ? static_cast<int>(GetLastError()) : ERROR_INVALID_FUNCTION,
+                    L"Cannot start the software frame timer.");
+            }
             return;
         }
         if (event == runtime_failed_event) {
@@ -433,12 +472,11 @@ private:
             if (!fade_started_) {
                 first_frame_tick_ = GetTickCount64();
                 fade_started_ = true;
+                if (!SetTimer(handle, 2, 16, nullptr)) {
+                    result_ = GetLastError() ? static_cast<int>(GetLastError()) : ERROR_INVALID_FUNCTION;
+                }
             }
-            const auto elapsed = GetTickCount64() - first_frame_tick_;
-            frame_opacity_ = std::min(1.0f, static_cast<float>(elapsed) / 240.0f);
-            if (FAILED(opacity_effect_->SetOpacity(frame_opacity_)) ||
-                FAILED(composition_->Commit()))
-                result_ = E_FAIL;
+            UpdateFade();
         }
         if (!result_) {
             if (attached_ && !minimized_ && frame.width == width_ && frame.height == height_) {
@@ -471,6 +509,18 @@ private:
         context->UpdateSubresource(back_buffer.Get(), 0, nullptr, frame.pixels,
                                    frame.row_bytes, 0);
         return 0;
+    }
+
+    void UpdateFade() {
+        const auto elapsed = GetTickCount64() - first_frame_tick_;
+        frame_opacity_ = std::min(1.0f, static_cast<float>(elapsed) / 240.0f);
+        if (FAILED(opacity_effect_->SetOpacity(frame_opacity_)) ||
+            FAILED(composition_->Commit())) {
+            result_ = E_FAIL;
+            if (handle) ::DestroyWindow(handle);
+            return;
+        }
+        if (frame_opacity_ >= 1.0f && handle) KillTimer(handle, 2);
     }
 
     void SendInput(WinAndInputKindV1 kind, POINT point, int value, UINT flags) {
@@ -569,15 +619,17 @@ private:
 
     Session& session_;
     std::thread worker_;
+    std::thread wake_worker_;
     std::atomic<HWND> event_window_{nullptr};
     std::mutex work_mutex_;
     std::condition_variable work_ready_;
-    std::deque<WorkItem> work_queue_;
+    BoundedCoalescingQueue<WorkItem> work_queue_{4096};
     WinAndFrameV1 pending_frame_{};
     std::wstring worker_error_;
     int worker_status_ = 0;
     bool stop_requested_ = false;
-    bool frame_requested_ = false;
+    bool wake_requested_ = false;
+    PendingFrameRequest frame_requested_;
     bool frame_available_ = false;
     bool frame_acknowledged_ = false;
     HINSTANCE module_ = nullptr;

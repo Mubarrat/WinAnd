@@ -151,7 +151,8 @@ void output_address(sockaddr_storage& native, int native_length, bionic_sockaddr
     *length = actual;
 }
 
-int adopt_socket(SOCKET native, int flags, bool fixed_224_byte_records = false) {
+int adopt_socket(SOCKET native, int flags, bool fixed_224_byte_records = false,
+                 int guest_type = -1, bool guest_unix_domain = false) {
     u_long nonblocking = (flags & BIONIC_SOCK_NONBLOCK) != 0;
     if (ioctlsocket(native, FIONBIO, &nonblocking) == SOCKET_ERROR) {
         const int error = WSAGetLastError();
@@ -160,17 +161,64 @@ int adopt_socket(SOCKET native, int flags, bool fixed_224_byte_records = false) 
     }
     try {
         return bionic::vfs::install_socket(
-            std::make_shared<Socket>(native, fixed_224_byte_records), flags);
+            std::make_shared<Socket>(native, fixed_224_byte_records,
+                                     guest_type, guest_unix_domain), flags);
     } catch (const std::bad_alloc&) {
         closesocket(native);
         return fail(12);
     }
 }
 
+bool create_loopback_datagram_pair(SOCKET& first, SOCKET& second) {
+    struct NativeSocket {
+        SOCKET value = INVALID_SOCKET;
+        ~NativeSocket() { if (value != INVALID_SOCKET) closesocket(value); }
+        SOCKET release() { const auto saved = value; value = INVALID_SOCKET; return saved; }
+    } left, right;
+    constexpr DWORD socket_flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
+    left.value = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, socket_flags);
+    right.value = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, socket_flags);
+    if (left.value == INVALID_SOCKET || right.value == INVALID_SOCKET) return false;
+
+    sockaddr_in left_address{};
+    left_address.sin_family = AF_INET;
+    left_address.sin_addr.S_un.S_addr = htonl(INADDR_LOOPBACK);
+    left_address.sin_port = 0;
+    if (bind(left.value, reinterpret_cast<const sockaddr*>(&left_address),
+             sizeof(left_address)) == SOCKET_ERROR) return false;
+    int left_length = sizeof(left_address);
+    if (getsockname(left.value, reinterpret_cast<sockaddr*>(&left_address),
+                    &left_length) == SOCKET_ERROR) return false;
+
+    sockaddr_in right_address{};
+    right_address.sin_family = AF_INET;
+    right_address.sin_addr.S_un.S_addr = htonl(INADDR_LOOPBACK);
+    right_address.sin_port = 0;
+    if (bind(right.value, reinterpret_cast<const sockaddr*>(&right_address),
+             sizeof(right_address)) == SOCKET_ERROR) return false;
+    int right_length = sizeof(right_address);
+    if (getsockname(right.value, reinterpret_cast<sockaddr*>(&right_address),
+                    &right_length) == SOCKET_ERROR) return false;
+
+    if (connect(left.value, reinterpret_cast<const sockaddr*>(&right_address),
+                sizeof(right_address)) == SOCKET_ERROR ||
+        connect(right.value, reinterpret_cast<const sockaddr*>(&left_address),
+                sizeof(left_address)) == SOCKET_ERROR) return false;
+    first = left.release();
+    second = right.release();
+    return true;
+}
+
 int socket_name(int fd, bionic_sockaddr* address, bionic_socklen_t* length, bool peer) {
     const auto socket = bionic::vfs::lookup_socket(fd);
     if (!socket) return -1;
     if (!address || !length) return fail(14);
+    if (socket->guest_unix_domain) {
+        sockaddr_storage native{};
+        native.ss_family = AF_UNIX;
+        output_address(native, sizeof(uint16_t), address, length);
+        return 0;
+    }
     sockaddr_storage native{};
     int size = sizeof(native);
     const int status = peer ? getpeername(socket->value, reinterpret_cast<sockaddr*>(&native), &size)
@@ -320,6 +368,13 @@ short socket_poll(const Socket& socket, short requested) {
     return ready;
 }
 
+int socket_set_nonblocking(const Socket& socket, bool enabled) {
+    u_long mode = enabled ? 1UL : 0UL;
+    if (ioctlsocket(static_cast<SOCKET>(socket.value), FIONBIO, &mode) == SOCKET_ERROR)
+        return fail(socket_error(WSAGetLastError()));
+    return 0;
+}
+
 } // namespace bionic::vfs
 
 int bionic_socket(int domain, int type, int protocol) {
@@ -349,6 +404,29 @@ int bionic_socketpair(int domain, int type, int protocol, int fds[2]) {
         return fail(94);
     const int startup = winsock_startup();
     if (startup) return fail(socket_error(startup));
+
+    if (socket_type == BIONIC_SOCK_SEQPACKET) {
+        SOCKET first_native = INVALID_SOCKET;
+        SOCKET second_native = INVALID_SOCKET;
+        if (!create_loopback_datagram_pair(first_native, second_native))
+            return fail(socket_error(WSAGetLastError()));
+        const int first = adopt_socket(first_native, flags, false,
+                                       BIONIC_SOCK_SEQPACKET, true);
+        if (first < 0) {
+            closesocket(second_native);
+            return -1;
+        }
+        const int second = adopt_socket(second_native, flags, false,
+                                        BIONIC_SOCK_SEQPACKET, true);
+        if (second < 0) {
+            const int error = errno;
+            close(first);
+            return fail(error);
+        }
+        fds[0] = first;
+        fds[1] = second;
+        return 0;
+    }
 
     struct NativeSocket {
         SOCKET value = INVALID_SOCKET;
@@ -872,6 +950,8 @@ int bionic_getsockopt(int fd, int level, int option, void* value, bionic_socklen
     const int status = getsockopt(socket->value, native_level, native_option,
                                    reinterpret_cast<char*>(&data), &size);
     if (status == SOCKET_ERROR) return fail(socket_error(WSAGetLastError()));
+    if (native_level == SOL_SOCKET && native_option == SO_TYPE && socket->guest_type >= 0)
+        data = socket->guest_type;
     if (native_level == SOL_SOCKET && native_option == SO_ERROR && data) data = socket_error(data);
     const auto copied = (std::min)(*length, static_cast<bionic_socklen_t>(sizeof(data)));
     if (copied) std::memcpy(value, &data, copied);

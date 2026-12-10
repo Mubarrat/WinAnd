@@ -2,6 +2,8 @@
 #include "art_vm_startup.h"
 #include "art_software_renderer.h"
 #include "art_input_dispatcher.h"
+#include "angle_egl_bridge.h"
+#include "art_guest_symbol_resolver.h"
 #include "art_runtime_properties.h"
 #include "art_guest_paths.h"
 #include "app_config.h"
@@ -25,6 +27,7 @@
 #include <array>
 #include <atomic>
 #include <bcrypt.h>
+#include <d3d11.h>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -85,6 +88,18 @@ std::filesystem::path ExplicitAppConfig() {
         throw std::runtime_error("Cannot read WINAND_APP_CONFIG");
     value.resize(copied);
     return std::filesystem::path(std::move(value));
+}
+
+std::uint64_t SoftwareFrameFingerprint(const winand::runtime::SoftwareFrame& frame) noexcept {
+    constexpr std::uint64_t offset = UINT64_C(14695981039346656037);
+    constexpr std::uint64_t prime = UINT64_C(1099511628211);
+    auto fingerprint = offset;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(frame.pixels);
+    for (std::uint64_t index = 0; bytes && index < frame.byte_count; ++index) {
+        fingerprint ^= bytes[index];
+        fingerprint *= prime;
+    }
+    return fingerprint;
 }
 
 const wchar_t bridge_module_anchor = L'\0';
@@ -605,11 +620,14 @@ public:
     using MissingImports = std::map<std::string, std::set<std::string>>;
 
     ArtLibraries(const std::filesystem::path& system, const std::vector<std::filesystem::path>& dirs,
-                 const std::filesystem::path& app_root, MissingImports* missing = nullptr)
+                 const std::filesystem::path& app_root, MissingImports* missing = nullptr,
+                 winand::runtime::AngleEglBridge* graphics_bridge = nullptr,
+                 bool angle_gpu_provider = false)
         : system_(system), dirs_(dirs), app_roots_(app_root.empty()
               ? std::vector<std::filesystem::path>{}
               : std::vector<std::filesystem::path>{app_root}),
-          data_root_(WinAndDataRoot()), missing_(missing),
+          data_root_(WinAndDataRoot()), missing_(missing), graphics_bridge_(graphics_bridge),
+          angle_gpu_provider_(angle_gpu_provider),
           previous_backend_(winand_set_dl_backend(&backend_)) {}
 
     ~ArtLibraries() { winand_set_dl_backend(previous_backend_); }
@@ -910,14 +928,11 @@ private:
                     if (unwinder_ && symbol.starts_with("_Unwind_")) {
                         if (auto* address = unwinder_->FindSymbol(symbol)) return address;
                     }
-                    for (const auto* dependency : dependencies) {
-                        if (auto* address = dependency->FindSymbol(symbol))
-                            return address;
-                    }
-                    if (!uses_bionic || !bionic_)
-                        return nullptr;
-                    const std::string name(symbol);
-                    return reinterpret_cast<void*>(GetProcAddress(bionic_, name.c_str()));
+                    const bool angle_graphics_importer =
+                        winand::runtime::ShouldUseAngleProviderForImporter(
+                            path.filename().string(), angle_gpu_provider_);
+                    return winand::runtime::ResolveArtGuestSymbol(symbol, dependencies,
+                        uses_bionic, bionic_, graphics_bridge_, angle_graphics_importer);
                 },
                 [&](std::string_view name) {
                     if (dependency_index >= node.dependencies.size() ||
@@ -1326,6 +1341,8 @@ private:
     const std::vector<std::filesystem::path> app_roots_;
     const std::filesystem::path data_root_;
     MissingImports* missing_;
+    winand::runtime::AngleEglBridge* graphics_bridge_;
+    bool angle_gpu_provider_;
     mutable std::recursive_mutex load_mutex_;
     mutable std::mutex paths_mutex_;
     mutable std::map<std::filesystem::path,std::filesystem::path> paths_;
@@ -1586,16 +1603,25 @@ struct ArtSession {
     std::filesystem::path system;
     std::vector<std::filesystem::path> library_dirs;
     StartupAppLibraries app_libraries;
+    std::unique_ptr<winand::runtime::AngleEglBridge> graphics_bridge;
     std::unique_ptr<ArtLibraries> libraries;
     std::unique_ptr<winand::runtime::JavaVmSession> vm;
     std::optional<WinAndSurfaceV1> surface;
+    bool graphics_requested = false;
     std::unique_ptr<winand::runtime::ArtSoftwareRenderer> software_renderer;
     std::unique_ptr<winand::runtime::ArtInputDispatcher> input_dispatcher;
+    std::atomic<bool> host_wake_pending{false};
+    std::atomic<bool> render_invalidated{false};
     bool frame_error_logged = false;
     bool first_frame_logged = false;
+    std::uint64_t last_activity_frame_generation = 0;
     bool looper_error_logged = false;
+    bool choreographer_error_logged = false;
     bool input_error_logged = false;
     std::uint32_t input_dispatched_mask = 0;
+    std::int64_t last_choreographer_frame_time_nanos = 0;
+    std::uint64_t choreographer_frame_count = 0;
+    bool choreographer_log_next_frame = false;
 };
 
 int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std::uint32_t capacity) {
@@ -1614,6 +1640,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             return Fail(error, capacity, L"Cannot load app config:\n" + app_config_error,
                         ERROR_INVALID_DATA);
         const auto graphics_mode = winand::runtime::GraphicsModeFromAppConfig(*app_config);
+        runtime->graphics_requested = graphics_mode == winand::runtime::AppGraphicsMode::gpu;
         // The current runtime has no Win32-compatible EGL/GLES interop backend.
         // GPU is the per-app default; an explicit software setting skips GPU selection.
         constexpr bool win32_gpu_backend_available = false;
@@ -1673,8 +1700,11 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 return Fail(error, capacity, message, ERROR_FILE_NOT_FOUND);
             }
             runtime->app_libraries.Extract(*guest);
+            runtime->graphics_bridge = std::make_unique<winand::runtime::AngleEglBridge>(
+                BridgeDirectory() / L"angle");
             runtime->libraries = std::make_unique<ArtLibraries>(system, runtime->library_dirs,
-                runtime->app_libraries.directory);
+                runtime->app_libraries.directory, nullptr, runtime->graphics_bridge.get(),
+                !use_software);
             auto& libraries = *runtime->libraries;
             const bool fs_hardware = winand_guest_fs_hardware_available();
             RecordDiagnostic(L"runtime.fast_paths.selected", L"art.vm.startup", L"information",
@@ -1802,8 +1832,23 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
 void WINAPI Surface(void* opaque, const WinAndSurfaceV1* surface) {
     if (!opaque) return;
     auto& runtime = *static_cast<ArtSession*>(opaque);
-    if (surface) runtime.surface = *surface;
-    else runtime.surface.reset();
+    if (!surface) {
+        runtime.surface.reset();
+        return;
+    }
+    runtime.surface = *surface;
+    if (!runtime.graphics_requested || !runtime.graphics_bridge || !surface->d3d11_device)
+        return;
+    std::wstring error;
+    if (runtime.graphics_bridge->Initialize(
+            static_cast<ID3D11Device*>(surface->d3d11_device), error)) {
+        RecordDiagnostic(L"graphics.angle.bridge.initialized", L"graphics.initialization",
+            L"information", L"ANGLE EGL is bound to the host D3D11 device. Android native-window/HWUI "
+            L"surface integration is unavailable; software rendering remains selected.");
+    } else {
+        RecordDiagnostic(L"graphics.angle.bridge.failed", L"graphics.initialization",
+            L"warning", error + L"; software rendering remains selected.");
+    }
 }
 
 void WINAPI Activity(void*, WinAndActivityV1) {}
@@ -1828,12 +1873,19 @@ void WINAPI Input(void* opaque, const WinAndInputV1* input) {
         if (input_bit && !(runtime.input_dispatched_mask & input_bit)) {
             RecordDiagnostic(L"app.input.dispatched", L"activity.input", L"information",
                 L"Win32 input kind " + std::to_wstring(input_kind) +
-                L" was accepted by Android's input dispatch path without a Java exception; "
+                L" at (" + std::to_wstring(input->x) + L"," + std::to_wstring(input->y) +
+                L") value=" + std::to_wstring(input->value) +
+                (runtime.input_dispatcher->last_used_view_root_raw_dispatch()
+                    ? L" via ViewRootImpl.processRawInputEvent"
+                    : L" via Android input dispatch") +
+                L" without a Java exception; "
                 L"dispatched=" + (runtime.input_dispatcher->last_event_dispatched()
                     ? std::wstring(L"true") : std::wstring(L"false")) + L".");
             runtime.input_dispatched_mask |= input_bit;
         }
         runtime.input_error_logged = false;
+        runtime.render_invalidated.store(true, std::memory_order_release);
+        runtime.choreographer_log_next_frame = true;
     } catch (const std::exception& failure) {
         if (!runtime.input_error_logged) {
             RecordDiagnostic(L"app.input.failed", L"activity.input", L"error",
@@ -1860,7 +1912,9 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
     winand::runtime::SoftwareFrame software_frame;
     std::wstring render_error;
     try {
-        if (!runtime.vm->PumpMainLooper(render_error)) {
+        const bool render_invalidated = runtime.render_invalidated.exchange(
+            false, std::memory_order_acq_rel);
+        if (!render_invalidated && !runtime.vm->PumpMainLooper(render_error)) {
             if (!runtime.looper_error_logged) {
                 RecordDiagnostic(L"app.main_looper.dispatch.failed", L"activity.lifecycle", L"error",
                     render_error.empty()
@@ -1869,6 +1923,36 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
                 runtime.looper_error_logged = true;
             }
         }
+        std::int64_t choreographer_frame_time_nanos = 0;
+        if (runtime.vm->ReadChoreographerFrameTimeNanos(
+                choreographer_frame_time_nanos, render_error)) {
+            runtime.choreographer_error_logged = false;
+            if (choreographer_frame_time_nanos > runtime.last_choreographer_frame_time_nanos) {
+                runtime.last_choreographer_frame_time_nanos = choreographer_frame_time_nanos;
+                ++runtime.choreographer_frame_count;
+                if (runtime.choreographer_frame_count <= 3 ||
+                    runtime.choreographer_frame_count % 60 == 0 ||
+                    runtime.choreographer_log_next_frame) {
+                    RecordDiagnostic(L"app.choreographer.do_frame", L"activity.vsync", L"information",
+                        L"Choreographer completed doFrame sequence " +
+                        std::to_wstring(runtime.choreographer_frame_count) +
+                        L" at frameTimeNanos=" +
+                        std::to_wstring(choreographer_frame_time_nanos) +
+                        (runtime.choreographer_log_next_frame ? L" after input." : L"."));
+                    runtime.choreographer_log_next_frame = false;
+                }
+            }
+        } else if (!runtime.choreographer_error_logged) {
+            RecordDiagnostic(L"app.choreographer.diagnostics.unavailable", L"activity.vsync",
+                L"warning", render_error);
+            runtime.choreographer_error_logged = true;
+        }
+        // A host wake only interrupts Android's blocking main-Looper pump so
+        // the framework can drain its queued Win32 input on this thread. The
+        // next frame request follows the actual Android input dispatch.
+        if (!render_invalidated &&
+            runtime.host_wake_pending.exchange(false, std::memory_order_acq_rel))
+            return 0;
         render_error.clear();
         if (!runtime.software_renderer->Render(*runtime.vm, runtime.surface->width,
                 runtime.surface->height, software_frame, render_error)) {
@@ -1906,6 +1990,18 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
     frame->height = software_frame.height;
     frame->row_bytes = software_frame.row_bytes;
     frame->format = WinAndPixelFormatV1::Bgra8;
+    const auto generation = runtime.vm->activity_generation();
+    if (generation != runtime.last_activity_frame_generation) {
+        const auto fingerprint = SoftwareFrameFingerprint(software_frame);
+        RecordDiagnostic(L"app.activity.frame.presented", L"activity.render", L"information",
+            L"Produced a software frame for Activity generation " +
+            std::to_wstring(generation) + L"; fingerprint=" +
+            std::to_wstring(fingerprint) + L"; doFrameCount=" +
+            std::to_wstring(runtime.choreographer_frame_count) +
+            L"; frameTimeNanos=" +
+            std::to_wstring(runtime.last_choreographer_frame_time_nanos) + L".");
+        runtime.last_activity_frame_generation = generation;
+    }
     if (!runtime.first_frame_logged) {
         const auto pixel_count = software_frame.byte_count / sizeof(std::uint32_t);
         const auto corner_rgb = software_frame.pixels[0] & UINT32_C(0x00ffffff);
@@ -1945,10 +2041,27 @@ void WINAPI Stop(void* opaque) {
     if (fs.active()) winand_cleanup_guest_thread();
 }
 
+void WINAPI Wake(void* opaque) {
+    if (!opaque) return;
+    auto& runtime = *static_cast<ArtSession*>(opaque);
+    if (!runtime.vm) return;
+    runtime.host_wake_pending.store(true, std::memory_order_release);
+    std::wstring error;
+    if (!runtime.vm->WakeMainLooper(error)) {
+        RecordDiagnostic(L"app.main_looper.wake.failed", L"activity.input", L"warning",
+                         error.empty() ? L"The Android main Looper wake failed." : std::move(error));
+    }
+}
+
 const WinAndAndroidEngineV1 engine{sizeof(engine), Start, Surface, Activity, Input, Frame, Stop};
+const WinAndAndroidEngineV2 engine_v2{sizeof(engine_v2), &engine, Wake};
 
 } // namespace
 
 extern "C" __declspec(dllexport) const WinAndAndroidEngineV1* WINAPI WinAndGetAndroidEngineV1() {
     return &engine;
+}
+
+extern "C" __declspec(dllexport) const WinAndAndroidEngineV2* WINAPI WinAndGetAndroidEngineV2() {
+    return &engine_v2;
 }

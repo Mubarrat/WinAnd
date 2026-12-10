@@ -27,7 +27,7 @@ include(cmake/DebugDependencies.cmake)
 
 add_executable(winand_devtools_dap_tests tests/dap_session_tests.cpp)
 winand_apply_defaults(winand_devtools_dap_tests)
-target_link_libraries(winand_devtools_dap_tests PRIVATE winand_common ws2_32)
+target_link_libraries(winand_devtools_dap_tests PRIVATE winand_common ws2_32 user32 gdi32)
 add_dependencies(winand_devtools_dap_tests winand_devtools_adapter)
 
 function(winand_devtools_fixture target source)
@@ -104,6 +104,10 @@ if(WINAND_ART_TEST_PROGRAM)
         "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
         --wait-event app.frame.rendered)
     set_tests_properties(winand_devtools.art_first_frame PROPERTIES TIMEOUT 180)
+    add_test(NAME winand_devtools.art_interaction COMMAND winand_devtools_dap_tests
+        "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
+        --breezy-interaction)
+    set_tests_properties(winand_devtools.art_interaction PROPERTIES TIMEOUT 300)
 endif()
 
 add_executable(winand_devtools_core_tests tests/debugger_core_tests.cpp
