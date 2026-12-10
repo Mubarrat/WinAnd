@@ -28,12 +28,13 @@ explicitly selects software. The manual JSONC config can inherit from a parent
 chain. Saving updates the requested value in place while retaining the
 document's comments, structure, encoding, and indentation; newly created
 configs use tabs. The current build has no Android EGL/GLES-to-D3D surface
-bridge, so GPU requests select the Bitmap software path. The latest Windows
-Debug CTest run passes 53/54: `art_first_frame` passes, and `art_interaction`
-launches the location-search Activity and presents a changed software frame,
-but fails its post-input Choreographer `doFrame` assertion. The last known
-green baseline uploaded a 1008x729 Breezy Weather Activity frame to the visible
-Win32 host window.
+bridge, so GPU requests select the Bitmap software path. The `art_interaction`
+gate launches the location-search Activity, presents a changed software frame,
+and records a newer post-input Choreographer `doFrame`. A host wake bug let the
+Looper worker consume a notification intended for the frame worker because
+they shared a condition variable with different predicates; frame requests
+and acknowledgements now wake all waiters. The gate passed three consecutive
+focused runs, and the current Windows Debug CTest suite passes 55/55.
 The renderer constructs `ViewRootImpl`, obtains its `AttachInfo`, and
 dispatches DecorView attachment before drawing into a software Canvas. This
 fallback reads Bitmap pixels to CPU memory and uploads them to D3D. It does not
@@ -42,15 +43,17 @@ attach previously logged `DeadSystemException` during display-listener
 registration. DevTools showed an `IDisplayManager` transaction 7 carrying the
 callback/event-mask request; the broker now returns the AIDL success header for
 transaction 7 as well as 4 and 5, with a regression test. The Breezy click gate
-verifies the location-search Activity and a changed presented frame; the
-remaining failure is the post-input `doFrame` assertion.
+verifies the location-search Activity, a changed presented frame, and a newer
+post-input `doFrame`; native Android `InputChannel` and attached
+`SurfaceControl` support remain absent.
 ART startup, main-Looper pumping, input callbacks, and software drawing execute
 on a dedicated Android runtime thread; the native host queues Win32 events and
 frame requests and presents uploaded frames on its window thread. Once D3D has
 copied the current software frame to the swap-chain back buffer, the host
 releases the borrowed Android pixel buffer before waiting for the vsynced
 `Present(1)` call. The V2 host requests subsequent frames after presentation;
-the broker supplies synthetic display-vsync ticks. Native Android
+the broker supplies one synthetic display-vsync event per AIDL
+`requestNextVsync` call, with no unsolicited ticks. Native Android
 `InputChannel` transport remains incomplete. The runtime samples Choreographer
 frame timestamps before the first main-Looper wait; advancing `doFrame`
 diagnostics after dispatch are not currently observed. Win32 mouse, wheel,
@@ -67,11 +70,11 @@ GPU rendering and complete display/window support also remain unimplemented.
 | Guest Binder device | `libbionic-win.dll` accepts the three Binder device paths, answers `BINDER_VERSION` and supported startup configuration ioctls, maps a read-only 1 MiB section, and sends bounded `BINDER_WRITE_READ` records to the broker. |
 | Content service | Partially implemented. The per-runtime `content` service decodes the AOSP `IContentService` observer registration and unregistration transactions with typed Parcel values and returns normal AIDL replies. Observer subscriptions are not retained, and provider change notifications are not delivered. |
 | Binder command handling | The broker validates a supported subset of x86-64 `BC_*` command sizes and object offsets. Handle 0 supports descriptor and PING transactions plus `getService`, `checkService`, `getService2`, `checkService2`, `addService`, `listServices`, `registerForNotifications`, `unregisterForNotifications`, and `isDeclared`. Notification callbacks are retained per caller and receive `IServiceCallback.onRegistration` when a matching service is registered. Unknown services return null. Other handles route synchronous transactions to their owning Windows process; Binder and handle objects are translated at process boundaries. Registered death recipients receive `BR_DEAD_BINDER`, and failed peers return `BR_DEAD_REPLY`. SurfaceComposer creates per-caller client Binder identities and limited null-parent layer identities; it does not maintain compositor state or create a producer. Binder FD objects are implemented for the SurfaceComposer BitTube channel; general descriptor transfer and the remaining ServiceManager methods are unsupported. AIDL one-way dispatch does not emit a reply header. The current service subset also answers `IWindowManager.hideTransientBars`, `setRecentsVisibility`, and `hasNavigationBar` at their declared AOSP transaction numbers, plus an empty `IActivityManager.getHistoricalProcessExitReasons` list. These are explicit compatibility replies, not a complete `system_server` implementation. |
-| Shared transport | Implemented as a versioned per-runtime control Section plus per-client Section and request/reply Events. Each client has a bounded request/reply slot; process disconnect or exit removes owned services and nodes, returns dead replies to pending callers, and notifies death recipients. The broker exits after five seconds without attached clients; a later client elects and starts a replacement broker. |
+| Shared transport | Binder uses a versioned per-runtime control Section plus per-client request/reply Section and Events. Desktop state/input now also has a fixed-size per-client Section queue protected by a named mutex, with request/event and backpressure Events, generation-bound object names, sequence and payload validation, pointer-move coalescing, and broker-retained replies under event-queue backpressure. Cross-process tests cover ordering, concurrent senders, full queues, abandoned mutexes, and client exit. The broker exits after five seconds without attached clients; a later client elects and starts a replacement broker. |
 | App configuration and graphics policy | Implemented in the existing per-app JSONC config. A valid `--config <file>` overrides automatic discovery; otherwise the working-directory app config takes precedence over the config beside the app, and its `parent` chain supplies inherited values. Saving changes only the selected string value and preserves comments and existing formatting. New config files use tabs. `graphics.renderer` accepts `gpu` or `software` and defaults to `gpu`; unavailable GPU support falls back to software. |
 | Android native linker namespaces | Partially implemented in `libbionic-win.dll` and the ART bridge. Namespace creation/linking and `android_dlopen_ext` are routed through the active runtime backend; isolated namespace search roots translate guest `/mnt/<drive>/...` paths to host paths, exported system/APEX namespaces are supported, and linked SONAMEs are restricted to declared links. Backend registration is process-wide so ART worker threads can use it, while `dlerror()` state remains thread-local. Other Android namespace flags and permitted absolute paths beyond the supported guest-drive mapping are not fully implemented. |
 | App data and SQLite file locks | App data is package-scoped under `%LOCALAPPDATA%\\WinAnd\\data\\<package>` by default, or under `WINAND_DATA\\<package>` when set. Startup creates `files`, `cache`, `code_cache`, `databases`, `no_backup`, and `shared_prefs` before building the app context. `ApplicationInfo.dataDir` is `/data/user/0/<package>`, and the VFS maps it through the configured data mount. `realpath()` translates canonical host paths back to their guest mount when the target remains within that mount, preventing host `/mnt/<drive>` aliases from leaking into app data paths. Bionic `open` accepts `O_LARGEFILE`, `O_NOFOLLOW`, `O_CLOEXEC`, and `O_DIRECTORY`; `F_SETLK`/`F_SETLKW` use process-scoped Windows byte-range locks. `F_GETLK` currently reports no conflict because Windows does not expose the conflicting Linux lock owner/type through this backend. DevTools confirms WorkManager and Breezy Weather database initialization pass the previous lock failure. |
-| Observed startup and rendering state | The latest Windows Debug CTest run passes 53/54. `art_first_frame` passes. `art_interaction` launches Breezy Weather's location-search Activity and presents a changed software frame, but fails its post-input Choreographer `doFrame` assertion. DecorView attachment still uses a constructed `ViewRootImpl`'s `AttachInfo`, bypassing the normal `WindowManager`/`Surface` pipeline. The broker's WindowSession still supplies no native InputChannel. |
+| Observed startup and rendering state | The latest Windows Debug CTest run passes 55/55. `art_first_frame` and `art_interaction` pass; the latter launches Breezy Weather's location-search Activity, presents a changed software frame, and records a newer post-input Choreographer `doFrame`. DecorView attachment still uses a constructed `ViewRootImpl`'s `AttachInfo`, bypassing the normal `WindowManager`/`Surface` pipeline. The broker's WindowSession still supplies no native InputChannel. |
 | Runtime identity and private namespace | Implemented in the `winandsys_ipc` C++ support target: it resolves the directory path, derives the SHA-256 alias, creates/opens a user-SID private namespace, and writes/verifies RuntimeInfo. Namespace initialization is deferred until the guest first opens `/dev/binder`, `/dev/hwbinder`, or `/dev/vndbinder`. |
 | Out-of-process broker | Partially implemented. Release builds install `winandsys.exe`; Binder open starts or attaches to one broker for the selected runtime, registers a client slot, and uses bounded Section/Event request and reply records. Broker startup, per-runtime isolation, parent/child exchange, service registry, peer transaction, Binder object transfer, peer death, and death notifications have Windows tests. Crash recovery during broker initialization and concurrent Binder dispatch have not been verified. |
 | APK Activity launch | Partially implemented. Packaged builds retain package ID, launcher Activity, and AndroidX Startup initializer names; startup extracts APKs, creates the app class loader, invokes the app component factory hook, creates package-scoped app data directories, and creates an app `ContextImpl` and Application object. AndroidX Startup completes four initializers after skipping `ProcessLifecycleInitializer`. Breezy Weather's launcher Activity is created and resumed; a software DecorView frame is uploaded to the Win32 host window. Direct Android GPU rendering, real Android `WindowManager`/`Surface` integration, display-listener reliability, continued frame scheduling, and live input remain incomplete. |

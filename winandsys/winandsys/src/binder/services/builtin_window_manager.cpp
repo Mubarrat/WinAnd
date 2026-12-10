@@ -3,19 +3,6 @@
 #include "winand/binder/commands.hpp"
 
 namespace winand::ipc::binder {
-namespace {
-
-void append_u32(std::vector<std::byte>& destination, uint32_t value) {
-    const auto* bytes = reinterpret_cast<const std::byte*>(&value);
-    destination.insert(destination.end(), bytes, bytes + sizeof(value));
-}
-
-void append_u64(std::vector<std::byte>& destination, uint64_t value) {
-    const auto* bytes = reinterpret_cast<const std::byte*>(&value);
-    destination.insert(destination.end(), bytes, bytes + sizeof(value));
-}
-
-} // namespace
 
 void BuiltinWindowManager::Handle(HideTransientBars, int32_t display_id) {
     static_cast<void>(display_id);
@@ -61,17 +48,14 @@ bool BuiltinWindowManager::ReplyWithController(
     }
 
     result.clear();
-    append_u32(result, 0); // AIDL no-exception marker.
-    append_u32(result, kernel::handle_object_type);
-    append_u32(result, 0); // Binder flags.
-    append_u64(result, session_handle);
-    append_u64(result, 0); // Handle objects have no process-local cookie.
-    append_u32(result, 12); // SYSTEM Binder stability.
+    ParcelWriter writer(result);
+    writer.WriteU32(0); // AIDL no-exception marker.
+    const auto object_offset = writer.WriteBinderHandle(session_handle);
 
     data_size = result.size();
     offsets_size = sizeof(uint64_t);
     offsets_offset = result.size();
-    append_u64(result, sizeof(uint32_t));
+    writer.WriteU64(object_offset);
     return true;
 }
 

@@ -209,7 +209,10 @@ private:
             if (stop_requested_) return;
             frame_requested_.Request();
         }
-        work_ready_.notify_one();
+        // RuntimeMain and wake_worker_ wait on this condition variable with
+        // different predicates. Wake both so the eligible frame worker can't
+        // be left asleep when the Looper worker receives the notification.
+        work_ready_.notify_all();
     }
 
     void RequestStop() {
@@ -329,15 +332,19 @@ private:
                         L"The Android frame could not be handed to the Win32 host window.");
                     break;
                 }
+                bool stop_after_ack = false;
                 {
                     std::unique_lock lock(work_mutex_);
                     work_ready_.wait(lock, [this] {
                         return stop_requested_ || frame_acknowledged_;
                     });
-                    if (stop_requested_) break;
-                    frame_available_ = false;
-                    pending_frame_ = {};
+                    stop_after_ack = stop_requested_;
+                    if (!stop_after_ack) {
+                        frame_available_ = false;
+                        pending_frame_ = {};
+                    }
                 }
+                if (stop_after_ack) break;
                 // The next call blocks in Android's main Looper until the
                 // framework's next display vsync. V1 engines keep the legacy
                 // host timer as their frame source.
@@ -467,7 +474,8 @@ private:
             std::lock_guard lock(work_mutex_);
             frame_acknowledged_ = true;
         }
-        work_ready_.notify_one();
+        // The same condition variable also serves the Looper wake worker.
+        work_ready_.notify_all();
         if (!result_ && attached_ && !minimized_ && frame.width == width_ && frame.height == height_) {
             if (!fade_started_) {
                 first_frame_tick_ = GetTickCount64();

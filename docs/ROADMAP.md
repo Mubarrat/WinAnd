@@ -24,19 +24,20 @@ application-native artifacts, and packaged startup loads supported x86-64 APK
 libraries through the ELF loader. See the [native translation design](design/1-AOT-Translation.md)
 for coverage, hashes, and remaining unsupported instruction forms.
 
-### Partially interactive software-rendered Android Activity
+### Interactive software-rendered Android Activity
 
 The packaged Breezy Weather path starts Android 17 x86-64 ART in interpreter
 mode, creates app-scoped data directories, initializes the app context, runs
 available AndroidX Startup initializers, and resumes the launcher Activity.
 The detached software fallback renders a 1008×729 software frame into the
-visible Win32 host, and `art_first_frame` passes. The interaction test dispatches
-the “Add a new location” click, launches Breezy Weather's location-search
-Activity, and verifies a changed software-frame fingerprint. It still fails
-because no newer Choreographer `doFrame` is recorded after the click. The broker
-does not provide a native Android InputChannel; broader input coverage and
-Activity/window lifecycle remain incomplete. Same-process Activity transitions
-reuse the attached Window.
+visible Win32 host. `art_first_frame` and `art_interaction` pass; the interaction
+test clicks “Add a new location,” opens the search Activity, verifies a changed
+software-frame fingerprint, and records a newer Choreographer `doFrame`. The
+frame worker and Looper wake worker share a condition variable with different
+predicates, so host frame requests and acknowledgements wake all waiters. The
+broker does not provide a native Android InputChannel; broader input coverage
+and Activity/window lifecycle remain incomplete. Same-process Activity
+transitions reuse the attached Window.
 Frames use Bitmap/Canvas and CPU pixel extraction. The normal
 WindowManager/Surface/gralloc pipeline and direct GPU rendering are not
 implemented.
@@ -46,10 +47,16 @@ implemented.
 The lazy out-of-process broker has a tested subset of ServiceManager and Binder
 transport, per-runtime isolation, service lookup/registration, synchronous
 cross-process transactions, object translation, selected death notifications,
-and the SurfaceComposer BitTube FD handoff. DevTools verifies JDWP connectivity
-and captures startup events. Complete Binder semantics, broader Android service
-coverage, and reliable window/input lifecycle remain open. See the
-[Binder design](design/2-nt-namespace-binder.md).
+and the SurfaceComposer BitTube FD handoff. It now owns a tested in-memory
+`DesktopState` model for task identity, bounds, fullscreen/freeform mode,
+focus, visibility, z-order, generations, launch reuse, and process cleanup,
+plus a bounded per-client Section/Event channel with mutex-protected queues.
+Binder launch/window calls and app task creation/input dispatch are not wired to
+these desktop contracts yet. DevTools verifies JDWP connectivity and captures startup
+events. Complete Binder semantics, broader Android service coverage, and
+reliable window/input lifecycle remain open. See the
+[Binder design](design/2-nt-namespace-binder.md) and
+[desktop windowing design](design/4-android16-desktop-windowing.md).
 
 ### Runtime and startup measurements
 
@@ -64,22 +71,22 @@ latency is still a major gap.
 
 ## Current priorities
 
-1. **Complete the Breezy interaction frame loop.** The latest focused Windows
-   run passes `art_first_frame`. `art_interaction` verifies click dispatch,
-   SearchActivity launch, and a changed software-frame fingerprint, then fails
-   because Choreographer does not complete a newer `doFrame`. Android 17's
-   attached ViewRootImpl creates a SurfaceControl and BLASTBufferQueue during
-   traversal; WinAnd's software WindowSession does not yet provide that
-   compositor-backed surface. Complete the window/surface boundary before
-   claiming continuous Android redraw. The full suite passes 53/54; this is
-   the sole failing test.
+1. **Replace the detached input fallback with Android window/input contracts.**
+   The full Windows Debug CTest suite passes 55/55, and Breezy's click gate
+   records a newer Choreographer `doFrame` after opening SearchActivity.
+   The broker now has an independently tested desktop Section/Event channel
+   and task/window state model, but the framework calls are not wired into it.
+   Input still dispatches directly to DecorView because the broker's
+   WindowSession lacks a native InputChannel and compositor-backed
+   SurfaceControl/BLASTBufferQueue. Implement those contracts before claiming
+   normal attached ViewRootImpl input and rendering.
 2. **Present Android HWUI through ANGLE and D3D11.** Validate the guest EGL/GLES
    ABI bridge, pin and stage Windows ANGLE, implement host-backed native-window
    buffers, and present D3D resources without CPU readback. ANGLE is not staged
    in the current build, so GPU requests still select software. SurfaceComposer
    returns client and limited layer Binder identities, but WindowSession still
    supplies no SurfaceControl or GraphicBufferProducer. Preserve the software
-   fallback after restoring Phase 1.
+   fallback while completing the Android window/input contracts.
 3. **Complete Android's window contract.** Replace the one-Window Activity
    transition workaround with correct WindowManager/Surface lifecycle support.
    The existing window route lacks an Android InputChannel.

@@ -1,5 +1,6 @@
 ﻿#include "winand/runtime_namespace.h"
 #include "winand/runtime_services.h"
+#include "winand/desktop_state.hpp"
 #include "winand/binder_transport.h"
 #include "winand/binder/aidl.hpp"
 #include "winand/binder/commands.hpp"
@@ -25,12 +26,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -227,7 +231,7 @@ struct BinderServiceNode {
     uint32_t flags{};
     uint64_t binder{};
     uint64_t cookie{};
-    uint32_t stability{12}; // libbinder SYSTEM stability.
+    uint32_t stability{binder::kernel::stability_system};
     BuiltinReplyFn builtin_reply{};
     uint64_t related_node_id{};
 };
@@ -260,21 +264,30 @@ struct BinderServiceNotification {
 };
 
 struct BinderDisplayEventChannel {
-    explicit BinderDisplayEventChannel(SOCKET sender_socket, uint32_t owner)
-        : sender(sender_socket), owner_pid(owner) {}
+    BinderDisplayEventChannel(SOCKET sender_socket, uint32_t owner,
+                              uint32_t connection)
+        : sender(sender_socket), owner_pid(owner), connection_handle(connection) {}
 
     ~BinderDisplayEventChannel() {
         worker.request_stop();
+        wake.notify_all();
         if (worker.joinable()) worker.join();
         if (sender != INVALID_SOCKET) closesocket(sender);
     }
 
     SOCKET sender = INVALID_SOCKET;
     uint32_t owner_pid{};
+    uint32_t connection_handle{};
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    bool request_pending{};
+    uint64_t request_count{};
+    uint64_t next_sequence{};
     std::jthread worker;
 };
 
 struct BinderBrokerState : binder::BuiltinReplyContext {
+    DesktopState desktop_state;
     std::map<std::u16string, BinderServiceNode, std::less<>> services;
     std::map<uint64_t, BinderServiceNode> nodes;
     std::map<std::tuple<uint32_t, uint64_t, uint64_t>, uint64_t> local_nodes;
@@ -287,12 +300,16 @@ struct BinderBrokerState : binder::BuiltinReplyContext {
     std::map<uint32_t, uint32_t> next_handle;
     std::map<uint32_t, std::deque<BinderDelivery>> incoming;
     std::map<std::pair<uint32_t, uint32_t>, std::vector<BinderPendingCall>> pending_calls;
-    std::vector<std::shared_ptr<BinderDisplayEventChannel>> display_event_channels;
+    std::map<std::pair<uint32_t, uint32_t>, std::shared_ptr<BinderDisplayEventChannel>>
+        display_event_channels;
     uint64_t next_node_id{1};
     uint64_t next_transaction_id{1};
 
-    bool CreateDisplayEventChannel(uint32_t caller_pid,
+    uint32_t CreateDisplayEventConnection(uint32_t caller_pid) override;
+    bool CreateDisplayEventChannel(uint32_t caller_pid, uint32_t connection_handle,
         std::vector<std::byte>& parcel, BuiltinReplyMetadata& metadata) override;
+    bool RequestNextVsync(uint32_t caller_pid,
+        uint32_t connection_handle) override;
     bool CreateSurfaceComposerClient(uint32_t caller_pid,
         std::vector<std::byte>& parcel, BuiltinReplyMetadata& metadata) override;
     bool CreateSurfaceComposerLayer(uint32_t caller_pid, uint32_t client_handle,
@@ -300,7 +317,8 @@ struct BinderBrokerState : binder::BuiltinReplyContext {
         BuiltinReplyMetadata& metadata) override;
 
     const BinderServiceNode* local_node(uint32_t pid, uint64_t binder, uint64_t cookie,
-                                        uint32_t flags, uint32_t stability = 12) {
+                                        uint32_t flags,
+                                        uint32_t stability = binder::kernel::stability_system) {
         const auto key = std::tuple{pid, binder, cookie};
         if (const auto found = local_nodes.find(key); found != local_nodes.end()) {
             const auto node = nodes.find(found->second);
@@ -395,6 +413,7 @@ struct BinderBrokerState : binder::BuiltinReplyContext {
     }
 
     void remove_process(uint32_t pid) {
+        desktop_state.RemoveClient(pid);
         surface_composer_clients.erase(pid);
         std::vector<uint64_t> dead_nodes;
         for (const auto& [node_id, node] : nodes) {
@@ -480,8 +499,8 @@ struct BinderBrokerState : binder::BuiltinReplyContext {
                 else ++iterator;
             }
         }
-        std::erase_if(display_event_channels, [pid](const auto& channel) {
-            return channel->owner_pid == pid;
+        std::erase_if(display_event_channels, [pid](const auto& entry) {
+            return entry.first.first == pid;
         });
         next_handle.erase(pid);
     }
@@ -577,19 +596,34 @@ uint64_t monotonic_now_ns() {
 void start_vsync_source(const std::shared_ptr<BinderDisplayEventChannel>& channel) {
     BinderDisplayEventChannel* const source = channel.get();
     channel->worker = std::jthread([source](std::stop_token stop) {
-        constexpr int64_t frame_interval = 16'666'667;
-        uint64_t sequence = 0;
+        constexpr int64_t frame_interval_ns = 16'666'667;
+        constexpr auto frame_interval = std::chrono::nanoseconds(frame_interval_ns);
+        auto next_vsync = std::chrono::steady_clock::time_point{};
         while (!stop.stop_requested()) {
+            std::unique_lock lock(source->mutex);
+            if (!source->wake.wait(lock, stop, [source] {
+                    return source->request_pending;
+                })) return;
+            source->request_pending = false;
+            const auto now = std::chrono::steady_clock::now();
+            next_vsync = (next_vsync > now ? next_vsync : now) + frame_interval;
+            const auto sequence = source->next_sequence++;
+            lock.unlock();
+
+            std::this_thread::sleep_until(next_vsync);
+            if (stop.stop_requested()) return;
+
             std::array<std::byte, 224> event{};
             const uint32_t type = UINT32_C(0x7673796e); // DISPLAY_EVENT_VSYNC
             const int64_t timestamp = static_cast<int64_t>(monotonic_now_ns());
             const uint32_t timeline_count = 1;
-            const int64_t deadline = timestamp + frame_interval;
+            const int64_t deadline = timestamp + frame_interval_ns;
             const int64_t expected_present = deadline;
             std::memcpy(event.data(), &type, sizeof(type));
             std::memcpy(event.data() + 16, &timestamp, sizeof(timestamp));
-            std::memcpy(event.data() + 24, &sequence, sizeof(uint32_t));
-            std::memcpy(event.data() + 32, &frame_interval, sizeof(frame_interval));
+            const uint32_t frame = static_cast<uint32_t>(sequence);
+            std::memcpy(event.data() + 24, &frame, sizeof(frame));
+            std::memcpy(event.data() + 32, &frame_interval_ns, sizeof(frame_interval_ns));
             const uint32_t preferred_timeline = 0;
             std::memcpy(event.data() + 40, &preferred_timeline, sizeof(preferred_timeline));
             std::memcpy(event.data() + 44, &timeline_count, sizeof(timeline_count));
@@ -598,34 +632,76 @@ void start_vsync_source(const std::shared_ptr<BinderDisplayEventChannel>& channe
             std::memcpy(event.data() + 56, &sequence, sizeof(sequence));
             std::memcpy(event.data() + 64, &deadline, sizeof(deadline));
             std::memcpy(event.data() + 72, &expected_present, sizeof(expected_present));
-            const int sent = send(source->sender,
-                reinterpret_cast<const char*>(event.data()), static_cast<int>(event.size()), 0);
+            size_t offset = 0;
+            bool sent_all = true;
+            while (offset < event.size() && !stop.stop_requested()) {
+                const int sent = send(source->sender,
+                    reinterpret_cast<const char*>(event.data() + offset),
+                    static_cast<int>(event.size() - offset), 0);
+                if (sent > 0) {
+                    offset += static_cast<size_t>(sent);
+                    continue;
+                }
+                if (sent == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+                    WSAPOLLFD writable{source->sender, POLLWRNORM, 0};
+                    const int ready = WSAPoll(&writable, 1, 50);
+                    if (ready >= 0) continue;
+                    if (WSAGetLastError() == WSAEINTR) continue;
+                }
+                sent_all = false;
+                break;
+            }
             if (sequence == 0) {
-                std::fprintf(stderr, "[WinAnd binder.vsync] first DISPLAY_EVENT_VSYNC send pid=%lu bytes=%d error=%d\n",
-                    static_cast<unsigned long>(source->owner_pid), sent,
-                    sent == SOCKET_ERROR ? WSAGetLastError() : 0);
-                char trace[160]{};
-                std::snprintf(trace, sizeof(trace), "first_send pid=%lu bytes=%d error=%d\n",
-                    static_cast<unsigned long>(source->owner_pid), sent,
-                    sent == SOCKET_ERROR ? WSAGetLastError() : 0);
+                std::fprintf(stderr, "[WinAnd binder.vsync] first requested DISPLAY_EVENT_VSYNC send pid=%lu connection=%u bytes=%zu success=%u error=%d\n",
+                    static_cast<unsigned long>(source->owner_pid),
+                    source->connection_handle, offset, sent_all ? 1U : 0U,
+                    sent_all ? 0 : WSAGetLastError());
+                char trace[192]{};
+                std::snprintf(trace, sizeof(trace),
+                    "first_requested_send pid=%lu connection=%u bytes=%zu success=%u error=%d\n",
+                    static_cast<unsigned long>(source->owner_pid),
+                    source->connection_handle, offset, sent_all ? 1U : 0U,
+                    sent_all ? 0 : WSAGetLastError());
                 trace_vsync(trace);
             }
-            ++sequence;
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            char trace[192]{};
+            std::snprintf(trace, sizeof(trace),
+                "vsync_sent pid=%lu connection=%u sequence=%llu bytes=%zu success=%u\n",
+                static_cast<unsigned long>(source->owner_pid),
+                source->connection_handle,
+                static_cast<unsigned long long>(sequence), offset,
+                sent_all ? 1U : 0U);
+            trace_vsync(trace);
+            if (!sent_all) return;
         }
     });
 }
 
 } // namespace
 
+uint32_t BinderBrokerState::CreateDisplayEventConnection(uint32_t caller_pid) {
+    if (!caller_pid || next_node_id == UINT64_MAX) return 0;
+    BinderServiceNode connection{};
+    connection.id = next_node_id++;
+    connection.owner_pid = caller_pid;
+    connection.related_node_id = connection.id;
+    connection.builtin_reply =
+        &ReplyBuiltinService<binder::BuiltinDisplayEventConnection>;
+    if (!nodes.emplace(connection.id, connection).second) return 0;
+    return handle_for(caller_pid, connection.id);
+}
+
 bool BinderBrokerState::CreateDisplayEventChannel(uint32_t caller_pid,
+    uint32_t connection_handle,
     std::vector<std::byte>& parcel, BuiltinReplyMetadata& metadata) {
-    if (!caller_pid) return false;
+    if (!caller_pid || !connection_handle ||
+        display_event_channels.contains({caller_pid, connection_handle})) return false;
     UnixSocketPair sockets;
     if (!create_unix_socket_pair(sockets)) return false;
 
     u_long nonblocking = 1;
-    if (ioctlsocket(sockets.first.value, FIONBIO, &nonblocking) == SOCKET_ERROR)
+    if (ioctlsocket(sockets.first.value, FIONBIO, &nonblocking) == SOCKET_ERROR ||
+        ioctlsocket(sockets.second.value, FIONBIO, &nonblocking) == SOCKET_ERROR)
         return false;
     WSAPROTOCOL_INFOW receive_info{};
     WSAPROTOCOL_INFOW send_info{};
@@ -673,15 +749,40 @@ bool BinderBrokerState::CreateDisplayEventChannel(uint32_t caller_pid,
     append_u64(parcel, second_object);
 
     auto channel = std::make_shared<BinderDisplayEventChannel>(
-        sockets.first.release(), caller_pid);
-    std::fprintf(stderr, "[WinAnd binder.vsync] display event channel created for pid=%lu\n",
-        static_cast<unsigned long>(caller_pid));
-    char trace[128]{};
-    std::snprintf(trace, sizeof(trace), "channel_created pid=%lu\n",
-        static_cast<unsigned long>(caller_pid));
+        sockets.first.release(), caller_pid, connection_handle);
+    std::fprintf(stderr,
+        "[WinAnd binder.vsync] display event channel created for pid=%lu connection=%u\n",
+        static_cast<unsigned long>(caller_pid), connection_handle);
+    char trace[160]{};
+    std::snprintf(trace, sizeof(trace), "channel_created pid=%lu connection=%u\n",
+        static_cast<unsigned long>(caller_pid), connection_handle);
     trace_vsync(trace);
     start_vsync_source(channel);
-    display_event_channels.push_back(std::move(channel));
+    display_event_channels.emplace(std::pair{caller_pid, connection_handle},
+        std::move(channel));
+    return true;
+}
+
+bool BinderBrokerState::RequestNextVsync(uint32_t caller_pid,
+    uint32_t connection_handle) {
+    const auto channel = display_event_channels.find({caller_pid, connection_handle});
+    if (channel == display_event_channels.end()) return false;
+    bool already_pending = false;
+    uint64_t request_count{};
+    {
+        std::lock_guard lock(channel->second->mutex);
+        already_pending = channel->second->request_pending;
+        channel->second->request_pending = true;
+        request_count = ++channel->second->request_count;
+    }
+    char trace[192]{};
+    std::snprintf(trace, sizeof(trace),
+        "vsync_requested pid=%lu connection=%u count=%llu coalesced=%u\n",
+        static_cast<unsigned long>(caller_pid), connection_handle,
+        static_cast<unsigned long long>(request_count),
+        already_pending ? 1U : 0U);
+    trace_vsync(trace);
+    channel->second->wake.notify_one();
     return true;
 }
 
@@ -705,18 +806,14 @@ bool BinderBrokerState::CreateSurfaceComposerClient(uint32_t caller_pid,
     }
     const uint32_t client_handle = handle_for(caller_pid, node_id);
     parcel.clear();
-    append_u32(parcel, 0); // AIDL no-exception marker.
-    const uint64_t object_position = parcel.size();
-    append_u32(parcel, binder::kernel::handle_object_type);
-    append_u32(parcel, 0);
-    append_u64(parcel, client_handle);
-    append_u64(parcel, 0);
-    append_u32(parcel, 12); // SYSTEM Binder stability.
+    binder::ParcelWriter writer(parcel);
+    writer.WriteU32(0); // AIDL no-exception marker.
+    const uint64_t object_position = writer.WriteBinderHandle(client_handle);
     metadata.data_size = parcel.size();
     metadata.offsets_size = sizeof(uint64_t);
     while (parcel.size() % alignof(uint64_t)) parcel.push_back(std::byte{0});
     metadata.offsets_offset = parcel.size();
-    append_u64(parcel, object_position);
+    writer.WriteU64(object_position);
     return true;
 }
 
@@ -753,12 +850,7 @@ bool BinderBrokerState::CreateSurfaceComposerLayer(uint32_t caller_pid,
     writer.WriteU32(1); // Non-null CreateSurfaceResult parcelable.
     const size_t parcelable_start = parcel.size();
     writer.WriteU32(0); // Generated CreateSurfaceResult parcelable size.
-    const uint64_t object_position = parcel.size();
-    writer.WriteU32(binder::kernel::handle_object_type);
-    writer.WriteU32(0);
-    writer.WriteU64(layer_handle);
-    writer.WriteU64(0);
-    writer.WriteU32(12); // SYSTEM Binder stability.
+    const uint64_t object_position = writer.WriteBinderHandle(layer_handle);
     writer.WriteU32(layer_id);
     writer.WriteString16(std::u16string_view(
         reinterpret_cast<const char16_t*>(converted_name.data()), converted_name.size()));
@@ -1151,34 +1243,33 @@ std::vector<std::byte> binder_write_read_reply(std::span<const std::byte> reques
                         // Android 17 IServiceManager.getService2/checkService2:
                         // return ServiceWithMetadata(null, false), represented
                         // as a null flat Binder object without an offset entry.
-                        append_u32(payload_data, 0);   // AIDL no-exception marker
-                        append_u32(payload_data, 1);   // Service typed object present
-                        append_u32(payload_data, 0);   // Service union: serviceWithMetadata
-                        append_u32(payload_data, 1);   // serviceWithMetadata present
-                        append_u32(payload_data, 36);  // parcelable size
-                        append_u32(payload_data, binder::kernel::binder_object_type);
-                        append_u32(payload_data, 0);   // flat_binder_object flags
-                        append_u64(payload_data, 0);   // null binder
-                        append_u64(payload_data, 0);   // null cookie
-                        append_u32(payload_data, 0);   // undeclared null Binder stability
-                        append_u32(payload_data, 0);   // isLazyService=false
-                        data_size = 52;
+                        binder::ParcelWriter writer(payload_data);
+                        writer.WriteU32(0); // AIDL no-exception marker.
+                        writer.WriteU32(1); // Non-null Service typed object.
+                        writer.WriteU32(0); // Service union: serviceWithMetadata.
+                        writer.WriteU32(1); // Non-null ServiceWithMetadata.
+                        const size_t parcelable_start = payload_data.size();
+                        writer.WriteU32(0); // Generated parcelable size.
+                        const uint64_t object_offset = writer.WriteNullBinder();
+                        writer.WriteU32(0); // isLazyService=false.
+                        const auto parcelable_size = static_cast<uint32_t>(
+                            payload_data.size() - parcelable_start);
+                        std::memcpy(payload_data.data() + parcelable_start,
+                            &parcelable_size, sizeof(parcelable_size));
+                        data_size = payload_data.size();
                         offsets_size = sizeof(uint64_t);
                         offsets_offset = payload_data.size();
-                        append_u64(payload_data, 20); // ServiceWithMetadata.service binder object.
+                        writer.WriteU64(object_offset);
                             } else {
                         // Legacy getService/checkService return a nullable
                         // strong Binder directly.
-                        append_u32(payload_data, 0);   // AIDL no-exception marker
-                        append_u32(payload_data, binder::kernel::binder_object_type);
-                        append_u32(payload_data, 0);   // flat_binder_object flags
-                        append_u64(payload_data, 0);   // null binder
-                        append_u64(payload_data, 0);   // null cookie
-                        append_u32(payload_data, 0);   // undeclared null Binder stability
-                        data_size = 32;
+                        binder::ParcelWriter writer(payload_data);
+                        writer.WriteU32(0); // AIDL no-exception marker.
+                        const uint64_t object_offset = writer.WriteNullBinder();
+                        data_size = payload_data.size();
                         offsets_size = sizeof(uint64_t);
                         offsets_offset = payload_data.size();
-                        append_u64(payload_data, 4); // Nullable Binder object.
+                        writer.WriteU64(object_offset);
                             }
                         }
                     } else if (target_handle != 0) {
@@ -1479,7 +1570,8 @@ BrokerLease::BrokerLease(BrokerLease&& other) noexcept
       channel_section_(std::exchange(other.channel_section_, nullptr)),
       channel_view_(std::exchange(other.channel_view_, nullptr)),
       request_event_(std::exchange(other.request_event_, nullptr)),
-      reply_event_(std::exchange(other.reply_event_, nullptr)) {}
+      reply_event_(std::exchange(other.reply_event_, nullptr)),
+      desktop_transport_(std::move(other.desktop_transport_)) {}
 
 BrokerLease& BrokerLease::operator=(BrokerLease&& other) noexcept {
     if (this != &other) {
@@ -1494,11 +1586,13 @@ BrokerLease& BrokerLease::operator=(BrokerLease&& other) noexcept {
         channel_view_ = std::exchange(other.channel_view_, nullptr);
         request_event_ = std::exchange(other.request_event_, nullptr);
         reply_event_ = std::exchange(other.reply_event_, nullptr);
+        desktop_transport_ = std::move(other.desktop_transport_);
     }
     return *this;
 }
 
 void BrokerLease::Close() noexcept {
+    desktop_transport_ = DesktopTransportClient{};
     if (channel_view_) {
         auto* channel = static_cast<BinderChannel*>(channel_view_);
         InterlockedExchange(&channel->status, 0);
@@ -1635,17 +1729,33 @@ BrokerLease BrokerLease::Connect(const std::filesystem::path& runtime_directory,
         channel->magic = channel_magic;
         InterlockedExchange(&control->slots[selected].request_pending, 0);
         InterlockedExchange(&control->slots[selected].reply_ready, 0);
-            InterlockedIncrement(&control->slots[selected].generation);
+        const LONG generation = InterlockedIncrement(&control->slots[selected].generation);
+        DesktopTransportClient desktop_transport;
+        try {
+            desktop_transport = DesktopTransportClient::Create(identity.alias_prefix,
+                static_cast<uint32_t>(selected), static_cast<uint32_t>(generation),
+                GetCurrentProcessId());
+        } catch (...) {
+            InterlockedExchange(&control->slots[selected].claimed, 0);
+            throw;
+        }
         InterlockedExchange(&control->slots[selected].owner_pid, static_cast<LONG>(GetCurrentProcessId()));
         MemoryBarrier();
+        if (!SetEvent(request_event.get())) {
+            InterlockedExchange(&control->slots[selected].owner_pid, 0);
+            InterlockedExchange(&control->slots[selected].claimed, 0);
+            fail("Notify broker of a new desktop channel");
+        }
         if (control->state != broker_ready || control->process_id != static_cast<LONG>(pid)) {
             InterlockedExchange(&control->slots[selected].owner_pid, 0);
             InterlockedExchange(&control->slots[selected].claimed, 0);
             throw std::runtime_error("winandsys broker is stopping; retry attachment");
         }
-        return BrokerLease(section.release(), view.release(), ready_event.release(), process_owner.release(),
+        BrokerLease lease(section.release(), view.release(), ready_event.release(), process_owner.release(),
             pid, static_cast<uint32_t>(selected), channel_section.release(), channel_view.release(),
             request_event.release(), reply_event.release());
+        lease.desktop_transport_ = std::move(desktop_transport);
+        return lease;
     };
 
     auto start_broker = [&]() -> HANDLE {
@@ -1773,29 +1883,42 @@ int RunBroker(const std::filesystem::path& runtime_directory) {
     if (!SetEvent(ready_event.get())) fail("Signal broker readiness");
 
     std::array<HANDLE, broker_slot_count> requests{};
+    std::array<HANDLE, broker_slot_count> idle_desktop_events{};
     for (size_t index = 0; index < requests.size(); ++index) {
         requests[index] = CreateEventW(nullptr, FALSE, FALSE,
             slot_name(base, index, L"Request").c_str());
-        if (!requests[index]) {
+        idle_desktop_events[index] = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!requests[index] || !idle_desktop_events[index]) {
             for (HANDLE event : requests) if (event) CloseHandle(event);
-            fail("Create Binder request event");
+            for (HANDLE event : idle_desktop_events) if (event) CloseHandle(event);
+            fail("Create broker request event");
         }
     }
 
     RuntimeServices services(runtime_directory, identity.alias_prefix);
     BinderBrokerState binder_state;
+    std::array<DesktopTransportServer, broker_slot_count> desktop_channels{};
     std::array<LONG, broker_slot_count> processed_sequences{};
     std::array<LONG, broker_slot_count> slot_generations{};
     std::array<LONG, broker_slot_count> slot_owners{};
     std::array<bool, broker_slot_count> deferred_reads{};
+    std::array<bool, broker_slot_count> pending_desktop_events{};
+    std::array<DesktopEventRecord, broker_slot_count> desktop_event_replies{};
     bool services_running = services.Refresh();
     ULONGLONG last_service_check = GetTickCount64();
     ULONGLONG idle_since = last_service_check;
     for (;;) {
-        const DWORD waited = WaitForMultipleObjects(static_cast<DWORD>(requests.size()),
-                                                     requests.data(), FALSE, 500);
+        std::array<HANDLE, broker_slot_count * 2> wait_handles{};
+        for (size_t index = 0; index < broker_slot_count; ++index) {
+            wait_handles[index] = requests[index];
+            wait_handles[broker_slot_count + index] = desktop_channels[index].request_event()
+                ? desktop_channels[index].request_event() : idle_desktop_events[index];
+        }
+        const DWORD waited = WaitForMultipleObjects(static_cast<DWORD>(wait_handles.size()),
+                                                     wait_handles.data(), FALSE, 500);
         if (waited == WAIT_FAILED) {
             for (HANDLE event : requests) CloseHandle(event);
+            for (HANDLE event : idle_desktop_events) CloseHandle(event);
             fail("Wait for Binder client request");
         }
 
@@ -1808,9 +1931,11 @@ int RunBroker(const std::filesystem::path& runtime_directory) {
             if (slot_generations[index] != slot_generation) {
                 if (slot_owners[index] > 0 && slot_owners[index] != owner_pid)
                     disconnected_processes[disconnected_count++] = slot_owners[index];
+                desktop_channels[index] = DesktopTransportServer{};
                 slot_generations[index] = slot_generation;
                 processed_sequences[index] = 0;
                 deferred_reads[index] = false;
+                pending_desktop_events[index] = false;
             }
             if (owner_pid > 0) {
                 if (slot_owners[index] > 0 && slot_owners[index] != owner_pid)
@@ -1820,13 +1945,17 @@ int RunBroker(const std::filesystem::path& runtime_directory) {
                 disconnected_processes[disconnected_count++] = slot_owners[index];
                 slot_owners[index] = 0;
                 deferred_reads[index] = false;
+                pending_desktop_events[index] = false;
+                desktop_channels[index] = DesktopTransportServer{};
             }
             if (!slot.claimed) continue;
             if (owner_pid <= 0) continue;
             Handle owner(OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(owner_pid)));
             if (!owner.get()) {
                 binder_state.remove_process(static_cast<uint32_t>(owner_pid));
+                desktop_channels[index] = DesktopTransportServer{};
                 deferred_reads[index] = false;
+                pending_desktop_events[index] = false;
                 slot_owners[index] = 0;
                 InterlockedExchange(&slot.owner_pid, 0);
                 InterlockedExchange(&slot.claimed, 0);
@@ -1834,11 +1963,26 @@ int RunBroker(const std::filesystem::path& runtime_directory) {
             }
             if (WaitForSingleObject(owner.get(), 0) != WAIT_TIMEOUT) {
                 binder_state.remove_process(static_cast<uint32_t>(owner_pid));
+                desktop_channels[index] = DesktopTransportServer{};
                 deferred_reads[index] = false;
+                pending_desktop_events[index] = false;
                 slot_owners[index] = 0;
                 InterlockedExchange(&slot.owner_pid, 0);
                 InterlockedExchange(&slot.claimed, 0);
                 continue;
+            }
+
+            if (!desktop_channels[index].request_event()) {
+                try {
+                    desktop_channels[index] = DesktopTransportServer::Open(
+                        identity.alias_prefix, static_cast<uint32_t>(index),
+                        static_cast<uint32_t>(slot_generation),
+                        static_cast<uint32_t>(owner_pid));
+                } catch (const std::exception&) {
+                    // The slot becomes visible only after its client has
+                    // created the generation-bound Section and Events.
+                    continue;
+                }
             }
 
             Handle section(OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE,
@@ -1897,6 +2041,89 @@ int RunBroker(const std::filesystem::path& runtime_directory) {
             if (reply.get()) SetEvent(reply.get());
         }
 
+        for (size_t index = 0; index < desktop_channels.size(); ++index) {
+            auto& desktop_channel = desktop_channels[index];
+            if (!desktop_channel.request_event()) continue;
+            if (pending_desktop_events[index]) {
+                const auto sent = desktop_channel.SendEvent(desktop_event_replies[index], 0);
+                if (sent == DesktopTransportResult::QueueFull) continue;
+                if (sent != DesktopTransportResult::Success) {
+                    pending_desktop_events[index] = false;
+                    continue;
+                }
+                pending_desktop_events[index] = false;
+            }
+            for (size_t records = 0; records < desktop_transport_queue_capacity; ++records) {
+                DesktopRequestRecord request{};
+                const auto received = desktop_channel.ReceiveRequest(request);
+                if (received == DesktopTransportResult::Empty ||
+                    received == DesktopTransportResult::TimedOut) break;
+
+                DesktopEventRecord response{};
+                response.task_id = request.task_id;
+                response.display_id = request.display_id;
+                response.kind = DesktopEventKind::Rejected;
+                response.status = ERROR_INVALID_DATA;
+                if (received == DesktopTransportResult::Success) {
+                    response.status = ERROR_NOT_FOUND;
+                    const auto task = binder_state.desktop_state.FindTask(request.task_id);
+                    if (request.kind == DesktopRequestKind::Input) {
+                        if (task && task->client_id == desktop_channel.client_id() &&
+                            task->display_id == request.display_id) {
+                            response.kind = DesktopEventKind::Input;
+                            response.status = ERROR_SUCCESS;
+                            response.input_kind = request.input_kind;
+                            response.code = request.code;
+                            response.modifiers = request.modifiers;
+                            response.value_x = request.value_x;
+                            response.value_y = request.value_y;
+                            response.text_length = request.text_length;
+                            response.text = request.text;
+                        } else if (task) {
+                            response.status = ERROR_ACCESS_DENIED;
+                        }
+                    } else if (task && task->client_id != desktop_channel.client_id()) {
+                        response.status = ERROR_ACCESS_DENIED;
+                    } else if (request.kind == DesktopRequestKind::UpdateWindow &&
+                        binder_state.desktop_state.UpdateWindow(request.task_id,
+                            request.expected_generation, request.windowing_mode, request.bounds)) {
+                        response.status = ERROR_SUCCESS;
+                    } else if (request.kind == DesktopRequestKind::FocusTask &&
+                        binder_state.desktop_state.SetFocusedTask(request.task_id,
+                            request.expected_generation)) {
+                        response.status = ERROR_SUCCESS;
+                    } else if (request.kind == DesktopRequestKind::SetVisibility &&
+                        binder_state.desktop_state.SetVisible(request.task_id,
+                            request.expected_generation, request.visible != 0)) {
+                        response.status = ERROR_SUCCESS;
+                    } else if (request.kind == DesktopRequestKind::CloseTask &&
+                        binder_state.desktop_state.RemoveTask(request.task_id,
+                            request.expected_generation)) {
+                        response.kind = DesktopEventKind::TaskClosed;
+                        response.status = ERROR_SUCCESS;
+                    }
+                    if (response.status == ERROR_SUCCESS &&
+                        response.kind != DesktopEventKind::Input &&
+                        response.kind != DesktopEventKind::TaskClosed) {
+                        response.kind = DesktopEventKind::TaskState;
+                        if (const auto updated = binder_state.desktop_state.FindTask(request.task_id)) {
+                            response.generation = updated->generation;
+                            response.bounds = updated->bounds;
+                            response.windowing_mode = updated->windowing_mode;
+                            response.visible = updated->visible ? 1 : 0;
+                        }
+                    }
+                }
+                const auto sent = desktop_channel.SendEvent(response, 0);
+                if (sent == DesktopTransportResult::QueueFull) {
+                    desktop_event_replies[index] = response;
+                    pending_desktop_events[index] = true;
+                    break;
+                }
+                if (sent != DesktopTransportResult::Success) break;
+            }
+        }
+
         for (size_t index = 0; index < disconnected_count; ++index) {
             const LONG pid = disconnected_processes[index];
             bool still_connected = false;
@@ -1936,6 +2163,7 @@ int RunBroker(const std::filesystem::path& runtime_directory) {
                 idle_since = GetTickCount64();
             } else {
                 for (HANDLE event : requests) CloseHandle(event);
+                for (HANDLE event : idle_desktop_events) CloseHandle(event);
                 return 0;
             }
         }

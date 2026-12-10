@@ -6,11 +6,6 @@
 namespace winand::ipc::binder {
 namespace {
 
-void append_u64(std::vector<std::byte>& destination, uint64_t value) {
-    const auto* bytes = reinterpret_cast<const std::byte*>(&value);
-    destination.insert(destination.end(), bytes, bytes + sizeof(value));
-}
-
 bool SkipNullableString8(ParcelReader& reader) {
     const auto length = reader.ReadI32();
     if (!length) return false;
@@ -111,15 +106,11 @@ bool BuiltinActivityTaskManager::ReplyWithController(
 
     ParcelWriter writer(result);
     writer.WriteU32(0); // AIDL no-exception marker.
-    writer.WriteU32(UINT32_C(0x73682a85)); // BINDER_TYPE_HANDLE.
-    writer.WriteU32(0); // Binder flags.
-    writer.WriteU64(controller_handle);
-    writer.WriteU64(0); // Cookie is unused for a handle object.
-    writer.WriteU32(12); // SYSTEM Binder stability.
+    const auto object_offset = writer.WriteBinderHandle(controller_handle);
     data_size = result.size();
     offsets_size = sizeof(uint64_t);
     offsets_offset = result.size();
-    append_u64(result, sizeof(uint32_t));
+    writer.WriteU64(object_offset);
     return true;
 }
 

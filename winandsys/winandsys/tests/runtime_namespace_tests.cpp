@@ -1,6 +1,8 @@
 #include <WinSock2.h>
 
 #include "winand/runtime_namespace.h"
+#include "winand/desktop_state.hpp"
+#include "winand/desktop_transport.hpp"
 #include "winand/binder_transport.h"
 #include "winand/binder/services/job_scheduler.hpp"
 #include "winand/binder/services/display_manager.hpp"
@@ -19,14 +21,23 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cwchar>
 #include <cstring>
 #include <filesystem>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+namespace winand::ipc {
+class DesktopTransportTestPeer {
+public:
+    static HANDLE Mutex(DesktopTransportClient& client) { return client.mutex_; }
+};
+} // namespace winand::ipc
 
 namespace {
 
@@ -546,8 +557,32 @@ bool broker_provides_surface_composer_event_channel(const winand::ipc::BrokerLea
     }
     WSAPOLLFD wait{receiver, POLLRDNORM, 0};
     std::array<std::array<std::byte, 224>, 3> events{};
+    if (WSAPoll(&wait, 1, 100) != 0) {
+        closesocket(receiver);
+        WSACleanup();
+        return fail("VSync arrived before requestNextVsync");
+    }
     bool received_all = true;
-    for (auto& event : events) {
+    for (size_t index = 0; index < events.size(); ++index) {
+        std::vector<std::byte> request_next_vsync;
+        append_test_u32(request_next_vsync, 0);
+        append_test_u32(request_next_vsync, UINT32_MAX);
+        append_test_interface_token(request_next_vsync,
+            u"android.gui.IDisplayEventConnection");
+        const auto request_result = lease.Exchange(service_manager_transaction(
+            3, request_next_vsync, {}, connection_handle, 1));
+        if (request_result.size() < sizeof(BinderTransportReply)) {
+            received_all = false;
+            break;
+        }
+        BinderTransportReply request_header{};
+        std::memcpy(&request_header, request_result.data(), sizeof(request_header));
+        if (request_header.status) {
+            received_all = false;
+            break;
+        }
+
+        auto& event = events[index];
         const int ready = WSAPoll(&wait, 1, 2000);
         size_t received = 0;
         while (ready > 0 && received < event.size()) {
@@ -564,10 +599,14 @@ bool broker_provides_surface_composer_event_channel(const winand::ipc::BrokerLea
             received_all = false;
             break;
         }
+        if (WSAPoll(&wait, 1, 100) != 0) {
+            received_all = false;
+            break;
+        }
     }
     closesocket(receiver);
     WSACleanup();
-    if (!received_all) return fail("three consecutive VSync events were not delivered");
+    if (!received_all) return fail("requestNextVsync did not deliver exactly one VSync event");
     uint32_t previous_sequence{};
     int64_t previous_timestamp{};
     for (size_t index = 0; index < events.size(); ++index) {
@@ -1256,6 +1295,482 @@ bool typed_service_replies_match_aidl_wire_layout() {
                 sizeof(uint32_t));
     if (exit_reasons_exception != 0 || exit_reasons_count != 0) return false;
     return permission_exception == 0 && permission_result == UINT32_MAX;
+}
+
+bool desktop_state_creates_independent_tasks() {
+    using namespace winand::ipc;
+    DesktopState state;
+    DesktopTaskSpec spec{};
+    spec.client_id = 41;
+    spec.display_id = 0;
+    spec.package_name = "org.example.weather";
+    spec.task_affinity = "org.example.weather";
+    spec.activity_component = "org.example.weather/.MainActivity";
+
+    const auto first = state.CreateTask(spec);
+    const auto second = state.CreateTask(spec);
+    const auto tasks = state.Snapshot(0);
+    return first && second && first->task_id != second->task_id &&
+        first->client_id == second->client_id && first->activity_stack.size() == 1 &&
+        first->activity_stack.front() == spec.activity_component && tasks.size() == 2;
+}
+
+bool desktop_state_applies_window_transitions() {
+    using namespace winand::ipc;
+    DesktopState state;
+    DesktopTaskSpec spec{};
+    spec.client_id = 42;
+    spec.package_name = "org.example.editor";
+    spec.task_affinity = spec.package_name;
+    spec.activity_component = "org.example.editor/.MainActivity";
+    const auto first = state.CreateTask(spec);
+    const auto second = state.CreateTask(spec);
+    if (!first || !second) return false;
+
+    const auto current_first = state.FindTask(first->task_id);
+    if (!current_first) return false;
+    const DesktopBounds bounds{64, 48, 864, 648};
+    if (!state.UpdateWindow(first->task_id, current_first->generation,
+            DesktopWindowingMode::Freeform, bounds)) return false;
+    const auto resized = state.FindTask(first->task_id);
+    if (!resized || resized->windowing_mode != DesktopWindowingMode::Freeform ||
+        resized->bounds != bounds || resized->generation <= current_first->generation ||
+        !resized->visible) return false;
+    if (!state.SetFocusedTask(resized->task_id, resized->generation)) return false;
+
+    const auto focused = state.FindTask(first->task_id);
+    const auto background = state.FindTask(second->task_id);
+    if (!focused || !background || !focused->focused || background->focused ||
+        focused->z_order <= background->z_order ||
+        !state.SetVisible(focused->task_id, focused->generation, false)) return false;
+    const auto minimized = state.FindTask(focused->task_id);
+    const auto foreground = state.FindTask(background->task_id);
+    return minimized && foreground && !minimized->visible && !minimized->focused &&
+        foreground->visible && foreground->focused;
+}
+
+bool desktop_state_rejects_stale_generation() {
+    using namespace winand::ipc;
+    DesktopState state;
+    DesktopTaskSpec spec{};
+    spec.client_id = 43;
+    spec.package_name = "org.example.reader";
+    spec.task_affinity = spec.package_name;
+    spec.activity_component = "org.example.reader/.MainActivity";
+    const auto task = state.CreateTask(spec);
+    if (!task || task->generation == 0 ||
+        state.UpdateWindow(task->task_id, task->generation - 1,
+            DesktopWindowingMode::Freeform, {20, 20, 620, 820})) return false;
+    const auto unchanged = state.FindTask(task->task_id);
+    return unchanged && unchanged->generation == task->generation &&
+        unchanged->windowing_mode == task->windowing_mode &&
+        unchanged->bounds == task->bounds;
+}
+
+bool desktop_state_honors_multi_instance_policy() {
+    using namespace winand::ipc;
+    DesktopState state;
+    DesktopTaskSpec spec{};
+    spec.client_id = 44;
+    spec.package_name = "org.example.notes";
+    spec.task_affinity = spec.package_name;
+    spec.activity_component = "org.example.notes/.MainActivity";
+    spec.supports_multiple_instances = false;
+    const auto first = state.CreateTask(spec);
+    spec.task_affinity = "org.example.notes.secondary";
+    const auto reused = state.CreateTask(spec);
+    const auto tasks = state.Snapshot(0);
+    if (!first || !reused || first->task_id != reused->task_id ||
+        tasks.size() != 1 || !tasks.front().focused) return false;
+
+    DesktopState launch_mode_state;
+    spec.supports_multiple_instances = true;
+    spec.launch_mode = DesktopLaunchMode::SingleTask;
+    const auto single_task = launch_mode_state.CreateTask(spec);
+    const auto single_task_reuse = launch_mode_state.CreateTask(spec);
+    return single_task && single_task_reuse &&
+        single_task->task_id == single_task_reuse->task_id &&
+        launch_mode_state.Snapshot(0).size() == 1;
+}
+
+bool desktop_state_rejects_invalid_task_identity_and_bounds() {
+    using namespace winand::ipc;
+    DesktopState state;
+    DesktopTaskSpec spec{};
+    spec.client_id = 47;
+    spec.package_name = "org.example.clock";
+    spec.task_affinity = spec.package_name;
+    spec.activity_component = "org.example.clock/.MainActivity";
+    if (!state.CreateTask(spec)) return false;
+
+    auto invalid = spec;
+    invalid.client_id = 0;
+    if (state.CreateTask(invalid)) return false;
+    invalid = spec;
+    invalid.display_id = 1;
+    if (state.CreateTask(invalid)) return false;
+    invalid = spec;
+    invalid.bounds = {100, 100, 50, 200};
+    if (state.CreateTask(invalid)) return false;
+    invalid = spec;
+    invalid.activity_component.clear();
+    if (state.CreateTask(invalid)) return false;
+    return state.Snapshot().size() == 1;
+}
+
+bool desktop_state_removes_tasks_when_client_exits() {
+    using namespace winand::ipc;
+    DesktopState state;
+    DesktopTaskSpec owned{};
+    owned.client_id = 45;
+    owned.package_name = "org.example.mail";
+    owned.task_affinity = owned.package_name;
+    owned.activity_component = "org.example.mail/.InboxActivity";
+    const auto owned_first = state.CreateTask(owned);
+    const auto owned_second = state.CreateTask(owned);
+    DesktopTaskSpec other = owned;
+    other.client_id = 46;
+    other.package_name = "org.example.calendar";
+    other.task_affinity = other.package_name;
+    other.activity_component = "org.example.calendar/.AgendaActivity";
+    const auto other_task = state.CreateTask(other);
+    if (!owned_first || !owned_second || !other_task) return false;
+
+    state.RemoveClient(45);
+    const auto tasks = state.Snapshot(0);
+    return tasks.size() == 1 && tasks.front().task_id == other_task->task_id &&
+        tasks.front().client_id == 46;
+}
+
+std::wstring desktop_test_event_name(std::wstring_view alias, std::wstring_view suffix) {
+    return std::wstring(alias) + L"\\DesktopTransportTest_" + std::wstring(suffix);
+}
+
+class DesktopTestEvents {
+public:
+    explicit DesktopTestEvents(std::wstring_view alias) {
+        ready_name = desktop_test_event_name(alias, L"Ready");
+        proceed_name = desktop_test_event_name(alias, L"Proceed");
+        done_name = desktop_test_event_name(alias, L"Done");
+        release_name = desktop_test_event_name(alias, L"Release");
+        ready = CreateEventW(nullptr, TRUE, FALSE, ready_name.c_str());
+        proceed = CreateEventW(nullptr, TRUE, FALSE, proceed_name.c_str());
+        done = CreateEventW(nullptr, TRUE, FALSE, done_name.c_str());
+        release = CreateEventW(nullptr, TRUE, FALSE, release_name.c_str());
+    }
+    ~DesktopTestEvents() {
+        if (ready) CloseHandle(ready);
+        if (proceed) CloseHandle(proceed);
+        if (done) CloseHandle(done);
+        if (release) CloseHandle(release);
+    }
+    bool valid() const noexcept { return ready && proceed && done && release; }
+
+    std::wstring ready_name;
+    std::wstring proceed_name;
+    std::wstring done_name;
+    std::wstring release_name;
+    HANDLE ready{};
+    HANDLE proceed{};
+    HANDLE done{};
+    HANDLE release{};
+};
+
+int run_desktop_channel_child(int argc, wchar_t** argv) {
+    if (argc != 10) return 2;
+    const std::filesystem::path runtime(argv[2]);
+    const std::wstring_view mode(argv[3]);
+    const auto slot = static_cast<uint32_t>(std::wcstoul(argv[4], nullptr, 10));
+    const auto generation = static_cast<uint32_t>(std::wcstoul(argv[5], nullptr, 10));
+    const auto identity = winand::ipc::ResolveRuntimeIdentity(runtime);
+    auto name_space = winand::ipc::PrivateNamespace::OpenOrCreate(identity);
+    if (!name_space.native_handle()) return 3;
+    HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, argv[6]);
+    HANDLE proceed = OpenEventW(SYNCHRONIZE, FALSE, argv[7]);
+    HANDLE done = OpenEventW(EVENT_MODIFY_STATE, FALSE, argv[8]);
+    HANDLE release = OpenEventW(SYNCHRONIZE, FALSE, argv[9]);
+    if (!ready || !proceed || !done || !release) return 4;
+    auto channel = winand::ipc::DesktopTransportClient::Create(identity.alias_prefix,
+        slot, generation, GetCurrentProcessId());
+    if (!SetEvent(ready) || WaitForSingleObject(proceed, 5000) != WAIT_OBJECT_0) return 5;
+
+    using winand::ipc::DesktopInputKind;
+    using winand::ipc::DesktopRequestKind;
+    using winand::ipc::DesktopRequestRecord;
+    using winand::ipc::DesktopTransportResult;
+    if (mode == L"hold-mutex") {
+        const HANDLE mutex = winand::ipc::DesktopTransportTestPeer::Mutex(channel);
+        const DWORD wait = WaitForSingleObject(mutex, 5000);
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) return 6;
+        SetEvent(done);
+        Sleep(INFINITE);
+        return 7;
+    }
+
+    const auto send_input = [&](DesktopInputKind kind, uint32_t code, int32_t x = 0,
+                                DWORD timeout = 1000) {
+        DesktopRequestRecord record{};
+        record.kind = DesktopRequestKind::Input;
+        record.input_kind = kind;
+        record.code = code;
+        record.value_x = x;
+        return channel.SendRequest(record, timeout);
+    };
+
+    bool success = true;
+    if (mode == L"ordered") {
+        success = send_input(DesktopInputKind::Key, 10) == DesktopTransportResult::Success &&
+            send_input(DesktopInputKind::PointerButton, 1) == DesktopTransportResult::Success &&
+            send_input(DesktopInputKind::PointerMove, 0, 10) == DesktopTransportResult::Success &&
+            send_input(DesktopInputKind::PointerMove, 0, 20) == DesktopTransportResult::Coalesced &&
+            send_input(DesktopInputKind::Key, 11) == DesktopTransportResult::Success;
+    } else if (mode == L"concurrent") {
+        std::array<std::thread, 4> senders;
+        std::array<bool, 4> results{};
+        for (uint32_t worker = 0; worker < senders.size(); ++worker) {
+            senders[worker] = std::thread([&, worker] {
+                results[worker] = true;
+                for (uint32_t index = 0; index < 8; ++index) {
+                    const auto result = send_input(DesktopInputKind::Key,
+                        worker * 100 + index);
+                    if (result != DesktopTransportResult::Success) results[worker] = false;
+                }
+            });
+        }
+        for (auto& sender : senders) sender.join();
+        success = std::all_of(results.begin(), results.end(), [](bool result) { return result; });
+    } else if (mode == L"queue-full" || mode == L"wait-space") {
+        for (uint32_t index = 0; index < winand::ipc::desktop_transport_queue_capacity; ++index) {
+            if (send_input(DesktopInputKind::Key, index) != DesktopTransportResult::Success) {
+                success = false;
+                break;
+            }
+        }
+        SetEvent(done);
+        DesktopRequestRecord extra{};
+        extra.kind = DesktopRequestKind::Input;
+        extra.input_kind = DesktopInputKind::Key;
+        extra.code = 999;
+        if (mode == L"queue-full") {
+            success = success && channel.SendRequest(extra, 150) == DesktopTransportResult::QueueFull;
+        } else {
+            static_cast<void>(channel.SendRequest(extra, INFINITE));
+            return 8;
+        }
+    } else {
+        return 9;
+    }
+
+    if (!success || !SetEvent(done) || WaitForSingleObject(release, 10000) != WAIT_OBJECT_0)
+        return 10;
+    CloseHandle(ready);
+    CloseHandle(proceed);
+    CloseHandle(done);
+    CloseHandle(release);
+    return 0;
+}
+
+bool run_desktop_channel_process(std::wstring_view mode,
+    const std::filesystem::path& runtime, DesktopTestEvents& events,
+    PROCESS_INFORMATION& process) {
+    wchar_t executable[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
+    if (!length || length >= MAX_PATH || !events.valid()) return false;
+    std::wstring command = quote_argument(executable) + L" --desktop-channel " +
+        quote_argument(runtime.wstring()) + L" " + quote_argument(mode) +
+        L" 1 1 " + quote_argument(events.ready_name) + L" " +
+        quote_argument(events.proceed_name) + L" " + quote_argument(events.done_name) +
+        L" " + quote_argument(events.release_name);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    return CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process) != FALSE;
+}
+
+bool desktop_transport_moves_ordered_records_across_processes() {
+    using namespace winand::ipc;
+    TemporaryInstallations installs;
+    if (!installs.valid()) return false;
+    const auto identity = ResolveRuntimeIdentity(installs.first());
+    auto name_space = PrivateNamespace::OpenOrCreate(identity);
+    DesktopTestEvents events(identity.alias_prefix);
+    PROCESS_INFORMATION process{};
+    if (!events.valid() || !run_desktop_channel_process(L"ordered", installs.first(), events, process))
+        return false;
+    CloseHandle(process.hThread);
+    bool valid = WaitForSingleObject(events.ready, 5000) == WAIT_OBJECT_0;
+    DesktopTransportServer server;
+    if (valid) {
+        try { server = DesktopTransportServer::Open(identity.alias_prefix, 1, 1, process.dwProcessId); }
+        catch (...) { valid = false; }
+    }
+    if (valid) SetEvent(events.proceed);
+    valid = valid && WaitForSingleObject(events.done, 5000) == WAIT_OBJECT_0;
+
+    const std::array<DesktopInputKind, 4> expected_kind{
+        DesktopInputKind::Key, DesktopInputKind::PointerButton,
+        DesktopInputKind::PointerMove, DesktopInputKind::Key};
+    const std::array<uint32_t, 4> expected_code{10, 1, 0, 11};
+    uint64_t previous_sequence = 0;
+    for (size_t index = 0; valid && index < expected_kind.size(); ++index) {
+        DesktopRequestRecord record{};
+        valid = server.ReceiveRequest(record, 1000) == DesktopTransportResult::Success &&
+            record.kind == DesktopRequestKind::Input && record.input_kind == expected_kind[index] &&
+            record.code == expected_code[index] && record.sequence > previous_sequence;
+        if (index == 2) valid = valid && record.value_x == 20;
+        previous_sequence = record.sequence;
+    }
+    DesktopRequestRecord empty{};
+    valid = valid && server.ReceiveRequest(empty) == DesktopTransportResult::Empty;
+    SetEvent(events.release);
+    const DWORD waited = WaitForSingleObject(process.hProcess, 5000);
+    DWORD exit_code = 1;
+    if (waited == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &exit_code);
+    else TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+    CloseHandle(process.hProcess);
+    return valid && waited == WAIT_OBJECT_0 && exit_code == 0;
+}
+
+bool desktop_transport_serializes_concurrent_cross_process_senders() {
+    using namespace winand::ipc;
+    TemporaryInstallations installs;
+    if (!installs.valid()) return false;
+    const auto identity = ResolveRuntimeIdentity(installs.first());
+    auto name_space = PrivateNamespace::OpenOrCreate(identity);
+    DesktopTestEvents events(identity.alias_prefix);
+    PROCESS_INFORMATION process{};
+    if (!events.valid() || !run_desktop_channel_process(L"concurrent", installs.first(), events, process))
+        return false;
+    CloseHandle(process.hThread);
+    bool valid = WaitForSingleObject(events.ready, 5000) == WAIT_OBJECT_0;
+    DesktopTransportServer server;
+    if (valid) {
+        try { server = DesktopTransportServer::Open(identity.alias_prefix, 1, 1, process.dwProcessId); }
+        catch (...) { valid = false; }
+    }
+    if (valid) SetEvent(events.proceed);
+    valid = valid && WaitForSingleObject(events.done, 5000) == WAIT_OBJECT_0;
+    std::array<bool, 400> seen{};
+    uint64_t previous_sequence = 0;
+    for (size_t index = 0; valid && index < 32; ++index) {
+        DesktopRequestRecord record{};
+        valid = server.ReceiveRequest(record, 1000) == DesktopTransportResult::Success &&
+            record.sequence > previous_sequence && record.code < seen.size() && !seen[record.code];
+        if (valid) {
+            seen[record.code] = true;
+            previous_sequence = record.sequence;
+        }
+    }
+    for (uint32_t worker = 0; valid && worker < 4; ++worker)
+        for (uint32_t index = 0; index < 8; ++index)
+            valid = valid && seen[worker * 100 + index];
+    SetEvent(events.release);
+    const DWORD waited = WaitForSingleObject(process.hProcess, 5000);
+    DWORD exit_code = 1;
+    if (waited == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &exit_code);
+    else TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+    CloseHandle(process.hProcess);
+    return valid && waited == WAIT_OBJECT_0 && exit_code == 0;
+}
+
+bool desktop_transport_applies_backpressure_and_survives_client_exit() {
+    using namespace winand::ipc;
+    const auto run = [](std::wstring_view mode, bool terminate_child) {
+        TemporaryInstallations installs;
+        if (!installs.valid()) return false;
+        const auto identity = ResolveRuntimeIdentity(installs.first());
+        auto name_space = PrivateNamespace::OpenOrCreate(identity);
+        DesktopTestEvents events(identity.alias_prefix);
+        PROCESS_INFORMATION process{};
+        if (!events.valid() || !run_desktop_channel_process(mode, installs.first(), events, process))
+            return false;
+        CloseHandle(process.hThread);
+        bool valid = WaitForSingleObject(events.ready, 5000) == WAIT_OBJECT_0;
+        DesktopTransportServer server;
+        if (valid) {
+            try { server = DesktopTransportServer::Open(identity.alias_prefix, 1, 1, process.dwProcessId); }
+            catch (...) { valid = false; }
+        }
+        if (valid) SetEvent(events.proceed);
+        valid = valid && WaitForSingleObject(events.done, 5000) == WAIT_OBJECT_0;
+        DWORD exit_code = 1;
+        DWORD waited = WAIT_TIMEOUT;
+        if (terminate_child) {
+            const auto start = GetTickCount64();
+            const BOOL terminated = TerminateProcess(process.hProcess, ERROR_CANCELLED);
+            waited = WaitForSingleObject(process.hProcess, 2000);
+            valid = valid && terminated && waited == WAIT_OBJECT_0 && GetTickCount64() - start < 2000;
+        } else {
+            SetEvent(events.release);
+            waited = WaitForSingleObject(process.hProcess, 5000);
+            if (waited == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &exit_code);
+            valid = valid && waited == WAIT_OBJECT_0 && exit_code == 0;
+        }
+        if (mode == L"hold-mutex" && valid) {
+            DesktopRequestRecord record{};
+            const auto result = server.ReceiveRequest(record);
+            valid = result == DesktopTransportResult::Empty;
+        }
+        if (mode == L"wait-space" && valid) {
+            for (size_t index = 0; valid && index < desktop_transport_queue_capacity; ++index) {
+                DesktopRequestRecord record{};
+                valid = server.ReceiveRequest(record, 1000) == DesktopTransportResult::Success;
+            }
+        }
+        CloseHandle(process.hProcess);
+        return valid;
+    };
+
+    const bool queue_full = run(L"queue-full", false);
+    const bool abandoned_mutex = run(L"hold-mutex", true);
+    const bool client_exit = run(L"wait-space", true);
+    if (!queue_full) std::cerr << "Desktop queue-full timeout assertion failed\n";
+    if (!abandoned_mutex) std::cerr << "Desktop abandoned-mutex recovery assertion failed\n";
+    if (!client_exit) std::cerr << "Desktop blocked-client exit assertion failed\n";
+    return queue_full && abandoned_mutex && client_exit;
+}
+
+bool desktop_transport_rejects_malformed_and_stale_records() {
+    using namespace winand::ipc;
+    DesktopRequestRecord request{};
+    request.sequence = 1;
+    request.client_id = 1;
+    if (!ValidateDesktopRequestRecord(request)) return false;
+    request.size -= 1;
+    if (ValidateDesktopRequestRecord(request)) return false;
+    request.size = sizeof(request);
+    request.sequence = 5;
+    return !ValidateDesktopRequestRecord(request, 5);
+}
+
+bool desktop_transport_tests_pass() {
+    const bool ordered = desktop_transport_moves_ordered_records_across_processes();
+    const bool concurrent = desktop_transport_serializes_concurrent_cross_process_senders();
+    const bool backpressure = desktop_transport_applies_backpressure_and_survives_client_exit();
+    const bool validation = desktop_transport_rejects_malformed_and_stale_records();
+    if (!ordered) std::cerr << "Desktop transport ordering/coalescing assertion failed\n";
+    if (!concurrent) std::cerr << "Desktop transport concurrent sender assertion failed\n";
+    if (!backpressure) std::cerr << "Desktop transport backpressure/client-exit assertion failed\n";
+    if (!validation) std::cerr << "Desktop transport malformed/stale record assertion failed\n";
+    return ordered && concurrent && backpressure && validation;
+}
+
+bool broker_routes_desktop_request(winand::ipc::BrokerLease& lease) {
+    using namespace winand::ipc;
+    DesktopRequestRecord request{};
+    request.kind = DesktopRequestKind::UpdateWindow;
+    request.task_id = UINT64_C(0xabc123);
+    request.expected_generation = 1;
+    request.windowing_mode = DesktopWindowingMode::Freeform;
+    request.bounds = {80, 80, 880, 680};
+    const auto submitted = lease.desktop_transport().SendRequest(request, 1000);
+    if (submitted != DesktopTransportResult::Success) return false;
+    DesktopEventRecord response{};
+    if (lease.desktop_transport().ReceiveEvent(response, 5000) !=
+        DesktopTransportResult::Success) return false;
+    return response.kind == DesktopEventKind::Rejected &&
+        response.status == ERROR_NOT_FOUND && response.task_id == request.task_id &&
+        response.client_id == GetCurrentProcessId() && response.sequence > 0;
 }
 
 std::vector<std::byte> service_manager_transaction(uint32_t code,
@@ -2412,6 +2927,7 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
     const bool sensor_server = broker_exposes_sensor_server(first);
     const bool activity_client_controller = broker_exposes_activity_client_controller(first);
     const bool surface_composer = broker_provides_surface_composer_event_channel(first);
+    const bool desktop_request = broker_routes_desktop_request(first);
     const bool peer_transaction = broker_routes_a_sync_transaction_to_a_remote_service(
         installs.first(), broker, first);
     first = {};
@@ -2457,12 +2973,14 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
         std::wcerr << L"Built-in ActivityClientController Binder assertion failed\n";
     if (!surface_composer)
         std::wcerr << L"SurfaceComposer Binder event-channel assertion failed\n";
+    if (!desktop_request)
+        std::wcerr << L"Desktop broker request routing assertion failed\n";
     if (!peer_transaction) std::wcerr << L"Binder cross-process transaction assertion failed\n";
     if (!idle_shutdown) std::wcerr << L"Idle broker shutdown assertion failed\n";
     if (!broker_restarted) std::wcerr << L"Broker restart after idle shutdown assertion failed\n";
     return isolated && shared && child_attached && first_exchange && second_exchange && binder_commands &&
         service_registry && job_scheduler && connectivity && package_manager && sensor_server &&
-        activity_client_controller && surface_composer && peer_transaction &&
+        activity_client_controller && surface_composer && desktop_request && peer_transaction &&
         idle_shutdown && broker_restarted;
 }
 
@@ -2470,8 +2988,29 @@ bool binder_need_starts_one_broker_per_runtime(const std::filesystem::path& brok
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc == 2 && std::wstring_view(argv[1]) == L"--binder-unit")
-            return typed_service_replies_match_aidl_wire_layout() ? 0 : 1;
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--binder-unit") {
+            const bool service_replies = typed_service_replies_match_aidl_wire_layout();
+            const bool independent_tasks = desktop_state_creates_independent_tasks();
+            const bool window_transitions = desktop_state_applies_window_transitions();
+            const bool stale_generation = desktop_state_rejects_stale_generation();
+            const bool instance_policy = desktop_state_honors_multi_instance_policy();
+            const bool invalid_identity =
+                desktop_state_rejects_invalid_task_identity_and_bounds();
+            const bool client_cleanup = desktop_state_removes_tasks_when_client_exits();
+            if (!service_replies) std::cerr << "Typed Binder service reply assertions failed\n";
+            if (!independent_tasks) std::cerr << "DesktopState independent task assertion failed\n";
+            if (!window_transitions) std::cerr << "DesktopState window transition assertion failed\n";
+            if (!stale_generation) std::cerr << "DesktopState stale generation assertion failed\n";
+            if (!instance_policy) std::cerr << "DesktopState multi-instance assertion failed\n";
+            if (!invalid_identity) std::cerr << "DesktopState invalid identity/bounds assertion failed\n";
+            if (!client_cleanup) std::cerr << "DesktopState client cleanup assertion failed\n";
+            return service_replies && independent_tasks && window_transitions &&
+                stale_generation && instance_policy && invalid_identity && client_cleanup ? 0 : 1;
+        }
+        if (argc == 10 && std::wstring_view(argv[1]) == L"--desktop-channel")
+            return run_desktop_channel_child(argc, argv);
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--desktop-transport-unit")
+            return desktop_transport_tests_pass() ? 0 : 1;
         if (argc == 4 && std::wstring_view(argv[1]) == L"--join-broker") {
             const auto lease = winand::ipc::BrokerLease::Connect(argv[2], argv[3]);
             return lease.process_id() && transport_echoes_across_processes(lease) ? 0 : 1;

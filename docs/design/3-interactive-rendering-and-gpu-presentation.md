@@ -4,21 +4,21 @@
 
 **Phase 1 is partially implemented.** The focused `art_first_frame` gate
 passes. `art_interaction` dispatches “Add a new location,” launches
-`SearchActivity`, and observes a changed software-frame fingerprint, but fails
-because Choreographer does not complete a newer `doFrame` after input. The
-detached software fallback dispatches to DecorView when ViewRootImpl has no
-input pipeline; it does not create or exercise a native Android `InputChannel`.
-The full Windows Debug CTest suite passes 53/54, with `art_interaction` as the
-sole failure. Wheel, keyboard, character, IME, and general window lifecycle
-coverage remains incomplete.
+`SearchActivity`, observes a changed software-frame fingerprint, and records a
+newer Choreographer `doFrame`. The detached software fallback dispatches to
+DecorView when ViewRootImpl has no input pipeline; it does not create or
+exercise a native Android `InputChannel`. The focused interaction test passed
+three consecutive runs and the full Windows Debug CTest suite passes 55/55.
+Wheel, keyboard, character, IME, and general window lifecycle coverage remains
+incomplete.
 
 Android 17 source confirms the missing boundary: attached
 `ViewRootImpl.updateBlastSurfaceIfNeeded()` creates or updates a
 `BLASTBufferQueue` against its `SurfaceControl` during traversal. WinAnd's
 minimal `WindowSession` does not return a compositor-backed `SurfaceControl`
-or producer. The detached root avoids blocking on that unsupported path, but
-manual Bitmap drawing does not make Choreographer advance as it does for a
-real attached window.
+or producer. The detached fallback now advances Choreographer in the tested
+Breezy click flow, but this does not verify normal attached ViewRootImpl input
+or Surface/BLAST rendering.
 Phase 2 has an opt-in pinned ANGLE/D3D11 package, an ART symbol resolver hook,
 and guest-ABI probes:
 `AngleEglBridge` maps EGL display/config/context/pbuffer, D3D texture client
@@ -83,9 +83,9 @@ CPU memory.
   invalidation requests an immediate frame; subsequent frame requests return
   to the Looper/vsync wait. The software renderer still extracts Bitmap pixels
   into CPU memory.
-- The Binder broker supplies a synthetic `DISPLAY_EVENT_VSYNC` stream. Its
-  SurfaceComposer event channel sends ticks every 16 ms, and
-  `requestNextVsync` is accepted. `ISurfaceComposer.createConnection()` now
+- The Binder broker supplies synthetic `DISPLAY_EVENT_VSYNC` events on
+  `requestNextVsync`, one event per request. The channel does not send
+  unsolicited ticks. `ISurfaceComposer.createConnection()` now
   returns a per-caller broker-owned `ISurfaceComposerClient` endpoint. Its
   `createSurface()` handles a null-parent request with validated
   `LayerMetadata` and returns a broker-owned `android.Layer.LayerHandle` plus
@@ -194,16 +194,17 @@ target architecture.
 
 ### Vsync and redraw
 
-- **Implemented for the software path:** the synthetic SurfaceComposer
-  display-event channel supplies `DISPLAY_EVENT_VSYNC`; the V2 host waits on
+- **Implemented and tested for the software fallback:** the SurfaceComposer
+  event channel returns one `DISPLAY_EVENT_VSYNC` per AIDL
+  `requestNextVsync`. Input invalidation requests a frame; the V2 host waits on
   Android main-Looper work between frame requests and does not use the legacy
-  16 ms host timer. Input invalidation triggers a frame request.
-- **Not currently verified:** software Bitmap frames are produced and the
-  Breezy search click changes the Activity and frame fingerprint, but the
-  interaction test observes no newer Choreographer `doFrame` afterward. The
-  detached root has no attached Surface/BLAST queue, and manual Bitmap drawing
-  does not complete Android's frame callback. The software renderer is not a
-  GPU surface renderer.
+  16 ms host timer. The Breezy interaction gate records a newer Choreographer
+  `doFrame` after the search click. The host wakes both workers sharing its
+  condition variable so frame requests and acknowledgements cannot be consumed
+  by the wrong predicate waiter.
+- **Still incomplete:** the detached root has no attached Surface/BLAST queue,
+  so this test does not verify normal attached ViewRootImpl input or Android
+  window rendering. The software renderer is not a GPU surface renderer.
 - The Android worker queues each completed frame to the host and resumes after
   the host consumes the software buffer, before the host's vsynced `Present(1)`
   call. A blocked

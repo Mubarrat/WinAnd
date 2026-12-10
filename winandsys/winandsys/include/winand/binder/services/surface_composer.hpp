@@ -19,8 +19,12 @@ struct BuiltinReplyMetadata {
 class BuiltinReplyContext {
 public:
     virtual ~BuiltinReplyContext() = default;
+    virtual uint32_t CreateDisplayEventConnection(uint32_t caller_pid) = 0;
     virtual bool CreateDisplayEventChannel(uint32_t caller_pid,
+        uint32_t connection_handle,
         std::vector<std::byte>& parcel, BuiltinReplyMetadata& metadata) = 0;
+    virtual bool RequestNextVsync(uint32_t caller_pid,
+        uint32_t connection_handle) = 0;
     virtual bool CreateSurfaceComposerClient(uint32_t caller_pid,
         std::vector<std::byte>& parcel, BuiltinReplyMetadata& metadata) = 0;
     virtual bool CreateSurfaceComposerLayer(uint32_t caller_pid,

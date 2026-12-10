@@ -33,12 +33,7 @@ bool write_null_intent_sender(std::vector<std::byte>& result, uint64_t& data_siz
                               uint64_t& offsets_size, uint64_t& offsets_offset) {
     ParcelWriter writer(result);
     writer.WriteU32(0); // AIDL no-exception marker.
-    const uint64_t object_offset = result.size();
-    writer.WriteU32(kernel::binder_object_type);
-    writer.WriteU32(0);
-    writer.WriteU64(0);
-    writer.WriteU64(0);
-    writer.WriteU32(0); // Stability for a null Binder object.
+    const uint64_t object_offset = writer.WriteNullBinder();
 
     data_size = result.size();
     offsets_size = sizeof(uint64_t);

@@ -2,11 +2,16 @@
 
 ## Review status
 
-**Proposed; implementation has not started.** This design captures the requested
-Android 16 desktop behavior without a virtual machine. It uses separate Windows
-processes for Android apps and a shared desktop/window-management authority.
-The selected IPC direction is documented Windows file-mapping Sections and
-private-namespace Events. Raw ALPC and busy-spinning queues are out of scope.
+**Partially implemented.** The Breezy software frame-loop baseline is green.
+The broker owns a tested in-memory task/window state model and a bounded,
+cross-process Section/Event channel with mutex-protected queues. Binder
+launch/window transactions do not yet use that model, and there is no desktop
+host/taskbar integration. This design captures the requested Android 16 desktop
+behavior without a virtual machine.
+It uses separate Windows processes for Android apps and a shared
+desktop/window-management authority. The selected IPC direction is documented
+Windows file-mapping Sections and private-namespace Events. Raw ALPC and
+busy-spinning queues are out of scope.
 
 ## Intent
 
@@ -33,19 +38,31 @@ and tested at that boundary.
 - `winandsys.exe` is already a per-installation Binder broker. It owns a tested
   subset of service registration, process identity, Binder routing, and a
   versioned Section/Event transport.
-- `BuiltinActivityTaskManager` currently recognizes a narrow Activity launch
-  request; it does not maintain Android task stacks, task IDs, windowing modes,
-  or desktop state.
+- The broker-owned `DesktopState` stores stable task/display/client IDs,
+  package and Activity-stack identity, bounds, fullscreen/freeform mode,
+  focus/visibility, z-order, and generations. It validates input, rejects stale
+  window updates, applies single-task/multiple-instance reuse policy, and
+  removes tasks when a client exits. It currently accepts only display 0.
+- Desktop requests and events travel over a per-client generation-bound Section
+  channel. Fixed-size records are serialized by a named mutex, use bounded
+  request/event queues and Events for work/backpressure, validate sequence and
+  payload fields, and coalesce adjacent pointer moves. Tests cover concurrent
+  cross-process senders, queue saturation, abandoned-mutex recovery, and client
+  exit. No Android app creates tasks through this channel yet.
+- `BuiltinActivityTaskManager` still recognizes only a narrow Activity launch
+  request; Binder launch/window transactions do not yet create or update the
+  `DesktopState` model.
 - `BuiltinWindowSession` returns screen-sized configuration and layout records,
   but no `SurfaceControl`, buffer producer, or `InputChannel`.
 - `winand_framework.dll` creates one native host window and DirectComposition
   swap chain. The current software path draws a DecorView Bitmap and uploads
   its pixels; it does not expose an Android task/surface tree to a desktop
   shell.
-- The current full Windows Debug suite was 53/54, with the Breezy interaction
-  test failing its post-input Choreographer `doFrame` assertion. Restore and
-  retain a passing Breezy first-frame and interaction baseline at each
-  implementation boundary.
+- The current full Windows Debug suite passes 55/55, including Breezy's first
+  frame and interaction gates. The click test confirms a changed software
+  frame and a newer `Choreographer.doFrame` after opening location search.
+  Retain these gates at each implementation boundary; the normal attached
+  input and surface path remains incomplete.
 
 ## Goals
 
@@ -272,9 +289,11 @@ readbacks/copies of rendered pixels.
 2. **Task/display authority:** add tested display, task, Activity-stack, and
    window state; route launches and same-process Activity transitions through
    it. Prove two independent app tasks retain separate identities and state.
-3. **Section/Event protocol:** add bounded mailbox/queue records, sequence and
-   ownership validation, per-client Events, client-death cleanup, and hostile
-   record tests. No busy-waiting or shared global write slot.
+3. **Section/Event protocol:** implemented partially for desktop state/input
+   records. The per-client Section queue, mutex, request/event/backpressure
+   Events, sequence and payload validation, pointer-move coalescing, and
+   cross-process failure tests pass. Framework input and task calls still need
+   to use it; Binder's separate request/reply mailbox remains in place.
 4. **Android surfaces and input:** implement WindowSession/SurfaceControl,
    BLAST/producer, InputChannel and configuration changes. Verify the software
    path first with pointer capture loss, resize, focus, wheel, keyboard, and

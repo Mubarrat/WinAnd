@@ -16,9 +16,8 @@ open-source way to bring Android apps to the Windows desktop.
 WinAnd packages an APK as an EXE that can open from Explorer or the Start menu
 and run in a Windows window. WinAndSys runs Android x86-64 guest code in the
 Windows process without a separate Android virtual machine. Breezy Weather
-reaches Activity resume; the focused first-frame test passes, while the
-interaction test still fails its post-input Choreographer-frame assertion.
-Broad app compatibility and the full
+reaches Activity resume, and the first-frame and search-click interaction tests
+pass through the software fallback. Broad app compatibility and the full
 Android window, graphics, and input pipelines remain in development.
 
 - **Run Android code in a Windows process.** WinAndSys maps x86-64 Android ELF
@@ -43,18 +42,19 @@ Android window, graphics, and input pipelines remain in development.
 ## Project status
 
 **Current status:** DevTools verifies Breezy Weather creating and resuming its
-launcher Activity and the software first-frame gate passes. The interaction
-gate dispatches “Add a new location,” launches `SearchActivity`, and observes a
-changed software-frame fingerprint. It still fails because no newer
-`Choreographer.doFrame` is recorded after the click. The full Windows Debug
-CTest run passes 53/54 tests; `art_interaction` is the only failure.
+launcher Activity. The first-frame and interaction gates pass: clicking “Add a
+new location” launches `SearchActivity`, produces a changed software-frame
+fingerprint, and completes a newer `Choreographer.doFrame`. The full Windows
+Debug CTest suite passes 55/55. Input still uses the detached software
+fallback, and the normal Android `InputChannel` and `WindowManager`/Surface
+pipeline remain incomplete.
 
 | Area | Current result |
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
 | ART and app launch | Staged Android 17 x86-64 ART starts in interpreter mode. The bridge loads the APK class loader and supported app native libraries, creates the app context, runs AndroidX Startup (skipping unavailable provider discovery), and resumes Breezy Weather's launcher Activity. The ELF loader has guarded dispatch for OAT `.odex` paths, but app OAT generation and translation plans are not yet produced or packaged. This is verified for Breezy Weather, not arbitrary apps. |
-| Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. The detached software fallback dispatches directly to DecorView when ViewRootImpl has no input pipeline; the Breezy click launches location search and produces a changed software frame. `art_first_frame` passes, but `art_interaction` still fails because Choreographer does not complete a newer `doFrame` after input. A normal attached ViewRootImpl requires the Android 17 SurfaceControl/BLAST path, which the current WindowSession cannot provide. Native Android `InputChannel` transport, broad input coverage, continuous Choreographer redraw, and full Activity/window lifecycle remain incomplete. Frames still use Bitmap/Canvas and CPU pixel extraction before D3D upload. |
-| Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
+| Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. The detached software fallback dispatches directly to DecorView when ViewRootImpl has no input pipeline; the Breezy click launches location search, produces a changed software frame, and completes a newer Choreographer `doFrame`. `art_first_frame` and `art_interaction` pass. A normal attached ViewRootImpl requires the Android 17 SurfaceControl/BLAST path, which the current WindowSession cannot provide. Native Android `InputChannel` transport, broad input coverage, and full Activity/window lifecycle remain incomplete. Frames still use Bitmap/Canvas and CPU pixel extraction before D3D upload. |
+| Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. It also has a tested bounded desktop Section/Event channel and in-memory task/window state, but framework launch/window transactions do not yet use that state. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
 | GPU and JIT | ANGLE chromium_7258#3 can be pinned and optionally staged beside the runtime; a typed EGL/GLES subset is available as an ART unresolved-symbol fallback and passes guest-ELF D3D11 probes. Existing Android `libEGL.so`/GLES exports retain precedence, so this does not forward HWUI rendering calls. Android native-window/HWUI integration and DirectComposition GPU presentation are not implemented, and GPU requests still select software. ART JIT remains disabled because generated code does not yet receive verified WinAnd FS/GS/syscall handling. |
 
 See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics), the

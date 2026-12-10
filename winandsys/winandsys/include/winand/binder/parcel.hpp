@@ -245,6 +245,25 @@ public:
 
     void WriteU32(uint32_t value) { Append(value); }
     void WriteU64(uint64_t value) { Append(value); }
+    uint64_t WriteBinderHandle(uint32_t handle,
+        uint32_t stability = kernel::stability_system) {
+        const uint64_t object_offset = bytes_.size();
+        WriteU32(kernel::handle_object_type);
+        WriteU32(0); // Binder flags.
+        WriteU64(handle);
+        WriteU64(0); // Handle objects do not carry a process-local cookie.
+        WriteU32(stability);
+        return object_offset;
+    }
+    uint64_t WriteNullBinder() {
+        const uint64_t object_offset = bytes_.size();
+        WriteU32(kernel::binder_object_type);
+        WriteU32(0);
+        WriteU64(0);
+        WriteU64(0);
+        WriteU32(kernel::stability_none);
+        return object_offset;
+    }
     void WriteI64(int64_t value) { Append(value); }
     void WriteF32(float value) { Append(std::bit_cast<uint32_t>(value)); }
     void WriteF64(double value) { Append(std::bit_cast<uint64_t>(value)); }

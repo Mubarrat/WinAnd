@@ -10,11 +10,6 @@
 namespace winand::ipc::binder {
 namespace {
 
-void append_u64(std::vector<std::byte>& destination, uint64_t value) {
-    const auto* bytes = reinterpret_cast<const std::byte*>(&value);
-    destination.insert(destination.end(), bytes, bytes + sizeof(value));
-}
-
 bool verify_token(std::span<const std::byte> parcel, uint32_t code,
                   std::u16string_view descriptor) {
     ParcelReader reader(parcel);
@@ -109,19 +104,15 @@ bool BuiltinSurfaceComposer::ReplyWithContext(uint32_t code,
     if (!event_registration || reader.Remaining() < sizeof(kernel::FlatBinderObject64))
         return false;
 
+    const auto display_event_handle = context.CreateDisplayEventConnection(caller_pid);
+    if (!display_event_handle) return false;
     writer.WriteU32(0); // AIDL no-exception marker.
-    const uint64_t object_position = result.size();
-    writer.WriteU32(kernel::handle_object_type);
-    writer.WriteU32(0);
-    writer.WriteU64(connection_handle);
-    writer.WriteU64(0);
-    writer.WriteU32(12); // SYSTEM Binder stability, consumed after the flat object.
+    const auto object_offset = writer.WriteBinderHandle(display_event_handle);
     metadata.data_size = result.size();
     metadata.offsets_size = sizeof(uint64_t);
     metadata.offsets_offset = result.size();
-    append_u64(result, object_position);
-    static_cast<void>(caller_pid);
-    static_cast<void>(context);
+    writer.WriteU64(object_offset);
+    metadata.ancillary.clear();
     return true;
 }
 
@@ -144,11 +135,13 @@ bool BuiltinDisplayEventConnection::ReplyWithContext(uint32_t code,
 
     ParcelWriter writer(result);
     if (code == 1) {
+        if (!related_handle) return false;
         writer.WriteU32(0); // AIDL no-exception marker.
         // The generated AIDL reply writes the nullable BitTube parcelable marker
         // before its two file descriptors and Binder object metadata.
         writer.WriteU32(1);
-        if (!context.CreateDisplayEventChannel(caller_pid, result, metadata)) return false;
+        if (!context.CreateDisplayEventChannel(
+                caller_pid, related_handle, result, metadata)) return false;
         return true;
     }
     if (code == 2) {
@@ -158,7 +151,10 @@ bool BuiltinDisplayEventConnection::ReplyWithContext(uint32_t code,
         metadata.data_size = result.size();
         return true;
     }
-    if (code == 3) return true; // requestNextVsync is one-way.
+    if (code == 3) {
+        if (reader.Remaining() != 0) return false;
+        return context.RequestNextVsync(caller_pid, related_handle);
+    }
     if (code == 4) {
         constexpr int64_t frame_interval = 16'666'667;
         const int64_t now = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(

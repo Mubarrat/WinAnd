@@ -32,6 +32,8 @@ constexpr size_t PayloadSize(uint32_t command) noexcept {
 }
 
 inline constexpr uint32_t system_interface_token = FourCC<'S', 'Y', 'S', 'T'>();
+inline constexpr uint32_t stability_none = 0;
+inline constexpr uint32_t stability_system = 12;
 inline constexpr uint32_t binder_object_type = FourCC<'s', 'b', '*', 0x85>();
 inline constexpr uint32_t handle_object_type = FourCC<'s', 'h', '*', 0x85>();
 inline constexpr uint32_t weak_binder_object_type = FourCC<'w', 'b', '*', 0x85>();

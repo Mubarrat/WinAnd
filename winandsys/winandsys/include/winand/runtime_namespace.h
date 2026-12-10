@@ -1,5 +1,7 @@
 #pragma once
 
+#include "winand/desktop_transport.hpp"
+
 #include <windows.h>
 
 #include <cstddef>
@@ -78,6 +80,8 @@ public:
                                const std::filesystem::path& broker_executable);
     DWORD process_id() const noexcept { return process_id_; }
     std::vector<std::byte> Exchange(std::span<const std::byte> request) const;
+    DesktopTransportClient& desktop_transport() noexcept { return desktop_transport_; }
+    const DesktopTransportClient& desktop_transport() const noexcept { return desktop_transport_; }
 
 private:
     BrokerLease(HANDLE section, void* view, HANDLE ready_event, HANDLE process,
@@ -95,6 +99,7 @@ private:
     void* channel_view_{};
     HANDLE request_event_{};
     HANDLE reply_event_{};
+    DesktopTransportClient desktop_transport_;
 };
 
 int RunBroker(const std::filesystem::path& runtime_directory);
