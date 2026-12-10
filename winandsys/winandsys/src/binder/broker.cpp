@@ -57,6 +57,29 @@ constexpr size_t channel_capacity = 1024 * 1024;
 constexpr uint64_t channel_magic = UINT64_C(0x57494e424348414e); // WINBCHAN
 constexpr uint32_t channel_version = 2;
 
+void trace_vsync(const char* text) noexcept {
+    static const std::wstring path = [] {
+        wchar_t configured[MAX_PATH]{};
+        const DWORD length = GetEnvironmentVariableW(
+            L"WINAND_SURFACE_TRACE_PATH", configured, MAX_PATH);
+        if (length && length < MAX_PATH) return std::wstring(configured, length);
+        wchar_t directory[MAX_PATH]{};
+        wchar_t generated[MAX_PATH]{};
+        const DWORD directory_length = GetTempPathW(MAX_PATH, directory);
+        if (!directory_length || directory_length >= MAX_PATH ||
+            !GetTempFileNameW(directory, L"wvs", 0, generated)) return std::wstring{};
+        return std::wstring(generated);
+    }();
+    if (path.empty()) return;
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(file, text, static_cast<DWORD>(std::strlen(text)), &written, nullptr);
+    CloseHandle(file);
+}
+
 struct BrokerSlot {
     volatile LONG claimed;
     volatile LONG owner_pid;
@@ -572,8 +595,18 @@ void start_vsync_source(const std::shared_ptr<BinderDisplayEventChannel>& channe
             std::memcpy(event.data() + 56, &sequence, sizeof(sequence));
             std::memcpy(event.data() + 64, &deadline, sizeof(deadline));
             std::memcpy(event.data() + 72, &deadline, sizeof(deadline));
-            static_cast<void>(send(source->sender,
-                reinterpret_cast<const char*>(event.data()), static_cast<int>(event.size()), 0));
+            const int sent = send(source->sender,
+                reinterpret_cast<const char*>(event.data()), static_cast<int>(event.size()), 0);
+            if (sequence == 0) {
+                std::fprintf(stderr, "[WinAnd binder.vsync] first DISPLAY_EVENT_VSYNC send pid=%lu bytes=%d error=%d\n",
+                    static_cast<unsigned long>(source->owner_pid), sent,
+                    sent == SOCKET_ERROR ? WSAGetLastError() : 0);
+                char trace[160]{};
+                std::snprintf(trace, sizeof(trace), "first_send pid=%lu bytes=%d error=%d\n",
+                    static_cast<unsigned long>(source->owner_pid), sent,
+                    sent == SOCKET_ERROR ? WSAGetLastError() : 0);
+                trace_vsync(trace);
+            }
             ++sequence;
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
         }
@@ -637,6 +670,12 @@ bool BinderBrokerState::CreateDisplayEventChannel(uint32_t caller_pid,
 
     auto channel = std::make_shared<BinderDisplayEventChannel>(
         sockets.first.release(), caller_pid);
+    std::fprintf(stderr, "[WinAnd binder.vsync] display event channel created for pid=%lu\n",
+        static_cast<unsigned long>(caller_pid));
+    char trace[128]{};
+    std::snprintf(trace, sizeof(trace), "channel_created pid=%lu\n",
+        static_cast<unsigned long>(caller_pid));
+    trace_vsync(trace);
     start_vsync_source(channel);
     display_event_channels.push_back(std::move(channel));
     return true;

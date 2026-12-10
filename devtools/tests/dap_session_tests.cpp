@@ -1081,7 +1081,7 @@ void BreezyInteraction(const std::filesystem::path& adapter,
     Check(window != nullptr, "Find visible Breezy Weather host window");
 
     std::wstring output;
-    const auto startup_deadline = std::chrono::steady_clock::now() + 180s;
+    const auto startup_deadline = std::chrono::steady_clock::now() + 60s;
     for (;;) {
         if (std::chrono::steady_clock::now() >= startup_deadline) {
             throw std::runtime_error(

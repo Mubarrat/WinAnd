@@ -1618,6 +1618,13 @@ struct ArtSession {
     bool looper_error_logged = false;
     bool choreographer_error_logged = false;
     bool input_error_logged = false;
+    bool frame_callback_started_logged = false;
+    bool initial_looper_pump_skipped = false;
+    bool main_looper_pump_started_logged = false;
+    bool choreographer_probe_started_logged = false;
+    bool choreographer_probe_completed_logged = false;
+    bool software_renderer_started_logged = false;
+    bool software_renderer_completed_logged = false;
     std::uint32_t input_dispatched_mask = 0;
     std::int64_t last_choreographer_frame_time_nanos = 0;
     std::uint64_t choreographer_frame_count = 0;
@@ -1906,6 +1913,11 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
     auto& runtime = *static_cast<ArtSession*>(opaque);
     if (!runtime.surface || !runtime.vm || !runtime.software_renderer)
         return ERROR_INVALID_STATE;
+    if (!runtime.frame_callback_started_logged) {
+        RecordDiagnostic(L"app.frame.callback.started", L"activity.render", L"information",
+            L"The Android frame callback entered with an attached surface.");
+        runtime.frame_callback_started_logged = true;
+    }
     const winand::GuestFsScope fs;
     const winand::GuestGsTranslationScope gs;
     if (!fs.active()) return ERROR_NOT_SUPPORTED;
@@ -1914,7 +1926,19 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
     try {
         const bool render_invalidated = runtime.render_invalidated.exchange(
             false, std::memory_order_acq_rel);
-        if (!render_invalidated && !runtime.vm->PumpMainLooper(render_error)) {
+        // The first software render must attach the Activity's DecorView before
+        // waiting in Looper.loopOnce; otherwise no ViewRoot traversal exists to
+        // request the first Choreographer vsync and this callback never returns.
+        const bool skip_initial_looper_pump = !runtime.initial_looper_pump_skipped;
+        runtime.initial_looper_pump_skipped = true;
+        if (!render_invalidated && !skip_initial_looper_pump &&
+            !runtime.main_looper_pump_started_logged) {
+            RecordDiagnostic(L"app.main_looper.pump.started", L"activity.lifecycle", L"information",
+                L"The Android main Looper pump is entering its first loopOnce call.");
+            runtime.main_looper_pump_started_logged = true;
+        }
+        if (!render_invalidated && !skip_initial_looper_pump &&
+            !runtime.vm->PumpMainLooper(render_error)) {
             if (!runtime.looper_error_logged) {
                 RecordDiagnostic(L"app.main_looper.dispatch.failed", L"activity.lifecycle", L"error",
                     render_error.empty()
@@ -1923,9 +1947,22 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
                 runtime.looper_error_logged = true;
             }
         }
+        if (!runtime.choreographer_probe_started_logged) {
+            RecordDiagnostic(L"app.choreographer.probe.started", L"activity.vsync", L"information",
+                L"The Choreographer frame-time diagnostic is starting.");
+            runtime.choreographer_probe_started_logged = true;
+        }
         std::int64_t choreographer_frame_time_nanos = 0;
-        if (runtime.vm->ReadChoreographerFrameTimeNanos(
-                choreographer_frame_time_nanos, render_error)) {
+        const bool has_choreographer_frame = runtime.vm->ReadChoreographerFrameTimeNanos(
+            choreographer_frame_time_nanos, render_error);
+        if (!runtime.choreographer_probe_completed_logged) {
+            RecordDiagnostic(L"app.choreographer.probe.completed", L"activity.vsync", L"information",
+                has_choreographer_frame
+                    ? L"The Choreographer frame-time diagnostic returned successfully."
+                    : L"The Choreographer frame-time diagnostic returned without a timestamp.");
+            runtime.choreographer_probe_completed_logged = true;
+        }
+        if (has_choreographer_frame) {
             runtime.choreographer_error_logged = false;
             if (choreographer_frame_time_nanos > runtime.last_choreographer_frame_time_nanos) {
                 runtime.last_choreographer_frame_time_nanos = choreographer_frame_time_nanos;
@@ -1954,8 +1991,20 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
             runtime.host_wake_pending.exchange(false, std::memory_order_acq_rel))
             return 0;
         render_error.clear();
-        if (!runtime.software_renderer->Render(*runtime.vm, runtime.surface->width,
-                runtime.surface->height, software_frame, render_error)) {
+        if (!runtime.software_renderer_started_logged) {
+            RecordDiagnostic(L"app.software_renderer.started", L"activity.render", L"information",
+                L"The software renderer is starting its first Activity draw.");
+            runtime.software_renderer_started_logged = true;
+        }
+        const bool rendered = runtime.software_renderer->Render(*runtime.vm, runtime.surface->width,
+                runtime.surface->height, software_frame, render_error);
+        if (!runtime.software_renderer_completed_logged) {
+            RecordDiagnostic(L"app.software_renderer.completed", L"activity.render", L"information",
+                rendered ? L"The software renderer returned from its first Activity draw."
+                         : L"The software renderer rejected its first Activity draw.");
+            runtime.software_renderer_completed_logged = true;
+        }
+        if (!rendered) {
             if (!runtime.frame_error_logged) {
                 RecordDiagnostic(L"app.frame.failed", L"activity.render", L"error", render_error);
                 runtime.frame_error_logged = true;
