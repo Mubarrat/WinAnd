@@ -10,3 +10,5 @@ milestones, current priorities, and longer-term work.
 - [NT namespace and Binder IPC](2-nt-namespace-binder.md): implemented
   per-runtime Windows private namespace and partial cross-process Binder
   transport, with the remaining protocol and service gaps documented.
+- [Interactive Android input and GPU presentation](3-interactive-rendering-and-gpu-presentation.md):
+  proposed Phase 1 input/vsync and Phase 2 ANGLE D3D11 presentation design.

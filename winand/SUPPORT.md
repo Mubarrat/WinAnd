@@ -43,17 +43,36 @@ This install rule does not stage the Android system image or other runtime data.
 The AOSP x86-64 ART emitter patch is based on pinned source revisions and can
 be built with `scripts/build-art-wsl.sh` from Ubuntu 24.04 under WSL. The script
 initializes the pinned manifest and syncs only its explicit ART/Soong/Bionic,
-system-library, external-library, device-config, and host-tool project list;
-it does not fetch the full AOSP platform. It builds only `libart` and host
-`dex2oat`, then restores the source tree to its original clean ART state. The
+system-library, external-library, device-config, host-tool, and required PGO
+profile, Abseil, GoogleTest headers, TinyXML2, Rust/C++ bridge, Rust toolchain
+and crate sources, ART native dependencies including `libcpu_features`,
+dlmalloc, zstd, procinfo, Rust standard libraries, SQLite and host sysroot, and Soong
+module-plugin projects in its allowlist;
+it does not fetch the full AOSP platform. It uses the 64-bit Soong-only
+`module_x86_64` product, avoiding unrelated full-GSI package dependencies. It
+builds only `libart` and host `dex2oat`, then restores the source tree to its
+original clean ART state. The
 sparse checkout's actual disk requirement has not yet been measured.
 The script initializes repositories with `repo init --depth=1` to avoid
 fetching full project history. Its `dex2oat` output is the Linux host executable
 used to compile app bytecode under WSL; it is not the Android target
 `dex2oat64` binary.
-`WINAND_AOSP_ROOT` must be a fresh sparse checkout; the script refuses to reuse
-unlisted projects and never deletes existing source. `WINAND_ART_OUTPUT` and
-`WINAND_ART_JOBS` override their defaults.
+For the target-only Soong invocation, the script temporarily skips
+`service-art`'s latest-API tracking check because that Java library is not an
+output target, then restores its blueprint. This does not build or validate
+`service-art`. It also temporarily disables the explicit Error Prone check on
+the unrelated ART `ahat` host tool; its large Error Prone dependency tree is
+not part of this sparse build. The build also excludes the test-only fake
+StatsD APEX blueprint, whose fixture configuration is not valid for the
+standalone product, and disables the unrelated `com.android.runtime` APEX,
+which has product-only dependency requirements. The sparse source includes
+`system/sepolicy` for ART APEX file contexts, and shared ART APEX defaults
+temporarily receive `min_sdk_version: "Baklava"` for the standalone target.
+All changed or hidden AOSP source files are restored on exit.
+`WINAND_AOSP_ROOT` must be a sparse checkout. The script reinitializes an
+existing allowlisted checkout to the pinned Android 17 release manifest and
+reuses its source; it refuses unlisted projects and never deletes existing
+source. `WINAND_ART_OUTPUT` and `WINAND_ART_JOBS` override their defaults.
 
 The manual `Patched AOSP ART artifacts` GitHub Actions workflow runs the same
 sparse source build on the selected Linux runner. Its disk and memory needs

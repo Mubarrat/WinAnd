@@ -80,11 +80,31 @@ recorded in [the ART design](docs/design/1-AOT-Translation.md). To build its
 x86-64 `libart.so` and Linux-host `dex2oat` yourself, use Ubuntu 24.04 under
 WSL. The script initializes the pinned AOSP manifest and syncs only the ART,
 Soong, Bionic, required system/external library, device-config, and host-tool
-projects listed in the script. It does not sync the full Android platform
-source tree. It installs missing Ubuntu build prerequisites with `sudo`,
+projects plus the required Abseil, Go comparison, GoogleTest headers, TinyXML2,
+Rust/C++ bridge, PGO profile, Rust toolchain and crate sources, ART native
+dependencies including `libcpu_features`, dlmalloc, zstd, procinfo, Rust standard
+libraries, SQLite and host sysroot, Soong executor,
+and module-type plugin projects listed in the script.
+It does not sync the full Android platform source tree. It uses AOSP's 64-bit
+Soong-only `module_x86_64` product so ART
+compilation does not require the unrelated full GSI and Virtualization package
+graph. It installs missing Ubuntu build prerequisites with `sudo`,
 applies and reverts the patch safely, and writes the binaries plus AOSP notices
 and SHA-256 checksums under
 `build/art-prebuilts/` in the WinAnd checkout:
+
+During this target-only build, the script temporarily disables Soong's
+`service-art` latest-API tracking check because that unrelated Java library is
+not an output target. It restores the AOSP blueprint on exit; this does not
+validate or produce `service-art`. It also disables explicit Error Prone
+execution for ART's unrelated `ahat` host tool, whose Error Prone implementation
+is outside the sparse build inputs, and excludes the ART fake StatsD APEX
+fixture that has test-only properties invalid for this standalone product.
+It also disables the unrequested `com.android.runtime` APEX while Soong checks
+the target modules. The sparse checkout includes `system/sepolicy` for ART
+APEX file contexts, and the script temporarily sets `min_sdk_version` to the
+active `Baklava` codename on shared ART APEX defaults. All source changes are
+restored on exit.
 
 ```bash
 bash scripts/build-art-wsl.sh
@@ -92,12 +112,14 @@ bash scripts/build-art-wsl.sh
 
 Run it from the WinAnd repository root in WSL.
 
-Set `WINAND_AOSP_ROOT` to select a fresh sparse AOSP source directory,
+Set `WINAND_AOSP_ROOT` to select a sparse AOSP source directory,
 `WINAND_ART_OUTPUT` to select the artifact directory, and `WINAND_ART_JOBS` to
 set build parallelism. The script refuses to reuse a checkout containing
 projects outside its allowlist and will not delete existing source. The first
 run downloads that subset and can still take time; the exact disk requirement
-for the sparse build has not yet been measured. `repo init --depth=1` limits
+for the sparse build has not yet been measured. Existing allowlisted checkouts
+are reinitialized to the pinned Android 17 release manifest and reused;
+`repo init --depth=1` limits
 project history to shallow clones. The manual GitHub Actions
 workflow runs the same sparse build on a selected Linux runner; download its
 `winand-art-prebuilts-*` workflow artifact from the Actions run.

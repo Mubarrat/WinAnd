@@ -18,6 +18,13 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
+      - name: Check ART build script helpers
+        run: |
+          for script in scripts/build-art-wsl.sh scripts/aosp-projects.sh scripts/test-aosp-projects.sh scripts/aosp-build-workarounds.sh scripts/test-aosp-build-workarounds.sh; do
+            bash -n "$script"
+          done
+          bash scripts/test-aosp-projects.sh
+          bash scripts/test-aosp-build-workarounds.sh
       - name: Build patched libart.so and dex2oat
         shell: bash
         env:

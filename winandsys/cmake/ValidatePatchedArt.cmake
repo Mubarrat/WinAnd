@@ -18,7 +18,7 @@ file(STRINGS "${ART_DIR}/BUILD-METADATA.txt" metadata)
 file(SHA256 "${PATCH_FILE}" expected_patch_hash)
 set(expected_metadata
     "format=winand-art-prebuilts-v1"
-    "aosp_manifest_revision=4d72de2fe043005a7b716283d562c4211bd9f02c"
+    "aosp_manifest_revision=ad156f32caaa06dae91c02d443f6a8fe210eaa54"
     "art_base_commit=b753cf97923c3695338d21466fa14c57b480a59a"
     "art_patch_sha256=${expected_patch_hash}"
     "target_product=aosp_x86_64-trunk_staging")

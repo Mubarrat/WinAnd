@@ -181,8 +181,16 @@ after methods become hot.
 
 [`art-winand.patch`](../../art-winand.patch) applies from the root of
 AOSP's `platform/art` repository. Its base commit is
-`b753cf97923c3695338d21466fa14c57b480a59a`. The pinned AOSP
-`platform/manifest` revision is `4d72de2fe043005a7b716283d562c4211bd9f02c`.
+`b753cf97923c3695338d21466fa14c57b480a59a`, on the `android17-release`
+branch. The pinned AOSP `platform/manifest` revision is
+`ad156f32caaa06dae91c02d443f6a8fe210eaa54`, which selects that release
+branch. The later `android-latest-release` manifest update selected
+`android17-qpr2-release`, whose ART revision does not match this patch base.
+The system-image staging path currently follows `android-latest-release`, so
+the artifacts built from `android17-release` are not established as compatible
+with the newer QPR2 image. A successful ART build does not validate replacing
+QPR2's `libart.so` with this artifact; runtime integration must wait for a
+matching ART patch base or explicit compatibility verification.
 
 The patch adds an opt-in x86-64 emitter mode shared by the optimizing
 compiler, JNI stub compiler, intrinsics, and compiler-generated trampolines.
@@ -200,13 +208,38 @@ layout. The runtime does not yet select this mode, enable JIT, or accept those
 OAT products. The patch does not change prebuilt ART runtime assembly.
 
 The repository script `scripts/build-art-wsl.sh` syncs a pinned, explicit
-subset of manifest projects for ART, Soong, Bionic, required system/external
-libraries, and host tools; it does not sync the full AOSP platform. It checks
-the exact `platform/art` base, applies the patch for the Soong build, and
-reverts it on exit. It emits `libart.so`, host `dex2oat`, provenance,
+subset of manifest projects for ART, Soong, Bionic, Abseil, GoogleTest headers,
+TinyXML2, the Rust/C++ bridge, Rust host toolchain and crate sources, ART native
+dependencies including `libcpu_features`, dlmalloc, zstd, procinfo, Rust standard
+libraries, SQLite and host sysroot,
+required system/external
+libraries, host tools (including Soong's default Siso executor), bootstrap Go
+dependencies, the required PGO profile makefile, and Soong plugin providers for
+AIDL, XSD, and compatibility-suite modules; it does not sync the full AOSP
+platform. It selects the 64-bit Soong-only `module_x86_64` product rather than
+a full GSI product,
+which would require unrelated device and Virtualization package makefiles. It
+checks the exact `platform/art` base, applies the patch for the Soong build,
+and reverts it on exit. It emits `libart.so`, host `dex2oat`, provenance,
 checksums, and AOSP notices. Repository projects are initialized with shallow
 history (`repo init --depth=1`). The `dex2oat` artifact is the Linux host tool
 that runs under WSL to generate app OAT files, not target `dex2oat64`. The
+script temporarily sets `unsafe_ignore_missing_latest_api: true` on the
+unrequested `service-art` Java library because this sparse target build does
+not include its released API snapshots. It restores that AOSP blueprint on
+exit. This bypasses the module's API compatibility check; it does not build or
+validate `service-art`. It also disables Error Prone for the unrelated ART
+`ahat` host tool, avoiding its external Error Prone dependency graph, and
+temporarily excludes the fake StatsD APEX fixture used only by ART chroot
+tests, whose product-specific properties fail validation for this standalone
+product. It disables the unrequested `com.android.runtime` APEX, whose
+crash-dump dependencies belong to product packaging, not the requested ART
+outputs. The sparse manifest includes `system/sepolicy` because the requested
+ART APEX uses its file-context modules. For this standalone target product,
+the script temporarily sets `min_sdk_version: "Baklava"` on the shared ART
+APEX defaults. All changed or hidden AOSP build files are restored on exit.
+These are target-only build workarounds and known limitations of the sparse
+build; they do not alter the emitted ART library or host compiler binaries.
 manual GitHub Actions workflow runs the same
 script. The sparse build has not yet completed successfully in this checkout,
 and its actual disk needs remain unmeasured, so the patch outputs and patched
