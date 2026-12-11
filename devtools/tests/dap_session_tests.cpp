@@ -863,53 +863,238 @@ void ArtStartup(const std::filesystem::path& adapter, const std::filesystem::pat
 void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                          const std::filesystem::path& program,
                          std::wstring_view expected, bool tcp) {
-    Check(expected == L"app.frame.rendered",
-        "--wait-event currently supports app.frame.rendered");
-    DapSession session(adapter, tcp, 15s);
-    session.Initialize();
-    session.Call(L"launch", {{L"program", Text(std::filesystem::absolute(program).wstring())},
-        {L"noDebug", Value{true}}, {L"stopOnEntry", Value{false}}});
-    session.Call(L"configurationDone");
-    const auto pid = Number(session.Event(L"process"), {L"body", L"systemProcessId"});
-    Handle target(::OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid)));
-    Check(target.value != nullptr, "Open packaged runtime process");
+    const bool aot = expected == L"app.frame.rendered.aot";
+    Check(expected == L"app.frame.rendered" || aot,
+        "--wait-event supports app.frame.rendered and app.frame.rendered.aot");
 
-    const auto deadline = std::chrono::steady_clock::now() + 180s;
-    std::wstring output;
-    for (;;) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            throw std::runtime_error("Timed out waiting for runtime event 'app.frame.rendered'. Output: " +
-                winand::encode_text(output, winand::Encoding::Utf8));
+    struct EnvironmentValue {
+        std::wstring name;
+        std::wstring previous;
+        bool existed;
+        ~EnvironmentValue() {
+            if (!name.empty())
+                ::SetEnvironmentVariableW(name.c_str(), existed ? previous.c_str() : nullptr);
         }
-        Value event;
-        try {
-            event = session.NextEvent(5s);
-        } catch (const std::runtime_error& failure) {
-            if (std::string_view(failure.what()).starts_with("DAP message timeout")) continue;
-            throw;
+    };
+    struct TemporaryDirectory {
+        std::filesystem::path path;
+        ~TemporaryDirectory() {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
         }
-        const auto name = String(event, {L"event"});
-        if (name == L"output") {
-            const auto chunk = String(event, {L"body", L"output"});
-            output += chunk;
-            if (output.find(L"Android WindowManager.addView failed while attaching") !=
-                std::wstring::npos) {
-                throw std::runtime_error("Android WindowManager rejected the first window: " +
+    };
+    TemporaryDirectory aot_test_root;
+    EnvironmentValue app_config_environment;
+    if (aot) {
+        aot_test_root.path = std::filesystem::temp_directory_path() /
+            (L"winand-art-aot-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+             std::to_wstring(::GetTickCount64()));
+        std::filesystem::create_directories(aot_test_root.path);
+        const auto cache = aot_test_root.path / L"cache";
+        const auto config = aot_test_root.path / L"app.config";
+        std::ofstream file(config, std::ios::binary | std::ios::trunc);
+        const auto cache_json = winand::encode_text(cache.generic_wstring(), winand::Encoding::Utf8);
+        file << "{\"runtime\":{\"optimization\":{\"mode\":\"aot\",\"cache_directory\":\""
+             << cache_json << "\"}},\"graphics\":{\"renderer\":\"software\"}}";
+        Check(static_cast<bool>(file), "Write temporary AOT app config");
+        const DWORD previous_length = ::GetEnvironmentVariableW(L"WINAND_APP_CONFIG", nullptr, 0);
+        std::wstring previous(previous_length, L'\0');
+        if (previous_length) {
+            const DWORD copied = ::GetEnvironmentVariableW(L"WINAND_APP_CONFIG",
+                previous.data(), previous_length);
+            Check(copied > 0 && copied < previous_length, "Read prior WINAND_APP_CONFIG");
+            previous.resize(copied);
+        }
+        app_config_environment = {L"WINAND_APP_CONFIG", std::move(previous), previous_length != 0};
+        Check(::SetEnvironmentVariableW(L"WINAND_APP_CONFIG", config.c_str()) != FALSE,
+            "Set AOT app config for packaged runtime");
+    }
+
+    const auto run_to_first_frame = [&](std::wstring_view required_cache_event) {
+        DapSession session(adapter, tcp, 15s);
+        session.Initialize();
+        const auto launch_started = std::chrono::steady_clock::now();
+        session.Call(L"launch", {{L"program", Text(std::filesystem::absolute(program).wstring())},
+            {L"noDebug", Value{true}}, {L"stopOnEntry", Value{false}},
+            {L"mixedDebug", Value{false}}});
+        const auto launch_response_at = std::chrono::steady_clock::now();
+        std::wcerr << L"DAP launch response after " << std::chrono::duration_cast<std::chrono::milliseconds>(
+            launch_response_at - launch_started).count() << L" ms\n";
+        session.Call(L"configurationDone");
+        const auto pid = Number(session.Event(L"process"), {L"body", L"systemProcessId"});
+        std::wcerr << L"DAP process event after " << std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - launch_response_at).count() << L" ms\n";
+        Handle target(::OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid)));
+        Check(target.value != nullptr, "Open packaged runtime process");
+
+        const auto deadline = std::chrono::steady_clock::now() + 180s;
+        std::wstring output;
+        bool cache_event_seen = false;
+        bool oat_event_seen = false;
+        bool first_frame_seen = false;
+        std::optional<std::chrono::steady_clock::time_point> first_frame_at;
+        wchar_t startup_profile_value[2]{};
+        const bool startup_profile = ::GetEnvironmentVariableW(L"WINAND_PROFILE_STARTUP",
+            startup_profile_value, static_cast<DWORD>(std::size(startup_profile_value))) == 1 &&
+            startup_profile_value[0] == L'1';
+        for (;;) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw std::runtime_error("Timed out waiting for runtime event 'app.frame.rendered'. Output: " +
                     winand::encode_text(output, winand::Encoding::Utf8));
             }
-            if (chunk.find(L"Rendered the Android Activity through the software fallback at ") !=
-                std::wstring::npos) {
-                std::wcerr << L"Observed app.frame.rendered for process " << pid << L"\n";
-                session.Finish();
-                Check(::WaitForSingleObject(target.value, 10000) == WAIT_OBJECT_0,
-                    "Runtime process did not exit after DAP disconnect");
-                return;
+            Value event;
+            try {
+                event = session.NextEvent(5s);
+            } catch (const std::runtime_error& failure) {
+                if (std::string_view(failure.what()).starts_with("DAP message timeout")) continue;
+                throw;
             }
-        } else if (name == L"exited" || name == L"terminated") {
-            throw std::runtime_error("Packaged process exited before app.frame.rendered. Output: " +
-                winand::encode_text(output, winand::Encoding::Utf8));
+            const auto name = String(event, {L"event"});
+            if (name == L"output") {
+                const auto chunk = String(event, {L"body", L"output"});
+                output += chunk;
+                if (chunk.find(L"Validated the app OAT cache in ") != std::wstring::npos)
+                    std::wcerr << chunk;
+                if (startup_profile && chunk.find(L"APK and native-library source") != std::wstring::npos)
+                    std::wcerr << chunk;
+                if (startup_profile && chunk.find(L"[WinAnd ART]") != std::wstring::npos) {
+                    size_t offset = 0;
+                    while (offset < chunk.size()) {
+                        const auto end = chunk.find(L'\n', offset);
+                        const auto line = std::wstring_view(chunk).substr(offset,
+                            end == std::wstring::npos ? chunk.size() - offset : end - offset);
+                        if (line.find(L"[WinAnd ART]") != std::wstring_view::npos)
+                            std::wcerr << line << L"\n";
+                        if (end == std::wstring::npos) break;
+                        offset = end + 1;
+                    }
+                }
+                const bool frame_chunk = chunk.find(
+                    L"Rendered the Android Activity through the software fallback at ") != std::wstring::npos;
+                const bool oat_diagnostic_chunk =
+                    chunk.find(L"Validated and installed cached app OAT") != std::wstring::npos ||
+                    chunk.find(L"Prepared verified app OAT cache") != std::wstring::npos ||
+                    chunk.find(L"Loaded verified, translated OAT ELF") != std::wstring::npos;
+                if (!required_cache_event.empty() && (!cache_event_seen || !oat_event_seen) &&
+                    (frame_chunk || oat_diagnostic_chunk)) {
+                    const auto diagnostics = Items(session.Call(L"winand/diagnostics"), {L"events"});
+                    for (const auto& record : diagnostics) {
+                        const auto diagnostic_name = String(record, {L"event"});
+                        cache_event_seen = cache_event_seen || diagnostic_name == required_cache_event;
+                        oat_event_seen = oat_event_seen || diagnostic_name == L"art.oat.loaded";
+                    }
+                }
+                if (frame_chunk && !first_frame_seen) {
+                    first_frame_at = std::chrono::steady_clock::now();
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        *first_frame_at - launch_started).count();
+                    std::wcerr << L"First Activity frame after launch request: " << elapsed << L" ms\n";
+                }
+                first_frame_seen = first_frame_seen || frame_chunk;
+                if (output.find(L"Android WindowManager.addView failed while attaching") !=
+                    std::wstring::npos) {
+                    throw std::runtime_error("Android WindowManager rejected the first window: " +
+                        winand::encode_text(output, winand::Encoding::Utf8));
+                }
+                if (frame_chunk) {
+                    if (!required_cache_event.empty()) {
+                        if (required_cache_event == L"app.oat.cache.generated") {
+                            if (oat_event_seen)
+                                throw std::runtime_error("A cold AOT launch loaded an OAT before its first frame");
+                        } else {
+                            if (!cache_event_seen) {
+                                throw std::runtime_error("AOT launch did not report structured event '" +
+                                    winand::encode_text(required_cache_event, winand::Encoding::Utf8) +
+                                    "'. Output: " + winand::encode_text(output, winand::Encoding::Utf8));
+                            }
+                            if (!oat_event_seen) {
+                                throw std::runtime_error("ART rendered the cached AOT app without reporting "
+                                    "art.oat.loaded. Output: " + winand::encode_text(output, winand::Encoding::Utf8));
+                            }
+                        }
+                    }
+                    wchar_t profile_enabled[2]{};
+                    if (::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", profile_enabled,
+                            static_cast<DWORD>(std::size(profile_enabled))) == 1 &&
+                        profile_enabled[0] == L'1') {
+                        size_t offset = 0;
+                        while (offset < output.size()) {
+                            const auto end = output.find(L'\n', offset);
+                            const auto line = std::wstring_view(output).substr(offset,
+                                end == std::wstring::npos ? output.size() - offset : end - offset);
+                            if (line.find(L"[WinAnd ELF]") != std::wstring_view::npos ||
+                                line.find(L"[WinAnd ART]") != std::wstring_view::npos)
+                                std::wcerr << line << L'\n';
+                            if (end == std::wstring::npos) break;
+                            offset = end + 1;
+                        }
+                    }
+                    std::wcerr << L"Observed app.frame.rendered for process " << pid << L"\n";
+                    if (required_cache_event == L"app.oat.cache.generated" && !cache_event_seen)
+                        continue;
+                }
+                if (first_frame_seen && required_cache_event == L"app.oat.cache.generated" &&
+                    cache_event_seen) {
+                    if (first_frame_at) {
+                        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - *first_frame_at).count();
+                        std::wcerr << L"Background first-launch OAT generation completed " << elapsed
+                                   << L" ms after the first frame.\n";
+                    }
+                    session.Finish();
+                    Check(::WaitForSingleObject(target.value, 10000) == WAIT_OBJECT_0,
+                        "Runtime process did not exit after DAP disconnect");
+                    return;
+                }
+                if (frame_chunk) {
+                    session.Finish();
+                    Check(::WaitForSingleObject(target.value, 10000) == WAIT_OBJECT_0,
+                        "Runtime process did not exit after DAP disconnect");
+                    return;
+                }
+            } else if (name == L"exited" || name == L"terminated") {
+                throw std::runtime_error("Packaged process exited before app.frame.rendered. Output: " +
+                    winand::encode_text(output, winand::Encoding::Utf8));
+            } else if (aot && name == L"stopped") {
+                const auto thread = Number(event, {L"body", L"threadId"});
+                auto detail = L"AOT process stopped before app.frame.rendered: " +
+                    winand::JsonSerializer::Serialize(event);
+                try {
+                    const auto stack = session.Call(L"stackTrace", {{L"threadId", Value{thread}}});
+                    detail += L"\nstackTrace: " + winand::JsonSerializer::Serialize(stack);
+                    const auto frames = Items(stack, {L"stackFrames"});
+                    if (!frames.empty()) {
+                        if (const auto address = String(frames.front(),
+                                {L"instructionPointerReference"}); !address.empty()) {
+                            try {
+                                detail += L"\ndisassembly: " + winand::JsonSerializer::Serialize(
+                                    session.Call(L"disassemble", {{L"memoryReference", Text(address)},
+                                        {L"instructionOffset", Value{-16.0}},
+                                        {L"instructionCount", Value{12.0}},
+                                        {L"resolveSymbols", Value{true}}}));
+                            } catch (const std::exception& failure) {
+                                detail += L"\ndisassembly failed: " +
+                                    winand::decode_text(failure.what());
+                            }
+                        }
+                    }
+                    detail += L"\nmodules: " + winand::JsonSerializer::Serialize(
+                        session.Call(L"modules"));
+                } catch (const std::exception& failure) {
+                    detail += L"\nstackTrace failed: " + winand::decode_text(failure.what());
+                }
+                throw std::runtime_error(winand::encode_text(detail, winand::Encoding::Utf8) +
+                    "\nOutput: " + winand::encode_text(output, winand::Encoding::Utf8));
+            }
         }
+    };
+
+    if (!aot) {
+        run_to_first_frame({});
+        return;
     }
+    run_to_first_frame(L"app.oat.cache.generated");
+    run_to_first_frame(L"app.oat.cache.hit");
 }
 
 struct WindowSearch {
@@ -1077,8 +1262,11 @@ void BreezyInteraction(const std::filesystem::path& adapter,
         {L"body", L"systemProcessId"}));
     Handle target(::OpenProcess(SYNCHRONIZE, FALSE, pid));
     Check(target.value != nullptr, "Open Breezy Weather process");
-    HWND window = WaitForProcessWindow(pid);
-    Check(window != nullptr, "Find visible Breezy Weather host window");
+    ::Sleep(1200);
+    WindowSearch startup_window{pid};
+    ::EnumWindows(FindProcessWindow, reinterpret_cast<LPARAM>(&startup_window));
+    Check(startup_window.result == nullptr,
+        "Breezy Weather host window was shown before its first Activity frame");
 
     std::wstring output;
     const auto startup_deadline = std::chrono::steady_clock::now() + 60s;
@@ -1095,6 +1283,7 @@ void BreezyInteraction(const std::filesystem::path& adapter,
             if (std::string_view(failure.what()).starts_with("DAP message timeout")) continue;
             throw;
         }
+        bool first_frame_reported = false;
         if (String(event, {L"event"}) == L"output") {
             output += String(event, {L"body", L"output"});
             if (output.find(L"Android WindowManager.addView failed while attaching") !=
@@ -1102,15 +1291,20 @@ void BreezyInteraction(const std::filesystem::path& adapter,
                 throw std::runtime_error("Android WindowManager rejected the first window: " +
                     winand::encode_text(output, winand::Encoding::Utf8));
             }
-            if (output.find(L"Rendered the Android Activity through the software fallback at ") !=
-                std::wstring::npos) break;
+            first_frame_reported = output.find(
+                L"Rendered the Android Activity through the software fallback at ") !=
+                std::wstring::npos;
         } else if (String(event, {L"event"}) == L"exited" ||
                    String(event, {L"event"}) == L"terminated") {
             throw std::runtime_error("Breezy Weather exited before its first frame: " +
                 winand::encode_text(output, winand::Encoding::Utf8));
         }
+        if (first_frame_reported) break;
     }
 
+    HWND window = WaitForProcessWindow(pid);
+    Check(window != nullptr,
+        "Breezy Weather host window was not shown after its first Activity frame");
     if (!::IsWindow(window)) {
         DWORD exit_code = 0;
         ::GetExitCodeProcess(target.value, &exit_code);
@@ -1165,15 +1359,26 @@ void BreezyInteraction(const std::filesystem::path& adapter,
     Check(::GetClientRect(window, &client) != FALSE, "Read Breezy Weather client area");
     const int x = (client.right - client.left) / 2;
     const int clicked_y = (client.bottom - client.top) * 48 / 100;
-    const LPARAM click_position = MAKELPARAM(static_cast<short>(x),
-        static_cast<short>(clicked_y));
-    Check(::PostMessageW(window, WM_MOUSEMOVE, 0, click_position) != FALSE,
-        "Post Breezy Weather pointer move to the host window");
-    Check(::PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, click_position) != FALSE,
-        "Post Breezy Weather mouse down to the host window");
-    ::Sleep(150);
-    Check(::PostMessageW(window, WM_LBUTTONUP, 0, click_position) != FALSE,
-        "Post Breezy Weather mouse up to the host window");
+    POINT screen_position{x, clicked_y};
+    Check(::ClientToScreen(window, &screen_position) != FALSE &&
+          ::SetCursorPos(screen_position.x, screen_position.y) != FALSE,
+        "Position the Windows pointer over Breezy Weather's add-location button");
+    ::BringWindowToTop(window);
+    (void)::SetForegroundWindow(window);
+    const auto activation_deadline = std::chrono::steady_clock::now() + 2s;
+    while (::GetForegroundWindow() != window &&
+           std::chrono::steady_clock::now() < activation_deadline)
+        ::Sleep(10);
+    Check(::GetForegroundWindow() == window,
+        "Activate Breezy Weather before sending real mouse input");
+    INPUT click[2]{};
+    click[0].type = INPUT_MOUSE;
+    click[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    click[1].type = INPUT_MOUSE;
+    click[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    Check(::SendInput(static_cast<UINT>(std::size(click)), click, sizeof(click[0])) ==
+              static_cast<UINT>(std::size(click)),
+        "Send Breezy Weather mouse down/up through Win32 input");
     ::Sleep(500);
     const auto interaction_deadline = std::chrono::steady_clock::now() + 15s;
     bool button_down_dispatched = false;

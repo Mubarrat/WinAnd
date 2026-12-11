@@ -69,3 +69,10 @@ if(BIONIC_TEST_SOURCES)
     add_test(NAME libbionic-win.all COMMAND libbionic-win_tests)
     set_tests_properties(libbionic-win.all PROPERTIES TIMEOUT 30)
 endif()
+
+add_executable(libbionic_win_process_start_tests tests/libc/process_start.cpp)
+winand_apply_defaults(libbionic_win_process_start_tests)
+target_include_directories(libbionic_win_process_start_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(libbionic_win_process_start_tests PRIVATE libbionic-win)
+add_test(NAME libbionic-win.process_start COMMAND libbionic_win_process_start_tests)

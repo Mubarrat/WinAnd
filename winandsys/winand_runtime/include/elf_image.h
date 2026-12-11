@@ -67,6 +67,12 @@ public:
 
     void* FindFunction(std::string_view name) const;
     void Initialize();
+    // Process metadata is populated only when the ELF entry point and its
+    // program-header table are mapped from the input image.
+    void* EntryPoint() const noexcept { return entry_point_; }
+    void* ProgramHeaders() const noexcept { return program_headers_; }
+    std::uint16_t ProgramHeaderEntrySize() const noexcept { return program_header_entry_size_; }
+    std::uint16_t ProgramHeaderCount() const noexcept { return program_header_count_; }
     void PublishDebugMapping(std::string_view host_path) noexcept;
     void* FindSymbol(std::string_view name) const;
     std::optional<TlsSymbol> FindTlsSymbol(std::string_view name) const;
@@ -89,6 +95,10 @@ private:
     };
     void* memory_ = nullptr;
     std::uint64_t memory_size_ = 0;
+    void* entry_point_ = nullptr;
+    void* program_headers_ = nullptr;
+    std::uint16_t program_header_entry_size_ = 0;
+    std::uint16_t program_header_count_ = 0;
     std::uint64_t tls_module_ = 0;
     std::uint64_t tls_size_ = 0;
     std::vector<std::pair<std::string, std::uint64_t>> tls_symbols_;

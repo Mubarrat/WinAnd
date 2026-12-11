@@ -107,6 +107,7 @@ static_assert(art_thread_base_slot * sizeof(uintptr_t) == 88);
 alignas(16) thread_local uintptr_t guest_slots[art_thread_base_slot + 1]{};
 thread_local unsigned guest_fs_depth;
 thread_local unsigned guest_gs_translation_depth;
+thread_local uintptr_t guest_native_fs_base;
 
 LONG CALLBACK recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
     const auto& fault = *pointers->ExceptionRecord;
@@ -211,6 +212,7 @@ int winand_enter_guest_fs(uintptr_t* previous) {
     if (!recovery.handler) return -1;
     if (winand_guest_fs_hardware_available()) {
         if (!set_guest_fs(guest_slots[0], previous)) return -1;
+        if (!guest_fs_depth) guest_native_fs_base = *previous;
     } else {
         *previous = 0;
     }
@@ -227,6 +229,13 @@ void android_reset_stack_guards() {
 void winand_leave_guest_fs(uintptr_t previous) {
     --guest_fs_depth;
     if (winand_guest_fs_hardware_available()) winand_write_fs(previous);
+}
+
+void winand_restore_native_fs_for_exit(void) {
+    if (winand_guest_fs_hardware_available() && guest_fs_depth)
+        winand_write_fs(guest_native_fs_base);
+    guest_fs_depth = 0;
+    guest_gs_translation_depth = 0;
 }
 
 bool winand_guest_gs_translation_active() {

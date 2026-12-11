@@ -45,15 +45,15 @@ Android window, graphics, and input pipelines remain in development.
 launcher Activity. The first-frame and interaction gates pass: clicking “Add a
 new location” launches `SearchActivity`, produces a changed software-frame
 fingerprint, and completes a newer `Choreographer.doFrame`. The full Windows
-Debug CTest suite passes 55/55. Input still uses the detached software
+Debug CTest suite passes 61/61. Input still uses the detached software
 fallback, and the normal Android `InputChannel` and `WindowManager`/Surface
 pipeline remain incomplete.
 
 | Area | Current result |
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
-| ART and app launch | Staged Android 17 x86-64 ART starts in interpreter mode. The bridge loads the APK class loader and supported app native libraries, creates the app context, runs AndroidX Startup (skipping unavailable provider discovery), and resumes Breezy Weather's launcher Activity. The ELF loader has guarded dispatch for OAT `.odex` paths, but app OAT generation and translation plans are not yet produced or packaged. This is verified for Breezy Weather, not arbitrary apps. |
-| Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. The detached software fallback dispatches directly to DecorView when ViewRootImpl has no input pipeline; the Breezy click launches location search, produces a changed software frame, and completes a newer Choreographer `doFrame`. `art_first_frame` and `art_interaction` pass. A normal attached ViewRootImpl requires the Android 17 SurfaceControl/BLAST path, which the current WindowSession cannot provide. Native Android `InputChannel` transport, broad input coverage, and full Activity/window lifecycle remain incomplete. Frames still use Bitmap/Canvas and CPU pixel extraction before D3D upload. |
+| ART and app launch | Staged Android 17 x86-64 ART runs in interpreter mode. The opt-in `runtime.optimization.mode: "aot"` path generates and caches app ODEX/VDEX artifacts with guest `dex2oat64`, validates and translates the ODEX, and ART loads the prepared ODEX through the guest linker. Ordered code-bearing split APK inputs are passed with a matching `PCL[...]` context; resource-only APKs are omitted from dex2oat while every APK remains bound into cache identity. Input construction is unit-tested, but a code-bearing split APK has not yet passed the end-to-end DAP gate. Compiled app-code execution is not enabled: the staged Android boot image has not been translated, so the VM remains in `-Xint` to preserve framework startup. |
+| Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. Idle mouse motion now maps to Android `HOVER_ENTER`/`HOVER_MOVE`/`HOVER_EXIT` via generic-motion dispatch; its mapping regression passes, but a live app hover integration test is not yet present. The detached software fallback dispatches directly to DecorView when ViewRootImpl has no input pipeline; the Breezy click launches location search, produces a changed software frame, and completes a newer Choreographer `doFrame`. `art_first_frame` and `art_interaction` pass. A normal attached ViewRootImpl requires the Android 17 SurfaceControl/BLAST path, which the current WindowSession cannot provide. Native Android `InputChannel` transport, broad input coverage, and full Activity/window lifecycle remain incomplete. Frames still use Bitmap/Canvas and CPU pixel extraction before D3D upload. |
 | Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. It also has a tested bounded desktop Section/Event channel and in-memory task/window state, but framework launch/window transactions do not yet use that state. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
 | GPU and JIT | ANGLE chromium_7258#3 can be pinned and optionally staged beside the runtime; a typed EGL/GLES subset is available as an ART unresolved-symbol fallback and passes guest-ELF D3D11 probes. Existing Android `libEGL.so`/GLES exports retain precedence, so this does not forward HWUI rendering calls. Android native-window/HWUI integration and DirectComposition GPU presentation are not implemented, and GPU requests still select software. ART JIT remains disabled because generated code does not yet receive verified WinAnd FS/GS/syscall handling. |
 
@@ -61,6 +61,17 @@ See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics), the
 [Binder design](docs/design/2-nt-namespace-binder.md),
 [interactive rendering design](docs/design/3-interactive-rendering-and-gpu-presentation.md), and the
 [roadmap](docs/ROADMAP.md) for evidence and remaining work.
+
+Per-app runtime loading can tune framework ELF mapping with
+`runtime.loading.elf_workers` (integer 1–32). The default limit is 16 and is
+clamped to the machine's available hardware threads. This controls parallel
+mapping within dependency waves; Android library initialization still follows
+dependency order. `runtime.loading.gc_threads` independently sets ART's
+parallel GC worker count (integer 1–32); the default is capped at eight and at
+the machine's available logical processors. Breezy's first-frame DAP profile
+showed a 0.3-second median reduction across three runs with eight workers
+compared with ART's host-sized default. Apps with heavier GC workloads can
+raise the per-app setting.
 
 ANGLE is optional and is not fetched by normal CMake configure. Its x64 vcpkg
 manifest and exact revision are in [winandsys/angle](winandsys/angle/README.md).
@@ -203,7 +214,7 @@ Guest code uses the Windows permissions of the launching process. Use external i
 ## Packaging and portability
 
 - **Package inputs.** Build and inspect APKs, APK bundles such as APKM, XAPK, and APKS, and Android App Bundles (AAB). You can pass split APKs explicitly with repeatable `--package` options. The packager can preserve a bundle as supplied. Generating device-specific APKs from an AAB and successfully launching every bundle layout are separate capabilities.
-- **Application metadata.** The C++ reader examines Android manifests and resource tables for package identity, labels, versions, and launcher icons. When present, Android's `roundIcon` is preferred for the Windows icon and startup splash; otherwise the regular launcher icon is used. Icons are embedded at 256×256 resolution. Some adaptive or vector icon styles still require raster assets in the package or a density split.
+- **Application metadata.** The C++ reader examines Android manifests and resource tables for package identity, labels, versions, and launcher icons. When present, Android's `roundIcon` is preferred for the Windows app/window icon; otherwise the regular launcher icon is used. The host window stays hidden until it has presented the first Android Activity frame, with no icon splash screen. Icons are embedded at 256×256 resolution. Some adaptive or vector icon styles still require raster assets in the package or a density split.
 - **Single-file payload.** The builder uses `winand_stub.exe` and writes uncompressed ZIP members, including members of nested split APKs, to a versioned `WINANDEX` section in the PE overlay. Build and install check expansion size, entry count, nesting, compression ratio, and overlapping ZIP member data before writing expanded output. The original packages remain in the `WINANDPK` overlay so existing readers can launch them and their bytes and signatures are preserved. A compatible WinAndSys runtime is still required. Current launchers use the original packages. Direct access to the expanded section is future runtime work.
 - **Release CRT packaging.** Release `winand.exe` and `winand_stub.exe` statically link the Microsoft CRT, so each packaged application remains a single EXE without a VC runtime installation. The WinAndSys Release install places `vcruntime140.dll`, `vcruntime140_1.dll`, and `msvcp140.dll` beside its DLLs. Debug CRT DLLs are never installed.
 - **Mapped package access.** The launcher can read overlay payloads through a Windows file mapping without unpacking the complete archive at startup. Guest execution may still decompress entries, allocate memory, and write application data. The CLI can also pass packages directly to the runtime through `winand app run` without creating an EXE.
@@ -258,8 +269,8 @@ integration are not implemented.
 Remaining work includes completing Android's InputChannel and
 WindowManager/Surface integration, implementing direct GPU presentation,
 generating and
-translating app OAT files before adding a hash-keyed ART AOT cache, and safely
-translating JIT-generated code before enabling ART JIT. See the
+translating the Android boot image before enabling compiled app OAT execution,
+and safely translating JIT-generated code before enabling ART JIT. See the
 [roadmap](docs/ROADMAP.md) for current status and limitations.
 
 

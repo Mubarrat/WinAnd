@@ -78,7 +78,7 @@ add_executable(winand_runtime_dex_source_tests
 winand_apply_defaults(winand_runtime_dex_source_tests)
 target_include_directories(winand_runtime_dex_source_tests PRIVATE
     src "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include")
-target_link_libraries(winand_runtime_dex_source_tests PRIVATE libbionic-win)
+target_link_libraries(winand_runtime_dex_source_tests PRIVATE libbionic-win bcrypt)
 add_test(NAME winand_runtime.dex_source_readonly COMMAND winand_runtime_dex_source_tests)
 
 add_executable(winand_runtime_app_config_tests
@@ -89,6 +89,30 @@ target_include_directories(winand_runtime_app_config_tests PRIVATE
     src "${PROJECT_SOURCE_DIR}/common/include")
 target_link_libraries(winand_runtime_app_config_tests PRIVATE winand_common)
 add_test(NAME winand_runtime.app_config COMMAND winand_runtime_app_config_tests)
+
+add_executable(winand_runtime_app_oat_cache_tests
+    tests/app_oat_cache_tests.cpp
+    src/app_oat_cache.cpp)
+winand_apply_defaults(winand_runtime_app_oat_cache_tests)
+target_include_directories(winand_runtime_app_oat_cache_tests PRIVATE src)
+target_link_libraries(winand_runtime_app_oat_cache_tests PRIVATE bcrypt)
+add_test(NAME winand_runtime.app_oat_cache COMMAND winand_runtime_app_oat_cache_tests)
+
+add_executable(winand_runtime_app_oat_inputs_tests
+    tests/app_oat_inputs_tests.cpp
+    src/app_oat_inputs.cpp)
+winand_apply_defaults(winand_runtime_app_oat_inputs_tests)
+target_include_directories(winand_runtime_app_oat_inputs_tests PRIVATE src)
+add_test(NAME winand_runtime.app_oat_inputs COMMAND winand_runtime_app_oat_inputs_tests)
+
+add_executable(winand_guest_process_start_tests
+    tests/guest_process_start_tests.cpp
+    src/guest_process_start.cpp)
+winand_apply_defaults(winand_guest_process_start_tests)
+target_include_directories(winand_guest_process_start_tests PRIVATE src include
+    "${PROJECT_SOURCE_DIR}/common/include")
+target_link_libraries(winand_guest_process_start_tests PRIVATE winand_elf winand_common
+    libbionic-win bcrypt)
 
 add_executable(winand_runtime_input_mapping_tests tests/art_input_mapping_tests.cpp)
 winand_apply_defaults(winand_runtime_input_mapping_tests)
@@ -101,12 +125,22 @@ target_include_directories(winand_runtime_art_guest_paths_tests PRIVATE src)
 add_test(NAME winand_runtime.art_guest_oat_paths COMMAND winand_runtime_art_guest_paths_tests)
 
 add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_input_dispatcher.cpp
-    src/art_software_renderer.cpp src/app_config.cpp src/app_dex_file.cpp src/guest_fips.cpp
+    src/art_software_renderer.cpp src/app_config.cpp src/app_oat_cache.cpp
+    src/app_dex_file.cpp src/app_oat_inputs.cpp src/guest_process_start.cpp src/guest_fips.cpp
     src/art_runtime_properties.cpp src/art_vm_startup.cpp src/angle_egl_bridge.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common
     winandsys_ipc libbionic-win bcrypt version)
 add_dependencies(winand_runtime winand_art_bridge)
+add_executable(winand_aot_worker tools/aot_worker.cpp)
+winand_apply_defaults(winand_aot_worker)
+target_include_directories(winand_aot_worker PRIVATE include)
+target_link_libraries(winand_aot_worker PRIVATE winand_art_bridge)
+if(MSVC)
+    install(FILES "${WINAND_BUNDLED_OBJDUMP}"
+        DESTINATION winandsys/bin
+        CONFIGURATIONS Release)
+endif()
 if(WINAND_ANGLE_PACKAGE_ROOT)
     add_custom_command(TARGET winand_art_bridge POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:winand_art_bridge>/angle"
@@ -138,6 +172,11 @@ target_include_directories(winand_native_prep PRIVATE
 target_link_libraries(winand_native_prep PRIVATE winand_common bcrypt winhttp)
 get_filename_component(winand_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
 find_program(WINAND_BUNDLED_OBJDUMP NAMES llvm-objdump HINTS "${winand_compiler_bin}" REQUIRED)
+add_custom_command(TARGET winand_native_prep POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${WINAND_BUNDLED_OBJDUMP}"
+        "$<TARGET_FILE_DIR:winand_native_prep>/llvm-objdump.exe"
+    VERBATIM)
 add_custom_target(winand_package_tools
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:winand>"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -196,6 +235,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
     if(WINAND_ELF_TEST_CLANG AND WINAND_ELF_TEST_LLD)
         set(elf_fixture "${CMAKE_CURRENT_BINARY_DIR}/elf_fixture.so")
         set(elf_dependency "${CMAKE_CURRENT_BINARY_DIR}/elf_dependency.so")
+        set(elf_process_fixture "${CMAKE_CURRENT_BINARY_DIR}/elf_process_fixture")
+        set(guest_process_entry_fixture "${CMAKE_CURRENT_BINARY_DIR}/guest_process_entry_fixture")
         add_custom_command(OUTPUT "${elf_dependency}"
             COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
                 "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
@@ -210,12 +251,45 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
                 -o "${elf_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/elf_fixture.c" "${elf_dependency}"
             DEPENDS tests/elf_fixture.c "${elf_dependency}" VERBATIM)
         add_custom_target(winand_elf_fixture DEPENDS "${elf_fixture}")
+        add_custom_command(OUTPUT "${elf_process_fixture}"
+            COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
+                "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
+                -fPIC -fvisibility=hidden -nostdlib -pie
+                "-Wl,--hash-style=sysv,-z,separate-code,-e,_start,--dynamic-linker=/system/bin/linker64"
+                -o "${elf_process_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_process_fixture.c"
+            DEPENDS tests/guest_process_fixture.c VERBATIM)
+        add_custom_target(winand_elf_process_fixture DEPENDS "${elf_process_fixture}")
+        add_custom_command(OUTPUT "${guest_process_entry_fixture}"
+            COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
+                "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
+                -fPIC -fvisibility=hidden -nostdlib -shared
+                "-Wl,--hash-style=sysv,-z,separate-code,-e,_start"
+                -o "${guest_process_entry_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_process_entry_fixture.c"
+            DEPENDS tests/guest_process_entry_fixture.c VERBATIM)
+        add_custom_target(winand_guest_process_entry_fixture DEPENDS "${guest_process_entry_fixture}")
+        add_dependencies(winand_guest_process_start_tests winand_guest_process_entry_fixture)
+        add_test(NAME winand_runtime.guest_process_start
+            COMMAND winand_guest_process_start_tests --execute "${guest_process_entry_fixture}")
+        set(guest_process_entry_plan "${guest_process_entry_fixture}.winand-tls.bin")
+        add_custom_command(OUTPUT "${guest_process_entry_plan}"
+            COMMAND "$<TARGET_FILE:winand_native_prep>" aot-plan "${guest_process_entry_fixture}"
+                --objdump "${WINAND_BUNDLED_OBJDUMP}"
+            DEPENDS "${guest_process_entry_fixture}" winand_native_prep
+            VERBATIM)
+        add_custom_target(winand_guest_process_entry_plan DEPENDS "${guest_process_entry_plan}")
+        add_dependencies(winand_aot_worker winand_guest_process_entry_plan)
+        add_test(NAME winand_runtime.aot_worker_smoke
+            COMMAND "${CMAKE_COMMAND}"
+                "-DWORKER=$<TARGET_FILE:winand_aot_worker>"
+                "-DSYSTEM_ROOT=${CMAKE_BINARY_DIR}/winandsys/system"
+                "-DFIXTURE=${guest_process_entry_fixture}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/aot_worker_smoke_test.cmake")
         add_executable(winand_elf_tests tests/elf_tests.cpp tests/guest_fips_patch_tests.cpp
             tests/preparation_tests.cpp src/guest_fips.cpp)
         winand_apply_defaults(winand_elf_tests)
         target_link_libraries(winand_elf_tests PRIVATE winand_elf winand_common libbionic-win bcrypt)
-        add_dependencies(winand_elf_tests winand_elf_fixture)
-        add_test(NAME winand_runtime.elf_execution COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}")
+        add_dependencies(winand_elf_tests winand_elf_fixture winand_elf_process_fixture)
+        add_test(NAME winand_runtime.elf_execution COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}" "${elf_process_fixture}")
 
         set(guest_abi_bridge_fixture "${CMAKE_CURRENT_BINARY_DIR}/guest_abi_bridge_fixture.so")
         add_custom_command(OUTPUT "${guest_abi_bridge_fixture}"
@@ -300,7 +374,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
             add_custom_target(winand_elf_unwind_fixture DEPENDS "${unwind_fixture}")
             add_dependencies(winand_elf_tests winand_elf_unwind_fixture winand_guest_unwinder)
             add_test(NAME winand_runtime.elf_cpp_unwind COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}"
-                "${unwind_fixture}" "${WINAND_TEST_ANDROID_LIBCXX}" "${guest_unwinder}")
+                "${elf_process_fixture}" "${unwind_fixture}" "${WINAND_TEST_ANDROID_LIBCXX}" "${guest_unwinder}")
             set_tests_properties(winand_runtime.elf_cpp_unwind PROPERTIES TIMEOUT 30)
         endif()
         set(bionic_fixture "${CMAKE_CURRENT_BINARY_DIR}/bionic_fixture.so")

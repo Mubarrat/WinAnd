@@ -1,4 +1,5 @@
 EXPORTS
+    __libc_init
     modf=bionic_modf PRIVATE
     modff=bionic_modff PRIVATE
     dprintf=bionic_dprintf PRIVATE

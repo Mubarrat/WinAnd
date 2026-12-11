@@ -6,6 +6,7 @@
 
 #include "export.h"
 #include "libdl/dlfcn.h"
+#include "libc/tls.h"
 
 extern "C" BIONIC_API void __cxa_finalize(void*);
 
@@ -46,5 +47,13 @@ extern "C" [[noreturn]] BIONIC_CALL void bionic_immediate_exit(int status) {
 
 extern "C" [[noreturn]] BIONIC_CALL void bionic_exit(int status) {
     __cxa_finalize(nullptr);
+    winand_restore_native_fs_for_exit();
     std::exit(status & 0xff);
+}
+
+extern "C" [[noreturn]] BIONIC_CALL void bionic_process_exit(int status) {
+    __cxa_finalize(nullptr);
+    winand_restore_native_fs_for_exit();
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(status) & 0xff);
+    __fastfail(FAST_FAIL_FATAL_APP_EXIT);
 }

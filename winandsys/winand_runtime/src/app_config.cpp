@@ -2,6 +2,7 @@
 
 #include <stdexcept>
 #include <string>
+#include <cmath>
 
 namespace winand::runtime {
 
@@ -19,6 +20,99 @@ AppGraphicsMode GraphicsModeFromAppConfig(const winand::Value& config) {
     if (*renderer == L"gpu") return AppGraphicsMode::gpu;
     if (*renderer == L"software") return AppGraphicsMode::software;
     throw std::runtime_error("App config 'graphics.renderer' must be 'gpu' or 'software'");
+}
+
+namespace {
+
+const winand::Value* OptimizationConfig(const winand::Value& config) {
+    const auto* runtime = config.lookup({L"runtime"});
+    if (!runtime) return nullptr;
+    if (!std::holds_alternative<winand::Value::Object>(runtime->data))
+        throw std::runtime_error("App config 'runtime' value must be an object");
+    const auto* optimization = runtime->lookup({L"optimization"});
+    if (optimization && !std::holds_alternative<winand::Value::Object>(optimization->data))
+        throw std::runtime_error("App config 'runtime.optimization' value must be an object");
+    return optimization;
+}
+
+const winand::Value* LoadingConfig(const winand::Value& config) {
+    const auto* runtime = config.lookup({L"runtime"});
+    if (!runtime) return nullptr;
+    if (!std::holds_alternative<winand::Value::Object>(runtime->data))
+        throw std::runtime_error("App config 'runtime' value must be an object");
+    const auto* loading = runtime->lookup({L"loading"});
+    if (loading && !std::holds_alternative<winand::Value::Object>(loading->data))
+        throw std::runtime_error("App config 'runtime.loading' value must be an object");
+    return loading;
+}
+
+} // namespace
+
+AppOptimizationMode OptimizationModeFromAppConfig(const winand::Value& config) {
+    const auto* optimization = OptimizationConfig(config);
+    if (!optimization) return AppOptimizationMode::interpreted;
+    const auto* mode_value = optimization->lookup({L"mode"});
+    if (!mode_value) return AppOptimizationMode::interpreted;
+    const auto* mode = std::get_if<std::wstring>(&mode_value->data);
+    if (!mode)
+        throw std::runtime_error(
+            "App config 'runtime.optimization.mode' must be 'interpreted' or 'aot'");
+    if (*mode == L"interpreted") return AppOptimizationMode::interpreted;
+    if (*mode == L"aot") return AppOptimizationMode::aot;
+    throw std::runtime_error(
+        "App config 'runtime.optimization.mode' must be 'interpreted' or 'aot'");
+}
+
+std::optional<std::filesystem::path> AppOatCacheDirectoryFromAppConfig(
+    const winand::Value& config) {
+    const auto* optimization = OptimizationConfig(config);
+    if (!optimization) return std::nullopt;
+    const auto* directory_value = optimization->lookup({L"cache_directory"});
+    if (!directory_value) return std::nullopt;
+    const auto* directory = std::get_if<std::wstring>(&directory_value->data);
+    if (!directory || directory->empty())
+        throw std::runtime_error(
+            "App config 'runtime.optimization.cache_directory' must be a nonempty absolute path");
+    const std::filesystem::path path(*directory);
+    if (!path.is_absolute())
+        throw std::runtime_error(
+            "App config 'runtime.optimization.cache_directory' must be absolute");
+    return path.lexically_normal();
+}
+
+std::filesystem::path ResolveAppOatCacheDirectory(
+    const winand::Value& config, const std::filesystem::path& data_root) {
+    if (const auto configured = AppOatCacheDirectoryFromAppConfig(config))
+        return *configured;
+    if (data_root.empty() || !data_root.is_absolute())
+        throw std::runtime_error("WinAnd data root for the OAT cache must be absolute");
+    return (data_root / L"dalvik-cache").lexically_normal();
+}
+
+std::optional<std::size_t> ElfWorkerLimitFromAppConfig(const winand::Value& config) {
+    const auto* loading = LoadingConfig(config);
+    if (!loading) return std::nullopt;
+    const auto* workers_value = loading->lookup({L"elf_workers"});
+    if (!workers_value) return std::nullopt;
+    const auto* workers = std::get_if<double>(&workers_value->data);
+    if (!workers || !std::isfinite(*workers) || std::floor(*workers) != *workers ||
+        *workers < 1 || *workers > 32)
+        throw std::runtime_error(
+            "App config 'runtime.loading.elf_workers' must be an integer from 1 to 32");
+    return static_cast<std::size_t>(*workers);
+}
+
+std::optional<std::size_t> ParallelGcThreadCountFromAppConfig(const winand::Value& config) {
+    const auto* loading = LoadingConfig(config);
+    if (!loading) return std::nullopt;
+    const auto* threads_value = loading->lookup({L"gc_threads"});
+    if (!threads_value) return std::nullopt;
+    const auto* threads = std::get_if<double>(&threads_value->data);
+    if (!threads || !std::isfinite(*threads) || std::floor(*threads) != *threads ||
+        *threads < 1 || *threads > 32)
+        throw std::runtime_error(
+            "App config 'runtime.loading.gc_threads' must be an integer from 1 to 32");
+    return static_cast<std::size_t>(*threads);
 }
 
 } // namespace winand::runtime

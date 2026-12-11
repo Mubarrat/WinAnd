@@ -57,8 +57,12 @@ and tested at that boundary.
 - `winand_framework.dll` creates one native host window and DirectComposition
   swap chain. The current software path draws a DecorView Bitmap and uploads
   its pixels; it does not expose an Android task/surface tree to a desktop
-  shell.
-- The current full Windows Debug suite passes 55/55, including Breezy's first
+  shell. The HWND remains hidden during ART startup, and the host shows it only
+  after presenting the first Activity frame. The centered app-icon splash and
+  first-frame fade have been removed. Idle Win32 pointer motion is mapped to
+  Android hover enter/move/exit events; this has state-mapping regression
+  coverage but no live application hover integration test.
+- The current full Windows Debug suite passes 61/61, including Breezy's first
   frame and interaction gates. The click test confirms a changed software
   frame and a newer `Choreographer.doFrame` after opening location search.
   Retain these gates at each implementation boundary; the normal attached

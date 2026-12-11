@@ -104,6 +104,10 @@ if(WINAND_ART_TEST_PROGRAM)
         "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
         --wait-event app.frame.rendered)
     set_tests_properties(winand_devtools.art_first_frame PROPERTIES TIMEOUT 180)
+    add_test(NAME winand_devtools.art_aot_first_frame COMMAND winand_devtools_dap_tests
+        "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
+        --wait-event app.frame.rendered.aot)
+    set_tests_properties(winand_devtools.art_aot_first_frame PROPERTIES TIMEOUT 360)
     add_test(NAME winand_devtools.art_interaction COMMAND winand_devtools_dap_tests
         "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
         --breezy-interaction)

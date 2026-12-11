@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, a 1008×729 software frame, and the “Add a new location” click opening location search with a changed software-frame fingerprint and a newer Choreographer `doFrame`. Both focused frame tests pass, and the Windows Debug CTest suite passes 55/55. The detached software fallback dispatches directly to DecorView when ViewRootImpl has no input pipeline. Android 17's normal attached ViewRootImpl requires a SurfaceControl/BLASTBufferQueue path that the current WindowSession does not provide. Native Android `InputChannel`, broad input coverage, and full Activity/window lifecycle remain incomplete. The broker now has a tested bounded desktop Section/Event channel and an in-memory task/window model; Android framework launch/window calls are not yet wired to them. Same-process Activity transitions reuse the attached Window. ANGLE's pinned DLLs and a typed EGL/GLES subset can be optionally staged and resolved, but Android's normal WindowManager/Surface/gralloc path, HWUI rendering, and DirectComposition GPU presentation remain incomplete. ART JIT is disabled pending verified translation of generated code |
+| Android compatibility | DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, a 1008×729 software frame, and the “Add a new location” click opening location search with a changed software-frame fingerprint and a newer Choreographer `doFrame`. Both focused frame tests pass, and the Windows Debug CTest suite passes 61/61. The software fallback dispatches idle mouse motion as Android hover enter/move/exit through generic-motion dispatch; this has mapping regression coverage but no live app hover integration test yet. Click input dispatches directly to DecorView when ViewRootImpl has no input pipeline. Android 17's normal attached ViewRootImpl requires a SurfaceControl/BLASTBufferQueue path that the current WindowSession does not provide. Native Android `InputChannel`, broad input coverage, and full Activity/window lifecycle remain incomplete. The broker now has a tested bounded desktop Section/Event channel and an in-memory task/window model; Android framework launch/window calls are not yet wired to them. Same-process Activity transitions reuse the attached Window. ANGLE's pinned DLLs and a typed EGL/GLES subset can be optionally staged and resolved, but Android's normal WindowManager/Surface/gralloc path, HWUI rendering, and DirectComposition GPU presentation remain incomplete. ART JIT is disabled pending verified translation of generated code |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. `app build` prepares and embeds supported x86-64 APK libraries; packaged startup verifies and loads them through the ELF loader. Direct `app run` does not prepare APK native plans on demand |
 
 ## Release CRT packaging
@@ -104,9 +104,21 @@ validates artifact provenance, notices, and SHA-256 values, replaces the
 staged APEX `libart.so`, and regenerates its packed native plans. It also
 copies the Linux-host `dex2oat` into
 `build/winand/winandsys/aosp-tools/linux-x86/`; run that tool only from WSL.
-The Windows runtime currently uses interpreter mode and does not invoke this
-`dex2oat` automatically. Patched ART JIT execution is still a separate,
-unverified runtime milestone.
+The Linux host `dex2oat` is not invoked by Windows. An opt-in OAT path uses
+Android-target `dex2oat64` from the staged system image through
+`winand_aot_worker.exe` and caches verified ODEX/VDEX and translation
+artifacts. On a cache miss, the app renders its first frame with the
+interpreter before OAT generation begins in the background. It publishes only
+to the immutable cache while that ART process is alive; the next launch
+validates and installs the cached files before ART opens them. Closing the app
+cancels active guest-tool processes. WinAnd still starts ART with `-Xint`: the
+staged Android boot image has not been translated for Windows, so compiled
+app-code execution is not enabled or claimed. The AOT DAP gate verifies the
+cold first-frame-before-generation order and a cache-hit relaunch that loads
+the OAT before its first frame; this does not prove execution of compiled app
+methods. OAT input selection supports ordered code-bearing split APKs and
+omits resource-only APKs; a code-bearing split package has not yet passed the
+end-to-end DAP gate. Patched ART JIT execution remains unsupported.
 
 The sparse checkout's runner disk needs have not yet been measured. The
 workflow no longer rejects runners using the full-tree 400 GiB requirement;
@@ -138,15 +150,18 @@ buffers and ordered linear overlap validation. The loader still verifies hashes
 and source bytes and binds the Windows TLS displacements at load time.
 The ART bridge discovers the `DT_NEEDED` dependency graph before mapping,
 constructs independent dependency-depth waves, and maps/relocates each wave on
-up to eight workers (bounded by host hardware concurrency). Audit mode stays
+up to the configured worker limit (default 16, bounded by host hardware
+concurrency). Audit mode stays
 serial. ELF initializers run sequentially in dependency-first order. Successful
 graph mapping emits `elf.dependency_graph.mapped` with image/wave/worker and
 elapsed-time details. A later Breezy Weather DAP launch completed Activity
 resume and rendered a software frame; the parallel mapper's performance
 benefit has not been isolated in a comparative measurement.
-Set `WINAND_PROFILE_ELF=1` to capture sidecar mapping, binary record reading,
-CNG SHA-256, and the remaining validation time in microseconds. Mapped-page
-faults can be charged to the phase that first touches those pages.
+Set `WINAND_PROFILE_ELF=1` to capture dependency discovery, source reads,
+sidecar mapping, binary record reading, CNG SHA-256, and remaining validation
+time. Graph and phase timings use microseconds; per-image plan timings expose
+file I/O, parsing/allocation, hashing, and other validation separately.
+Mapped-page faults can be charged to the phase that first touches those pages.
 
 The native preparer uses LLVM objdump. To prepare a library manually:
 
@@ -371,7 +386,7 @@ arguments after the first literal `--` are passed through to the guest.
 
 The Windows build produces `winand_runtime.dll`, `winand_framework.dll`,
 `winand_art_bridge.dll`, and `libbionic-win.dll`. The runtime accepts an existing package launch
-ABI and exports `WinAndLaunchV1` as well. The framework DLL owns the HWND, DirectComposition swapchain, message loop, and normalized mouse and keyboard events. It opens that window before ART startup so the round-icon splash and Android frame share the same HWND.
+ABI and exports `WinAndLaunchV1` as well. The framework DLL owns the HWND, DirectComposition swapchain, message loop, and normalized mouse and keyboard events. It prepares the host HWND while hidden and shows it after presenting the first Android Activity frame; the app icon remains a normal window/taskbar icon, not a splash screen.
 
 The framework loads `winand_art_bridge.dll` from the runtime folder using
 `WinAndGetAndroidEngineV1`. The contract in
@@ -499,6 +514,10 @@ images will accept a replacement boot JAR.
 Use the [headless DevTools adapter](../devtools/README.md) or its VS Code
 extension to capture a packaged launch. The adapter reports import results,
 startup stages, and failures through DAP. A loopback HTTP API is planned.
+Per-app `runtime.loading.gc_threads` can tune ART's parallel GC worker count
+from 1 to 32; its default is capped at eight and at the available processor
+count. `runtime.loading.elf_workers` independently controls parallel ELF
+mapping and defaults to 16.
 
 The bridge prefers `android/libart.so` beside its DLL and falls back to
 `system/apex/com.android.art/lib64/libart.so` in the staged runtime.
@@ -538,7 +557,7 @@ attached ViewRootImpl creates/updates a SurfaceControl and BLASTBufferQueue
 during traversal; WinAnd's WindowSession does not provide a compositor-backed
 SurfaceControl or producer. This fallback does not create a native Android
 InputChannel or a real WindowManager/Surface path and does not provide direct
-GPU rendering. The full Windows Debug CTest suite passes 55/55. Full
+GPU rendering. The full Windows Debug CTest suite passes 61/61. Full
 ActivityThread binding/lifecycle and complete display/window services remain
 incomplete.
 See the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md)
@@ -568,7 +587,7 @@ changed software-frame fingerprint, and records a newer Choreographer
 traversal updates a SurfaceControl and its BLASTBufferQueue; the current
 WindowSession has no compositor-backed SurfaceControl or producer. The
 software fallback does not verify normal Android surface attachment or direct
-GPU rendering. The full Windows Debug CTest suite passes 55/55.
+GPU rendering. The full Windows Debug CTest suite passes 61/61.
 Earlier captures showed a null ServiceManager result caused by
 an incorrectly encoded Android 17 `Service` AIDL typed-object envelope. The
 statsd APEX staging includes

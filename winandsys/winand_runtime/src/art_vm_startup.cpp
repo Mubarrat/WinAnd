@@ -1,5 +1,6 @@
 #include <windows.h>
 #include "art_vm_startup.h"
+#include "art_guest_paths.h"
 
 #include "encoding.h"
 #include "libc/tls.h"
@@ -13,6 +14,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace winand::runtime {
@@ -341,18 +343,33 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
 }
 
 std::wstring GuestPath(const std::filesystem::path& path) {
-    auto host = std::filesystem::absolute(path).generic_wstring();
-    if (host.size() < 3 || host[1] != L':' || host[2] != L'/')
-        throw std::runtime_error("APK staging path is not on a mounted Windows drive");
-    std::wstring guest = L"/mnt/";
-    guest += host[0];
-    guest.append(host.begin() + 2, host.end());
-    std::replace(guest.begin(), guest.end(), L'\\', L'/');
-    return guest;
+    std::filesystem::path data_root;
+    DWORD required = ::GetEnvironmentVariableW(L"WINAND_DATA", nullptr, 0);
+    if (required && required <= 32768) {
+        std::wstring value(required, L'\0');
+        const DWORD length = ::GetEnvironmentVariableW(L"WINAND_DATA", value.data(), required);
+        if (length && length < required) {
+            value.resize(length);
+            data_root = value;
+        }
+    }
+    if (data_root.empty()) {
+        required = ::GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+        if (required && required <= 32768) {
+            std::wstring value(required, L'\0');
+            const DWORD length = ::GetEnvironmentVariableW(L"LOCALAPPDATA", value.data(), required);
+            if (length && length < required) {
+                value.resize(length);
+                data_root = std::filesystem::path(value) / L"WinAnd" / L"data";
+            }
+        }
+    }
+    const auto guest = HostPathToGuestPath(path, data_root);
+    if (!guest) throw std::runtime_error("APK staging path is not on a mounted Windows drive or WinAnd data root");
+    return *guest;
 }
 
-std::wstring InitializeSystemTypefaces(JavaVmSession& session) {
-    void* env = session.env();
+std::wstring InitializeSystemTypefaces(void* env) {
     const auto* table = *static_cast<void***>(env);
     using FindClass = void* (BIONIC_CALL *)(void*, const char*);
     using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
@@ -378,6 +395,46 @@ std::wstring InitializeSystemTypefaces(JavaVmSession& session) {
     return {};
 }
 
+std::wstring InitializeSystemTypefacesOnAttachedThread(JavaVmSession& session) {
+    const winand::GuestFsScope fs;
+    const winand::GuestGsTranslationScope gs;
+    if (!fs.active())
+        return L"Android Typeface worker could not install guest FS TLS.";
+    void* vm = session.vm();
+    if (!vm) return L"Android Typeface worker has no JavaVM.";
+    const auto* vm_table = *static_cast<void***>(vm);
+    using GetEnv = int (BIONIC_CALL *)(void*, void**, int);
+    using AttachCurrentThread = int (BIONIC_CALL *)(void*, void**, void*);
+    using DetachCurrentThread = int (BIONIC_CALL *)(void*);
+    constexpr int jni_version_1_6 = 0x00010006;
+    constexpr int jni_e_detached = -2;
+    void* env = nullptr;
+    const int env_status = reinterpret_cast<GetEnv>(vm_table[6])(vm, &env, jni_version_1_6);
+    bool attached_here = false;
+    if (env_status == jni_e_detached) {
+        const int attach_status = reinterpret_cast<AttachCurrentThread>(vm_table[4])(
+            vm, &env, nullptr);
+        if (attach_status != 0 || !env)
+            return L"Android Typeface worker could not attach to the JavaVM.";
+        attached_here = true;
+    } else if (env_status != 0 || !env) {
+        return L"Android Typeface worker could not obtain its JNIEnv.";
+    }
+    std::wstring result;
+    try {
+        result = InitializeSystemTypefaces(env);
+    } catch (const std::exception& failure) {
+        result = L"Android Typeface initialization failed: " +
+            winand::decode_text(failure.what()) + L".";
+    } catch (...) {
+        result = L"Android Typeface initialization failed.";
+    }
+    if (attached_here &&
+        reinterpret_cast<DetachCurrentThread>(vm_table[5])(vm) != 0)
+        return L"Android Typeface worker could not detach from the JavaVM.";
+    return result;
+}
+
 std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bool& loaded) {
     loaded = false;
     if (app.apk_files.empty() || app.package_id.empty() || app.launcher_activity.empty())
@@ -391,9 +448,6 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
             static_cast<unsigned long long>(now - phase_start));
         phase_start = now;
     };
-    if (auto error = InitializeSystemTypefaces(session); !error.empty()) return error;
-    log_phase("System typefaces");
-
     std::wstring dex_path;
     for (const auto& apk : app.apk_files) {
         if (!dex_path.empty()) dex_path += L':';
@@ -1818,6 +1872,88 @@ int JavaVmSession::Destroy() noexcept {
     return destroy_result_;
 }
 
+std::optional<std::string> BuildArtBootClassPath(
+    const std::filesystem::path& system, bool include_framework, std::wstring& error) {
+    error.clear();
+    std::string boot = "-Xbootclasspath:";
+    for (const wchar_t* jar : {L"apex/com.android.art/javalib/core-oj.jar",
+                               L"apex/com.android.art/javalib/core-libart.jar",
+                               L"apex/com.android.art/javalib/okhttp.jar",
+                               L"apex/com.android.art/javalib/bouncycastle.jar",
+                               L"apex/com.android.art/javalib/apache-xml.jar",
+                               L"apex/com.android.i18n/javalib/core-icu4j.jar"}) {
+        const std::filesystem::path relative(jar);
+        if (!std::filesystem::is_regular_file(system / relative)) {
+            error = L"ART VM startup is missing " + relative.wstring();
+            return std::nullopt;
+        }
+        if (!boot.ends_with(':')) boot += ':';
+        boot += "/" + winand::encode_text(relative.generic_wstring(), winand::Encoding::Utf8);
+    }
+    if (include_framework) {
+        for (const wchar_t* jar : {L"apex/com.android.conscrypt/javalib/conscrypt.jar",
+                                   L"framework/framework.jar", L"framework/framework-graphics.jar",
+                                   L"framework/framework-location.jar", L"framework/ext.jar",
+                                   L"framework/telephony-common.jar", L"framework/voip-common.jar",
+                                   L"framework/ims-common.jar",
+                                   L"framework/framework-ondeviceintelligence-platform.jar"}) {
+            const std::filesystem::path relative(jar);
+            if (!std::filesystem::is_regular_file(system / relative)) {
+                error = L"ART framework startup is missing " + relative.wstring();
+                return std::nullopt;
+            }
+            boot += relative.begin()->wstring() == L"apex" ? ":/" : ":/system/";
+            boot += winand::encode_text(relative.generic_wstring(), winand::Encoding::Utf8);
+        }
+        constexpr std::string_view module_jars[] = {
+            "/apex/com.android.adservices/javalib/framework-adservices.jar",
+            "/apex/com.android.adservices/javalib/framework-sdksandbox.jar",
+            "/apex/com.android.appsearch/javalib/framework-appsearch.jar",
+            "/apex/com.android.bt/javalib/framework-bluetooth.jar",
+            "/apex/com.android.configinfrastructure/javalib/framework-configinfrastructure.jar",
+            "/apex/com.android.conscrypt/javalib/framework-conscrypt-nsc.jar",
+            "/apex/com.android.crashrecovery/javalib/framework-crashrecovery.jar",
+            "/apex/com.android.devicelock/javalib/framework-devicelock.jar",
+            "/apex/com.android.healthfitness/javalib/framework-healthfitness.jar",
+            "/apex/com.android.ipsec/javalib/android.net.ipsec.ike.jar",
+            "/apex/com.android.media/javalib/updatable-media.jar",
+            "/apex/com.android.mediaprovider/javalib/framework-mediaprovider.jar",
+            "/apex/com.android.mediaprovider/javalib/framework-pdf.jar",
+            "/apex/com.android.mediaprovider/javalib/framework-pdf-v.jar",
+            "/apex/com.android.mediaprovider/javalib/framework-photopicker.jar",
+            "/apex/com.android.nfcservices/javalib/framework-nfc.jar",
+            "/apex/com.android.npumanager/javalib/framework-npumanager.jar",
+            "/apex/com.android.ondevicepersonalization/javalib/framework-ondevicepersonalization.jar",
+            "/apex/com.android.os.statsd/javalib/framework-statsd.jar",
+            "/apex/com.android.permission/javalib/framework-permission.jar",
+            "/apex/com.android.permission/javalib/framework-permission-s.jar",
+            "/apex/com.android.profiling/javalib/framework-anomaly-detector.jar",
+            "/apex/com.android.profiling/javalib/framework-profiling.jar",
+            "/apex/com.android.scheduling/javalib/framework-scheduling.jar",
+            "/apex/com.android.sdkext/javalib/framework-sdkextensions.jar",
+            "/apex/com.android.telephonycore/javalib/framework-telecom.jar",
+            "/apex/com.android.telephonycore/javalib/framework-telephony.jar",
+            "/apex/com.android.tethering/javalib/framework-connectivity.jar",
+            "/apex/com.android.tethering/javalib/framework-connectivity-b.jar",
+            "/apex/com.android.tethering/javalib/framework-connectivity-t.jar",
+            "/apex/com.android.tethering/javalib/framework-tethering.jar",
+            "/apex/com.android.uprobestats/javalib/framework-uprobestats.jar",
+            "/apex/com.android.uwb/javalib/framework-ranging.jar",
+            "/apex/com.android.uwb/javalib/framework-uwb.jar",
+            "/apex/com.android.virt/javalib/framework-virtualization.jar",
+            "/apex/com.android.webapp/javalib/framework-webapp.jar",
+            "/apex/com.android.wifi/javalib/framework-wifi.jar",
+        };
+        for (const auto jar : module_jars) {
+            if (!std::filesystem::is_regular_file(system / winand::decode_text(jar.substr(1))))
+                continue;
+            boot += ':';
+            boot += jar;
+        }
+    }
+    return boot;
+}
+
 std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
                          void* register_framework, void** android_runtime_vm_slot,
                          const AppStartup* app,
@@ -1832,33 +1968,10 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
         std::wstring directory_error;
         if (!PrepareAppDataDirectories(app->data_directory, directory_error)) return directory_error;
     }
-    std::string boot = "-Xbootclasspath:";
-    for (const wchar_t* jar : {L"apex/com.android.art/javalib/core-oj.jar",
-                               L"apex/com.android.art/javalib/core-libart.jar",
-                               L"apex/com.android.art/javalib/okhttp.jar",
-                               L"apex/com.android.art/javalib/bouncycastle.jar",
-                               L"apex/com.android.art/javalib/apache-xml.jar",
-                               L"apex/com.android.i18n/javalib/core-icu4j.jar"}) {
-        const std::filesystem::path relative(jar);
-        if (!std::filesystem::is_regular_file(system / relative))
-            return L"ART VM startup is missing " + relative.wstring();
-        if (!boot.ends_with(':')) boot += ':';
-        boot += "/" + winand::encode_text(relative.generic_wstring(), winand::Encoding::Utf8);
-    }
-    if (register_framework) {
-        for (const wchar_t* jar : {L"apex/com.android.conscrypt/javalib/conscrypt.jar",
-                                   L"framework/framework.jar", L"framework/framework-graphics.jar",
-                                   L"framework/framework-location.jar", L"framework/ext.jar",
-                                   L"framework/telephony-common.jar", L"framework/voip-common.jar",
-                                   L"framework/ims-common.jar",
-                                   L"framework/framework-ondeviceintelligence-platform.jar"}) {
-            const std::filesystem::path relative(jar);
-            if (!std::filesystem::is_regular_file(system / relative))
-                return L"ART framework startup is missing " + relative.wstring() + L".";
-            boot += relative.begin()->wstring() == L"apex" ? ":/" : ":/system/";
-            boot += winand::encode_text(relative.generic_wstring(), winand::Encoding::Utf8);
-        }
-    }
+    std::wstring boot_error;
+    auto boot_option = BuildArtBootClassPath(system, register_framework != nullptr, boot_error);
+    if (!boot_option) return boot_error;
+    auto& boot = *boot_option;
     if (register_framework) {
         // Framework module boot JARs from the staged Android 17 image.
         constexpr std::string_view module_jars[] = {
@@ -1909,8 +2022,20 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
     }
     char interpreted[] = "-Xint";
     char no_image_compilation[] = "-Xnoimage-dex2oat";
+    // The staged Android boot image has not been translated for Windows yet.
+    // Keep platform classes in the interpreter even when an app ODEX is
+    // prepared and loaded; executing the unmodified boot image crashes while
+    // constructing the initial system ContextImpl.
     std::vector<JavaVmOption> options{{boot.data(), nullptr}, {interpreted, nullptr},
                                       {no_image_compilation, nullptr}};
+    std::string parallel_gc_threads;
+    if (app) {
+        const auto hardware_threads = (std::max)(1u, std::thread::hardware_concurrency());
+        const auto default_threads = (std::min)(size_t{8}, static_cast<size_t>(hardware_threads));
+        const auto selected_threads = app->parallel_gc_threads.value_or(default_threads);
+        parallel_gc_threads = "-XX:ParallelGCThreads=" + std::to_string(selected_threads);
+        options.push_back({parallel_gc_threads.data(), nullptr});
+    }
     // The debugger owns the listener. ART only makes an outbound loopback connection.
     char jdwp_endpoint[32]{};
     const DWORD endpoint_size = ::GetEnvironmentVariableA("WINAND_ART_JDWP_CONNECT", jdwp_endpoint, std::size(jdwp_endpoint));
@@ -1955,10 +2080,33 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
         std::fflush(stderr);
         registration_result = L" registerFrameworkNatives returned " + std::to_wstring(registered) + L".";
         if (registered == 0) {
+            std::wstring typeface_result;
+            std::uint64_t typeface_elapsed = 0;
+            std::jthread typeface_worker;
+            if (app) {
+                try {
+                    typeface_worker = std::jthread([&] {
+                        const auto typeface_start = ::GetTickCount64();
+                        typeface_result = InitializeSystemTypefacesOnAttachedThread(*session);
+                        typeface_elapsed = ::GetTickCount64() - typeface_start;
+                    });
+                } catch (...) {
+                    const auto typeface_start = ::GetTickCount64();
+                    typeface_result = InitializeSystemTypefacesOnAttachedThread(*session);
+                    typeface_elapsed = ::GetTickCount64() - typeface_start;
+                }
+            }
             const auto main_start = ::GetTickCount64();
             registration_result += InitializeMainThread(*session, system_context_created);
             std::fprintf(stderr, "[WinAnd ART] InitializeMainThread: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - main_start));
             std::fflush(stderr);
+            if (typeface_worker.joinable()) {
+                typeface_worker.join();
+                std::fprintf(stderr, "[WinAnd ART] System typefaces: %llu ms (parallel)\n",
+                    static_cast<unsigned long long>(typeface_elapsed));
+                std::fflush(stderr);
+                if (!typeface_result.empty()) registration_result += L" " + typeface_result;
+            }
             if (system_context_created && app) {
                 const auto app_start = ::GetTickCount64();
                 registration_result += LoadLauncherClass(*session, *app, activity_resumed);

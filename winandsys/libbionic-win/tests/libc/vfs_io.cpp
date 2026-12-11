@@ -1101,6 +1101,41 @@ void private_file_mapping_survives_close_and_preserves_file_contents() {
     require(close(second) == 0 && munmap(view, 2) == 0);
 }
 
+void fixed_private_file_mapping_replaces_pages_inside_an_anonymous_reservation() {
+    wchar_t executable[32768];
+    const DWORD length = GetModuleFileNameW(nullptr, executable, 32768);
+    require(length > 3 && length < 32768 && executable[1] == L':');
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, executable, length, nullptr, 0,
+                                          nullptr, nullptr);
+    require(bytes > 3);
+    std::string host(bytes, '\0');
+    require(WideCharToMultiByte(CP_UTF8, 0, executable, length, host.data(), bytes,
+                                nullptr, nullptr) == bytes);
+    std::string guest = "/mnt/" + host.substr(0, 1) + host.substr(2);
+    for (auto& ch : guest) if (ch == '\\') ch = '/';
+    const int fd = open(guest.c_str(), O_RDONLY);
+    require(fd >= 3);
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    void* reservation = mmap(nullptr, system.dwPageSize, PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(reservation != MAP_FAILED);
+
+    // ART maps 16 KiB OAT segments into a contiguous anonymous reservation.
+    // The first page must be replaced at the exact address despite Windows
+    // section-view allocation granularity being larger than the guest page.
+    void* replaced = mmap(reservation, system.dwPageSize, PROT_READ,
+        MAP_PRIVATE | MAP_FIXED, fd, 0);
+    require(replaced == reservation);
+    require(std::memcmp(replaced, "MZ", 2) == 0);
+    MEMORY_BASIC_INFORMATION memory{};
+    require(VirtualQuery(replaced, &memory, sizeof(memory)) &&
+            memory.AllocationBase == reservation && memory.State == MEM_COMMIT &&
+            memory.Protect == PAGE_READONLY);
+    require(close(fd) == 0);
+    require(munmap(reservation, system.dwPageSize) == 0);
+}
+
 void ashmem_views_share_pages_after_descriptors_close() {
     // Arrange
     const int fd = open("/dev/ashmem", O_RDWR | O_CLOEXEC);
@@ -2655,6 +2690,28 @@ static void guest_memfd_shares_bytes_between_descriptor_and_mapping() {
     require(closed == 0 && memory[0] == 'A' && munmap(memory, page) == 0);
 }
 
+static void guest_ftruncate_defers_shrink_until_shared_mapping_is_released() {
+    constexpr size_t page = 4096;
+    const auto directory = create_test_directory();
+    const auto path = directory + "/mapped-truncate";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    require(fd >= 3 && ftruncate(fd, page) == 0);
+    auto* memory = static_cast<char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    require(memory != MAP_FAILED);
+    memory[page - 1] = 'Z';
+
+    const int shortened = ftruncate(fd, 800);
+    struct stat while_mapped{};
+    const int active_size = fstat(fd, &while_mapped);
+    const int unmapped = munmap(memory, page);
+    struct stat after_unmap{};
+    const int final_size = fstat(fd, &after_unmap);
+
+    require(shortened == 0 && active_size == 0 && while_mapped.st_size == page);
+    require(unmapped == 0 && final_size == 0 && after_unmap.st_size == 800);
+    require(close(fd) == 0 && unlink(path.c_str()) == 0 && rmdir(directory.c_str()) == 0);
+}
+
 static void guest_munmap_trims_anonymous_mapping_tail() {
     constexpr size_t page = 4096;
     auto* memory = static_cast<char*>(mmap(nullptr, page * 3, PROT_READ | PROT_WRITE,
@@ -2946,6 +3003,7 @@ void run_vfs_io_tests() {
     guest_terminal_attributes_distinguish_pipes_and_consoles();
     guest_sysinfo_reports_windows_uptime_and_memory();
     guest_memfd_shares_bytes_between_descriptor_and_mapping();
+    guest_ftruncate_defers_shrink_until_shared_mapping_is_released();
     guest_munmap_trims_anonymous_mapping_tail();
     guest_fts_reports_sorted_children_and_skips_subtrees();
     guest_numeric_exports_use_android_lp64();
@@ -3024,6 +3082,7 @@ void run_vfs_io_tests() {
     memory_advice_zeroes_only_the_selected_anonymous_pages();
     remapping_preserves_contents_and_supports_shrink_then_regrow();
     private_file_mapping_survives_close_and_preserves_file_contents();
+    fixed_private_file_mapping_replaces_pages_inside_an_anonymous_reservation();
     ashmem_views_share_pages_after_descriptors_close();
     ashmem_protection_mask_limits_new_views();
     binder_descriptor_supports_driver_initialization();

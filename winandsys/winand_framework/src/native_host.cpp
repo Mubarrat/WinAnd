@@ -76,8 +76,6 @@ public:
         const auto icon = icon_ ? icon_ : ::LoadIconW(nullptr, IDI_APPLICATION);
         Window().SendMessage(WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
         Window().SendMessage(WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
-        Window().Show(SW_SHOWNORMAL);
-        UpdateWindow(handle);
         return S_OK;
     }
 
@@ -113,12 +111,9 @@ public:
         description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         if (FAILED(result = factory->CreateSwapChainForComposition(device_.Get(), &description, nullptr, &swap_chain_)) ||
             FAILED(result = DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&composition_))) ||
-            FAILED(result = composition_->CreateEffectGroup(&opacity_effect_)) ||
-            FAILED(result = opacity_effect_->SetOpacity(0.0f)) ||
             FAILED(result = composition_->CreateTargetForHwnd(handle, TRUE, &target_)) ||
             FAILED(result = composition_->CreateVisual(&visual_)) ||
             FAILED(result = visual_->SetContent(swap_chain_.Get())) ||
-            FAILED(result = visual_->SetEffect(opacity_effect_.Get())) ||
             FAILED(result = target_->SetRoot(visual_.Get())) ||
             FAILED(result = composition_->Commit()))
             return result;
@@ -144,7 +139,6 @@ public:
             error = L"Cannot initialize DirectComposition for the Android application window.";
             return graphics;
         }
-        Window().Show(SW_SHOW);
         MSG message{};
         int message_result = 0;
         while (!closed_) {
@@ -368,31 +362,10 @@ private:
 
     template<UINT> friend struct winand::framework::MsgTraits;
 
-    void OnPaint(CWnd, HDC dc, const RECT&) {
-        RECT bounds{};
-        GetClientRect(handle, &bounds);
-        const auto background = CreateSolidBrush(RGB(250, 250, 250));
-        FillRect(dc, &bounds, background);
-        DeleteObject(background);
-        constexpr int icon_size = 256;
-        const int x = (bounds.right - icon_size) / 2;
-        const int y = (bounds.bottom - icon_size) / 2;
-        if (icon_) {
-            const auto circle = CreateEllipticRgn(x, y, x + icon_size, y + icon_size);
-            const int saved = SaveDC(dc);
-            if (circle && saved) {
-                SelectClipRgn(dc, circle);
-                DrawIconEx(dc, x, y, icon_, icon_size, icon_size, 0, nullptr, DI_NORMAL);
-                RestoreDC(dc, saved);
-            }
-            if (circle)
-                DeleteObject(circle);
-        }
-    }
+    void OnPaint(CWnd, HDC, const RECT&) {}
 
     void OnDestroy(CWnd window) {
         KillTimer(window.handle, 1);
-        KillTimer(window.handle, 2);
         event_window_.store(nullptr, std::memory_order_release);
         RequestStop();
         active_ = false;
@@ -431,7 +404,6 @@ private:
 
     void OnTimer(CWnd, UINT_PTR id) {
         if (id == 1 && !minimized_) RequestFrame();
-        else if (id == 2 && fade_started_) UpdateFade();
     }
 
     void OnRuntimeEvent(CWnd, UINT event) {
@@ -464,7 +436,10 @@ private:
         // A resize can complete while the runtime thread is finishing a frame
         // for the previous surface. Drop that stale frame and let the next
         // timer request render at the current dimensions.
-        if (attached_ && !minimized_ && frame.width == width_ && frame.height == height_) {
+        const bool frame_matches_surface = attached_ && !minimized_ &&
+            frame.width == width_ && frame.height == height_;
+        const bool reveal_after_present = window_visible_ || activation_queued_;
+        if (frame_matches_surface) {
             result_ = UploadFrame(frame);
         }
         // UpdateSubresource has copied the borrowed Android pixel buffer into
@@ -476,20 +451,28 @@ private:
         }
         // The same condition variable also serves the Looper wake worker.
         work_ready_.notify_all();
-        if (!result_ && attached_ && !minimized_ && frame.width == width_ && frame.height == height_) {
-            if (!fade_started_) {
-                first_frame_tick_ = GetTickCount64();
-                fade_started_ = true;
-                if (!SetTimer(handle, 2, 16, nullptr)) {
-                    result_ = GetLastError() ? static_cast<int>(GetLastError()) : ERROR_INVALID_FUNCTION;
-                }
-            }
-            UpdateFade();
+        if (!result_ && frame_matches_surface && !activation_queued_) {
+            WorkItem resume;
+            resume.kind = WorkKind::Activity;
+            resume.activity = WinAndActivityV1::Resume;
+            QueueWork(std::move(resume));
+            activation_queued_ = true;
         }
         if (!result_) {
-            if (attached_ && !minimized_ && frame.width == width_ && frame.height == height_) {
+            if (frame_matches_surface) {
                 const auto presented = swap_chain_->Present(1, 0);
                 if (FAILED(presented)) result_ = presented;
+                else if (!window_visible_ && reveal_after_present) {
+                    const auto committed = composition_->Commit();
+                    if (FAILED(committed)) {
+                        result_ = committed;
+                    } else {
+                        active_ = true;
+                        Window().Show(SW_SHOWNORMAL);
+                        UpdateWindow(handle);
+                        window_visible_ = true;
+                    }
+                }
             }
         }
         if (result_ && handle) ::DestroyWindow(handle);
@@ -519,18 +502,6 @@ private:
         return 0;
     }
 
-    void UpdateFade() {
-        const auto elapsed = GetTickCount64() - first_frame_tick_;
-        frame_opacity_ = std::min(1.0f, static_cast<float>(elapsed) / 240.0f);
-        if (FAILED(opacity_effect_->SetOpacity(frame_opacity_)) ||
-            FAILED(composition_->Commit())) {
-            result_ = E_FAIL;
-            if (handle) ::DestroyWindow(handle);
-            return;
-        }
-        if (frame_opacity_ >= 1.0f && handle) KillTimer(handle, 2);
-    }
-
     void SendInput(WinAndInputKindV1 kind, POINT point, int value, UINT flags) {
         if (!attached_ || !runtime_ready_) return;
         WorkItem item;
@@ -545,8 +516,17 @@ private:
     }
 
     void OnMouseMove(CWnd, UINT flags, int x, int y) {
+        if (!mouse_leave_tracking_) {
+            TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, handle, 0};
+            mouse_leave_tracking_ = TrackMouseEvent(&tracking) != FALSE;
+        }
         last_pointer_ = {x, y};
         SendInput(WinAndInputKindV1::PointerMove, {x, y}, 0, flags);
+    }
+
+    void OnMouseLeave(CWnd) {
+        mouse_leave_tracking_ = false;
+        SendInput(WinAndInputKindV1::PointerLeave, last_pointer_, 0, 0);
     }
 
     void OnLButtonDown(CWnd window, UINT flags, int x, int y) {
@@ -647,18 +627,17 @@ private:
     bool minimized_ = false;
     bool closed_ = false;
     bool runtime_ready_ = false;
+    bool window_visible_ = false;
+    bool activation_queued_ = false;
     bool pointer_capture_active_ = false;
+    bool mouse_leave_tracking_ = false;
     POINT last_pointer_{};
     UINT width_ = 0;
     UINT height_ = 0;
     int result_ = 0;
-    ULONGLONG first_frame_tick_ = 0;
-    float frame_opacity_ = 0.0f;
-    bool fade_started_ = false;
     ComPtr<ID3D11Device> device_;
     ComPtr<IDXGISwapChain1> swap_chain_;
     ComPtr<IDCompositionDevice> composition_;
-    ComPtr<IDCompositionEffectGroup> opacity_effect_;
     ComPtr<IDCompositionTarget> target_;
     ComPtr<IDCompositionVisual> visual_;
 };

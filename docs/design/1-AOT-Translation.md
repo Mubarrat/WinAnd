@@ -83,17 +83,20 @@ record materialization. Profile those operations before choosing an optimization
 These measurements do not isolate the TLS displacement writes.
 
 The ART bridge now discovers the `DT_NEEDED` graph before mapping and relocates
-independent libraries in dependency-depth waves. A wave uses a bounded pool of
-up to eight workers, limited by the host's reported hardware concurrency.
+independent libraries in dependency-depth waves. A wave uses a bounded pool
+with a configurable limit from 1 to 32 (default 16), capped by the host's
+reported hardware concurrency.
 Unresolved-import audit mode stays serial because it collects shared reports.
 The loader publishes each completed wave before starting its dependents, then
 runs ELF initializers sequentially in dependency-first order. Mapping failure
 removes images already published from that graph before returning the error.
 The adapter's structured `elf.dependency_graph.mapped` event records image,
 wave, worker-limit, and mapping-time details; `WINAND_PROFILE_ELF=1` also prints
-mapping and initializer microseconds. This establishes parallel loading, but a
-successful Breezy Weather run and a comparable before/after measurement have
-not yet verified a speedup.
+dependency discovery, source-read, mapping, and initializer timings. Five
+packaged Breezy Weather DAP profiles mapped 235 framework images across 21
+waves in 2.36–2.78 seconds with 16 workers. Full graph discovery took 134–137
+ms, including 15–16 ms reading ELF sources. This makes discovery a smaller
+optimization target than mapping and the measured ART startup phases.
 
 - **Offline SIMD scanning.** Benchmark AVX2 candidate filtering in file-backed
   executable ranges against the existing scanner and decoder. Prefix bytes
@@ -274,16 +277,80 @@ extension flags, and missing files are rejected. The current image cache still
 reuses a mapping when ART force-loads the same canonical path more than once;
 distinct paths receive distinct mappings. Stock ART remains in `-Xint` mode.
 
-This implements the OAT load dispatch boundary, not OAT production. The normal
-AOSP system-image download does not provide the Linux host `dex2oat` executable;
-the optional host tool is currently staged only with a validated
-`WINAND_PATCHED_ART_DIR`. `winand app build` does not yet invoke that tool,
-prepare generated app OAT TLS/syscall plans, package the derived artifacts, or
-publish them into the runtime's dalvik cache. AOSP staging now prepares
-translation plans alongside staged framework/APEX `.odex` files. Consequently
-no app AOT speedup or boot-image compatibility has been verified. ART's own
-OatFileAssistant remains responsible for rejecting stale DEX, boot-image, and
-class-loader-context metadata before the linker callback.
+This implements the OAT load dispatch boundary, not verified OAT production.
+The normal AOSP system-image download does not provide the Linux host
+`dex2oat` executable; the optional host tool is currently staged only with a
+validated `WINAND_PATCHED_ART_DIR`. `winand app build` does not invoke that
+host tool. Runtime-owned generation is described below. AOSP staging
+prepares native translation plans for staged shared libraries and the target
+`dex2oat64`/`oatdump` tools. It does not pre-plan system `.odex` files: their
+method ranges require target `oatdump` metadata, and ART currently remains in
+`-Xint` mode.
+ART's own OatFileAssistant remains responsible for rejecting stale DEX,
+boot-image, and class-loader-context metadata before the linker callback.
+
+### First-launch app OAT generation (partially implemented)
+
+App OAT generation belongs to the installed WinAndSys runtime, not the
+`winand` package-building CLI. WinAndSys now selects the Android-target
+`/apex/com.android.art/bin/dex2oat64` from the staged Android 17 image and
+executes it through `winand_aot_worker.exe` and the guest ELF process runner.
+This does not use the Linux host `dex2oat`, WSL, or a virtual machine.
+
+The runtime persists APK sources and checks for a verified ODEX cache before
+ART starts. On a cache miss, it starts the app in the interpreter, renders the
+first Activity frame, then runs target `dex2oat64`, derives ODEX/VDEX outputs,
+runs the packed TLS/syscall planner, and publishes a validated cache
+generation in the background. It does not replace OAT/VDEX files while ART has
+them mapped; the next launch validates the cache and installs its files before
+ART starts. Shutdown cancels active guest-tool processes and leaves the
+interpreter app running if background preparation fails. The opt-in Breezy DAP
+gate verifies first-frame-before-generation and then a cache-hit launch that
+loads the OAT before its first frame. Generation is opt-in; interpreter mode
+remains the default and fallback when generation fails. The default cache root
+is under `%LOCALAPPDATA%\WinAnd\data`; app configuration can select another
+writable location. Cache identity includes ordered APK hashes, staged system
+and boot-image identity, target compiler and ART hashes, translator format
+version, and compiler options. Original APKs remain byte-identical.
+With the corrected DAP harness and overlapping APK source preparation, the
+Breezy gate measured 10.05 seconds from launch request to first frame on a
+cold cache miss and 10.54 seconds on a validated cache hit; cache preflight
+measured 27 ms and 326 ms respectively. Background ODEX generation completed
+108.2 seconds after the cold first frame. The cache-hit timing does not
+demonstrate execution of compiled app methods.
+
+The runtime deliberately keeps ART in `-Xint` for both modes. The staged
+Android boot image contains compiled Linux x86-64 methods that have not been
+translated for Windows; disabling `-Xint` makes system-context initialization
+fail before the app class loader is created. ART can still map the prepared app
+ODEX through the guest linker, but the first-frame gate verifies ODEX loading,
+not execution of its compiled app methods. Compiled app-code execution remains
+blocked on boot-image and generated-code translation. The compiler invocation
+inspects ordered APK ZIP central directories, passes each code-bearing base or
+split APK as paired `--dex-file` and `--dex-location` arguments, and constructs
+the matching Android `PCL[path:...]` class-loader context. Resource-only APKs
+are omitted from dex2oat inputs while all ordered APK hashes remain in cache
+identity. Unit tests cover DEX entry detection, resource-only filtering,
+ordering, and malformed ZIPs. The Breezy end-to-end gate still covers one APK;
+code-bearing split ODEX loading has not yet been verified through ART.
+
+The app-config parser has an implemented foundation: it accepts
+`runtime.optimization.mode` as `interpreted` or `aot`, with `interpreted` as
+the default, plus an optional absolute `runtime.optimization.cache_directory`.
+Without an override, the cache resolves to `<WinAnd data root>/dalvik-cache`.
+`runtime.loading.elf_workers` independently selects a bounded 1–32 worker
+limit for parallel ELF mapping (default 16, clamped to available hardware
+threads); initializers remain dependency-ordered.
+WinAndSys also now has a bounded `WNAOT001` cache manifest, SHA-256 cache keys
+covering ordered APK splits, system and boot-image inputs, compiler identity,
+compiler options, and translator version, plus artifact validation for ODEX,
+VDEX, TLS plan, and paired syscall outputs. A generation is copied into a
+unique same-volume temporary directory, rehashed, manifested, and atomically
+renamed while a per-key Windows file lock serializes publishers. Cache and
+compiler selection are connected to app launch. `-Xint` remains enabled even
+when an app OAT is prepared because platform boot-image code is not translated
+for Windows. A successful OAT-loaded first frame is not evidence that compiled
+app methods executed.
 
 ## Integrity and trust
 

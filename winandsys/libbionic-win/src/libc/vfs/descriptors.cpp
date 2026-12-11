@@ -4104,8 +4104,25 @@ int ftruncate64(int fd, int64_t length) {
         std::lock_guard lock(file->io);
         FILE_END_OF_FILE_INFO target{};
         target.EndOfFile.QuadPart = length;
-        return SetFileInformationByHandle(file->handle, FileEndOfFileInfo, &target, sizeof(target)) ?
-               0 : fail(windows_error(GetLastError()));
+        if (SetFileInformationByHandle(file->handle, FileEndOfFileInfo, &target, sizeof(target)))
+            return 0;
+        const DWORD error = GetLastError();
+        if (error == ERROR_USER_MAPPED_FILE &&
+            bionic::vfs::defer_mapped_file_truncate(file->handle, length))
+            return 0;
+        char trace[2]{};
+        if (GetEnvironmentVariableA("WINAND_AOT_TRACE_EXCEPTIONS", trace,
+                                    static_cast<DWORD>(sizeof(trace))) == 1 && trace[0] == '1') {
+            char message[128]{};
+            const int count = snprintf(message, sizeof(message),
+                "ftruncate64 failed: fd=%d length=%lld winerr=%lu\r\n", fd,
+                static_cast<long long>(length), static_cast<unsigned long>(error));
+            DWORD written = 0;
+            const HANDLE output = GetStdHandle(STD_ERROR_HANDLE);
+            if (count > 0 && output && output != INVALID_HANDLE_VALUE)
+                WriteFile(output, message, static_cast<DWORD>(count), &written, nullptr);
+        }
+        return fail(windows_error(error));
     } catch (const std::bad_alloc&) {
         return fail(12);
     }

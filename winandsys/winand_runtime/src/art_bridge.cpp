@@ -9,6 +9,9 @@
 #include "app_config.h"
 #include <app_config.h>
 #include "app_dex_file.h"
+#include "app_oat_inputs.h"
+#include "app_oat_cache.h"
+#include "guest_process_start.h"
 
 #include "elf_image.h"
 #include "guest_fips.h"
@@ -29,6 +32,7 @@
 #include <bcrypt.h>
 #include <d3d11.h>
 #include <chrono>
+#include <exception>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -590,6 +594,24 @@ std::filesystem::path WinAndDataRoot() {
     return std::filesystem::path(local) / L"WinAnd" / L"data";
 }
 
+struct GuestAndroidLogMessage {
+    std::size_t struct_size;
+    std::int32_t buffer_id;
+    std::int32_t priority;
+    const char* tag;
+    const char* file;
+    std::uint32_t line;
+    const char* message;
+};
+
+void __attribute__((sysv_abi)) AndroidLogToStderr(const GuestAndroidLogMessage* message) {
+    if (!message || message->struct_size < sizeof(GuestAndroidLogMessage) || !message->message)
+        return;
+    std::fprintf(stderr, "[Android %s] %s\n",
+        message->tag ? message->tag : "log", message->message);
+    std::fflush(stderr);
+}
+
 class ArtLibraries {
     struct NamespaceRecord {
         std::string name;
@@ -622,12 +644,14 @@ public:
     ArtLibraries(const std::filesystem::path& system, const std::vector<std::filesystem::path>& dirs,
                  const std::filesystem::path& app_root, MissingImports* missing = nullptr,
                  winand::runtime::AngleEglBridge* graphics_bridge = nullptr,
-                 bool angle_gpu_provider = false)
+                 bool angle_gpu_provider = false, bool capture_android_logs = false,
+                 size_t elf_worker_limit = 16)
         : system_(system), dirs_(dirs), app_roots_(app_root.empty()
               ? std::vector<std::filesystem::path>{}
               : std::vector<std::filesystem::path>{app_root}),
           data_root_(WinAndDataRoot()), missing_(missing), graphics_bridge_(graphics_bridge),
-          angle_gpu_provider_(angle_gpu_provider),
+          angle_gpu_provider_(angle_gpu_provider), capture_android_logs_(capture_android_logs),
+          elf_worker_limit_((std::clamp)(elf_worker_limit, size_t{1}, size_t{32})),
           previous_backend_(winand_set_dl_backend(&backend_)) {}
 
     ~ArtLibraries() { winand_set_dl_backend(previous_backend_); }
@@ -635,6 +659,30 @@ public:
     void LoadGuestUnwinder() {
         const auto path = Find("libwinand-unwind.so");
         if (!path.empty()) unwinder_ = &Load(path, true);
+    }
+
+    void RequireVerifiedAppOat() { restrict_unverified_data_oat_ = true; }
+
+    void AddAppRoot(const std::filesystem::path& path) {
+        if (!path.empty()) app_roots_.push_back(path);
+    }
+
+    void AllowVerifiedAppOat(const std::filesystem::path& path) {
+        std::error_code error;
+        const auto canonical = std::filesystem::weakly_canonical(path, error);
+        if (error || !std::filesystem::is_regular_file(canonical, error) || error)
+            throw std::runtime_error("Validated app OAT is missing before ART startup");
+        verified_app_oats_.insert(canonical);
+    }
+
+    bool RunGuestExecutable(const std::filesystem::path& path,
+                            const std::vector<std::string>& arguments,
+                            const std::vector<std::string>& environment,
+                            std::wstring& error) {
+        const auto& mapped = Load(path, true);
+        return winand::runtime::RunGuestElfProcess(
+            const_cast<winand::elf::Image&>(mapped), arguments, environment,
+            path.generic_string(), error);
     }
 
     std::filesystem::path Find(std::string_view name) const {
@@ -672,6 +720,8 @@ public:
             return ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", value, 2) == 1 && value[0] == L'1';
         }();
 
+        const auto discovery_started = profile ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point{};
         std::function<size_t(const std::filesystem::path&, bool)> discover =
             [&](const std::filesystem::path& current, bool current_uses_bionic) -> size_t {
                 if (const auto loaded = images_.find(current); loaded != images_.end()) {
@@ -721,6 +771,21 @@ public:
 
         discover(path, uses_bionic);
 
+        if (profile) {
+            const auto discovery_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - discovery_started).count();
+            std::uint64_t source_read_ms = 0;
+            for (const auto& [image_path, node] : graph) {
+                static_cast<void>(image_path);
+                source_read_ms += node.file_done - node.file_start;
+            }
+            std::fprintf(stderr,
+                "[WinAnd ELF] dependency discovery: images=%zu source_read_ms=%llu total_us=%lld\n",
+                graph.size(), static_cast<unsigned long long>(source_read_ms),
+                static_cast<long long>(discovery_elapsed));
+            std::fflush(stderr);
+        }
+
         std::map<size_t, std::vector<std::filesystem::path>> waves;
         for (const auto& image_path : initialization_order)
             waves[graph.at(image_path).depth].push_back(image_path);
@@ -729,7 +794,8 @@ public:
         size_t maximum_workers = 1;
         try {
             for (auto& [depth, paths] : waves) {
-                (void)depth;
+                const auto wave_started = profile ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
                 std::vector<std::unique_ptr<winand::elf::Image>> mapped(paths.size());
                 std::vector<std::exception_ptr> failures(paths.size());
                 const auto load_one = [&](size_t index) {
@@ -742,7 +808,7 @@ public:
                 };
 
                 const auto hardware_threads = (std::max)(1u, std::thread::hardware_concurrency());
-                const size_t worker_count = missing_ ? 1 : (std::min)({paths.size(), size_t{8},
+                const size_t worker_count = missing_ ? 1 : (std::min)({paths.size(), elf_worker_limit_,
                     static_cast<size_t>(hardware_threads)});
                 maximum_workers = (std::max)(maximum_workers, worker_count);
                 if (worker_count < 2) {
@@ -760,6 +826,16 @@ public:
                         });
                     }
                     workers.clear(); // jthread destructors join before the wave is inspected.
+                }
+                if (profile) {
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - wave_started).count();
+                    std::fprintf(stderr,
+                        "[WinAnd ELF] dependency wave: depth=%zu images=%zu workers=%zu map_us=%lld%s%s\n",
+                        depth, paths.size(), worker_count, static_cast<long long>(elapsed),
+                        paths.size() == 1 ? " image=" : "",
+                        paths.size() == 1 ? paths.front().filename().string().c_str() : "");
+                    std::fflush(stderr);
                 }
 
                 for (const auto& failure : failures)
@@ -856,6 +932,7 @@ private:
             const bool profile = !missing_ && ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", profile_value, 2) == 1 && profile_value[0] == L'1';
             const auto file_start = node.file_start;
             const auto file_done = node.file_done;
+            const auto plan_start = profile ? ::GetTickCount64() : 0;
             if (!node.source) throw std::runtime_error("ELF source mapping was released before load");
             const auto& file = *node.source;
             PlanTimingScope plan_profile(profile);
@@ -892,7 +969,7 @@ private:
                 const auto name = winand::encode_text(path.filename().wstring(), winand::Encoding::Utf8);
                 std::fprintf(stderr, "[WinAnd ELF] %s: open=%llu ms, read+verify translation plan=%llu ms\n",
                     name.c_str(), static_cast<unsigned long long>(file_done - file_start),
-                    static_cast<unsigned long long>(plan_done - file_done));
+                    static_cast<unsigned long long>(plan_done - plan_start));
                 const auto micros = [](PlanClock::duration duration) {
                     return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(duration).count());
                 };
@@ -923,8 +1000,12 @@ private:
                         path.filename().wstring(), winand::Encoding::Utf8));
                 };
             }
+            const auto image_map_started = profile ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
             auto image = std::make_unique<winand::elf::Image>(executable,
                 [&](std::string_view symbol) -> void* {
+                    if (capture_android_logs_ && symbol == "__android_log_write_log_message")
+                        return reinterpret_cast<void*>(AndroidLogToStderr);
                     if (unwinder_ && symbol.starts_with("_Unwind_")) {
                         if (auto* address = unwinder_->FindSymbol(symbol)) return address;
                     }
@@ -960,6 +1041,14 @@ private:
                 syscall_encoding, tls, fused_syscalls, fs_hardware, syscall_direct);
             if (dependency_index != node.dependencies.size())
                 throw std::runtime_error("ELF dependency graph did not cover every DT_NEEDED entry");
+            if (profile) {
+                const auto image_map_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - image_map_started).count();
+                const auto name = winand::encode_text(path.filename().wstring(), winand::Encoding::Utf8);
+                std::fprintf(stderr, "[WinAnd ELF] %s: image_map_us=%lld\n", name.c_str(),
+                    static_cast<long long>(image_map_us));
+                std::fflush(stderr);
+            }
             if (!missing_ && ::IsDebuggerPresent()) {
                 try {
                     const auto host = std::filesystem::absolute(path).u8string();
@@ -1214,6 +1303,9 @@ private:
             if (extension_flags & ANDROID_DLEXT_FORCE_LOAD) {
                 if (const auto oat_path = winand::runtime::ResolveGuestOatPath(
                         name, data_root_, system_, app_roots_)) {
+                    if (restrict_unverified_data_oat_ && IsWithin(*oat_path, data_root_) &&
+                        !verified_app_oats_.contains(*oat_path))
+                        return nullptr;
                     const std::lock_guard loader_lock(load_mutex_);
                     if ((flags & RTLD_NOLOAD) && !images_.contains(*oat_path)) return nullptr;
                     auto* handle = const_cast<winand::elf::Image*>(&Load(*oat_path));
@@ -1338,11 +1430,15 @@ private:
 
     const std::filesystem::path& system_;
     const std::vector<std::filesystem::path>& dirs_;
-    const std::vector<std::filesystem::path> app_roots_;
+    std::vector<std::filesystem::path> app_roots_;
     const std::filesystem::path data_root_;
+    std::set<std::filesystem::path> verified_app_oats_;
+    bool restrict_unverified_data_oat_ = false;
     MissingImports* missing_;
     winand::runtime::AngleEglBridge* graphics_bridge_;
     bool angle_gpu_provider_;
+    bool capture_android_logs_;
+    size_t elf_worker_limit_ = 16;
     mutable std::recursive_mutex load_mutex_;
     mutable std::mutex paths_mutex_;
     mutable std::map<std::filesystem::path,std::filesystem::path> paths_;
@@ -1356,6 +1452,297 @@ private:
     const WinAndDlBackend* previous_backend_;
 };
 
+std::wstring QuoteWindowsArgument(std::wstring_view argument) {
+    std::wstring result = L"\"";
+    std::size_t slashes = 0;
+    for (const wchar_t character : argument) {
+        if (character == L'\\') {
+            ++slashes;
+            continue;
+        }
+        if (character == L'\"') {
+            result.append(slashes * 2 + 1, L'\\');
+            result.push_back(L'\"');
+            slashes = 0;
+            continue;
+        }
+        result.append(slashes, L'\\');
+        slashes = 0;
+        result.push_back(character);
+    }
+    result.append(slashes * 2, L'\\');
+    result.push_back(L'\"');
+    return result;
+}
+
+DWORD RunWindowsTool(const std::filesystem::path& executable,
+                     const std::vector<std::wstring>& arguments,
+                     DWORD timeout_ms,
+                     const std::filesystem::path& output_log = {},
+                     const std::atomic_bool* cancelled = nullptr) {
+    std::wstring command = QuoteWindowsArgument(executable.wstring());
+    for (const auto& argument : arguments) {
+        command.push_back(L' ');
+        command += QuoteWindowsArgument(argument);
+    }
+    if (command.size() >= 32767)
+        throw std::runtime_error("WinAnd guest tool command line exceeds the Windows limit");
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    HANDLE log_handle = INVALID_HANDLE_VALUE;
+    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+    if (!output_log.empty()) {
+        log_handle = ::CreateFileW(output_log.c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, &security, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (log_handle == INVALID_HANDLE_VALUE)
+            throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(),
+                                    "Cannot create WinAnd guest tool log");
+        startup.dwFlags |= STARTF_USESTDHANDLES;
+        startup.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+        startup.hStdOutput = log_handle;
+        startup.hStdError = log_handle;
+    }
+    PROCESS_INFORMATION process{};
+    if (!::CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr,
+            log_handle != INVALID_HANDLE_VALUE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+        const auto error = ::GetLastError();
+        if (log_handle != INVALID_HANDLE_VALUE) ::CloseHandle(log_handle);
+        throw std::system_error(static_cast<int>(error), std::system_category(),
+                                "Cannot start WinAnd guest tool");
+    }
+    if (log_handle != INVALID_HANDLE_VALUE) ::CloseHandle(log_handle);
+    ::CloseHandle(process.hThread);
+    const auto started = std::chrono::steady_clock::now();
+    for (;;) {
+        const DWORD wait = ::WaitForSingleObject(process.hProcess, cancelled ? 100 : timeout_ms);
+        if (wait == WAIT_OBJECT_0) break;
+        if (wait == WAIT_FAILED) {
+            const DWORD error = ::GetLastError();
+            ::TerminateProcess(process.hProcess, ERROR_PROCESS_ABORTED);
+            ::WaitForSingleObject(process.hProcess, INFINITE);
+            ::CloseHandle(process.hProcess);
+            throw std::system_error(static_cast<int>(error), std::system_category(),
+                                    "Waiting for WinAnd guest tool failed");
+        }
+        if (cancelled && cancelled->load(std::memory_order_acquire)) {
+            ::TerminateProcess(process.hProcess, ERROR_CANCELLED);
+            ::WaitForSingleObject(process.hProcess, INFINITE);
+            ::CloseHandle(process.hProcess);
+            throw std::runtime_error("WinAnd guest tool was cancelled during app shutdown");
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        if (elapsed >= timeout_ms) {
+            ::TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+            ::WaitForSingleObject(process.hProcess, INFINITE);
+            ::CloseHandle(process.hProcess);
+            throw std::runtime_error("WinAnd guest tool exceeded its execution timeout");
+        }
+    }
+    DWORD exit_code = ERROR_PROCESS_ABORTED;
+    const bool have_exit_code = ::GetExitCodeProcess(process.hProcess, &exit_code) != FALSE;
+    const DWORD error = have_exit_code ? ERROR_SUCCESS : ::GetLastError();
+    ::CloseHandle(process.hProcess);
+    if (!have_exit_code)
+        throw std::system_error(static_cast<int>(error), std::system_category(),
+                                "Cannot query WinAnd guest tool status");
+    return exit_code;
+}
+
+std::filesystem::path PublishAppOatForApk(
+    const winand::runtime::AppOatCacheFiles& cache,
+    const std::filesystem::path& apk) {
+    const auto oat_directory = apk.parent_path() / L"oat" / L"x86_64";
+    std::filesystem::create_directories(oat_directory);
+    const auto oat = oat_directory / (apk.stem().wstring() + L".odex");
+    const auto copy = [](const std::filesystem::path& from, const std::filesystem::path& to) {
+        if (!std::filesystem::is_regular_file(from))
+            throw std::runtime_error("A verified app OAT generation is missing an artifact");
+        std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing);
+    };
+    copy(cache.odex, oat);
+    auto vdex = oat;
+    vdex.replace_extension(L".vdex");
+    copy(cache.vdex, vdex);
+    copy(cache.tls_plan, std::filesystem::path(oat.wstring() + L".winand-tls.bin"));
+    if (cache.translated_odex)
+        copy(*cache.translated_odex, std::filesystem::path(oat.wstring() + L".winand-syscalls.elf"));
+    if (cache.syscall_plan)
+        copy(*cache.syscall_plan, std::filesystem::path(oat.wstring() + L".winand-syscalls.bin"));
+    return oat;
+}
+
+struct PreparedAppOat {
+    winand::runtime::AppOatCacheFiles files;
+    std::filesystem::path selected_oat;
+    bool cache_hit = false;
+};
+
+struct PendingAppOat {
+    std::filesystem::path system;
+    std::filesystem::path runtime_folder;
+    std::filesystem::path cache_root;
+    std::filesystem::path data_root;
+    std::vector<std::filesystem::path> apk_paths;
+};
+
+std::optional<PreparedAppOat> PrepareAppOat(
+    const std::filesystem::path& system,
+    const std::filesystem::path& runtime_folder,
+    const std::filesystem::path& cache_root,
+    const std::filesystem::path& data_root,
+    const std::vector<std::filesystem::path>& apk_paths,
+    bool compile_on_cache_miss,
+    bool publish_to_apk,
+    const std::atomic_bool* cancelled = nullptr) {
+    if (apk_paths.empty() || apk_paths.size() > 64)
+        throw std::runtime_error("AOT preparation requires one to 64 ordered APK files");
+    const auto art = system / L"apex/com.android.art/lib64/libart.so";
+    const auto compiler = system / L"apex/com.android.art/bin/dex2oat64";
+    const auto boot_image = system / L"framework/x86_64/boot.art";
+    const auto marker = system / L".winand-aosp-system-image.sha256";
+    for (const auto& input : {art, compiler, boot_image, marker})
+        if (!std::filesystem::is_regular_file(input))
+            throw std::runtime_error("The staged Android runtime is missing " + input.filename().string());
+
+    std::string system_identity;
+    {
+        std::ifstream input(marker, std::ios::binary);
+        system_identity.assign(std::istreambuf_iterator<char>(input), {});
+        while (!system_identity.empty() &&
+               (system_identity.back() == '\n' || system_identity.back() == '\r'))
+            system_identity.pop_back();
+    }
+    if (system_identity.size() != 64) system_identity = winand::runtime::Sha256FileHex(marker);
+    winand::runtime::AppOatCacheIdentity identity;
+    for (const auto& apk : apk_paths) identity.apk_sha256.push_back(winand::runtime::Sha256FileHex(apk));
+    std::vector<winand::runtime::AppOatDexInput> dex_inputs;
+    dex_inputs.reserve(apk_paths.size());
+    for (const auto& apk : apk_paths) {
+        const auto guest_path = winand::runtime::HostPathToGuestPath(apk, data_root);
+        if (!guest_path)
+            throw std::runtime_error("Cannot map an APK source path into Android");
+        dex_inputs.push_back({*guest_path, winand::runtime::ApkFileContainsDex(apk)});
+    }
+    const auto compiler_inputs = winand::runtime::BuildAppOatCompilerInputs(dex_inputs);
+    identity.system_sha256 = system_identity;
+    identity.boot_image_sha256 = winand::runtime::Sha256FileHex(boot_image);
+    identity.runtime_sha256 = winand::runtime::Sha256FileHex(art);
+    identity.compiler_sha256 = winand::runtime::Sha256FileHex(compiler);
+    identity.compiler_options = L"x86_64;speed;" + compiler_inputs.class_loader_context +
+        L";boot-image=x86_64/boot.art;translator=1";
+    identity.translator_version = 1;
+    const auto key = winand::runtime::ComputeAppOatCacheKey(identity);
+    const auto expected_oat = [&] {
+        return apk_paths.front().parent_path() / L"oat" / L"x86_64" /
+            (apk_paths.front().stem().wstring() + L".odex");
+    };
+    if (auto cached = winand::runtime::ValidateAppOatCacheGeneration(cache_root, key, identity)) {
+        auto oat = publish_to_apk ? PublishAppOatForApk(*cached, apk_paths.front()) : expected_oat();
+        return PreparedAppOat{*cached, std::move(oat), true};
+    }
+    if (!compile_on_cache_miss) return std::nullopt;
+
+    std::filesystem::create_directories(cache_root);
+    std::uint64_t nonce = 0;
+    if (::BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&nonce), sizeof(nonce),
+                          BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        throw std::runtime_error("Cannot create app OAT work directory name");
+    const auto temporary = cache_root / (L".compile-" + std::to_wstring(nonce));
+    std::filesystem::create_directory(temporary);
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{temporary};
+
+    const auto guest_output = winand::runtime::HostPathToGuestPath(temporary / L"app.odex", data_root);
+    const auto oat_path = apk_paths.front().parent_path() / L"oat" / L"x86_64" /
+        (apk_paths.front().stem().wstring() + L".odex");
+    const auto guest_oat = winand::runtime::HostPathToGuestPath(oat_path, data_root);
+    if (!guest_output || !guest_oat)
+        throw std::runtime_error("Cannot map app OAT compiler input and output paths into Android");
+    std::wstring boot_error;
+    auto boot_class_path = winand::runtime::BuildArtBootClassPath(system, true, boot_error);
+    if (!boot_class_path)
+        throw std::runtime_error(winand::encode_text(boot_error, winand::Encoding::Utf8));
+
+    std::vector<std::wstring> compiler_arguments{
+        L"--run-elf", system.wstring(), compiler.wstring(),
+        std::to_wstring(14 + compiler_inputs.arguments.size()),
+        L"/apex/com.android.art/bin/dex2oat64"};
+    compiler_arguments.insert(compiler_arguments.end(),
+        compiler_inputs.arguments.begin(), compiler_inputs.arguments.end());
+    const std::vector<std::wstring> compiler_tail{
+        L"--oat-file=" + *guest_output,
+        L"--oat-location=" + *guest_oat,
+        L"--boot-image=/system/framework/boot.art",
+        L"--android-root=/system", L"--instruction-set=x86_64",
+        L"--compiler-filter=speed", L"--class-loader-context=" + compiler_inputs.class_loader_context,
+        L"--runtime-arg", L"-Xms64m", L"--runtime-arg", L"-Xmx512m",
+        L"--runtime-arg", winand::decode_text(*boot_class_path),
+        L"6", L"ANDROID_ROOT=/system", L"ANDROID_DATA=/data",
+        L"ANDROID_ART_ROOT=/apex/com.android.art",
+        L"WINAND_SYSTEM=" + system.wstring(), L"WINAND_DATA=" + data_root.wstring(),
+        L"TMPDIR=/data/local/tmp"};
+    compiler_arguments.insert(compiler_arguments.end(), compiler_tail.begin(), compiler_tail.end());
+    if (::RunWindowsTool(runtime_folder / L"winand_aot_worker.exe", compiler_arguments,
+                         30 * 60 * 1000, temporary / L"dex2oat.log", cancelled) != 0) {
+        std::ifstream log(temporary / L"dex2oat.log", std::ios::binary);
+        std::string details((std::istreambuf_iterator<char>(log)), {});
+        if (details.size() > 16 * 1024) details.erase(0, details.size() - 16 * 1024);
+        throw std::runtime_error("Android dex2oat64 failed to compile the application OAT; " +
+            (details.empty() ? "guest compiler produced no diagnostics" : details));
+    }
+
+    const auto odex = temporary / L"app.odex";
+    const auto vdex = temporary / L"app.vdex";
+    if (!std::filesystem::is_regular_file(odex) || !std::filesystem::is_regular_file(vdex) ||
+        std::filesystem::file_size(odex) == 0 || std::filesystem::file_size(vdex) == 0)
+        throw std::runtime_error("dex2oat64 did not produce a complete ODEX/VDEX pair");
+    const auto oatdump = system / L"apex/com.android.art/bin/oatdump";
+    if (!std::filesystem::is_regular_file(oatdump))
+        throw std::runtime_error("The staged Android runtime is missing oatdump");
+    const auto oatdump_path = temporary / L"oatdump.txt";
+    const auto guest_oatdump_path = winand::runtime::HostPathToGuestPath(oatdump_path, data_root);
+    if (!guest_oatdump_path)
+        throw std::runtime_error("Cannot map temporary oatdump output into Android");
+    const auto oatdump_log = temporary / L"oatdump.log";
+    if (::RunWindowsTool(runtime_folder / L"winand_aot_worker.exe",
+            {L"--run-elf", system.wstring(), oatdump.wstring(), L"4",
+             L"/apex/com.android.art/bin/oatdump",
+             L"--oat-file=" + *guest_oat,
+             L"--output=" + *guest_oatdump_path, L"--dump-method-and-offset-as-json",
+             L"6", L"ANDROID_ROOT=/system", L"ANDROID_DATA=/data",
+             L"ANDROID_ART_ROOT=/apex/com.android.art",
+             L"WINAND_SYSTEM=" + system.wstring(), L"WINAND_DATA=" + data_root.wstring(),
+             L"TMPDIR=/data/local/tmp"}, 30 * 60 * 1000, oatdump_log, cancelled) != 0) {
+        std::ifstream log(oatdump_log, std::ios::binary);
+        std::string details((std::istreambuf_iterator<char>(log)), {});
+        if (details.size() > 16 * 1024) details.erase(0, details.size() - 16 * 1024);
+        throw std::runtime_error("Android oatdump failed to decode generated app ODEX" +
+            (details.empty() ? std::string{} : "; " + details));
+    }
+    if (!std::filesystem::is_regular_file(oatdump_path) || std::filesystem::file_size(oatdump_path) == 0)
+        throw std::runtime_error("Android oatdump did not produce method-range output");
+    const auto preparation_log = temporary / L"native-prep.log";
+    if (::RunWindowsTool(runtime_folder / L"winand_native_prep.exe",
+            {L"aot-plan", odex.wstring(), L"--objdump",
+             (runtime_folder / L"llvm-objdump.exe").wstring(), L"--oatdump", oatdump_path.wstring()},
+            30 * 60 * 1000, preparation_log, cancelled) != 0) {
+        std::ifstream log(preparation_log, std::ios::binary);
+        std::string details((std::istreambuf_iterator<char>(log)), {});
+        if (details.size() > 16 * 1024) details.erase(0, details.size() - 16 * 1024);
+        throw std::runtime_error("Native translation planning failed for generated app ODEX" +
+            (details.empty() ? std::string{} : "; " + details));
+    }
+    auto files = winand::runtime::PublishAppOatCacheGeneration(
+        cache_root, key, identity, temporary);
+    auto oat = publish_to_apk ? PublishAppOatForApk(files, apk_paths.front()) : expected_oat();
+    return PreparedAppOat{files, std::move(oat), false};
+}
+
 int Fail(wchar_t* error, std::uint32_t capacity, std::wstring_view message, int code) {
     if (error && capacity) {
         const auto length = std::min<std::size_t>(capacity - 1, message.size());
@@ -1368,14 +1755,14 @@ int Fail(wchar_t* error, std::uint32_t capacity, std::wstring_view message, int 
 class StartupAppLibraries {
 public:
     ~StartupAppLibraries() {
-        for (const auto& apk : apk_paths)
+        for (const auto& apk : temporary_apk_paths)
             winand::runtime::ClearDexSourceReadOnly(apk);
         if (directory.empty()) return;
         std::error_code ignored;
         std::filesystem::remove_all(directory, ignored);
     }
 
-    void Extract(const WinAndGuestV1& guest) {
+    void Extract(const WinAndGuestV1& guest, std::wstring_view package_id) {
         if (!guest.host_exe || !guest.packages || !guest.package_count) return;
         const winand::PackageFile host(guest.host_exe);
         const auto records = winand::expanded_packages(host.bytes());
@@ -1400,20 +1787,35 @@ public:
                     throw std::runtime_error("Embedded native libraries do not match the launch packages");
             }
         }
+        if (directory.empty()) CreateDirectory();
+        std::vector<std::span<const char>> stable_apk_bytes;
+        std::vector<std::filesystem::path> temporary_apk_sources;
         for (size_t index = 0; index < packages.size(); ++index) {
             if (packages[index].bytes.size() > 1024ull * 1024 * 1024)
                 throw std::runtime_error("An embedded APK exceeds the 1 GiB launch limit");
-            if (directory.empty()) CreateDirectory();
-            const auto path = directory / (L"package-" + std::to_wstring(index) + L".apk");
-            Write(path, packages[index].bytes);
             auto extension = std::filesystem::path(guest.packages[index].name).extension().wstring();
             std::ranges::transform(extension, extension.begin(), [](wchar_t character) {
                 return character >= L'A' && character <= L'Z' ? character + (L'a' - L'A') : character;
             });
             if (extension == L".apk") {
+                if (!package_id.empty() && !WinAndDataRoot().empty()) {
+                    stable_apk_bytes.push_back(packages[index].bytes);
+                    continue;
+                }
+                const auto path = directory / (L"package-" + std::to_wstring(index) + L".apk");
+                Write(path, packages[index].bytes);
                 winand::runtime::MarkDexSourceReadOnly(path);
+                temporary_apk_paths.push_back(path);
                 apk_paths.push_back(path);
+            } else {
+                const auto path = directory / (L"package-" + std::to_wstring(index) + L".apk");
+                Write(path, packages[index].bytes);
             }
+        }
+        if (!stable_apk_bytes.empty()) {
+            const auto stable = winand::runtime::PrepareAppDexSources(
+                WinAndDataRoot(), package_id, stable_apk_bytes);
+            apk_paths = stable.files;
         }
         if (records.empty()) return;
         constexpr std::string_view prefix = "lib/x86_64/";
@@ -1475,6 +1877,7 @@ public:
     std::filesystem::path directory;
     std::vector<std::filesystem::path> paths;
     std::vector<std::filesystem::path> apk_paths;
+    std::vector<std::filesystem::path> temporary_apk_paths;
 
 private:
     void CreateDirectory() {
@@ -1610,6 +2013,10 @@ struct ArtSession {
     bool graphics_requested = false;
     std::unique_ptr<winand::runtime::ArtSoftwareRenderer> software_renderer;
     std::unique_ptr<winand::runtime::ArtInputDispatcher> input_dispatcher;
+    std::optional<PendingAppOat> pending_app_oat;
+    std::shared_ptr<std::atomic_bool> app_oat_cancel;
+    std::thread app_oat_worker;
+    bool app_oat_worker_started = false;
     std::atomic<bool> host_wake_pending{false};
     std::atomic<bool> render_invalidated{false};
     bool frame_error_logged = false;
@@ -1635,7 +2042,6 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
     if (!guest || !guest->host_exe || !guest->runtime_folder || !session)
         return Fail(error, capacity, L"Invalid ART bridge launch request.", ERROR_INVALID_PARAMETER);
     *session = nullptr;
-
     try {
         auto runtime = std::make_unique<ArtSession>();
         runtime->system = std::filesystem::path(guest->runtime_folder).parent_path() / L"system";
@@ -1706,13 +2112,30 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 RecordDiagnostic(L"art.translation.missing", L"art.vm.startup", L"error", message);
                 return Fail(error, capacity, message, ERROR_FILE_NOT_FOUND);
             }
-            runtime->app_libraries.Extract(*guest);
             runtime->graphics_bridge = std::make_unique<winand::runtime::AngleEglBridge>(
                 BridgeDirectory() / L"angle");
             runtime->libraries = std::make_unique<ArtLibraries>(system, runtime->library_dirs,
-                runtime->app_libraries.directory, nullptr, runtime->graphics_bridge.get(),
-                !use_software);
+                std::filesystem::path{}, nullptr, runtime->graphics_bridge.get(),
+                !use_software, false,
+                winand::runtime::ElfWorkerLimitFromAppConfig(*app_config).value_or(16));
             auto& libraries = *runtime->libraries;
+            std::exception_ptr app_library_extraction_failure;
+            const auto app_library_extraction_started = std::chrono::steady_clock::now();
+            std::jthread app_library_extraction([&] {
+                try {
+                    runtime->app_libraries.Extract(*guest, app_identity.package_id);
+                } catch (...) {
+                    app_library_extraction_failure = std::current_exception();
+                }
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - app_library_extraction_started).count();
+                const bool succeeded = !app_library_extraction_failure;
+                RecordDiagnostic(succeeded ? L"app.package.sources.prepared" : L"app.package.sources.failed",
+                    L"app.package.startup", succeeded ? L"information" : L"warning",
+                    std::wstring(succeeded ? L"Prepared APK and native-library sources in " :
+                        L"APK and native-library source preparation failed after ") +
+                    std::to_wstring(elapsed) + L" ms.");
+            });
             const bool fs_hardware = winand_guest_fs_hardware_available();
             RecordDiagnostic(L"runtime.fast_paths.selected", L"art.vm.startup", L"information",
                 std::wstring(L"fs_mode=") + (fs_hardware ? L"wrfsbase" : L"aot_thunk") +
@@ -1768,6 +2191,9 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                              L"information", L"Resolved AndroidRuntime::mJavaVM for ART integration", module);
             RecordDiagnostic(L"framework.initializers.completed", stage, L"information",
                              L"Framework ELF initializers returned", module);
+            app_library_extraction.join();
+            if (app_library_extraction_failure)
+                std::rethrow_exception(app_library_extraction_failure);
             stage = L"art.vm.startup";
             RecordDiagnostic(L"art.vm.started", stage, L"information", L"Calling JNI_CreateJavaVM");
             const winand::GuestGsTranslationScope gs;
@@ -1778,6 +2204,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             }
             if (!runtime->app_libraries.directory.empty()) {
                 runtime->library_dirs.push_back(runtime->app_libraries.directory);
+                libraries.AddAppRoot(runtime->app_libraries.directory);
             }
             if (!runtime->app_libraries.paths.empty()) {
                 stage = L"app.native.startup";
@@ -1790,6 +2217,40 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 stage = L"art.vm.startup";
             }
             std::optional<winand::runtime::AppStartup> app_startup;
+            if (winand::runtime::OptimizationModeFromAppConfig(*app_config) ==
+                    winand::runtime::AppOptimizationMode::aot &&
+                !app_identity.package_id.empty() && !runtime->app_libraries.apk_paths.empty()) {
+                try {
+                    libraries.RequireVerifiedAppOat();
+                    const auto data_root = WinAndDataRoot();
+                    const auto cache_root = winand::runtime::ResolveAppOatCacheDirectory(
+                        *app_config, data_root);
+                    const auto preflight_started = std::chrono::steady_clock::now();
+                    const auto prepared = PrepareAppOat(system, guest->runtime_folder,
+                        cache_root, data_root, runtime->app_libraries.apk_paths, false, true);
+                    const auto preflight_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - preflight_started).count();
+                    RecordDiagnostic(L"app.oat.cache.preflight.completed", L"app.oat.generation",
+                        L"information", L"Validated the app OAT cache in " +
+                        std::to_wstring(preflight_elapsed) + L" ms; cache=" +
+                        (prepared ? L"hit" : L"miss"));
+                    if (prepared) {
+                        libraries.AllowVerifiedAppOat(prepared->selected_oat);
+                        RecordDiagnostic(L"app.oat.cache.hit", L"app.oat.generation", L"information",
+                            L"Validated and installed cached app OAT " + prepared->selected_oat.wstring());
+                    } else {
+                        runtime->pending_app_oat = PendingAppOat{system, guest->runtime_folder,
+                            cache_root, data_root, runtime->app_libraries.apk_paths};
+                        RecordDiagnostic(L"app.oat.generation.deferred", L"app.oat.generation",
+                            L"information", L"App OAT cache miss; first Activity frame will use the interpreter "
+                            L"while WinAndSys prepares the verified OAT in the background.");
+                    }
+                } catch (const std::exception& failure) {
+                    RecordDiagnostic(L"app.oat.generation.fallback", L"app.oat.generation", L"warning",
+                        L"First-launch AOT preparation failed; the interpreter path remains active: " +
+                        winand::decode_text(failure.what()));
+                }
+            }
             if (!app_identity.package_id.empty() && !app_identity.launcher_activity.empty() &&
                 !runtime->app_libraries.apk_paths.empty()) {
                 const auto optimized = runtime->app_libraries.directory / L"dexopt";
@@ -1799,7 +2260,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     runtime->app_libraries.apk_paths, optimized, runtime->app_libraries.directory, app_data,
                     app_identity.package_id, app_identity.launcher_activity, app_identity.application_class,
                     app_identity.application_theme, app_identity.activity_theme,
-                    app_identity.target_sdk_version, app_identity.startup_initializers});
+                    app_identity.target_sdk_version, app_identity.startup_initializers,
+                    winand::runtime::ParallelGcThreadCountFromAppConfig(*app_config)});
             }
             bool context_created = false;
             bool activity_resumed = false;
@@ -1877,6 +2339,11 @@ void WINAPI Input(void* opaque, const WinAndInputV1* input) {
         }
         const auto input_kind = static_cast<std::uint32_t>(input->kind);
         const auto input_bit = input_kind < 32 ? std::uint32_t{1} << input_kind : 0;
+        if (input->kind == WinAndInputKindV1::PointerButton) {
+            RecordDiagnostic(L"app.input.button.transition", L"activity.input", L"information",
+                L"button=" + std::to_wstring(input->value) + L" at (" +
+                std::to_wstring(input->x) + L"," + std::to_wstring(input->y) + L").");
+        }
         if (input_bit && !(runtime.input_dispatched_mask & input_bit)) {
             RecordDiagnostic(L"app.input.dispatched", L"activity.input", L"information",
                 L"Win32 input kind " + std::to_wstring(input_kind) +
@@ -2067,6 +2534,47 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
             L", pixels differing from corner color=" +
             std::to_wstring(pixels_different_from_corner) + L".");
         runtime.first_frame_logged = true;
+        if (runtime.pending_app_oat && !runtime.app_oat_worker_started) {
+            runtime.app_oat_worker_started = true;
+            auto pending = std::move(*runtime.pending_app_oat);
+            runtime.pending_app_oat.reset();
+            runtime.app_oat_cancel = std::make_shared<std::atomic_bool>(false);
+            const auto cancelled = runtime.app_oat_cancel;
+            try {
+                runtime.app_oat_worker = std::thread([pending = std::move(pending), cancelled] {
+                    try {
+                        const auto prepared = PrepareAppOat(pending.system, pending.runtime_folder,
+                            pending.cache_root, pending.data_root, pending.apk_paths, true, false,
+                            cancelled.get());
+                        if (!prepared)
+                            throw std::runtime_error("App OAT preparation returned no cache generation");
+                        RecordDiagnostic(prepared->cache_hit ? L"app.oat.cache.hit" : L"app.oat.cache.generated",
+                            L"app.oat.generation", L"information",
+                            L"Prepared verified app OAT cache for " + prepared->selected_oat.wstring());
+                        std::fprintf(stderr, "[WinAnd ART] Deferred app OAT preparation completed: %ls\n",
+                            prepared->selected_oat.c_str());
+                    } catch (const std::exception& failure) {
+                        if (cancelled->load(std::memory_order_acquire)) return;
+                        RecordDiagnostic(L"app.oat.generation.fallback", L"app.oat.generation", L"warning",
+                            L"Background first-launch AOT preparation failed; the running interpreter session "
+                            L"continues: " + winand::decode_text(failure.what()));
+                        std::fprintf(stderr, "[WinAnd ART] Deferred app OAT preparation failed: %s\n",
+                            failure.what());
+                    } catch (...) {
+                        if (cancelled->load(std::memory_order_acquire)) return;
+                        RecordDiagnostic(L"app.oat.generation.fallback", L"app.oat.generation", L"warning",
+                            L"Background first-launch AOT preparation failed with an unknown error.");
+                        std::fprintf(stderr, "[WinAnd ART] Deferred app OAT preparation failed unexpectedly.\n");
+                    }
+                    std::fflush(stderr);
+                });
+            } catch (const std::exception& failure) {
+                runtime.app_oat_cancel.reset();
+                RecordDiagnostic(L"app.oat.generation.fallback", L"app.oat.generation", L"warning",
+                    L"Could not start background first-launch AOT preparation; the running interpreter "
+                    L"session continues: " + winand::decode_text(failure.what()));
+            }
+        }
     }
     runtime.frame_error_logged = false;
     return 0;
@@ -2075,6 +2583,9 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
 void WINAPI Stop(void* opaque) {
     if (!opaque) return;
     std::unique_ptr<ArtSession> runtime(static_cast<ArtSession*>(opaque));
+    if (runtime->app_oat_cancel)
+        runtime->app_oat_cancel->store(true, std::memory_order_release);
+    if (runtime->app_oat_worker.joinable()) runtime->app_oat_worker.join();
     const winand::GuestFsScope fs;
     const winand::GuestGsTranslationScope gs;
     if (runtime->vm) {
@@ -2111,4 +2622,53 @@ extern "C" __declspec(dllexport) const WinAndAndroidEngineV1* WINAPI WinAndGetAn
 
 extern "C" __declspec(dllexport) const WinAndAndroidEngineV2* WINAPI WinAndGetAndroidEngineV2() {
     return &engine_v2;
+}
+
+extern "C" __declspec(dllexport) int WINAPI WinAndRunGuestElfProcessV1(
+    const wchar_t* system_root, const wchar_t* executable_path,
+    std::uint32_t argument_count, const wchar_t* const* arguments,
+    std::uint32_t environment_count, const wchar_t* const* environment,
+    wchar_t* error, std::uint32_t error_capacity) {
+    try {
+        if (!system_root || !*system_root || !executable_path || !*executable_path ||
+            !argument_count || argument_count > 4096 || !arguments || environment_count > 32768 ||
+            (environment_count && !environment))
+            return Fail(error, error_capacity, L"Invalid Android guest ELF process request.",
+                        ERROR_INVALID_PARAMETER);
+        const std::filesystem::path system(system_root);
+        const std::filesystem::path executable(executable_path);
+        std::vector<std::filesystem::path> dirs{BridgeDirectory() / L"android",
+            system / L"lib64"};
+        const auto apex_root = system / L"apex";
+        if (std::filesystem::is_directory(apex_root)) {
+            for (const auto& apex : std::filesystem::directory_iterator(apex_root))
+                if (apex.is_directory()) dirs.push_back(apex.path() / L"lib64");
+        }
+        std::sort(dirs.begin() + 1, dirs.end());
+        std::vector<std::string> guest_arguments;
+        std::vector<std::string> guest_environment;
+        guest_arguments.reserve(argument_count);
+        guest_environment.reserve(environment_count);
+        for (std::uint32_t index = 0; index < argument_count; ++index) {
+            if (!arguments[index] || ::wcsnlen(arguments[index], 1024 * 1024) >= 1024 * 1024)
+                return Fail(error, error_capacity, L"Invalid or oversized Android guest argv entry.",
+                            ERROR_INVALID_PARAMETER);
+            guest_arguments.push_back(winand::encode_text(arguments[index], winand::Encoding::Utf8));
+        }
+        for (std::uint32_t index = 0; index < environment_count; ++index) {
+            if (!environment[index] || ::wcsnlen(environment[index], 1024 * 1024) >= 1024 * 1024)
+                return Fail(error, error_capacity, L"Invalid or oversized Android guest environment entry.",
+                            ERROR_INVALID_PARAMETER);
+            guest_environment.push_back(winand::encode_text(environment[index], winand::Encoding::Utf8));
+        }
+        ArtLibraries libraries(system, dirs, {}, nullptr, nullptr, false, true);
+        libraries.LoadGuestUnwinder();
+        std::wstring start_error;
+        if (!libraries.RunGuestExecutable(executable, guest_arguments, guest_environment, start_error))
+            return Fail(error, error_capacity, start_error, ERROR_INVALID_DATA);
+        return ERROR_PROCESS_ABORTED;
+    } catch (const std::exception& exception) {
+        return Fail(error, error_capacity,
+            winand::decode_text(exception.what()), ERROR_INVALID_DATA);
+    }
 }

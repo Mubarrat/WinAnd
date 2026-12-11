@@ -28,7 +28,9 @@ struct WinAndFrameV1 {
     WinAndPixelFormatV1 format = WinAndPixelFormatV1::Bgra8;
 };
 
-enum class WinAndInputKindV1 : std::uint32_t { PointerMove, PointerButton, Wheel, Key, Text };
+enum class WinAndInputKindV1 : std::uint32_t {
+    PointerMove, PointerButton, Wheel, Key, Text, PointerLeave
+};
 enum class WinAndActivityV1 : std::uint32_t { Resume, Pause };
 
 struct WinAndInputV1 {

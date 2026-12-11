@@ -111,8 +111,7 @@ ret
         assembly += R"(.globl guest_nterp_boundary
 .type guest_nterp_boundary,@function
 guest_nterp_boundary:
-.byte 0x67, 0xf0
-mov %gs:0xe0, %rdi
+.byte 0x67, 0xf0, 0x65, 0x48, 0x8b, 0x04, 0x25, 0xe0, 0, 0, 0
 callq *%gs:0x1d8
 ret
 .size guest_nterp_boundary, .-guest_nterp_boundary
@@ -263,6 +262,9 @@ void CheckPreparation(wchar_t **argv) {
         BuildElf(nterp_boundary,clang,linker,false,false,true);
         Require(Run(native_prep,{L"aot-plan",nterp_boundary.wstring(),L"--objdump",decoder.wstring()})==0,
                 "Native AOT preparation failed to recover a GS instruction after overlapping prefix bytes");
+        const auto nterp_tls=Read(nterp_boundary.wstring()+L".winand-tls.bin");
+        Require(nterp_tls.starts_with("WATLS002") && nterp_tls.size()>112+2*115,
+                "Native AOT preparation did not retain the recovered Nterp GS load");
 
         Require(Run(native_prep,{L"fips-plan",library.wstring()})==0,
                 "Native binary FIPS preparation failed");

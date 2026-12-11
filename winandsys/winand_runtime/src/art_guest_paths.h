@@ -4,6 +4,7 @@
 #include <cctype>
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -18,6 +19,29 @@ inline bool IsWithin(const std::filesystem::path& candidate,
     if (relative.is_absolute()) return false;
     const auto first = *relative.begin();
     return first != L".." && first != L".";
+}
+
+inline std::optional<std::wstring> HostPathToGuestPath(
+    const std::filesystem::path& host_path,
+    const std::filesystem::path& data_root) {
+    if (host_path.empty()) return std::nullopt;
+    const auto candidate = std::filesystem::absolute(host_path).lexically_normal();
+    if (!data_root.empty() && data_root.is_absolute()) {
+        const auto root = std::filesystem::absolute(data_root).lexically_normal();
+        if (IsWithin(candidate, root)) {
+            const auto relative = candidate.lexically_relative(root).generic_wstring();
+            if (relative.empty() || relative.starts_with(L"../") || relative == L"..")
+                return std::nullopt;
+            return L"/data/" + relative;
+        }
+    }
+    auto generic = candidate.generic_wstring();
+    if (generic.size() < 3 || generic[1] != L':' || generic[2] != L'/')
+        return std::nullopt;
+    std::wstring guest = L"/mnt/";
+    guest.push_back(generic[0]);
+    guest.append(generic.begin() + 2, generic.end());
+    return guest;
 }
 
 inline bool HasSafeGuestComponents(std::string_view path) {
@@ -61,6 +85,12 @@ inline std::optional<std::filesystem::path> GuestAbsolutePath(
 }
 
 }  // namespace detail
+
+inline std::optional<std::wstring> HostPathToGuestPath(
+    const std::filesystem::path& host_path,
+    const std::filesystem::path& data_root) {
+    return detail::HostPathToGuestPath(host_path, data_root);
+}
 
 // Resolve only an ART OAT ELF path. The file must be inside WinAnd's data root
 // or one of the active extracted-app roots. weakly_canonical() checks existing

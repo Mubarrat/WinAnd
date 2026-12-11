@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -88,10 +89,14 @@ struct AppStartup {
     std::uint32_t activity_theme = 0;
     std::uint32_t target_sdk_version = 0;
     std::vector<std::wstring> startup_initializers;
+    std::optional<std::size_t> parallel_gc_threads;
 };
 
 bool PrepareAppDataDirectories(const std::filesystem::path& root, std::wstring& error);
 std::wstring AppDataGuestPath(std::wstring_view package_id);
+std::optional<std::string> BuildArtBootClassPath(
+    const std::filesystem::path& system, bool include_framework,
+    std::wstring& error);
 
 std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
                          void* register_framework, void** android_runtime_vm_slot,

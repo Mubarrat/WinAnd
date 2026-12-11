@@ -296,6 +296,7 @@ bool ArtInputDispatcher::Dispatch(JavaVmSession& vm, const WinAndInputV1& input,
     switch (input.kind) {
     case WinAndInputKindV1::PointerMove:
     case WinAndInputKindV1::PointerButton:
+    case WinAndInputKindV1::PointerLeave:
         return DispatchPointer(vm, input, error);
     case WinAndInputKindV1::Wheel:
         return DispatchWheel(vm, input, error);
@@ -318,7 +319,9 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
     const auto now = UptimeMillis();
     const auto pointer_event = input.kind == WinAndInputKindV1::PointerButton
         ? pointer_state_.Button(input.value, now)
-        : pointer_state_.Move(now);
+        : input.kind == WinAndInputKindV1::PointerLeave
+            ? pointer_state_.Leave(now)
+            : pointer_state_.Move(now);
     if (!pointer_event.dispatch) return true;
 
     const auto* table = *static_cast<void***>(env);
@@ -430,8 +433,7 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
         ? QueueInputEvent(vm, root, event, last_used_view_root_raw_dispatch_, error)
         : DispatchToDecor(env, decor, event,
             pointer_event.generic ? "dispatchGenericMotionEvent" : "dispatchTouchEvent",
-            pointer_event.generic ? "(Landroid/view/MotionEvent;)Z"
-                                  : "(Landroid/view/MotionEvent;)Z", error);
+            "(Landroid/view/MotionEvent;)Z", error);
     if (!dispatched) {
         Recycle(env, event, motion_class);
         return false;

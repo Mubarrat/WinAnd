@@ -198,6 +198,7 @@ std::optional<RoutedPath> route_path(const Mounts& mounts, std::string_view dire
         {"/data/data", mounts.data}, {"/data/user/0", mounts.data},
         {"/system", mounts.system}, {"/apex", apex},
         {"/tmp", mounts.temp}, {"/data/local/tmp", mounts.temp},
+        {"/data", mounts.data},
     };
     std::optional<std::wstring> host;
     // Android init normally publishes these copies from /system/etc/aconfig.

@@ -78,8 +78,17 @@ void TestUtf16Input() {
 void TestMousePointerState() {
     winand::runtime::MousePointerState pointer;
     const auto hover = pointer.Move(100);
-    Require(!hover.dispatch,
-        "An idle pointer move should not require Android's unavailable pointer-icon service");
+    Require(hover.dispatch && hover.generic && hover.action == 9 &&
+        hover.down_time == 0 && hover.button_state == 0 && pointer.hovering(),
+        "The first idle pointer move did not enter Android hover dispatch");
+    const auto hover_move = pointer.Move(105);
+    Require(hover_move.dispatch && hover_move.generic && hover_move.action == 7 &&
+        hover_move.down_time == 0 && hover_move.button_state == 0,
+        "An idle pointer move did not remain in Android hover dispatch");
+    const auto hover_exit = pointer.Leave(108);
+    Require(hover_exit.dispatch && hover_exit.generic && hover_exit.action == 10 &&
+        !pointer.hovering() && hover_exit.down_time == 0,
+        "Leaving the host window did not exit Android hover dispatch");
 
     const auto down = pointer.Button(1, 110);
     Require(down.dispatch && !down.generic && down.action == 0 && pointer.down() &&

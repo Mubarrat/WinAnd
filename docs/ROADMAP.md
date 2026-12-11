@@ -21,7 +21,11 @@ thunks as fallback. `%gs` uses AOT thunks and VEH recovery. Fused syscalls use
 direct-call bridges, while standalone sites retain VEH dispatch. BoringCrypto
 plans include mode-specific integrity hashes. APK-to-EXE builds embed prepared
 application-native artifacts, and packaged startup loads supported x86-64 APK
-libraries through the ELF loader. See the [native translation design](design/1-AOT-Translation.md)
+libraries through the ELF loader. An opt-in WinAndSys first-launch path runs
+Android-target `dex2oat64`, publishes a content-keyed ODEX/VDEX cache, translates
+and installs the app ODEX, and verifies ART loading it before Breezy's first
+frame. ART remains in `-Xint`, so compiled app methods are not yet executed;
+translating the Android boot image is the next prerequisite. See the [native translation design](design/1-AOT-Translation.md)
 for coverage, hashes, and remaining unsupported instruction forms.
 
 ### Interactive software-rendered Android Activity
@@ -63,16 +67,42 @@ reliable window/input lifecycle remain open. See the
 Packed TLS plans reduced translation-plan handling from **179.25 s to 25.89 s**
 across 296 library loads in one Breezy Weather Debug launch. The ART bridge
 maps and relocates independent ELF dependencies in bounded dependency-depth
-waves and runs initializers sequentially in dependency order. A full-launch
-performance comparison for parallel mapping remains to be measured. In one
-Debug DevTools launch, Activity `onCreate()` took 20.8 s of the 22.7 s reported
-by launcher loading, while APK class-loader setup took 62 ms. The cold launch
-latency is still a major gap.
+waves and runs initializers sequentially in dependency order. Earlier Windows
+DevTools profiles of the packaged Breezy app mapped 235
+framework images across 21 waves in 2.36–2.78 seconds with 16 workers. Full
+graph discovery took 134–137 ms, including 15–16 ms reading ELF sources. ART
+VM creation took 1.08–1.69 seconds; main-thread/context setup took 0.84–0.99
+seconds while system typeface setup took 1.05–1.20 seconds in parallel. APK
+class-loader setup took 0.53–0.56 seconds, and launcher setup took 2.38–2.94
+seconds, including 1.20–1.72 seconds in Activity `onCreate`.
+
+The DAP timing harness now avoids querying diagnostics for each line in the
+large ELF startup log. APK and native-library source preparation, measured at
+2.42 seconds in one run, now overlaps ART and framework ELF loading. Three
+repeat interpreter launches after this change reached their first frame in
+11.09–11.62 seconds, compared with 12.26–12.39 seconds before the overlap.
+The Breezy AOT gate measured 10.05 seconds on its cold cache miss and 10.54
+seconds with a validated cache hit; cache preflight took 27 ms and 326 ms,
+respectively. First-launch ODEX generation completed 108.2 seconds after the
+cold first frame, in the background. These AOT timings do not demonstrate compiled app execution:
+ART still runs with `-Xint`, so native boot-image and generated-code
+translation remain the main requirements for materially faster cold starts.
+An exploratory 32-worker profile mapped the framework in 2.70–2.75 seconds,
+within the earlier 16-worker range, so the default remains 16.
+The ART ELF profile now reports plan validation time from worker start and
+per-image creation time separately, avoiding queue wait in the plan timer.
+On a 12-core/20-logical-processor Windows host, one-run limits of 8, 12, 20,
+and 32 (the last clamped to 20) mapped the framework in 2.29, 2.53, 2.83,
+and 2.35 seconds. First-frame results varied from 10.38 to 11.36 seconds,
+so this sweep did not establish a better ELF worker default. Three profiled
+first-frame runs with eight ART parallel-GC threads had a 10.47-second median,
+versus 10.77 seconds with ART's host-sized default; the startup default is now
+capped at eight, with `runtime.loading.gc_threads` available per app.
 
 ## Current priorities
 
 1. **Replace the detached input fallback with Android window/input contracts.**
-   The full Windows Debug CTest suite passes 55/55, and Breezy's click gate
+   The full Windows Debug CTest suite passes 61/61, and Breezy's click gate
    records a newer Choreographer `doFrame` after opening SearchActivity.
    The broker now has an independently tested desktop Section/Event channel
    and task/window state model, but the framework calls are not wired into it.
@@ -90,17 +120,39 @@ latency is still a major gap.
 3. **Complete Android's window contract.** Replace the one-Window Activity
    transition workaround with correct WindowManager/Surface lifecycle support.
    The existing window route lacks an Android InputChannel.
-4. **Reduce cold startup time.** Profile Activity initialization and its Binder,
-   storage, and framework calls; optimize the measured `onCreate()` work. ART
-   JIT helps hot methods after warm-up, so it is not by itself a cold-start fix.
-5. **Build and enable patched ART JIT safely.** A pinned WSL build script and
+4. **Finish runtime-owned first-launch ODEX support.** Runtime configuration,
+   stable APK persistence, the content-addressed cache, the Android-target
+   `dex2oat64` worker, native TLS/syscall planning, interpreter fallback, cache
+   reuse, and ART ODEX loading are connected. On an AOT cache miss, Breezy now
+   reaches its first frame before ODEX generation starts; the verified cache is
+   installed on the following launch, which loads the OAT before its first
+   frame. The Windows DAP gate covers that two-launch sequence. Ordered
+   code-bearing split APKs and matching class-loader context are implemented
+   and unit-tested; the end-to-end gate still uses a single APK. The compiler
+   and cache path is opt-in. ART still runs in `-Xint`, so loading an ODEX does
+   not mean its compiled methods execute. Remaining work is translating the
+   Android boot image and generated code before compiled app execution can be
+   enabled. See the [AOT design](design/1-AOT-Translation.md).
+5. **Reduce cold startup time.** With APK/native source staging overlapped with
+   ART/framework loading, three interpreter DAP runs reached their first frame
+   in 11.09–11.62 seconds; the opt-in AOT gate measured 10.05 seconds cold and
+   10.54 seconds warm. Framework mapping remains about 3 seconds, VM creation
+   1–2 seconds, and Activity setup several more seconds. First-launch ODEX
+   compilation does not block the frame. A configurable
+   `runtime.loading.elf_workers` setting bounds mapping concurrency; testing
+   32 workers did not improve the framework mapping time over the default 16.
+   Reaching a split-second launch requires reusing initialized runtime state
+   and reducing framework/lifecycle work. Enabling JIT alone is not a
+   cold-start fix and remains blocked on boot-image and generated-code
+   translation.
+6. **Build and enable patched ART JIT safely.** A pinned WSL build script and
    manual GitHub Actions workflow are in place to produce the patched x86-64
    `libart.so` and Linux-host `dex2oat`; CMake can validate and stage those
    artifacts. The Soong build and runtime selection are not verified yet. WinAnd still
    starts ART in interpreter mode; generated code needs verified FS/GS/syscall
    behavior and publication-time integrity checks before JIT is enabled. See
    the [AOT design](design/1-AOT-Translation.md) for provenance and limits.
-6. **Expand compatibility from observed app needs.** Add Binder services,
+7. **Expand compatibility from observed app needs.** Add Binder services,
    framework behavior, input, storage, and rendering APIs as compatibility
    tests expose requirements. Current service handlers and framework behavior
    are partial, not a complete Android system server.
@@ -617,22 +669,25 @@ Activity transitions reuse one attached Window;
 general Activity lifecycle and complete window services remain incomplete.
 See the [NT namespace and Binder design](design/2-nt-namespace-binder.md).
 
-The native host creates its app window before synchronous ART startup, so the
-packaged Android `roundIcon` (falling back to `icon`) stays in the same HWND as
-the runtime initializes. The first Android frame fades over the splash after it
-arrives. DirectComposition initialization overlaps ART startup, and the
-worker waits for a surface before requesting a frame. During package startup,
+The native host prepares its app HWND and DirectComposition resources while
+hidden during ART startup. It no longer paints the packaged `roundIcon` as a
+centered splash or fades the first Activity frame over it. The host shows the
+window after presenting that first frame. The Android icon remains in the
+normal window/taskbar icon slots. DirectComposition initialization overlaps ART
+startup, and the worker waits for a surface before requesting a frame. During package startup,
 all syscall plans from the same APK share one source hash calculation and
 still check their individual expected hashes. ART
 still runs with `-Xint`: the AOSP x86-64 JIT emits GS-based
 thread accesses, but generated code does not pass through the staged ELF
 FS/GS/syscall translator. Runtime JIT code publication and verified
 translation are required before enabling JIT. JIT would improve hot-method
-execution after warm-up. Startup diagnostics split the app preparation time
-into typefaces, class loader setup, Application binding and callbacks,
-AndroidX initialization, and Activity lifecycle calls. In one Debug DevTools
-launch of Breezy Weather, Activity.onCreate took 20.8 seconds of the 22.7
-seconds reported by LoadLauncherClass. APK class loader setup took 62 ms.
+execution after warm-up. Startup diagnostics split app preparation into
+typefaces, class-loader setup, Application binding and callbacks, AndroidX
+initialization, and Activity lifecycle calls. In a recent Debug DevTools
+launch, `LoadLauncherClass` took 2.55 seconds: Activity.onCreate took 1.28
+seconds, resume took 0.39 seconds, Application.onCreate took 0.13 seconds, and
+APK class-loader setup took 0.55 seconds. The complete first-frame test took
+13.8 seconds, so substantial work remains outside those launcher milestones.
 
 After a successful VM boot, WinAnd needs to progressively implement the framework functionality required by real applications.
 

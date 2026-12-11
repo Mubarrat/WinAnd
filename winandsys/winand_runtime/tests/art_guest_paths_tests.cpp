@@ -65,6 +65,9 @@ int main() {
         app_oat.relative_path().generic_string();
     const auto outside_guest = "/mnt/" + drive.substr(0, 1) + "/" +
         outside_oat.relative_path().generic_string();
+    const auto data_package = data / L"packages" / L"org.example.app" / L"source" / L"package-0.apk";
+    const auto stable_guest = winand::runtime::HostPathToGuestPath(data_package, data);
+    const auto outside_mounted = winand::runtime::HostPathToGuestPath(outside_oat, data);
     const auto data_image = winand::runtime::ResolveGuestOatPath(
         "/data/dalvik-cache/x86_64/sample.odex", data, system, allowed);
     const auto app_image = winand::runtime::ResolveGuestOatPath(
@@ -84,6 +87,8 @@ int main() {
         !app_image || *app_image != fs::weakly_canonical(app_oat) ||
         !system_image || *system_image != fs::weakly_canonical(system_oat) ||
         !apex_image || *apex_image != fs::weakly_canonical(apex_oat) ||
-        escaped || wrong_type || outside)
+        escaped || wrong_type || outside || !stable_guest ||
+        *stable_guest != L"/data/packages/org.example.app/source/package-0.apk" ||
+        !outside_mounted || outside_mounted->empty() || outside_mounted->front() != L'/')
         throw std::runtime_error("Guest OAT path resolver accepted or rejected an invalid path");
 }

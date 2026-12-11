@@ -15,6 +15,7 @@ HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size, int& s
 HANDLE open_ea_path(const char* path, DWORD access, bool nofollow);
 HANDLE open_ea_descriptor(int fd, DWORD access);
 int errno_from_windows(DWORD error);
+bool defer_mapped_file_truncate(HANDLE file, int64_t length);
 
 struct MappingRegion {
     uintptr_t start = 0;

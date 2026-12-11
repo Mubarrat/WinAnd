@@ -1,11 +1,13 @@
 #include <Windows.h>
 #include <Psapi.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <new>
+#include <utility>
 
 #include "libc/fcntl.h"
 #include "libc/sys/mman.h"
@@ -32,11 +34,13 @@ struct Mapping {
     bool executable;
     bool flush;
     bionic::vfs::MappingRegion region;
+    HANDLE truncate_file = INVALID_HANDLE_VALUE;
 };
 
 std::mutex mapping_mutex;
 std::map<uintptr_t, Mapping> mappings;
 std::map<const void*, std::vector<bionic::vfs::MappingRegion>> loaded_images;
+std::map<std::pair<uint64_t, uint64_t>, int64_t> deferred_file_truncates;
 
 const SYSTEM_INFO& system_info() {
     static const SYSTEM_INFO info = [] {
@@ -114,6 +118,29 @@ bool release(const Mapping& mapping) {
     return VirtualFree(mapping.base, 0, MEM_RELEASE) != FALSE;
 }
 
+void close_mapping_file(const Mapping& mapping) {
+    if (mapping.truncate_file && mapping.truncate_file != INVALID_HANDLE_VALUE)
+        CloseHandle(mapping.truncate_file);
+}
+
+void apply_deferred_file_truncate(const Mapping& mapping) {
+    const auto key = std::pair{mapping.region.device, mapping.region.inode};
+    if (key.first == 0 || key.second == 0 || mapping.truncate_file == INVALID_HANDLE_VALUE)
+        return;
+    for (const auto& [address, active] : mappings) {
+        static_cast<void>(address);
+        if (active.region.device == key.first && active.region.inode == key.second)
+            return;
+    }
+    const auto pending = deferred_file_truncates.find(key);
+    if (pending == deferred_file_truncates.end()) return;
+    FILE_END_OF_FILE_INFO target{};
+    target.EndOfFile.QuadPart = pending->second;
+    if (SetFileInformationByHandle(mapping.truncate_file, FileEndOfFileInfo,
+                                   &target, sizeof(target)))
+        deferred_file_truncates.erase(pending);
+}
+
 const Mapping* containing(uintptr_t start, size_t length) {
     auto entry = mappings.upper_bound(start);
     if (entry == mappings.begin()) return nullptr;
@@ -186,15 +213,18 @@ void winand_unregister_image(const void* base) {
 
 void* mmap64(void* address, size_t length, int protection, int flags, int fd, int64_t offset) {
     constexpr int map_noreserve = 0x4000;
-    constexpr int supported = MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | map_noreserve;
+    constexpr int supported = MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED |
+                              MAP_FIXED_NOREPLACE | map_noreserve;
     const bool anonymous = (flags & MAP_ANONYMOUS) != 0;
     const bool shared = (flags & MAP_SHARED) != 0;
-    const bool fixed = (flags & MAP_FIXED_NOREPLACE) != 0;
+    const bool fixed = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0;
+    const bool no_replace = (flags & MAP_FIXED_NOREPLACE) != 0;
     const auto requested = reinterpret_cast<uintptr_t>(address);
     const auto& sys = system_info();
     size_t rounded;
     if (!round_length(length, rounded) || (protection & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) ||
-        (flags & ~supported) || shared == ((flags & MAP_PRIVATE) != 0) ||
+        (flags & ~supported) || (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) ==
+            (MAP_FIXED | MAP_FIXED_NOREPLACE) || shared == ((flags & MAP_PRIVATE) != 0) ||
         offset < 0 || offset % sys.dwPageSize || (anonymous && offset != 0) ||
         (fixed && (!address || requested % sys.dwPageSize))) return map_failure(22);
 
@@ -209,6 +239,7 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
     size_t prefix = 0;
     size_t view_length = rounded;
     uint64_t view_offset = 0;
+    uint64_t file_bytes_available = 0;
     DWORD view_access = 0;
     bionic::vfs::MappingRegion region;
     region.shared = shared;
@@ -249,6 +280,7 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
             const auto start = static_cast<uint64_t>(offset);
             const auto last_page = (size + sys.dwPageSize - 1) & ~(uint64_t{sys.dwPageSize} - 1);
             if (start >= size || rounded > last_page - start) return map_failure(22);
+            file_bytes_available = size - start;
             prefix = static_cast<size_t>(start % sys.dwAllocationGranularity);
             view_offset = start - prefix;
             const size_t available = static_cast<size_t>(size - start);
@@ -272,9 +304,80 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
     }
 
     std::lock_guard lock(mapping_mutex);
+    const Mapping* reservation = fixed && !no_replace ? containing(requested, rounded) : nullptr;
     const bool aligned_hint = address && requested >= prefix &&
                               (requested - prefix) % sys.dwAllocationGranularity == 0;
-    if (fixed && !aligned_hint) return map_failure(22);
+    const bool inside_private_reservation = reservation && !reservation->section &&
+        reinterpret_cast<uintptr_t>(reservation->base) <= requested &&
+        requested + rounded >= requested &&
+        requested + rounded <= reinterpret_cast<uintptr_t>(reservation->base) + reservation->length;
+    if (fixed && !aligned_hint && !inside_private_reservation) {
+        char trace[2]{};
+        if (GetEnvironmentVariableA("WINAND_AOT_TRACE_EXCEPTIONS", trace,
+                                    static_cast<DWORD>(sizeof(trace))) == 1 && trace[0] == '1') {
+            char message[320]{};
+            const int count = std::snprintf(message, sizeof(message),
+                "fixed mmap alignment rejected: addr=%p len=%llu prefix=%zu allocation_granularity=%lu reservation=%p section=%u\r\n",
+                address, static_cast<unsigned long long>(rounded), prefix,
+                sys.dwAllocationGranularity, static_cast<const void*>(reservation),
+                reservation ? static_cast<unsigned>(reservation->section) : 0u);
+            DWORD written = 0;
+            const HANDLE output = GetStdHandle(STD_ERROR_HANDLE);
+            if (count > 0 && output && output != INVALID_HANDLE_VALUE)
+                WriteFile(output, message, static_cast<DWORD>(count), &written, nullptr);
+        }
+        return map_failure(22);
+    }
+
+    // ART reserves an OAT ELF address range as anonymous PROT_NONE memory,
+    // then replaces page-aligned portions with MAP_PRIVATE | MAP_FIXED file
+    // mappings. Windows section views require 64 KiB allocation-granularity
+    // addresses, while Android ELF segments may be 16 KiB aligned. Materialize
+    // this private view inside WinAnd's existing reservation instead: the
+    // reservation retains ownership and the private bytes are copied from a
+    // temporary read-only section view. MAP_SHARED replacement needs different
+    // writeback semantics and is deliberately not routed through this path.
+    if (inside_private_reservation) {
+        if (shared) return map_failure(95);
+        for (auto cursor = requested; cursor < requested + rounded;) {
+            MEMORY_BASIC_INFORMATION memory{};
+            if (!VirtualQuery(reinterpret_cast<void*>(cursor), &memory, sizeof(memory)) ||
+                memory.AllocationBase != reservation->base ||
+                (memory.State != MEM_COMMIT && memory.State != MEM_RESERVE))
+                return map_failure(12);
+            cursor = std::min(requested + rounded,
+                reinterpret_cast<uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+        }
+
+        DWORD old_protection = 0;
+        if (!VirtualProtect(address, rounded, PAGE_READWRITE, &old_protection))
+            return map_failure(memory_error(GetLastError()));
+        std::memset(address, 0, rounded);
+        if (!anonymous) {
+            const auto length = static_cast<SIZE_T>(
+                std::min<uint64_t>(rounded, file_bytes_available));
+            void* source = MapViewOfFile(object.value, FILE_MAP_READ,
+                static_cast<DWORD>(view_offset >> 32), static_cast<DWORD>(view_offset), view_length);
+            if (!source) {
+                const DWORD error = GetLastError();
+                DWORD ignored = 0;
+                VirtualProtect(address, rounded, old_protection, &ignored);
+                return map_failure(memory_error(error));
+            }
+            std::memcpy(address, static_cast<const unsigned char*>(source) + prefix, length);
+            UnmapViewOfFile(source);
+        }
+        DWORD ignored = 0;
+        if (!VirtualProtect(address, rounded, page_protection(protection, false), &ignored)) {
+            const DWORD error = GetLastError();
+            VirtualProtect(address, rounded, old_protection, &ignored);
+            return map_failure(memory_error(error));
+        }
+        if ((protection & PROT_EXEC) && !FlushInstructionCache(GetCurrentProcess(), address, rounded))
+            return map_failure(memory_error(GetLastError()));
+        return address;
+    }
+
     auto allocate = [&](void* hint) -> void* {
         if (!section) {
             return VirtualAlloc(hint, rounded, MEM_RESERVE | MEM_COMMIT,
@@ -286,21 +389,41 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
     void* base = aligned_hint ? allocate(reinterpret_cast<void*>(requested - prefix)) : nullptr;
     if (!base && fixed) {
         const DWORD error = GetLastError();
-        return map_failure(error == ERROR_INVALID_ADDRESS ? 17 : memory_error(error));
+        char trace[2]{};
+        if (GetEnvironmentVariableA("WINAND_AOT_TRACE_EXCEPTIONS", trace,
+                                    static_cast<DWORD>(sizeof(trace))) == 1 && trace[0] == '1') {
+            MEMORY_BASIC_INFORMATION memory{};
+            char message[256]{};
+            const auto queried = VirtualQuery(reinterpret_cast<void*>(requested), &memory,
+                                              sizeof(memory));
+            const int count = std::snprintf(message, sizeof(message),
+                "fixed mmap failed: addr=%p len=%llu error=%lu query=%llu base=%p size=%llu state=0x%lx type=0x%lx\r\n",
+                reinterpret_cast<void*>(requested), static_cast<unsigned long long>(rounded), error,
+                static_cast<unsigned long long>(queried), memory.AllocationBase,
+                static_cast<unsigned long long>(memory.RegionSize), memory.State, memory.Type);
+            DWORD written = 0;
+            const HANDLE output = GetStdHandle(STD_ERROR_HANDLE);
+            if (count > 0 && output && output != INVALID_HANDLE_VALUE)
+                WriteFile(output, message, static_cast<DWORD>(count), &written, nullptr);
+        }
+        return map_failure(no_replace && error == ERROR_INVALID_ADDRESS ? 17 : memory_error(error));
     }
     if (!base) base = allocate(nullptr);
     if (!base) return map_failure(memory_error(GetLastError()));
     void* result = static_cast<unsigned char*>(base) + prefix;
     region.start = reinterpret_cast<uintptr_t>(result);
     region.end = region.start + rounded;
+    const HANDLE truncate_file = !anonymous && !ashmem ? file.value : INVALID_HANDLE_VALUE;
     Mapping mapping{base, rounded, section, copy, readable, writable, executable,
-                    !anonymous && !ashmem && shared, std::move(region)};
+                    !anonymous && !ashmem && shared, std::move(region), truncate_file};
+    if (truncate_file != INVALID_HANDLE_VALUE) file.value = INVALID_HANDLE_VALUE;
     if (section) {
         DWORD old;
         if ((prefix && !VirtualProtect(base, prefix, PAGE_NOACCESS, &old)) ||
             !VirtualProtect(result, rounded, page_protection(protection, copy), &old)) {
             const DWORD error = GetLastError();
             release(mapping);
+            close_mapping_file(mapping);
             return map_failure(memory_error(error));
         }
     }
@@ -308,6 +431,7 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         mappings.emplace(reinterpret_cast<uintptr_t>(result), std::move(mapping));
     } catch (const std::bad_alloc&) {
         release(mapping);
+        close_mapping_file(mapping);
         return map_failure(12);
     }
     return result;
@@ -382,7 +506,7 @@ int munmap(void* address, size_t length) {
     size_t rounded;
     const auto start = reinterpret_cast<uintptr_t>(address);
     if (start % system_info().dwPageSize || !round_length(length, rounded)) return fail(22);
-    std::lock_guard lock(mapping_mutex);
+    std::unique_lock lock(mapping_mutex);
     auto entry = mappings.upper_bound(start);
     if (entry == mappings.begin()) return fail(22);
     --entry;
@@ -398,7 +522,10 @@ int munmap(void* address, size_t length) {
         return 0;
     }
     if (!release(mapping)) return fail(memory_error(GetLastError()));
+    Mapping released = std::move(mapping);
     mappings.erase(entry);
+    apply_deferred_file_truncate(released);
+    close_mapping_file(released);
     return 0;
 }
 
@@ -506,6 +633,34 @@ int set_residency_lock(const void* address, size_t length, bool lock_pages) {
 }
 
 } // namespace
+
+namespace bionic::vfs {
+
+bool defer_mapped_file_truncate(HANDLE file, int64_t length) {
+    if (!file || file == INVALID_HANDLE_VALUE || length < 0) return false;
+    BY_HANDLE_FILE_INFORMATION identity{};
+    LARGE_INTEGER size{};
+    if (!GetFileInformationByHandle(file, &identity) || !GetFileSizeEx(file, &size) ||
+        length > size.QuadPart)
+        return false;
+    const auto key = std::pair{static_cast<uint64_t>(identity.dwVolumeSerialNumber),
+        (static_cast<uint64_t>(identity.nFileIndexHigh) << 32) | identity.nFileIndexLow};
+    if (!key.first || !key.second) return false;
+    std::lock_guard lock(::mapping_mutex);
+    bool mapped = false;
+    for (const auto& [address, mapping] : ::mappings) {
+        static_cast<void>(address);
+        if (mapping.region.device == key.first && mapping.region.inode == key.second) {
+            mapped = true;
+            break;
+        }
+    }
+    if (!mapped) return false;
+    ::deferred_file_truncates.insert_or_assign(key, length);
+    return true;
+}
+
+} // namespace bionic::vfs
 
 int mlock(const void* address, size_t length) {
     return set_residency_lock(address, length, true);

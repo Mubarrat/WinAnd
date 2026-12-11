@@ -78,6 +78,20 @@ static void check_deferred_initializers(const winand::PackageFile& dependency) {
     if (*value != 19) throw std::runtime_error("Deferred ELF constructor did not execute");
 }
 
+static void check_process_entry(const std::filesystem::path& executable_path) {
+    const winand::PackageFile executable(executable_path);
+    const winand::elf::Image image(executable.bytes(), {}, {}, "/system/bin/guest-fixture",
+        {}, winand::elf::Image::Initialization::deferred);
+    const auto entry = reinterpret_cast<std::uintptr_t>(image.EntryPoint());
+    const auto phdr = reinterpret_cast<std::uintptr_t>(image.ProgramHeaders());
+    const auto base = reinterpret_cast<std::uintptr_t>(image.MappingBase());
+    if (!entry || !phdr || !image.ProgramHeaderCount() ||
+        image.ProgramHeaderEntrySize() != sizeof(Elf64_Phdr) ||
+        entry < base || entry >= base + image.MappingSize() ||
+        phdr < base || phdr >= base + image.MappingSize())
+        throw std::runtime_error("ELF process entry metadata is missing or outside its mapping");
+}
+
 static void check_parallel_image_mapping(const winand::PackageFile& dependency) {
     constexpr size_t count = 8;
     std::array<std::unique_ptr<winand::elf::Image>, count> images;
@@ -955,13 +969,14 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 6 && std::wstring_view(argv[1]) == L"--preparation")
         return RunPreparationTests(argv);
-    if (argc != 3 && argc != 6)
+    if (argc != 4 && argc != 6 && argc != 7)
         return 1;
     try {
         // Arrange
         const winand::PackageFile file(argv[1]);
         check_missing_import_audit(file);
         const winand::PackageFile dependency_file(argv[2]);
+        check_process_entry(argv[3]);
         check_code_patch_execution(dependency_file);
         check_code_patch_rejection(dependency_file);
         check_guest_gs_patch_execution(dependency_file);
@@ -1006,7 +1021,7 @@ int wmain(int argc, wchar_t** argv) {
         check_guest_exception_bridge(module);
         check_initializers(module);
         check_stack_guard_after_kernel_transition(module);
-        if (argc == 6) check_guest_cpp_unwind(argv[3], argv[4], argv[5]);
+        if (argc == 7) check_guest_cpp_unwind(argv[4], argv[5], argv[6]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

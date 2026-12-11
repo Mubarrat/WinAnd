@@ -8,9 +8,18 @@ passes. `art_interaction` dispatches “Add a new location,” launches
 newer Choreographer `doFrame`. The detached software fallback dispatches to
 DecorView when ViewRootImpl has no input pipeline; it does not create or
 exercise a native Android `InputChannel`. The focused interaction test passed
-three consecutive runs and the full Windows Debug CTest suite passes 55/55.
-Wheel, keyboard, character, IME, and general window lifecycle coverage remains
-incomplete.
+three consecutive runs and the full Windows Debug CTest suite passes 61/61.
+Idle mouse motion now maps to `ACTION_HOVER_ENTER`, `ACTION_HOVER_MOVE`, and
+`ACTION_HOVER_EXIT` and uses the existing generic-motion dispatch path. The
+state mapping regression passes; a live application hover test is not yet
+present. Wheel, keyboard, character, IME, and general window lifecycle coverage
+remains incomplete.
+
+The native host creates its HWND and DirectComposition resources hidden while
+ART starts. It no longer paints the packaged app icon or fades the first
+Activity frame over an icon splash. The HWND is shown after its first software
+frame has been presented; the app icon remains in the normal title-bar and
+taskbar slots.
 
 Android 17 source confirms the missing boundary: attached
 `ViewRootImpl.updateBlastSurfaceIfNeeded()` creates or updates a
@@ -64,6 +73,7 @@ CPU memory.
 - `winand_framework.dll` owns a Win32 window, a D3D11 composition swap chain,
   a DirectComposition visual, and a runtime worker thread. Win32 mouse,
   wheel, keyboard, character, and IME messages are queued to that worker.
+  `WM_MOUSELEAVE` is tracked and forwarded as an explicit pointer-leave input.
 - `winand_art_bridge.dll` converts Win32 pointer, wheel, keyboard, character,
   and IME input to Android `MotionEvent` and `KeyEvent` objects. When a
   `WindowInputEventReceiver` exists it queues through `ViewRootImpl`; in the
@@ -71,6 +81,8 @@ CPU memory.
   runtime dispatches the Android event directly to DecorView. This path is
   verified for the Breezy search click but is not native
   `InputChannel`/ViewRoot input-stage delivery.
+  Idle pointer movement emits Android hover enter/move/exit events as generic
+  mouse motion; active primary-button movement remains a touch gesture.
   Printable text is committed through the focused View's `InputConnection`
   when available. The DevTools click gate passes through this fallback.
 - Same-process Activity transitions reuse the attached Window because a

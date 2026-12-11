@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <source_location>
 #include <string_view>
 #include <type_traits>
@@ -277,6 +278,50 @@ const char* BIONIC_CALL GetJavaStringChars(void*, void* string, unsigned char*) 
 }
 void BIONIC_CALL ReleaseJavaStringChars(void*, void*, const char*) {}
 
+void TestBuildArtBootClassPath() {
+    const auto root = std::filesystem::temp_directory_path() /
+        (L"winand-art-boot-class-path-" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    const auto create = [&](std::wstring_view relative) {
+        const auto path = root / relative;
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream output(path, std::ios::binary);
+        output << "test";
+        Require(static_cast<bool>(output));
+    };
+    for (const wchar_t* jar : {L"apex/com.android.art/javalib/core-oj.jar",
+                               L"apex/com.android.art/javalib/core-libart.jar",
+                               L"apex/com.android.art/javalib/okhttp.jar",
+                               L"apex/com.android.art/javalib/bouncycastle.jar",
+                               L"apex/com.android.art/javalib/apache-xml.jar",
+                               L"apex/com.android.i18n/javalib/core-icu4j.jar"})
+        create(jar);
+    std::wstring error;
+    const auto core = winand::runtime::BuildArtBootClassPath(root, false, error);
+    Require(core.has_value() && error.empty());
+    Require(core->starts_with("-Xbootclasspath:/apex/com.android.art/javalib/core-oj.jar:"));
+    Require(core->find("/apex/com.android.i18n/javalib/core-icu4j.jar") != std::string::npos);
+
+    for (const wchar_t* jar : {L"apex/com.android.conscrypt/javalib/conscrypt.jar",
+                               L"framework/framework.jar", L"framework/framework-graphics.jar",
+                               L"framework/framework-location.jar", L"framework/ext.jar",
+                               L"framework/telephony-common.jar", L"framework/voip-common.jar",
+                               L"framework/ims-common.jar",
+                               L"framework/framework-ondeviceintelligence-platform.jar"})
+        create(jar);
+    create(L"apex/com.android.wifi/javalib/framework-wifi.jar");
+    const auto framework = winand::runtime::BuildArtBootClassPath(root, true, error);
+    Require(framework.has_value() && error.empty());
+    Require(framework->find(":/system/framework/framework.jar") != std::string::npos);
+    Require(framework->ends_with(":/apex/com.android.wifi/javalib/framework-wifi.jar"));
+
+    std::filesystem::remove(root / L"framework/framework.jar");
+    const auto incomplete = winand::runtime::BuildArtBootClassPath(root, true, error);
+    Require(!incomplete.has_value() && !error.empty());
+    std::filesystem::remove_all(root, ignored);
+}
+
 } // namespace
 
 int main() {
@@ -293,6 +338,7 @@ int main() {
         L"initializer failed for another reason"));
     Require(winand::runtime::AppDataGuestPath(L"org.example.weather") ==
             L"/data/user/0/org.example.weather");
+    TestBuildArtBootClassPath();
     destroyed = 0;
     const auto app_data = std::filesystem::temp_directory_path() /
         (L"winand-app-data-" + std::to_wstring(GetCurrentProcessId()));

@@ -37,11 +37,148 @@ void RendererModeUsesPerAppConfigAndDefaultsToGpu() {
     Require(invalid_rejected, "Unsupported graphics.renderer value was accepted");
 }
 
+void AppOptimizationDefaultsToInterpreterAndAcceptsExplicitAot() {
+    const auto empty = winand::Value{winand::Value::Object{}};
+    Require(winand::runtime::OptimizationModeFromAppConfig(empty) ==
+            winand::runtime::AppOptimizationMode::interpreted,
+        "Missing runtime.optimization.mode did not default to interpreted");
+
+    const auto aot = winand::Value::deserializeJsonc(
+        LR"({"runtime":{"optimization":{"mode":"aot"}}})");
+    Require(winand::runtime::OptimizationModeFromAppConfig(aot) ==
+            winand::runtime::AppOptimizationMode::aot,
+        "Explicit AOT mode was ignored");
+
+    const auto interpreted = winand::Value::deserializeJsonc(
+        LR"({"runtime":{"optimization":{"mode":"interpreted"}}})");
+    Require(winand::runtime::OptimizationModeFromAppConfig(interpreted) ==
+            winand::runtime::AppOptimizationMode::interpreted,
+        "Explicit interpreter mode was ignored");
+}
+
+void AppOatCacheDirectoryIsOptionalAndMustBeAbsolute() {
+    const auto empty = winand::Value{winand::Value::Object{}};
+    Require(!winand::runtime::AppOatCacheDirectoryFromAppConfig(empty),
+        "Missing OAT cache directory should use the runtime default");
+
+    const auto configured = winand::Value::deserializeJsonc(
+        LR"({"runtime":{"optimization":{"cache_directory":"C:/WinAnd/oat-cache"}}})");
+    const auto path = winand::runtime::AppOatCacheDirectoryFromAppConfig(configured);
+    Require(path && path->is_absolute() &&
+            *path == std::filesystem::path(L"C:/WinAnd/oat-cache"),
+        "Configured absolute OAT cache directory was not retained");
+
+    bool relative_rejected = false;
+    try {
+        (void)winand::runtime::AppOatCacheDirectoryFromAppConfig(
+            winand::Value::deserializeJsonc(
+                LR"({"runtime":{"optimization":{"cache_directory":"cache/oat"}}})"));
+    } catch (const std::runtime_error&) {
+        relative_rejected = true;
+    }
+    Require(relative_rejected, "Relative OAT cache directory was accepted");
+
+    const auto data_root = std::filesystem::path(L"C:/Users/test/AppData/Local/WinAnd/data");
+    Require(winand::runtime::ResolveAppOatCacheDirectory(empty, data_root) ==
+            data_root / L"dalvik-cache",
+        "Default OAT cache directory was not placed under the WinAnd data root");
+    Require(winand::runtime::ResolveAppOatCacheDirectory(configured, data_root) == *path,
+        "Configured OAT cache directory did not override the default");
+
+    bool invalid_root_rejected = false;
+    try {
+        (void)winand::runtime::ResolveAppOatCacheDirectory(empty, L"relative-data");
+    } catch (const std::runtime_error&) {
+        invalid_root_rejected = true;
+    }
+    Require(invalid_root_rejected, "Relative WinAnd data root was accepted");
+}
+
+void AppOptimizationConfigRejectsMalformedValues() {
+    for (const auto* json : {
+             LR"({"runtime":{"optimization":true}})",
+             LR"({"runtime":{"optimization":{"mode":"jit"}}})",
+             LR"({"runtime":{"optimization":{"cache_directory":3}}})"}) {
+        bool rejected = false;
+        try {
+            const auto value = winand::Value::deserializeJsonc(json);
+            (void)winand::runtime::OptimizationModeFromAppConfig(value);
+            (void)winand::runtime::AppOatCacheDirectoryFromAppConfig(value);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected, "Malformed runtime.optimization config was accepted");
+    }
+}
+
+void ElfWorkerLimitIsIndependentAndBounded() {
+    const auto empty = winand::Value{winand::Value::Object{}};
+    Require(!winand::runtime::ElfWorkerLimitFromAppConfig(empty),
+        "Missing ELF worker setting should use the runtime default");
+    for (const auto workers : {1, 8, 16, 32}) {
+        const auto config = winand::Value::deserializeJsonc(
+            L"{\"runtime\":{\"loading\":{\"elf_workers\":" +
+            std::to_wstring(workers) + L"}}}");
+        const auto selected = winand::runtime::ElfWorkerLimitFromAppConfig(config);
+        Require(selected && *selected == static_cast<std::size_t>(workers),
+            "Configured ELF worker count was not applied");
+    }
+    for (const auto* json : {
+             LR"({"runtime":{"loading":true}})",
+             LR"({"runtime":{"loading":{"elf_workers":0}}})",
+             LR"({"runtime":{"loading":{"elf_workers":33}}})",
+             LR"({"runtime":{"loading":{"elf_workers":2.5}}})",
+             LR"({"runtime":{"loading":{"elf_workers":"8"}}})"}) {
+        bool rejected = false;
+        try {
+            (void)winand::runtime::ElfWorkerLimitFromAppConfig(
+                winand::Value::deserializeJsonc(json));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected, "Malformed or out-of-range ELF worker setting was accepted");
+    }
+}
+
+void ParallelGcThreadCountIsIndependentAndBounded() {
+    const auto empty = winand::Value{winand::Value::Object{}};
+    Require(!winand::runtime::ParallelGcThreadCountFromAppConfig(empty),
+        "Missing GC thread setting should use the ART default");
+    for (const auto threads : {1, 4, 16, 32}) {
+        const auto config = winand::Value::deserializeJsonc(
+            L"{\"runtime\":{\"loading\":{\"gc_threads\":" +
+            std::to_wstring(threads) + L"}}}");
+        const auto selected = winand::runtime::ParallelGcThreadCountFromAppConfig(config);
+        Require(selected && *selected == static_cast<std::size_t>(threads),
+            "Configured GC thread count was not applied");
+    }
+    for (const auto* json : {
+             LR"({"runtime":{"loading":true}})",
+             LR"({"runtime":{"loading":{"gc_threads":0}}})",
+             LR"({"runtime":{"loading":{"gc_threads":33}}})",
+             LR"({"runtime":{"loading":{"gc_threads":2.5}}})",
+             LR"({"runtime":{"loading":{"gc_threads":"4"}}})"}) {
+        bool rejected = false;
+        try {
+            (void)winand::runtime::ParallelGcThreadCountFromAppConfig(
+                winand::Value::deserializeJsonc(json));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected, "Malformed or out-of-range GC thread setting was accepted");
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         RendererModeUsesPerAppConfigAndDefaultsToGpu();
+        AppOptimizationDefaultsToInterpreterAndAcceptsExplicitAot();
+        AppOatCacheDirectoryIsOptionalAndMustBeAbsolute();
+        AppOptimizationConfigRejectsMalformedValues();
+        ElfWorkerLimitIsIndependentAndBounded();
+        ParallelGcThreadCountIsIndependentAndBounded();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

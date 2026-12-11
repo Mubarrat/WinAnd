@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -23,6 +24,8 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -30,16 +33,38 @@ using Bytes = std::vector<char>;
 struct Segment {
     uint64_t begin, end, offset;
 };
+static void Need(bool ok, const char *message);
 struct Site {
     uint64_t address, offset;
-    Bytes bytes;
+    std::array<unsigned char, 15> bytes{};
+    uint8_t size = 0;
     std::string instruction;
 };
+using SiteMap = std::unordered_map<uint64_t, Site>;
+
+static Site MakeSite(uint64_t address, uint64_t offset, std::span<const char> bytes,
+                     std::string instruction = {}) {
+    Need(bytes.size() <= 15, "decoded guest TLS instruction exceeds 15 bytes");
+    Site site{};
+    site.address = address;
+    site.offset = offset;
+    site.size = static_cast<uint8_t>(bytes.size());
+    std::transform(bytes.begin(), bytes.end(), site.bytes.begin(),
+                   [](char byte) { return static_cast<unsigned char>(byte); });
+    site.instruction = std::move(instruction);
+    return site;
+}
 
 static uint64_t ParseHex(std::string_view);
 static std::pair<std::vector<Site>, std::vector<Site>> Analyze(
     std::string_view, std::span<const char>, const std::vector<Segment>&,
-    const std::wstring&, const fs::path&);
+    const std::wstring&, const fs::path&, bool);
+static void AnalyzeDecodedLine(std::string_view, std::span<const char>,
+                               const std::vector<Segment>&, const std::wstring&,
+                               const fs::path&, SiteMap&, SiteMap&,
+                               std::vector<Site>* sequential_sites = nullptr);
+static std::pair<std::vector<Site>, std::vector<Site>> FinishAnalysis(
+    SiteMap&&, SiteMap&&);
 
 static void Need(bool ok, const char *message) {
     if (!ok)
@@ -82,7 +107,9 @@ static std::wstring FindExe(std::wstring name) {
     return path;
 }
 
-static std::string Run(const std::wstring &exe, const std::vector<std::wstring> &args) {
+static std::string Run(const std::wstring &exe, const std::vector<std::wstring> &args,
+                       std::function<void(std::string_view)> consume_line = {},
+                       bool retain_nterp_candidates = false, bool retain_all_lines = false) {
     wchar_t tmp[MAX_PATH]{};
     Need(GetTempPathW(MAX_PATH, tmp) != 0, "cannot locate temporary directory");
     wchar_t out_name[MAX_PATH]{}, err_name[MAX_PATH]{};
@@ -147,9 +174,25 @@ static std::string Run(const std::wstring &exe, const std::vector<std::wstring> 
                                  "): " + std::string(bytes.begin(), bytes.end()) +
                                  std::string(out_bytes.begin(), out_bytes.end()));
     }
-    winand::PackageFile file(out_name);
-    auto bytes = file.bytes();
-    return {bytes.begin(), bytes.end()};
+    std::ifstream decoded(out_name, std::ios::binary);
+    Need(static_cast<bool>(decoded), "cannot read llvm-objdump output");
+    std::string relevant;
+    std::string line;
+    while (std::getline(decoded, line)) {
+        if (retain_all_lines || line.find("%gs:") != std::string::npos || line.find("%fs:") != std::string::npos ||
+            line.ends_with("syscall") ||
+            (retain_nterp_candidates && (line.find("65 48") != std::string::npos ||
+                                         line.find("65 4c") != std::string::npos))) {
+            if (consume_line) {
+                consume_line(line);
+            } else {
+                relevant.append(line);
+                relevant.push_back('\n');
+            }
+        }
+    }
+    Need(decoded.eof(), "cannot read llvm-objdump output");
+    return relevant;
 }
 
 static std::vector<Segment> ExecutableSegments(std::span<const char> image) {
@@ -239,21 +282,23 @@ struct TlsRecord {
 #pragma pack(pop)
 static_assert(sizeof(TlsRecord) == 115);
 
-static std::vector<unsigned char> RelativeJump(uint64_t from, uint64_t to, unsigned char opcode = 0xe9) {
+static void AppendRelativeJump(std::vector<unsigned char>& output, uint64_t from, uint64_t to,
+                               unsigned char opcode = 0xe9) {
     Need(from <= UINT64_MAX - 5 && to <= INT64_MAX && from + 5 <= INT64_MAX, "TLS branch address overflow");
     const auto distance = static_cast<int64_t>(to) - static_cast<int64_t>(from + 5);
     Need(distance >= INT32_MIN && distance <= INT32_MAX, "TLS thunk is outside rel32 range");
-    std::vector<unsigned char> result{opcode};
+    output.push_back(opcode);
     const auto disp = static_cast<int32_t>(distance);
     const auto* raw = reinterpret_cast<const unsigned char*>(&disp);
-    result.insert(result.end(), raw, raw + sizeof(disp));
-    return result;
+    output.insert(output.end(), raw, raw + sizeof(disp));
 }
 
-static std::pair<std::vector<unsigned char>, std::vector<unsigned char>>
+static void
 TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t target, bool fs,
+            std::vector<unsigned char>& replacement, std::vector<unsigned char>& code,
             unsigned& first_fixup, unsigned& second_fixup) {
-    std::vector<unsigned char> code;
+    replacement.clear();
+    code.clear();
     auto emit = [&](std::initializer_list<unsigned char> bytes) { code.insert(code.end(), bytes); };
     auto disp = [&](uint32_t value, bool fix = false) {
         if (fix) {
@@ -297,14 +342,45 @@ TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t 
         emit({0x48,0x8d,0x64,0x24,0x80,0x41,0x53});
         load_base(14);
         emit({0x41,0x89,0xc3,0x4f,0x8b,0x34,0x1e,0x41,0x5b,0x48,0x8d,0xa4,0x24,0x80,0,0,0});
+    } else if (!fs && (encoding.size() == 10 || encoding.size() == 11) &&
+               encoding[0] == 0x65 && encoding[1] == 0xf0) {
+        const bool has_rex = encoding.size() == 11 && (encoding[2] & 0xf0) == 0x40;
+        const size_t opcode_at = has_rex ? 3 : 2;
+        const size_t modrm_at = opcode_at + 2;
+        const size_t displacement_at = modrm_at + 2;
+        Need(encoding[opcode_at] == 0x0f && encoding[opcode_at + 1] == 0xb1 &&
+             (encoding[modrm_at] & 0xc7) == 0x04 && encoding[modrm_at + 1] == 0x25 &&
+             (!has_rex || (encoding[2] & 0x03) == 0), "unsupported guest GS atomic instruction");
+        // Preserve the lock cmpxchg semantics while replacing the GS absolute
+        // slot with [TLS-base + displacement]. Save the scratch register
+        // without changing flags; push/pop preserve cmpxchg's condition codes.
+        const unsigned source = ((encoding[modrm_at] >> 3) & 7) |
+            ((has_rex && (encoding[2] & 4)) ? 8 : 0);
+        const unsigned scratch = source == 10 ? 11 : 10;
+        emit({0x41, static_cast<unsigned char>(0x50 + (scratch & 7))});
+        load_base(scratch);
+        const unsigned char rex = static_cast<unsigned char>((has_rex ? encoding[2] : 0x40) | 0x01);
+        const unsigned char modrm = static_cast<unsigned char>(
+            0x80 | (encoding[modrm_at] & 0x38) | (scratch & 7));
+        emit({0xf0, rex, 0x0f, 0xb1, modrm});
+        uint32_t displacement{};
+        std::memcpy(&displacement, encoding.data() + displacement_at, sizeof(displacement));
+        disp(displacement);
+        emit({0x41, static_cast<unsigned char>(0x58 + (scratch & 7))});
     } else {
         Need(encoding.size() >= 8 && encoding[0] == 0x65, "unsupported guest GS encoding");
         const unsigned char prefix = encoding[1];
-        const bool narrow_compare = prefix == 0x83, test = prefix == 0xf7, immediate = prefix == 0xc7,
-                   narrow_load = prefix == 0x8b, call_indirect = prefix == 0xff && encoding[2] == 0x14,
+        const bool narrow_compare = prefix == 0x83,
+                   test = prefix == 0xf7 ||
+                       ((prefix == 0x48 || prefix == 0x4c) && encoding[2] == 0xf7),
+                   immediate = prefix == 0xc7 ||
+                       ((prefix == 0x48 || prefix == 0x4c) && encoding[2] == 0xc7),
+                   narrow_load = prefix == 0x8b, rex_narrow_load = prefix == 0x44,
+                   call_indirect = prefix == 0xff && encoding[2] == 0x14,
                    push = prefix == 0xff && encoding[2] == 0x34;
         call = call_indirect;
-        const bool no_rex = narrow_compare || test || immediate || narrow_load || call_indirect || push;
+        const bool no_rex = narrow_compare || (test && prefix == 0xf7) ||
+            (immediate && prefix == 0xc7) || narrow_load || call_indirect || push;
         const bool zero_extend = prefix == 0x0f && encoding[2] == 0xb7;
         const bool word_store = prefix == 0x66 && encoding[2] == 0x89;
         const auto opcode_at = no_rex ? 1u : 2u;
@@ -312,11 +388,14 @@ TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t 
         const auto opcode = encoding.subspan(opcode_at);
         const bool compare = opcode[0] == 0x83, compare_register = opcode[0] == 0x39;
         const bool store = opcode[0] == 0x89 || immediate, load = opcode[0] == 0x8b || zero_extend;
-        const size_t length = test || immediate ? 12 : (compare && !narrow_compare ? 10 :
-            (narrow_load || call_indirect || push ? 8 : 9));
+        const bool rex_immediate = (prefix == 0x48 || prefix == 0x4c) && (test || immediate);
+        const size_t length = test || immediate ? (rex_immediate ? 13 : 12) :
+            (compare && !narrow_compare ? 10 :
+             (rex_narrow_load ? 9 : (narrow_load || call_indirect || push ? 8 : 9)));
         const bool narrow_register = compare_register && prefix == 0x44;
         Need(encoding.size() == length &&
-             (no_rex || zero_extend || word_store || narrow_register || prefix == 0x48 || prefix == 0x4c) &&
+             (no_rex || zero_extend || word_store || narrow_register || rex_narrow_load ||
+              prefix == 0x48 || prefix == 0x4c) &&
              (call_indirect || push || test || load || store || compare || compare_register) &&
              (!(test || immediate) || opcode[1] == 4) && (opcode[1] & 0xc7) == 4 && opcode[2] == 0x25 &&
              (!compare || (opcode[1] == 0x3c && (narrow_compare || prefix == 0x48))),
@@ -337,32 +416,32 @@ TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t 
         const unsigned operand = stack ? 10 : source;
         if (call_indirect) { memory(scratch,0x8b,scratch,displacement); emit({0x41,0xff,0xe3}); }
         else if (push) { memory(scratch,0x8b,scratch,displacement); emit({0x4c,0x89,0x9c,0x24,0x80,0,0,0}); }
-        else if (test || immediate) { memory(scratch,opcode[0],0,displacement,false); code.insert(code.end(),opcode.begin()+7,opcode.begin()+11); }
+        else if (test || immediate) {
+            memory(scratch, opcode[0], 0, displacement, rex_immediate);
+            code.insert(code.end(), opcode.begin() + 7, opcode.begin() + 11);
+        }
         else if (compare) { memory(scratch,0x83,7,displacement,!narrow_compare); emit({opcode[7]}); }
         else if (compare_register) memory(scratch,0x39,operand,displacement,!narrow_register);
         else if (zero_extend) memory(scratch,0xb7,source,displacement,false,true);
         else if (word_store) { emit({0x66}); memory(scratch,0x89,operand,displacement,false); }
-        else memory(scratch,store ? 0x89 : 0x8b,operand,displacement,!narrow_load);
+        else memory(scratch,store ? 0x89 : 0x8b,operand,displacement,
+                    !(narrow_load || rex_narrow_load));
         if (!load && !call_indirect) {
             if (stack) emit({0x41,0x5a});
             emit({static_cast<unsigned char>(0x41),static_cast<unsigned char>(0x58 + (scratch & 7)),
                   0x48,0x8d,0xa4,0x24,static_cast<unsigned char>(push ? 0x78 : 0x80),0,0,0});
         }
     }
-    std::vector<unsigned char> replacement;
     if (call) {
         const size_t prefix = encoding.size() - 5;
         replacement.assign(prefix, 0x90);
-        auto branch = RelativeJump(address + prefix, target, 0xe8);
-        replacement.insert(replacement.end(), branch.begin(), branch.end());
+        AppendRelativeJump(replacement, address + prefix, target, 0xe8);
     } else {
-        replacement = RelativeJump(address, target);
+        AppendRelativeJump(replacement, address, target);
         replacement.resize(encoding.size(), 0x90);
-        auto continuation = RelativeJump(target + code.size(), address + encoding.size());
-        code.insert(code.end(), continuation.begin(), continuation.end());
+        AppendRelativeJump(code, target + code.size(), address + encoding.size());
     }
     Need(code.size() <= 64 && first_fixup && second_fixup, "guest TLS thunk exceeds slot");
-    return {replacement, code};
 }
 
 static void WriteAtomic(const fs::path&, std::span<const char>);
@@ -395,37 +474,58 @@ static uint64_t MappedImageEnd(std::span<const char> image) {
 
 static std::vector<char> PackAotTls(std::span<const char> image, std::span<const Site> gs,
                                     std::span<const Site> fs_sites,
-                                    std::span<const char> translated) {
+                                    std::span<const char> translated,
+                                    bool ignore_non_tls_guest_segment_instructions = false) {
     const auto segments = ExecutableSegments(image);
     const uint64_t end = MappedImageEnd(image);
     std::vector<TlsRecord> records;
     std::vector<std::pair<uint64_t,uint64_t>> ranges;
+    records.reserve(gs.size() + fs_sites.size());
+    ranges.reserve(gs.size() + fs_sites.size());
+    std::vector<unsigned char> replacement, thunk;
+    replacement.reserve(15);
+    thunk.reserve(64);
     for (const auto [is_fs, sites] : {std::pair{false, gs}, std::pair{true, fs_sites}}) {
         uint64_t previous = 0;
         for (const auto& site : sites) {
-            Need(site.bytes.size() >= 5 && site.bytes.size() <= 15 && site.address >= previous,
+            Need(site.size >= 5 && site.size <= 15 && site.address >= previous,
                  "invalid or overlapping guest TLS site");
             const bool mapped = std::ranges::any_of(segments, [&](const Segment& s) {
-                return s.begin <= site.address && site.address + site.bytes.size() <= s.end &&
+                return s.begin <= site.address && site.address + site.size <= s.end &&
                     site.offset == s.offset + site.address - s.begin;
             });
-            Need(mapped && std::equal(site.bytes.begin(), site.bytes.end(), image.begin() + site.offset),
+            Need(mapped && std::equal(site.bytes.begin(), site.bytes.begin() + site.size,
+                                      reinterpret_cast<const unsigned char*>(image.data() + site.offset)),
                  "guest TLS source bytes do not match ELF");
             const uint64_t target = end + records.size() * 64;
             unsigned first = 0, second = 0;
-            const auto source = std::span(reinterpret_cast<const unsigned char*>(site.bytes.data()),site.bytes.size());
-            auto [replacement, thunk] = TlsTemplate(source,site.address,target,is_fs,first,second);
+            const auto source = std::span(site.bytes.data(), site.size);
+            try {
+                TlsTemplate(source, site.address, target, is_fs, replacement, thunk, first, second);
+            } catch (const std::exception& failure) {
+                if (ignore_non_tls_guest_segment_instructions && !is_fs &&
+                    std::string_view(failure.what()).starts_with("unsupported guest GS encoding"))
+                    continue;
+                std::ostringstream detail;
+                detail << failure.what() << " at 0x" << std::hex << site.address << ": "
+                       << site.instruction << " (bytes";
+                for (const auto byte : source)
+                    detail << ' ' << std::setw(2) << std::setfill('0')
+                           << static_cast<unsigned>(byte);
+                detail << ')';
+                throw std::runtime_error(detail.str());
+            }
             TlsRecord record{};
             record.address=site.address; record.target=target; record.is_fs=is_fs;
-            record.instruction_size=static_cast<uint8_t>(site.bytes.size());
+            record.instruction_size=site.size;
             record.thunk_size=static_cast<uint8_t>(thunk.size());
             record.first_fixup=static_cast<uint8_t>(first); record.second_fixup=static_cast<uint8_t>(second);
             std::copy(source.begin(),source.end(),record.original.begin());
             std::copy(replacement.begin(),replacement.end(),record.replacement.begin());
             std::copy(thunk.begin(),thunk.end(),record.thunk.begin());
             records.push_back(record);
-            ranges.emplace_back(site.address,site.address+site.bytes.size());
-            previous=site.address+site.bytes.size();
+            ranges.emplace_back(site.address,site.address+site.size);
+            previous=site.address+site.size;
         }
     }
     std::ranges::sort(ranges);
@@ -444,39 +544,34 @@ static std::vector<char> PackAotTls(std::span<const char> image, std::span<const
     return output;
 }
 
-static std::vector<Site> AnalyzeFs(std::string_view text, std::span<const char> image,
-                                   const std::vector<Segment>& segments) {
-    std::map<uint64_t, Site> result;
-    size_t cursor = 0;
-    while (cursor < text.size()) {
-        const size_t newline = text.find('\n', cursor);
-        const auto line = text.substr(cursor, newline == text.npos ? text.size() - cursor : newline - cursor);
-        cursor = newline == text.npos ? text.size() : newline + 1;
-        if (line.find("%fs:") == line.npos) continue;
+static Bytes ReadInstructionBytes(std::string_view line, size_t &cursor);
+
+static void AnalyzeFsDecodedLine(std::string_view line, std::span<const char> image,
+                                 const std::vector<Segment>& segments, SiteMap& result,
+                                 bool ignore_unsupported = false,
+                                 std::vector<Site>* sequential_sites = nullptr) {
+        if (line.find("%fs:") == line.npos && line.find("fs:") == line.npos) return;
+        if (line.find("unknown") != line.npos) return;
         const size_t colon = line.find(':');
         if (colon == line.npos) throw std::runtime_error("cannot parse decoded FS instruction");
         const auto address_text = line.substr(0, colon);
         const auto first = address_text.find_first_not_of(" \t");
-        if (first == address_text.npos) continue;
+        if (first == address_text.npos) return;
         const uint64_t address = ParseHex(address_text.substr(first));
         size_t at = colon + 1;
         while (at < line.size() && (line[at] == ' ' || line[at] == '\t')) ++at;
-        Bytes code;
-        while (at + 2 <= line.size() && std::isxdigit(static_cast<unsigned char>(line[at])) &&
-               std::isxdigit(static_cast<unsigned char>(line[at + 1]))) {
-            unsigned byte{};
-            const auto [end, error] = std::from_chars(line.data() + at, line.data() + at + 2, byte, 16);
-            if (error != std::errc{} || end != line.data() + at + 2) break;
-            code.push_back(static_cast<char>(byte));
-            at += 2;
-            if (at == line.size() || (line[at] != ' ' && line[at] != '\t')) break;
-            while (at < line.size() && (line[at] == ' ' || line[at] == '\t')) ++at;
-        }
+        Bytes code = ReadInstructionBytes(line, at);
         const auto encoding = std::span(reinterpret_cast<const unsigned char*>(code.data()),code.size());
+        // ART x86-64 code uses FS for TLS through ModRM-based loads. A moffs
+        // absolute operand has a 64-bit literal address and can appear in the
+        // compiler's inline literal pools; it is not an ART TLS slot reference.
+        if (ignore_unsupported && encoding.size() == 10 && encoding[0] == 0x64 &&
+            encoding[1] >= 0xa0 && encoding[1] <= 0xa3) return;
         if (!(encoding.size()==9 && encoding[0]==0x64 &&
               (encoding[1]==0x48 || encoding[1]==0x4c) && encoding[2]==0x8b &&
               (encoding[3]&0xc7)==4 && encoding[4]==0x25 && encoding[5]<=80 &&
               encoding[5]%8==0 && !encoding[6] && !encoding[7] && !encoding[8])) {
+            if (ignore_unsupported) return;
             std::ostringstream message;
             message << "unsupported guest FS instruction at ELF virtual address 0x" << std::hex
                     << address << ":";
@@ -495,17 +590,40 @@ static std::vector<Site> AnalyzeFs(std::string_view text, std::span<const char> 
             offset=file_offset; break;
         }
         Need(offset.has_value(),"FS instruction outside executable ELF");
-        Site site{address,*offset,std::move(code),{}};
-        auto [it,inserted]=result.emplace(address,site);
-        Need(inserted || it->second.bytes==site.bytes,"conflicting decoded FS instruction");
+        Site site = MakeSite(address, *offset, code);
+        if (sequential_sites) {
+            Need(sequential_sites->empty() || sequential_sites->back().address < address,
+                 "decoded ODEX FS sites are not in address order");
+            sequential_sites->push_back(std::move(site));
+        } else {
+            auto [it,inserted]=result.emplace(address,site);
+            Need(inserted || (it->second.size == site.size &&
+                 std::equal(it->second.bytes.begin(), it->second.bytes.begin() + site.size,
+                            site.bytes.begin())),"conflicting decoded FS instruction");
+        }
+}
+
+static std::vector<Site> AnalyzeFs(std::string_view text, std::span<const char> image,
+                                   const std::vector<Segment>& segments) {
+    SiteMap result;
+    size_t cursor = 0;
+    while (cursor < text.size()) {
+        const size_t newline = text.find('\n', cursor);
+        const auto line = text.substr(cursor, newline == text.npos ? text.size() - cursor : newline - cursor);
+        cursor = newline == text.npos ? text.size() : newline + 1;
+        AnalyzeFsDecodedLine(line, image, segments, result);
     }
     std::vector<Site> sites;
     sites.reserve(result.size());
     for (auto& [_,site] : result) sites.push_back(std::move(site));
+    std::ranges::sort(sites, {}, &Site::address);
     return sites;
 }
 
-static void PrepareAot(const fs::path& elf, std::wstring decoder) {
+static std::vector<std::pair<uint64_t, uint64_t>> ReadOatdumpCodeRanges(
+    std::istream& dump, std::span<const char> image, const std::vector<Segment>& segments);
+
+static void PrepareAot(const fs::path& elf, std::wstring decoder, const fs::path& oatdump) {
     winand::PackageFile file(elf);
     const auto image=file.bytes();
     const auto segments=ExecutableSegments(image);
@@ -522,13 +640,65 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder) {
     } snapshot_cleanup{snapshot};
     const auto decoder_image=DecoderSnapshot(image);
     WriteAtomic(snapshot,decoder_image);
-    const auto output=Run(decoder,{L"-d",snapshot.wstring()});
-    auto [gs_sites,_unused_syscalls]=Analyze(output,image,segments,decoder,snapshot);
-    auto fs_sites=AnalyzeFs(output,image,segments);
+    const bool oat_elf = elf.extension() == L".odex";
+    std::pair<std::vector<Site>, std::vector<Site>> analysis;
+    std::vector<Site> oat_fs_sites;
+    std::string output;
+    if (oat_elf) {
+        SiteMap syscalls, fs_map;
+        syscalls.reserve(1024);
+        fs_map.reserve(1024);
+        analysis.first.reserve(65536);
+        oat_fs_sites.reserve(1024);
+        Need(!oatdump.empty(), "Android ODEX planning requires method-bounded oatdump output");
+        std::ifstream dump(oatdump, std::ios::binary);
+        Need(static_cast<bool>(dump), "cannot open oatdump method-range output");
+        const auto ranges = ReadOatdumpCodeRanges(dump, image, segments);
+        Need(!ranges.empty(), "oatdump did not report compiled method code ranges");
+        size_t range_index = 0;
+        Run(decoder, {L"-D", L"-j", L".text", snapshot.wstring()},
+            [&](std::string_view line) {
+                const auto colon = line.find(':');
+                if (colon == line.npos) return;
+                auto address_text = line.substr(0, colon);
+                const auto first = address_text.find_first_not_of(" \t");
+                if (first == address_text.npos) return;
+                address_text.remove_prefix(first);
+                if (address_text.starts_with("0x") || address_text.starts_with("0X"))
+                    address_text.remove_prefix(2);
+                if (address_text.empty() || !std::all_of(address_text.begin(), address_text.end(),
+                        [](unsigned char ch) { return std::isxdigit(ch) != 0; })) return;
+                uint64_t address = 0;
+                const auto [end, error] = std::from_chars(address_text.data(),
+                    address_text.data() + address_text.size(), address, 16);
+                if (error != std::errc{} || end != address_text.data() + address_text.size()) return;
+                while (range_index < ranges.size() && ranges[range_index].second <= address)
+                    ++range_index;
+                if (range_index == ranges.size() || address < ranges[range_index].first ||
+                    address >= ranges[range_index].second) return;
+                AnalyzeDecodedLine(line, image, segments, decoder, snapshot, fs_map, syscalls,
+                                   &analysis.first);
+                AnalyzeFsDecodedLine(line, image, segments, fs_map, true, &oat_fs_sites);
+            });
+        analysis.second.reserve(syscalls.size());
+        for (auto& [_, site] : syscalls) analysis.second.push_back(std::move(site));
+        std::ranges::sort(analysis.second, {}, &Site::address);
+        std::ranges::sort(analysis.first, {}, &Site::address);
+        std::ranges::sort(oat_fs_sites, {}, &Site::address);
+    } else {
+        output = Run(decoder, {L"-d", snapshot.wstring()}, {},
+                     elf.filename()==L"libart.so");
+        analysis = Analyze(output, image, segments, decoder, snapshot,
+                           elf.filename()==L"libart.so");
+    }
+    auto& gs_sites = analysis.first;
+    [[maybe_unused]] auto& unused_syscalls = analysis.second;
+    auto fs_sites = oat_elf ? std::move(oat_fs_sites) : AnalyzeFs(output,image,segments);
+    if (oat_elf) std::cerr << "AOT ODEX TLS candidates: " << gs_sites.size() + fs_sites.size() << '\n';
     const auto syscall_result=winand::cli::PrepareApkSyscalls(image,{});
     const std::span<const char> translated=syscall_result.executable.empty() ?
         std::span<const char>(image) : std::span<const char>(syscall_result.executable);
-    const auto tls=PackAotTls(image,gs_sites,fs_sites,translated);
+    const auto tls=PackAotTls(image,gs_sites,fs_sites,translated,oat_elf);
     const fs::path syscalls_path=elf.wstring()+L".winand-syscalls.bin";
     const fs::path syscall_image=elf.wstring()+L".winand-syscalls.elf";
     const fs::path tls_path=elf.wstring()+L".winand-tls.bin";
@@ -864,18 +1034,24 @@ static Bytes ReadInstructionBytes(std::string_view line, size_t &cursor) {
         while (cursor < line.size() && line[cursor] != ' ' && line[cursor] != '\t')
             ++cursor;
         const auto token = line.substr(token_start, cursor - token_start);
-        if (token.size() != 2 || !std::isxdigit(static_cast<unsigned char>(token[0])) ||
-            !std::isxdigit(static_cast<unsigned char>(token[1]))) {
+        if (token.empty() || token.size() % 2 != 0 || (token.size() != 2 && !bytes.empty()) ||
+            !std::all_of(token.begin(), token.end(), [](unsigned char ch) {
+                return std::isxdigit(ch) != 0;
+            })) {
             cursor = token_start;
             break;
         }
-        unsigned value{};
-        const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), value, 16);
-        if (error != std::errc{} || end != token.data() + token.size()) {
-            cursor = token_start;
-            break;
+        for (size_t index = 0; index < token.size(); index += 2) {
+            unsigned value{};
+            const auto [end, error] = std::from_chars(token.data() + index,
+                token.data() + index + 2, value, 16);
+            if (error != std::errc{} || end != token.data() + index + 2) {
+                cursor = token_start;
+                return {};
+            }
+            bytes.push_back(static_cast<char>(value));
         }
-        bytes.push_back(static_cast<char>(value));
+        if (token.size() != 2) break;
     }
     return bytes;
 }
@@ -886,7 +1062,8 @@ static Site CorrectNterpInstruction(const std::wstring &decoder, const fs::path 
     start << L"0x" << std::hex << (address + 2);
     stop << L"0x" << std::hex << (address + encoding.size());
     const auto output =
-        Run(decoder, {L"-d", L"--start-address=" + start.str(), L"--stop-address=" + stop.str(), snapshot.wstring()});
+        Run(decoder, {L"-d", L"--start-address=" + start.str(), L"--stop-address=" + stop.str(), snapshot.wstring()},
+            {}, false, true);
     size_t cursor = 0;
     while (cursor < output.size()) {
         const size_t end = output.find('\n', cursor);
@@ -910,33 +1087,49 @@ static Site CorrectNterpInstruction(const std::wstring &decoder, const fs::path 
         std::string instruction(line.substr(p));
         while (!instruction.empty() && std::isspace(static_cast<unsigned char>(instruction.back())))
             instruction.pop_back();
-        if (decoded_address == address + 2 && bytes.size() == encoding.size() - 2 &&
-            std::equal(bytes.begin(), bytes.end(), encoding.begin() + 2) &&
-            instruction.find("%gs:") != std::string::npos)
-            return {decoded_address, 0, std::move(bytes), std::move(instruction)};
+        if (decoded_address != address + 2 || bytes.size() != encoding.size() - 2 ||
+            !std::equal(bytes.begin(), bytes.end(), encoding.begin() + 2))
+            continue;
+        if (instruction.find("%gs:") != std::string::npos)
+            return MakeSite(decoded_address, 0, bytes, std::move(instruction));
+        // Nterp's generated interpreter has byte sequences embedded in its
+        // executable tables. LLVM can begin decoding two bytes into a GS
+        // absolute load, interpreting the 0x65 0x48 prefixes as part of a
+        // preceding instruction. The caller only submits this form after it
+        // finds those exact prefixes inside a decoded instruction.
+        if (encoding.size() == 9 && static_cast<uint8_t>(encoding[0]) == 0x65 &&
+            (static_cast<uint8_t>(encoding[1]) == 0x48 ||
+             static_cast<uint8_t>(encoding[1]) == 0x4c) &&
+            static_cast<uint8_t>(encoding[2]) == 0x8b &&
+            (static_cast<uint8_t>(encoding[3]) & 0xc7) == 0x04 &&
+            static_cast<uint8_t>(encoding[4]) == 0x25) {
+            return MakeSite(address, 0,
+                std::span(reinterpret_cast<const char*>(encoding.data()), encoding.size()),
+                "%gs:" + instruction);
+        }
     }
-    throw std::runtime_error("cannot confirm nterp GS load instruction boundary");
+    std::ostringstream failure;
+    failure << "cannot confirm nterp GS load instruction boundary at 0x" << std::hex << address
+            << " for bytes";
+    for (const unsigned char byte : encoding)
+        failure << ' ' << std::setw(2) << std::setfill('0') << static_cast<unsigned>(byte);
+    failure << "; decoder output: " << output;
+    throw std::runtime_error(failure.str());
 }
 
-static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view text, std::span<const char> image,
-                                                               const std::vector<Segment> &segments,
-                                                               const std::wstring &decoder, const fs::path &snapshot) {
-    std::map<uint64_t, Site> gs, syscalls;
-    size_t pos = 0;
-    while (pos < text.size()) {
-        const size_t e = text.find('\n', pos);
-        auto line = text.substr(pos, e == text.npos ? text.size() - pos : e - pos);
-        pos = e == text.npos ? text.size() : e + 1;
-        if (line.find("%gs:") == line.npos && !line.ends_with("syscall"))
-            continue;
+static void AnalyzeDecodedLine(std::string_view line, std::span<const char> image,
+                               const std::vector<Segment>& segments,
+                               const std::wstring& decoder, const fs::path& snapshot,
+                               SiteMap& gs, SiteMap& syscalls,
+                               std::vector<Site>* sequential_sites) {
+    if (line.find("%gs:") == line.npos && line.find("gs:") == line.npos &&
+        !line.ends_with("syscall")) return;
         size_t c = line.find(':');
-        if (c == line.npos)
-            continue;
+        if (c == line.npos) return;
         size_t p = c + 1;
         std::string addrstr(line.substr(0, c));
         auto a0 = addrstr.find_first_not_of(" \t");
-        if (a0 == addrstr.npos)
-            continue;
+        if (a0 == addrstr.npos) return;
         uint64_t address = ParseHex(std::string_view(addrstr).substr(a0));
         Bytes code = ReadInstructionBytes(line, p);
         while (p < line.size() && (line[p] == ' ' || line[p] == '\t'))
@@ -945,15 +1138,20 @@ static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view 
         while (!instruction.empty() && std::isspace((unsigned char)instruction.back()))
             instruction.pop_back();
         const bool syscall = instruction == "syscall";
-        if (!syscall && instruction.find("%gs:") == std::string::npos)
-            continue;
+        if (!syscall && instruction.find("%gs:") == std::string::npos &&
+            instruction.find("gs:") == std::string::npos) return;
+        // Method ranges can contain inline literal pools. A real ART GS slot
+        // encoding begins with the GS prefix; decoder output that reaches GS
+        // after an unrelated segment override is a data-byte interpretation.
+        if (sequential_sites && !syscall && (code.empty() || uint8_t(code[0]) != 0x65)) return;
         if (syscall && (code.size() != 2 || uint8_t(code[0]) != 0x0f || uint8_t(code[1]) != 0x05))
             throw std::runtime_error("unsupported decoded syscall encoding");
         if (code.size() >= 5 && uint8_t(code[0]) == 0x67 && uint8_t(code[1]) == 0xf0 &&
             uint8_t(code[2]) == 0x65 && uint8_t(code[3]) == 0x48 && uint8_t(code[4]) == 0x8b) {
             auto corrected = CorrectNterpInstruction(decoder, snapshot, address, code);
             address = corrected.address;
-            code = std::move(corrected.bytes);
+            code.assign(reinterpret_cast<const char*>(corrected.bytes.data()),
+                        reinterpret_cast<const char*>(corrected.bytes.data() + corrected.size));
             instruction = std::move(corrected.instruction);
         }
         std::optional<uint64_t> fileoff;
@@ -977,19 +1175,178 @@ static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view 
                 break;
             }
         Need(fileoff.has_value(), "decoded instruction outside executable ELF");
-        Site site{address, *fileoff, std::move(code), std::move(instruction)};
+        Site site = MakeSite(address, *fileoff, code);
+        if (sequential_sites && !syscall) {
+            if (!sequential_sites->empty() && sequential_sites->back().address >= address) {
+                Need(sequential_sites->back().address == address &&
+                     sequential_sites->back().offset == site.offset &&
+                     sequential_sites->back().size == site.size &&
+                     std::equal(sequential_sites->back().bytes.begin(),
+                                sequential_sites->back().bytes.begin() + site.size,
+                                site.bytes.begin()),
+                     "conflicting or unordered ODEX GS instruction");
+                return;
+            }
+            sequential_sites->push_back(std::move(site));
+            return;
+        }
         auto &table = syscall ? syscalls : gs;
         auto [it, inserted] = table.emplace(address, site);
-        if (!inserted && (it->second.offset != site.offset || it->second.bytes != site.bytes ||
-                          it->second.instruction != site.instruction))
+        if (!inserted && (it->second.offset != site.offset || it->second.size != site.size ||
+            !std::equal(it->second.bytes.begin(), it->second.bytes.begin() + site.size,
+                        site.bytes.begin())))
             throw std::runtime_error("conflicting decoded instructions");
+}
+
+static std::vector<std::pair<uint64_t, uint64_t>> ReadOatdumpCodeRanges(
+    std::istream& dump, std::span<const char> image, const std::vector<Segment>& segments) {
+    std::vector<uint64_t> code_offsets;
+    std::string storage;
+    while (std::getline(dump, storage)) {
+        const std::string_view line(storage);
+        const auto offset_label = line.find("\"offset\":\"0x");
+        if (offset_label == line.npos) continue;
+        const auto begin = offset_label + std::string_view("\"offset\":\"0x").size();
+        const auto end = line.find('"', begin);
+        Need(end != line.npos && end != begin, "invalid oatdump JSON code offset");
+        uint64_t code_address = 0;
+        const auto [parsed_end, parse_error] = std::from_chars(
+            line.data() + begin, line.data() + end, code_address, 16);
+        Need(parse_error == std::errc{} && parsed_end == line.data() + end,
+             "invalid oatdump JSON code offset");
+        if (code_address) code_offsets.push_back(code_address);
     }
+    Need(dump.eof(), "failed while reading oatdump method ranges");
+    std::ranges::sort(code_offsets);
+    code_offsets.erase(std::unique(code_offsets.begin(), code_offsets.end()), code_offsets.end());
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ranges.reserve(code_offsets.size());
+    for (size_t index = 0; index < code_offsets.size(); ++index) {
+        const auto begin = code_offsets[index];
+        const Segment* code_segment = nullptr;
+        for (const auto& segment : segments) {
+            if (begin >= segment.begin && begin < segment.end) {
+                code_segment = &segment;
+                break;
+            }
+        }
+        Need(code_segment != nullptr, "oatdump method code is outside executable ELF segments");
+        const auto code_file_offset = code_segment->offset + begin - code_segment->begin;
+        Need(code_file_offset >= sizeof(uint32_t) && code_file_offset <= image.size(),
+             "invalid OAT method header location");
+        const auto header_offset = static_cast<size_t>(code_file_offset - sizeof(uint32_t));
+        const auto code_info_offset = ReadLE(image, header_offset, sizeof(uint32_t));
+        Need(code_info_offset >= sizeof(uint32_t) && code_info_offset <= code_file_offset,
+             "invalid OAT method CodeInfo offset");
+        const auto info_offset = static_cast<size_t>(code_file_offset - code_info_offset);
+        auto read_bits = [&](size_t& cursor, unsigned count) -> uint32_t {
+            Need(count <= 32 && cursor <= (image.size() - info_offset) * 8 &&
+                 count <= (image.size() - info_offset) * 8 - cursor,
+                 "truncated OAT CodeInfo header");
+            uint32_t value = 0;
+            for (unsigned bit = 0; bit < count; ++bit) {
+                const auto byte = static_cast<unsigned char>(image[info_offset + (cursor + bit) / 8]);
+                value |= ((byte >> ((cursor + bit) % 8)) & 1u) << bit;
+            }
+            cursor += count;
+            return value;
+        };
+        size_t bit_cursor = 0;
+        std::array<uint32_t, 7> header{};
+        for (auto& value : header) value = read_bits(bit_cursor, 4);
+        for (auto& value : header) {
+            if (value <= 11) continue;
+            value = read_bits(bit_cursor, (value - 11) * 8);
+        }
+        const auto code_size = static_cast<uint64_t>(header[1]);
+        Need(code_size && code_size <= code_segment->end - begin &&
+             begin <= std::numeric_limits<uint64_t>::max() - code_size,
+             "invalid OAT method code size");
+        ranges.emplace_back(begin, begin + code_size);
+    }
+    return ranges;
+}
+
+static std::pair<std::vector<Site>, std::vector<Site>> FinishAnalysis(
+    SiteMap&& gs, SiteMap&& syscalls) {
     std::vector<Site> a, b;
-    for (auto &[_, s] : gs)
-        a.push_back(std::move(s));
-    for (auto &[_, s] : syscalls)
-        b.push_back(std::move(s));
-    return {a, b};
+    a.reserve(gs.size());
+    b.reserve(syscalls.size());
+    for (auto& [_, site] : gs) a.push_back(std::move(site));
+    for (auto& [_, site] : syscalls) b.push_back(std::move(site));
+    std::ranges::sort(a, {}, &Site::address);
+    std::ranges::sort(b, {}, &Site::address);
+    return {std::move(a), std::move(b)};
+}
+
+static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view text, std::span<const char> image,
+                                                               const std::vector<Segment> &segments,
+                                                               const std::wstring &decoder, const fs::path &snapshot,
+                                                               bool recover_nterp) {
+    SiteMap gs, syscalls;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t e = text.find('\n', pos);
+        const auto line = text.substr(pos, e == text.npos ? text.size() - pos : e - pos);
+        pos = e == text.npos ? text.size() : e + 1;
+        AnalyzeDecodedLine(line, image, segments, decoder, snapshot, gs, syscalls);
+    }
+
+    // Recover GS loads whose prefix bytes are swallowed into a neighboring
+    // instruction by linear disassembly of Nterp's generated opcode tables.
+    // Only inspect prefix bytes inside a decoder-reported instruction, then
+    // confirm the complete absolute load independently with LLVM. App ODEX
+    // files do not contain Nterp's generated opcode tables, so avoid rescanning
+    // every embedded byte sequence there.
+    if (recover_nterp) {
+    pos = 0;
+    while (pos < text.size()) {
+        const size_t e = text.find('\n', pos);
+        const auto line = text.substr(pos, e == text.npos ? text.size() - pos : e - pos);
+        pos = e == text.npos ? text.size() : e + 1;
+        const size_t colon = line.find(':');
+        if (colon == line.npos) continue;
+        const auto address_text = line.substr(0, colon);
+        const size_t first = address_text.find_first_not_of(" \t");
+        if (first == address_text.npos ||
+            !std::all_of(address_text.begin() + static_cast<std::ptrdiff_t>(first), address_text.end(),
+                         [](unsigned char ch) { return std::isxdigit(ch) != 0; }))
+            continue;
+        const auto decoded_address = ParseHex(address_text.substr(first));
+        size_t cursor = colon + 1;
+        const Bytes decoded = ReadInstructionBytes(line, cursor);
+        for (size_t index = 1; index + 1 < decoded.size(); ++index) {
+            const auto prefix = static_cast<uint8_t>(decoded[index]);
+            const auto rex = static_cast<uint8_t>(decoded[index + 1]);
+            if (prefix != 0x65 || (rex != 0x48 && rex != 0x4c)) continue;
+            const auto address = decoded_address + index;
+            const Segment* containing = nullptr;
+            for (const auto& segment : segments) {
+                if (address >= segment.begin && address <= segment.end &&
+                    9 <= segment.end - address) {
+                    containing = &segment;
+                    break;
+                }
+            }
+            if (!containing) continue;
+            const auto file_offset = containing->offset + address - containing->begin;
+            if (file_offset > image.size() || 9 > image.size() - file_offset) continue;
+            const auto encoding = image.subspan(static_cast<size_t>(file_offset), 9);
+            if (static_cast<uint8_t>(encoding[2]) != 0x8b ||
+                (static_cast<uint8_t>(encoding[3]) & 0xc7) != 0x04 ||
+                static_cast<uint8_t>(encoding[4]) != 0x25 || gs.contains(address))
+                continue;
+            auto corrected = CorrectNterpInstruction(decoder, snapshot, address, encoding);
+            Need(corrected.address == address && corrected.size == encoding.size() &&
+                 std::equal(corrected.bytes.begin(), corrected.bytes.begin() + corrected.size,
+                            reinterpret_cast<const unsigned char*>(encoding.data())),
+                 "invalid recovered Nterp GS load");
+            corrected.offset = file_offset;
+            gs.emplace(address, std::move(corrected));
+        }
+    }
+    }
+    return FinishAnalysis(std::move(gs), std::move(syscalls));
 }
 
 static void WriteAtomic(const fs::path &destination, std::span<const char> bytes) {
@@ -1016,11 +1373,13 @@ int wmain(int argc, wchar_t **argv) {
     try {
         if (argc >= 3 && std::wstring_view(argv[1]) == L"aot-plan") {
             std::wstring decoder=L"llvm-objdump";
+            fs::path oatdump;
             for (int i=3;i<argc;++i) {
                 if (std::wstring_view(argv[i])==L"--objdump" && i+1<argc) decoder=argv[++i];
+                else if (std::wstring_view(argv[i])==L"--oatdump" && i+1<argc) oatdump=argv[++i];
                 else throw std::runtime_error("invalid AOT planner option");
             }
-            PrepareAot(argv[2],FindExe(decoder));
+            PrepareAot(argv[2],FindExe(decoder),oatdump);
             return 0;
         }
         if (argc >= 3 && std::wstring_view(argv[1]) == L"fips-plan") {

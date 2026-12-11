@@ -180,6 +180,11 @@ struct File {
     Bytes bytes;
     std::vector<Segment> segments;
     Bytes dynamic;
+    std::uint64_t entry_point;
+    std::uint64_t program_headers_address = UINT64_MAX;
+    std::uint64_t program_header_offset;
+    std::uint16_t program_header_entry_size;
+    std::uint16_t program_header_count;
     struct Tls {
         std::uint64_t address;
         std::uint64_t initialized;
@@ -193,10 +198,14 @@ struct File {
             Number(bytes, 4, 1) != 2 || Number(bytes, 5, 1) != 1 || Number(bytes, 6, 1) != 1 ||
             Number(bytes, 16, 2) != 3 || Number(bytes, 18, 2) != 62)
             throw std::runtime_error("Expected a little-endian x86-64 ELF shared object");
+        entry_point = Number(bytes, 24, 8);
         const auto count = Number(bytes, 56, 2);
-        if (!count || Number(bytes, 54, 2) != 56)
+        program_header_offset = Number(bytes, 32, 8);
+        program_header_entry_size = static_cast<std::uint16_t>(Number(bytes, 54, 2));
+        program_header_count = static_cast<std::uint16_t>(count);
+        if (!count || count > UINT16_MAX || program_header_entry_size != 56)
             throw std::runtime_error("Invalid ELF program header table");
-        headers = Slice(bytes, Number(bytes, 32, 8), count * 56);
+        headers = Slice(bytes, program_header_offset, count * 56);
         for (size_t index = 0; index < count; ++index) {
             const auto entry = headers.subspan(index * 56, 56);
             const auto type = Number(entry, 0, 4);
@@ -221,6 +230,20 @@ struct File {
                     throw std::runtime_error("Invalid ELF TLS segment");
                 Slice(bytes, offset, size);
                 tls = Tls{address, size, memory, alignment};
+            } else if (type == 6) {
+                if (program_headers_address != UINT64_MAX)
+                    throw std::runtime_error("Duplicate ELF PT_PHDR segment");
+                program_headers_address = Number(entry, 16, 8);
+            }
+        }
+        if (program_headers_address == UINT64_MAX) {
+            for (const auto& segment : segments) {
+                if (program_header_offset >= segment.offset &&
+                    program_header_offset - segment.offset <= segment.file_size &&
+                    headers.size() <= segment.file_size - (program_header_offset - segment.offset)) {
+                    program_headers_address = segment.address + program_header_offset - segment.offset;
+                    break;
+                }
             }
         }
         if (segments.empty() || dynamic.size() < 16 || dynamic.size() % 16)
@@ -413,6 +436,14 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
         for (const auto& segment : file.segments) {
             if (segment.file_size)
                 std::memcpy(base + segment.address, bytes.data() + segment.offset, static_cast<size_t>(segment.file_size));
+        }
+        if (file.entry_point && segment_at(file.entry_point, 1, 1) &&
+            file.program_headers_address != UINT64_MAX &&
+            segment_at(file.program_headers_address, file.headers.size(), 0)) {
+            entry_point_ = base + file.entry_point;
+            program_headers_ = base + file.program_headers_address;
+            program_header_entry_size_ = file.program_header_entry_size;
+            program_header_count_ = file.program_header_count;
         }
 
         const auto rela_size = file.Tag(8);

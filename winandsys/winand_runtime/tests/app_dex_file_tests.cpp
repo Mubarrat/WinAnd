@@ -52,4 +52,20 @@ int main() {
     Require(!(::GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_READONLY));
     Require(access(std::string(guest_path.begin(), guest_path.end()).c_str(), W_OK) == 0);
     Require(::DeleteFileW(path.c_str()));
+
+    const auto root = std::filesystem::path(temporary_directory) / L"winand-app-dex-test";
+    const std::string base_bytes = "base-apk-bytes";
+    const std::string split_bytes = "split-apk-bytes";
+    const auto prepared = winand::runtime::PrepareAppDexSources(root, L"org.example.app",
+        {{base_bytes.data(), base_bytes.size()}, {split_bytes.data(), split_bytes.size()}});
+    const auto repeated = winand::runtime::PrepareAppDexSources(root, L"org.example.app",
+        {{base_bytes.data(), base_bytes.size()}, {split_bytes.data(), split_bytes.size()}});
+    Require(prepared.directory == repeated.directory && prepared.files == repeated.files &&
+            prepared.files.size() == 2 && prepared.sha256.size() == 2);
+    const std::string changed_split = "changed-split-apk-bytes";
+    const auto updated = winand::runtime::PrepareAppDexSources(root, L"org.example.app",
+        {{base_bytes.data(), base_bytes.size()}, {changed_split.data(), changed_split.size()}});
+    Require(updated.directory != prepared.directory && updated.files != prepared.files);
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
 }

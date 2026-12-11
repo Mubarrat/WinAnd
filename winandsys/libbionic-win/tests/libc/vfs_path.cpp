@@ -45,6 +45,8 @@ void android_aliases_share_their_configured_host_roots() {
     const auto storage = route_path(config, "/", "/storage/emulated/0/DCIM");
     const auto data = route_path(config, "/", "/data/data/example/cache");
     const auto user = route_path(config, "/", "/data/user/0/example/cache");
+    const auto package_sources = route_path(config, "/",
+        "/data/packages/org.example.app/source/package-0.apk");
     const auto temp = route_path(config, "/", "/data/local/tmp/file");
     const auto apex = route_path(config, "/", "/apex/runtime");
     const auto packages = route_path(config, "/", "/metadata/aconfig/maps/system.package.map");
@@ -54,6 +56,8 @@ void android_aliases_share_their_configured_host_roots() {
     // Assert
     require(sdcard && storage && sdcard->host == storage->host);
     require(data && user && data->host == user->host);
+    require(package_sources && package_sources->host ==
+        LR"(\\?\C:\local\WinAnd\data\packages\org.example.app\source\package-0.apk)");
     require(temp && temp->host == LR"(\\?\C:\temp\WinAnd\file)");
     require(apex && apex->host == LR"(\\?\D:\WinAndSys\system\apex\runtime)");
     require(packages && packages->host == LR"(\\?\D:\WinAndSys\system\etc\aconfig\package.map)");

@@ -140,7 +140,7 @@ set(legacy_build_extraction_cache "${OUTPUT}.extraction-cache")
 file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/PrepareAospLibrary.cmake" worker_hash)
 # Bump this only when the selected AOSP files, their staged paths, or the
 # preparation policy changes. Cache orchestration edits do not change outputs.
-set(staged_tree_policy_version 3)
+set(staged_tree_policy_version 4)
 set(stage_identity
 	"${image_sha256}\n${extraction_key}\n${staged_tree_policy_version}\n${worker_hash}\n${PREPARE_NATIVE}\n${fips_symbols_viewer_url}")
 if(PATCHED_ART_LIBRARY)
@@ -398,7 +398,8 @@ file(READ "${art}/lib64/libart.so" elf_machine OFFSET 18 LIMIT 2 HEX)
 if(NOT elf_identity STREQUAL "7f454c460201" OR NOT elf_machine STREQUAL "3e00")
     message(FATAL_ERROR "The AOSP image must contain x86-64 ELF libart.so")
 endif()
-file(GLOB_RECURSE boot_images "${art}/boot.art" "${work}/staged/framework/boot.art")
+file(GLOB_RECURSE boot_images "${art}/boot.art" "${work}/staged/framework/boot.art"
+    "${work}/staged/framework/x86_64/boot.art")
 if(NOT boot_images)
     message(STATUS "No precompiled boot.art was found. An engine will need to generate a compatible boot image.")
 endif()
@@ -466,7 +467,9 @@ rule prepare
   description = Preparing $library
 ]=])
     file(GLOB_RECURSE guest_elf_files LIST_DIRECTORIES FALSE
-        "${work}/staged/*.so" "${work}/staged/*.odex")
+        "${work}/staged/*.so"
+        "${work}/staged/apex/com.android.art/bin/dex2oat64"
+        "${work}/staged/apex/com.android.art/bin/oatdump")
     foreach(library IN LISTS guest_elf_files)
         get_filename_component(name "${library}" NAME)
         if(name IN_LIST bionic_provided_libraries)

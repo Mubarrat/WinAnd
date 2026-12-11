@@ -153,14 +153,25 @@ constexpr float AndroidWheelDistance(int windows_delta) noexcept {
 
 class MousePointerState final {
 public:
-    MousePointerEvent Move(std::uint64_t event_time) const noexcept {
+    MousePointerEvent Move(std::uint64_t) noexcept {
         if (down_) return {2, false, 1, down_time_, true}; // ACTION_MOVE.
-        return {7, true, 0, event_time, false}; // Ignore hover until a host pointer-icon service exists.
+        if (!hovering_) {
+            hovering_ = true;
+            return {9, true, 0, 0, true}; // ACTION_HOVER_ENTER has no down time.
+        }
+        return {7, true, 0, 0, true}; // ACTION_HOVER_MOVE has no down time.
+    }
+
+    MousePointerEvent Leave(std::uint64_t) noexcept {
+        if (down_ || !hovering_) return {10, true, 0, 0, false};
+        hovering_ = false;
+        return {10, true, 0, 0, true}; // ACTION_HOVER_EXIT has no down time.
     }
 
     MousePointerEvent Button(int value, std::uint64_t event_time) noexcept {
         if (value == 1) {
             down_ = true;
+            hovering_ = false;
             down_time_ = event_time;
             return {0, false, 1, down_time_, true}; // ACTION_DOWN.
         }
@@ -180,10 +191,12 @@ public:
     }
 
     bool down() const noexcept { return down_; }
+    bool hovering() const noexcept { return hovering_; }
 
 private:
     std::uint64_t down_time_ = 0;
     bool down_ = false;
+    bool hovering_ = false;
 };
 
 class Utf16InputDecoder final {
