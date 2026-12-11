@@ -1,8 +1,8 @@
 diff --git a/compiler/optimizing/code_generator_x86_64.cc b/compiler/optimizing/code_generator_x86_64.cc
-index 5194af0..1b748db 100644
+index 7dad44afc8..b5f48226c7 100644
 --- a/compiler/optimizing/code_generator_x86_64.cc
 +++ b/compiler/optimizing/code_generator_x86_64.cc
-@@ -1230,8 +1230,9 @@ void CodeGeneratorX86_64::GenerateStaticOrDirectCall(
+@@ -1317,8 +1317,9 @@ void CodeGeneratorX86_64::GenerateStaticOrDirectCall(
        // temp = thread->string_init_entrypoint
        uint32_t offset =
            GetThreadOffset<kX86_64PointerSize>(invoke->GetStringInitEntryPoint()).Int32Value();
@@ -14,7 +14,7 @@ index 5194af0..1b748db 100644
        break;
      }
      case MethodLoadKind::kRecursive: {
-@@ -1657,7 +1658,7 @@ void CodeGeneratorX86_64::InvokeRuntimeWithoutRecordingPcInfo(int32_t entry_poin
+@@ -1744,7 +1745,7 @@ void CodeGeneratorX86_64::InvokeRuntimeWithoutRecordingPcInfo(int32_t entry_poin
  }
  
  void CodeGeneratorX86_64::GenerateInvokeRuntime(int32_t entry_point_offset) {
@@ -23,7 +23,7 @@ index 5194af0..1b748db 100644
  }
  
  namespace detail {
-@@ -1807,18 +1808,22 @@ void InstructionCodeGeneratorX86_64::GenerateMethodEntryExitHook(HInstruction* i
+@@ -2000,18 +2001,22 @@ void InstructionCodeGeneratorX86_64::GenerateMethodEntryExitHook(HInstruction* i
        Thread::TraceBufferCurrPtrOffset<kX86_64PointerSize>().SizeValue();
    int slots_required =
        instruction->IsMethodExitHook() ? kNumEntriesForWallClockExit : kNumEntriesForWallClockEntry;
@@ -53,7 +53,7 @@ index 5194af0..1b748db 100644
  
    // Record method pointer only for method enter events.
    CpuRegister method = init_entry;
-@@ -1963,16 +1968,17 @@ void CodeGeneratorX86_64::GenerateFrameEntry() {
+@@ -2156,16 +2161,17 @@ void CodeGeneratorX86_64::GenerateFrameEntry() {
  
      __ movl(CpuRegister(TMP),
              Address(CpuRegister(TMP), mirror::Class::ClinitThreadIdOffset().Int32Value()));
@@ -75,7 +75,7 @@ index 5194af0..1b748db 100644
    }
  
    __ Bind(&frame_entry_label_);
-@@ -6385,9 +6391,11 @@ void CodeGeneratorX86_64::MaybeMarkGCCard(CpuRegister temp,
+@@ -6456,9 +6462,11 @@ void CodeGeneratorX86_64::MaybeMarkGCCard(CpuRegister temp,
  
  void CodeGeneratorX86_64::MarkGCCard(CpuRegister temp, CpuRegister card, CpuRegister object) {
    // Load the address of the card table into `card`.
@@ -90,7 +90,7 @@ index 5194af0..1b748db 100644
    // Calculate the offset (in the card table) of the card corresponding to `object`.
    __ movq(temp, object);
    __ shrq(temp, Immediate(gc::accounting::CardTable::kCardShift));
-@@ -6412,18 +6420,20 @@ void CodeGeneratorX86_64::CheckGCCardIsValid(CpuRegister temp,
+@@ -6483,18 +6491,20 @@ void CodeGeneratorX86_64::CheckGCCardIsValid(CpuRegister temp,
                                               CpuRegister object) {
    NearLabel done;
    // Load the address of the card table into `card`.
@@ -117,7 +117,7 @@ index 5194af0..1b748db 100644
    __ j(kEqual, &done);
    __ int3();
    __ Bind(&done);
-@@ -6484,9 +6494,10 @@ void InstructionCodeGeneratorX86_64::GenerateSuspendCheck(HSuspendCheck* instruc
+@@ -6555,9 +6565,10 @@ void InstructionCodeGeneratorX86_64::GenerateSuspendCheck(HSuspendCheck* instruc
      DCHECK_EQ(slow_path->GetSuccessor(), successor);
    }
  
@@ -131,7 +131,7 @@ index 5194af0..1b748db 100644
    if (successor == nullptr) {
      __ j(kNotZero, slow_path->GetEntryLabel());
      __ Bind(slow_path->GetReturnLabel());
-@@ -7236,8 +7247,9 @@ void LocationsBuilderX86_64::VisitLoadException(HLoadException* load) {
+@@ -7307,8 +7318,9 @@ void LocationsBuilderX86_64::VisitLoadException(HLoadException* load) {
  }
  
  void InstructionCodeGeneratorX86_64::VisitLoadException(HLoadException* load) {
@@ -143,7 +143,7 @@ index 5194af0..1b748db 100644
  }
  
  void LocationsBuilderX86_64::VisitClearException(HClearException* clear) {
-@@ -7245,7 +7257,7 @@ void LocationsBuilderX86_64::VisitClearException(HClearException* clear) {
+@@ -7316,7 +7328,7 @@ void LocationsBuilderX86_64::VisitClearException(HClearException* clear) {
  }
  
  void InstructionCodeGeneratorX86_64::VisitClearException([[maybe_unused]] HClearException* clear) {
@@ -152,7 +152,7 @@ index 5194af0..1b748db 100644
  }
  
  void LocationsBuilderX86_64::VisitThrow(HThrow* instruction) {
-@@ -7530,9 +7542,9 @@ void InstructionCodeGeneratorX86_64::VisitInstanceOf(HInstanceOf* instruction) {
+@@ -7601,9 +7613,9 @@ void InstructionCodeGeneratorX86_64::VisitInstanceOf(HInstanceOf* instruction) {
            break;
          }
          // For Baker read barrier, take the slow path while marking.
@@ -165,7 +165,7 @@ index 5194af0..1b748db 100644
          __ j(kNotEqual, slow_path->GetEntryLabel());
        }
  
-@@ -8198,7 +8210,8 @@ void InstructionCodeGeneratorX86_64::GenerateGcRootFieldLoad(
+@@ -8191,7 +8203,8 @@ void CodeGeneratorX86_64::GenerateGcRootFieldLoad(
        // Test the `Thread::Current()->pReadBarrierMarkReg ## root.reg()` entrypoint.
        const int32_t entry_point_offset =
            Thread::ReadBarrierMarkEntryPointsOffset<kX86_64PointerSize>(root.reg());
@@ -176,10 +176,10 @@ index 5194af0..1b748db 100644
        __ j(kNotEqual, slow_path->GetEntryLabel());
        __ Bind(slow_path->GetExitLabel());
 diff --git a/compiler/optimizing/intrinsics_x86_64.cc b/compiler/optimizing/intrinsics_x86_64.cc
-index 01368ff..e4f693c 100644
+index 5fc7aaba57..d914729294 100644
 --- a/compiler/optimizing/intrinsics_x86_64.cc
 +++ b/compiler/optimizing/intrinsics_x86_64.cc
-@@ -1821,9 +1821,11 @@ void IntrinsicLocationsBuilderX86_64::VisitThreadCurrentThread(HInvoke* invoke)
+@@ -1810,9 +1810,11 @@ void IntrinsicLocationsBuilderX86_64::VisitThreadCurrentThread(HInvoke* invoke)
  
  void IntrinsicCodeGeneratorX86_64::VisitThreadCurrentThread(HInvoke* invoke) {
    CpuRegister out = invoke->GetLocations()->Out().AsCoreRegister<CpuRegister>();
@@ -194,7 +194,7 @@ index 01368ff..e4f693c 100644
  }
  
  static void GenUnsafeGet(HInvoke* invoke,
-@@ -3382,8 +3384,8 @@ void IntrinsicCodeGeneratorX86_64::VisitReferenceGetReferent(HInvoke* invoke) {
+@@ -3387,8 +3389,8 @@ void IntrinsicCodeGeneratorX86_64::VisitReferenceGetReferent(HInvoke* invoke) {
    if (codegen_->EmitReadBarrier()) {
      // Check self->GetWeakRefAccessEnabled().
      ThreadOffset64 offset = Thread::WeakRefAccessEnabledOffset<kX86_64PointerSize>();
@@ -205,7 +205,7 @@ index 01368ff..e4f693c 100644
      __ j(kNotEqual, slow_path->GetEntryLabel());
    }
  
-@@ -3486,10 +3488,10 @@ void IntrinsicCodeGeneratorX86_64::VisitThreadInterrupted(HInvoke* invoke) {
+@@ -3491,10 +3493,10 @@ void IntrinsicCodeGeneratorX86_64::VisitThreadInterrupted(HInvoke* invoke) {
    Address address = Address::Absolute
        (Thread::InterruptedOffset<kX86_64PointerSize>().Int32Value(), /* no_rip= */ true);
    NearLabel done;
@@ -219,7 +219,7 @@ index 01368ff..e4f693c 100644
    __ Bind(&done);
  }
 diff --git a/compiler/trampolines/trampoline_compiler.cc b/compiler/trampolines/trampoline_compiler.cc
-index f5f603e..989d4dc 100644
+index f5f603ebcc..989d4dc270 100644
 --- a/compiler/trampolines/trampoline_compiler.cc
 +++ b/compiler/trampolines/trampoline_compiler.cc
 @@ -187,7 +187,7 @@ static std::unique_ptr<const std::vector<uint8_t>> CreateTrampoline(ArenaAllocat
@@ -232,7 +232,7 @@ index f5f603e..989d4dc 100644
  
    __ FinalizeCode();
 diff --git a/compiler/utils/x86_64/assembler_x86_64.cc b/compiler/utils/x86_64/assembler_x86_64.cc
-index 46258c9..ac07141 100644
+index 46258c9749..ac07141a76 100644
 --- a/compiler/utils/x86_64/assembler_x86_64.cc
 +++ b/compiler/utils/x86_64/assembler_x86_64.cc
 @@ -16,6 +16,9 @@
@@ -277,7 +277,7 @@ index 46258c9..ac07141 100644
  void X86_64Assembler::AddImmediate(CpuRegister reg, const Immediate& imm) {
    int value = imm.value();
 diff --git a/compiler/utils/x86_64/assembler_x86_64.h b/compiler/utils/x86_64/assembler_x86_64.h
-index e3ffe5c..b1e860f 100644
+index e3ffe5ce95..b1e860f769 100644
 --- a/compiler/utils/x86_64/assembler_x86_64.h
 +++ b/compiler/utils/x86_64/assembler_x86_64.h
 @@ -1011,6 +1011,23 @@ class X86_64Assembler final : public Assembler {
@@ -305,7 +305,7 @@ index e3ffe5c..b1e860f 100644
    void setcc(Condition condition, CpuRegister dst);
  
 diff --git a/compiler/utils/x86_64/jni_macro_assembler_x86_64.cc b/compiler/utils/x86_64/jni_macro_assembler_x86_64.cc
-index cb64eb0..a174dfe 100644
+index cb64eb0741..a174dfe14f 100644
 --- a/compiler/utils/x86_64/jni_macro_assembler_x86_64.cc
 +++ b/compiler/utils/x86_64/jni_macro_assembler_x86_64.cc
 @@ -206,9 +206,11 @@ void X86_64JNIMacroAssembler::StoreStackPointerToThread(ThreadOffset64 thr_offs,
@@ -455,32 +455,32 @@ index cb64eb0..a174dfe 100644
  }
  
 diff --git a/runtime/art_method.cc b/runtime/art_method.cc
-index 5d9472c..cc94b4a 100644
+index 6bfbadcffb..c130ae36d7 100644
 --- a/runtime/art_method.cc
 +++ b/runtime/art_method.cc
 @@ -17,7 +17,9 @@
  #include "art_method.h"
-
+ 
  #include <algorithm>
 +#include <atomic>
  #include <cstddef>
 +#include <cstdio>
-
+ 
  #include "android-base/stringprintf.h"
-
-@@ -415,7 +417,7 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
+ 
+@@ -426,7 +428,7 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
        }
-
+ 
        // Ensure that we won't be accidentally calling quick compiled code when -Xint.
 -      if (kIsDebugBuild && runtime->GetInstrumentation()->IsForcedInterpretOnly()) {
 +      if (kIsDebugBuild && runtime->GetInstrumentation()->InterpretOnly(this)) {
          CHECK(!runtime->UseJitCompilation());
          const void* oat_quick_code =
              (IsNative() || !IsInvokable() || IsProxyMethod() || IsObsolete())
-@@ -425,6 +427,20 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
+@@ -436,6 +438,20 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
              << "Don't call compiled code when -Xint " << PrettyMethod();
        }
-
+ 
 +      if (runtime->GetInstrumentation()->AllowsCompiledAppMethods() && !IsNative() &&
 +          GetDeclaringClass()->GetClassLoader() != nullptr) {
 +        const void* oat_quick_code = GetOatMethodQuickCode(
@@ -499,10 +499,10 @@ index 5d9472c..cc94b4a 100644
        DCHECK(Runtime::IsSimulatorMode());
        CodeSimulator* simulator = Thread::Current()->GetSimExecutor();
 diff --git a/runtime/class_linker.cc b/runtime/class_linker.cc
-index 4b3c667..f10f0a7 100644
+index eaff8061e1..199e36100a 100644
 --- a/runtime/class_linker.cc
 +++ b/runtime/class_linker.cc
-@@ -4428,15 +4428,15 @@ void ClassLinker::LoadClassHelper::FillMethods(ObjPtr<mirror::Class> klass,
+@@ -4591,15 +4591,15 @@ void ClassLinker::LoadClassHelper::FillMethods(ObjPtr<mirror::Class> klass,
    static constexpr size_t kMethodAlignment = ArtMethod::Alignment(kPointerSize);
    static constexpr size_t kMethodSize = ArtMethod::Size(kPointerSize);
    instrumentation::Instrumentation* instr = nullptr;
@@ -521,19 +521,19 @@ index 4b3c667..f10f0a7 100644
      dst->SetAccessFlags(access_flags);
      dst->SetDexMethodIndex(src.dex_method_index);
 diff --git a/runtime/instrumentation-inl.h b/runtime/instrumentation-inl.h
-index 3b035ea..10e3fd9 100644
+index 3b035ea71b..10e3fd9e5f 100644
 --- a/runtime/instrumentation-inl.h
 +++ b/runtime/instrumentation-inl.h
 @@ -81,8 +81,8 @@ inline const void* Instrumentation::GetInitialEntrypoint(uint32_t method_access_
  }
-
+ 
  
 -inline bool Instrumentation::InitialEntrypointNeedsInstrumentationStubs() {
 -  return IsForcedInterpretOnly() || EntryExitStubsInstalled();
 +inline bool Instrumentation::InitialEntrypointNeedsInstrumentationStubs(ArtMethod* method) {
 +  return InterpretOnly(method) || EntryExitStubsInstalled();
  }
-
+ 
  inline void Instrumentation::InitializeMethodsCode(ArtMethod* method,
 @@ -98,7 +98,7 @@ inline void Instrumentation::InitializeMethodsCode(ArtMethod* method,
      // but the resolved status is always kept (as "resolved erroneous" if needed).
@@ -545,10 +545,10 @@ index 3b035ea..10e3fd9 100644
            method->IsNative() ? GetQuickGenericJniStub() : GetQuickToInterpreterBridge();
        CHECK_EQ(entrypoint, expected) << method->PrettyMethod() << " " << method->IsNative();
 diff --git a/runtime/instrumentation.cc b/runtime/instrumentation.cc
-index 1e90935..eca6f98 100644
+index 4818f9656b..e86d620ccd 100644
 --- a/runtime/instrumentation.cc
 +++ b/runtime/instrumentation.cc
-@@ -110,6 +110,7 @@ Instrumentation::Instrumentation()
+@@ -111,6 +111,7 @@ Instrumentation::Instrumentation()
      : run_exit_hooks_(false),
        instrumentation_level_(InstrumentationLevel::kInstrumentNothing),
        forced_interpret_only_(false),
@@ -556,7 +556,7 @@ index 1e90935..eca6f98 100644
        have_method_entry_listeners_(0),
        have_method_exit_listeners_(0),
        have_method_unwind_listeners_(false),
-@@ -312,7 +313,17 @@ bool Instrumentation::InterpretOnly(ArtMethod* method) REQUIRES_SHARED(Locks::mu
+@@ -292,7 +293,17 @@ bool Instrumentation::InterpretOnly(ArtMethod* method) REQUIRES_SHARED(Locks::mu
    if (method->IsNative()) {
      return false;
    }
@@ -573,11 +573,11 @@ index 1e90935..eca6f98 100644
 +  ObjPtr<mirror::Class> declaring_class = method->GetDeclaringClass();
 +  return declaring_class == nullptr || declaring_class->GetClassLoader() == nullptr;
  }
-
+ 
  static bool CanUseNterp(ArtMethod* method) REQUIRES_SHARED(Locks::mutator_lock_) {
-@@ -364,7 +375,7 @@ void Instrumentation::ReinitializeMethodsCode(ArtMethod* method) {
+@@ -344,7 +355,7 @@ void Instrumentation::ReinitializeMethodsCode(ArtMethod* method) {
    }
-
+ 
    // Use instrumentation entrypoints if instrumentation is installed.
 -  if (UNLIKELY(EntryExitStubsInstalled() || IsForcedInterpretOnly() || IsDeoptimized(method))) {
 +  if (UNLIKELY(EntryExitStubsInstalled() || InterpretOnly(method))) {
@@ -585,27 +585,27 @@ index 1e90935..eca6f98 100644
          method, method->IsNative() ? GetQuickGenericJniStub() : GetQuickToInterpreterBridge());
      return;
 diff --git a/runtime/instrumentation.h b/runtime/instrumentation.h
-index c37c883..09d908b 100644
+index 85f5042ad6..1645294fe5 100644
 --- a/runtime/instrumentation.h
 +++ b/runtime/instrumentation.h
-@@ -341,11 +341,11 @@ class Instrumentation {
+@@ -344,11 +344,11 @@ class Instrumentation {
    const void* GetInitialEntrypoint(uint32_t method_access_flags, const void* aot_code);
-
+ 
    // Check if the best initial entrypoint needs to be overridden with stubs.
 -  bool InitialEntrypointNeedsInstrumentationStubs()
 +  bool InitialEntrypointNeedsInstrumentationStubs(ArtMethod* method)
        REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(Roles::uninterruptible_);
-
+ 
    // Initialize the method's entrypoint with aot code or runtime stub.
 -  // The caller must check and apply `InitialEntrypointNeedsInstrumentationStubs()`
 +  // The caller must check and apply `InitialEntrypointNeedsInstrumentationStubs(method)`
    // in the same `Roles::uninterruptible_` section of code.
    void InitializeMethodsCode(ArtMethod* method, const void* entrypoint, PointerSize pointer_size)
        REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(Roles::uninterruptible_);
-@@ -376,6 +376,11 @@ class Instrumentation {
+@@ -379,6 +379,11 @@ class Instrumentation {
      forced_interpret_only_ = true;
    }
-
+ 
 +  void ForceInterpretOnlyForBootImageMethods() {
 +    forced_interpret_only_ = true;
 +    allow_compiled_app_methods_ = true;
@@ -614,10 +614,10 @@ index c37c883..09d908b 100644
    bool EntryExitStubsInstalled() const {
      return instrumentation_level_ == InstrumentationLevel::kInstrumentWithEntryExitHooks ||
             instrumentation_level_ == InstrumentationLevel::kInstrumentWithInterpreter;
-@@ -395,6 +400,10 @@ class Instrumentation {
+@@ -398,6 +403,10 @@ class Instrumentation {
      return forced_interpret_only_;
    }
-
+ 
 +  bool AllowsCompiledAppMethods() const {
 +    return allow_compiled_app_methods_;
 +  }
@@ -625,10 +625,10 @@ index c37c883..09d908b 100644
    bool RunExitHooks() const {
      return run_exit_hooks_;
    }
-@@ -732,6 +741,9 @@ class Instrumentation {
+@@ -739,6 +748,9 @@ class Instrumentation {
    // Did the runtime request we only run in the interpreter? ie -Xint mode.
    bool forced_interpret_only_;
-
+ 
 +  // Under WinAnd's -Xint mode, allow verified app-loader OAT methods while boot methods stay interpreted.
 +  bool allow_compiled_app_methods_;
 +
@@ -636,7 +636,7 @@ index c37c883..09d908b 100644
    // implementation of fast trace listeners more efficient by JITing the code to handle fast trace
    // events. We use a uint8_t (and not bool) to encode if there are none / fast / slow listeners.
 diff --git a/runtime/parsed_options.cc b/runtime/parsed_options.cc
-index cd3853c..192123d 100644
+index 8e20c4b5a6..563ec50fb2 100644
 --- a/runtime/parsed_options.cc
 +++ b/runtime/parsed_options.cc
 @@ -139,6 +139,9 @@ std::unique_ptr<RuntimeParser> ParsedOptions::MakeParser(bool ignore_unrecognize
@@ -649,10 +649,10 @@ index cd3853c..192123d 100644
        .SetCategory("Dalvik")
        .Define("-Xzygote")
            .WithHelp("Start as zygote")
-@@ -706,6 +709,11 @@ bool ParsedOptions::DoParse(const RuntimeOptions& options,
+@@ -709,6 +712,11 @@ bool ParsedOptions::DoParse(const RuntimeOptions& options,
      args.Set(M::UseJitCompilation, false);
    }
-
+ 
 +  if (args.GetOrDefault(M::WinAndAppOatExecution) && !args.GetOrDefault(M::Interpret)) {
 +    Usage("-Xwinand-app-oat requires -Xint so boot-image methods remain interpreted\n");
 +    UNREACHABLE();
@@ -662,13 +662,13 @@ index cd3853c..192123d 100644
    const char* env_bcp = getenv("BOOTCLASSPATH");
    if (env_bcp != nullptr) {
 diff --git a/runtime/parsed_options_test.cc b/runtime/parsed_options_test.cc
-index 1107544..f345cb0 100644
+index 110754405a..f345cb0cc5 100644
 --- a/runtime/parsed_options_test.cc
 +++ b/runtime/parsed_options_test.cc
 @@ -152,6 +152,17 @@ TEST_F(ParsedOptionsTest, ParsedOptionsGenerationalCC) {
    ASSERT_TRUE(xgc.generational_gc);
  }
-
+ 
 +TEST_F(ParsedOptionsTest, ParsedOptionsWinAndAppOatExecution) {
 +  RuntimeOptions options;
 +  options.push_back(std::make_pair("-Xint", nullptr));
@@ -682,23 +682,23 @@ index 1107544..f345cb0 100644
 +
  TEST_F(ParsedOptionsTest, ParsedOptionsInstructionSet) {
    using Opt = RuntimeArgumentMap;
-
+ 
 diff --git a/runtime/runtime.cc b/runtime/runtime.cc
-index ea10528..ad4050a 100644
+index 0a422f1bdf..1468853dfb 100644
 --- a/runtime/runtime.cc
 +++ b/runtime/runtime.cc
-@@ -1831,6 +1831,9 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+@@ -1845,6 +1845,9 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
    if (runtime_options.GetOrDefault(Opt::Interpret)) {
      GetInstrumentation()->ForceInterpretOnly();
    }
 +  if (runtime_options.GetOrDefault(Opt::WinAndAppOatExecution)) {
 +    GetInstrumentation()->ForceInterpretOnlyForBootImageMethods();
 +  }
-
+ 
    zygote_max_failed_boots_ = runtime_options.GetOrDefault(Opt::ZygoteMaxFailedBoots);
    experimental_flags_ = runtime_options.GetOrDefault(Opt::Experimental);
 diff --git a/runtime/runtime_options.def b/runtime/runtime_options.def
-index e3cb8af..5a5209b 100644
+index d4bb303bce..7d94ad8f8d 100644
 --- a/runtime/runtime_options.def
 +++ b/runtime/runtime_options.def
 @@ -110,6 +110,7 @@ RUNTIME_OPTIONS_KEY (std::string,         JniTrace)

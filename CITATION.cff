@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: >-
+  If you use WinAnd in your work, please cite this repository.
+title: WinAnd
+type: software
+authors:
+  - family-names: Hasan
+    given-names: Mubarrat
+    email: contact@mubarrat.com
+repository-code: 'https://github.com/Mubarrat/WinAnd'
+license: MIT
+abstract: >-
+  WinAnd packages Android apps as Windows executables and provides a
+  Windows-native compatibility runtime for Android x86-64 code.
