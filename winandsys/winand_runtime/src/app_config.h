@@ -18,6 +18,11 @@ enum class AppOptimizationMode {
     aot,
 };
 
+struct AppOptimization {
+    bool aot = false;
+    bool jit = false;
+};
+
 enum class AppGcCollector {
     cc,
     cmc,
@@ -25,6 +30,7 @@ enum class AppGcCollector {
 
 AppGraphicsMode GraphicsModeFromAppConfig(const winand::Value& config);
 AppOptimizationMode OptimizationModeFromAppConfig(const winand::Value& config);
+AppOptimization OptimizationFromAppConfig(const winand::Value& config);
 std::optional<std::filesystem::path> AppOatCacheDirectoryFromAppConfig(
     const winand::Value& config);
 std::filesystem::path ResolveAppOatCacheDirectory(

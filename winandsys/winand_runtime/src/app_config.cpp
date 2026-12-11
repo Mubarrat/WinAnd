@@ -2,6 +2,8 @@
 
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <cmath>
 
 namespace winand::runtime {
@@ -61,6 +63,28 @@ AppOptimizationMode OptimizationModeFromAppConfig(const winand::Value& config) {
     if (*mode == L"aot") return AppOptimizationMode::aot;
     throw std::runtime_error(
         "App config 'runtime.optimization.mode' must be 'interpreted' or 'aot'");
+}
+
+AppOptimization OptimizationFromAppConfig(const winand::Value& config) {
+    AppOptimization result;
+    switch (OptimizationModeFromAppConfig(config)) {
+        case AppOptimizationMode::interpreted: break;
+        case AppOptimizationMode::aot: result.aot = true; break;
+    }
+    const auto* optimization = OptimizationConfig(config);
+    if (!optimization) return result;
+    for (const auto& [key, destination] : {
+             std::pair{std::wstring_view(L"aot"), &result.aot},
+             std::pair{std::wstring_view(L"jit"), &result.jit}}) {
+        const auto* value = optimization->lookup({key});
+        if (!value) continue;
+        const auto* enabled = std::get_if<bool>(&value->data);
+        if (!enabled)
+            throw std::runtime_error(
+                "App config 'runtime.optimization.aot' and 'jit' values must be booleans");
+        *destination = *enabled;
+    }
+    return result;
 }
 
 std::optional<std::filesystem::path> AppOatCacheDirectoryFromAppConfig(

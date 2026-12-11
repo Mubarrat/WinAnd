@@ -50,6 +50,11 @@ EXPORTS
     open64
     openat
     openat64
+    posix_fadvise
+    posix_fadvise64
+    winand_register_guest_jit_code_range
+    winand_unregister_guest_jit_code_range
+    winand_is_guest_code_range
     dup
     dup2
     dup3

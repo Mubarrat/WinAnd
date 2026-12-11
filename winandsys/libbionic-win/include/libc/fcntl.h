@@ -37,6 +37,12 @@
 #define F_WRLCK 1
 #define F_UNLCK 2
 #define FALLOC_FL_KEEP_SIZE 1
+#define POSIX_FADV_NORMAL 0
+#define POSIX_FADV_RANDOM 1
+#define POSIX_FADV_SEQUENTIAL 2
+#define POSIX_FADV_WILLNEED 3
+#define POSIX_FADV_DONTNEED 4
+#define POSIX_FADV_NOREUSE 5
 
 struct bionic_flock {
     int16_t l_type;
@@ -61,6 +67,8 @@ BIONIC_API int fallocate(int fd, int mode, int64_t offset, int64_t length);
 BIONIC_API int fallocate64(int fd, int mode, int64_t offset, int64_t length);
 BIONIC_API int posix_fallocate(int fd, int64_t offset, int64_t length);
 BIONIC_API int posix_fallocate64(int fd, int64_t offset, int64_t length);
+BIONIC_API int posix_fadvise(int fd, int64_t offset, int64_t length, int advice);
+BIONIC_API int posix_fadvise64(int fd, int64_t offset, int64_t length, int advice);
 
 #ifdef __cplusplus
 }

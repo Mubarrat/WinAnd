@@ -32,6 +32,9 @@ extern "C" {
 
 typedef int (BIONIC_CALL *winand_phdr_callback)(struct dl_phdr_info*, size_t, void*);
 BIONIC_API int dl_iterate_phdr(winand_phdr_callback callback, void* data);
+BIONIC_API int winand_register_guest_jit_code_range(const void* begin, size_t size);
+BIONIC_API void winand_unregister_guest_jit_code_range(const void* begin, size_t size);
+BIONIC_API bool winand_is_guest_code_range(uintptr_t pc, size_t length);
 
 #ifdef __cplusplus
 }

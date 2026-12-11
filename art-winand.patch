@@ -635,26 +635,141 @@ index 85f5042ad6..1645294fe5 100644
    // For method entry / exit events, we maintain fast trace listeners in a separate list to make
    // implementation of fast trace listeners more efficient by JITing the code to handle fast trace
    // events. We use a uint8_t (and not bool) to encode if there are none / fast / slow listeners.
+diff --git a/runtime/jit/jit_memory_region.cc b/runtime/jit/jit_memory_region.cc
+index 5b12316271..176913b82b 100644
+--- a/runtime/jit/jit_memory_region.cc
++++ b/runtime/jit/jit_memory_region.cc
+@@ -19,6 +19,8 @@
+ #include <fcntl.h>
+ #include <unistd.h>
+ 
++#include <utility>
++
+ #include <android-base/unique_fd.h>
+ #include <log/log.h>
+ #include "base/bit_utils.h"  // For RoundDown, RoundUp
+@@ -34,9 +36,45 @@
+ 
+ using android::base::unique_fd;
+ 
++extern "C" int winand_register_guest_jit_code_range(const void* begin, size_t size)
++    __attribute__((weak));
++extern "C" void winand_unregister_guest_jit_code_range(const void* begin, size_t size)
++    __attribute__((weak));
++
+ namespace art HIDDEN {
+ namespace jit {
+ 
++JitMemoryRegion::~JitMemoryRegion() {
++  if (registered_exec_begin_ != nullptr && winand_unregister_guest_jit_code_range != nullptr) {
++    winand_unregister_guest_jit_code_range(registered_exec_begin_, exec_pages_.Size());
++  }
++}
++
++JitMemoryRegion& JitMemoryRegion::operator=(JitMemoryRegion&& other) noexcept {
++  if (this == &other) return *this;
++  if (registered_exec_begin_ != nullptr && winand_unregister_guest_jit_code_range != nullptr) {
++    winand_unregister_guest_jit_code_range(registered_exec_begin_, exec_pages_.Size());
++  }
++  initial_capacity_ = other.initial_capacity_;
++  max_capacity_ = other.max_capacity_;
++  current_capacity_ = other.current_capacity_;
++  data_end_ = other.data_end_;
++  exec_end_ = other.exec_end_;
++  used_memory_for_code_ = other.used_memory_for_code_;
++  used_memory_for_data_ = other.used_memory_for_data_;
++  data_pages_ = std::move(other.data_pages_);
++  writable_data_pages_ = std::move(other.writable_data_pages_);
++  exec_pages_ = std::move(other.exec_pages_);
++  non_exec_pages_ = std::move(other.non_exec_pages_);
++  data_mspace_ = other.data_mspace_;
++  exec_mspace_ = other.exec_mspace_;
++  registered_exec_begin_ = other.registered_exec_begin_;
++  other.data_mspace_ = nullptr;
++  other.exec_mspace_ = nullptr;
++  other.registered_exec_begin_ = nullptr;
++  return *this;
++}
++
+ // Data cache will be half of the capacity
+ // Code cache will be the other half of the capacity.
+ // TODO: Make this adjustable. Currently must be 2. JitCodeCache relies on that.
+@@ -296,6 +334,17 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
+     exec_mspace_ = nullptr;
+     SetFootprintLimit(current_capacity_);
+   }
++  if (exec_pages_.IsValid()) {
++    if (winand_register_guest_jit_code_range == nullptr) {
++      *error_msg = "WinAnd JIT code range registration is unavailable";
++      return false;
++    }
++    if (winand_register_guest_jit_code_range(exec_pages_.Begin(), exec_pages_.Size()) != 0) {
++      *error_msg = "Failed to register the ART JIT code cache with WinAnd TLS recovery";
++      return false;
++    }
++    registered_exec_begin_ = exec_pages_.Begin();
++  }
+   return true;
+ }
+ 
+diff --git a/runtime/jit/jit_memory_region.h b/runtime/jit/jit_memory_region.h
+index 7391541f07..017d901e1d 100644
+--- a/runtime/jit/jit_memory_region.h
++++ b/runtime/jit/jit_memory_region.h
+@@ -65,6 +65,11 @@ class JitMemoryRegion {
+         data_mspace_(nullptr),
+         exec_mspace_(nullptr) {}
+ 
++  ~JitMemoryRegion();
++
++  JitMemoryRegion& operator=(JitMemoryRegion&& other) noexcept
++      REQUIRES(Locks::jit_lock_);
++
+   bool Initialize(size_t initial_capacity,
+                   size_t max_capacity,
+                   bool rwx_memory_allowed,
+@@ -277,6 +282,8 @@ class JitMemoryRegion {
+   // The opaque mspace for allocating code.
+   void* exec_mspace_ GUARDED_BY(Locks::jit_lock_);
+ 
++  void* registered_exec_begin_ = nullptr;
++
+   friend class ScopedCodeCacheWrite;  // For GetUpdatableCodeMapping
+   friend class TestZygoteMemory;
+ };
 diff --git a/runtime/parsed_options.cc b/runtime/parsed_options.cc
-index 8e20c4b5a6..563ec50fb2 100644
+index 8e20c4b5a6..eb9cca2132 100644
 --- a/runtime/parsed_options.cc
 +++ b/runtime/parsed_options.cc
-@@ -139,6 +139,9 @@ std::unique_ptr<RuntimeParser> ParsedOptions::MakeParser(bool ignore_unrecognize
+@@ -139,6 +139,12 @@ std::unique_ptr<RuntimeParser> ParsedOptions::MakeParser(bool ignore_unrecognize
        .Define("-Xint")
            .WithValue(true)
            .IntoKey(M::Interpret)
 +      .Define("-Xwinand-app-oat")
 +          .WithValue(true)
 +          .IntoKey(M::WinAndAppOatExecution)
++      .Define("-Xwinand-app-jit")
++          .WithValue(true)
++          .IntoKey(M::WinAndAppJitExecution)
        .SetCategory("Dalvik")
        .Define("-Xzygote")
            .WithHelp("Start as zygote")
-@@ -709,6 +712,11 @@ bool ParsedOptions::DoParse(const RuntimeOptions& options,
+@@ -709,6 +715,21 @@ bool ParsedOptions::DoParse(const RuntimeOptions& options,
      args.Set(M::UseJitCompilation, false);
    }
  
-+  if (args.GetOrDefault(M::WinAndAppOatExecution) && !args.GetOrDefault(M::Interpret)) {
-+    Usage("-Xwinand-app-oat requires -Xint so boot-image methods remain interpreted\n");
++  if (args.GetOrDefault(M::WinAndAppJitExecution)) {
++    if (args.GetOrDefault(M::Interpret)) {
++      Usage("-Xwinand-app-jit cannot be combined with -Xint\n");
++      UNREACHABLE();
++    }
++    args.Set(M::UseJitCompilation, true);
++  }
++
++  if (args.GetOrDefault(M::WinAndAppOatExecution) &&
++      !args.GetOrDefault(M::Interpret) &&
++      !args.GetOrDefault(M::WinAndAppJitExecution)) {
++    Usage("-Xwinand-app-oat requires -Xint or -Xwinand-app-jit so boot-image methods remain interpreted\n");
 +    UNREACHABLE();
 +  }
 +
@@ -662,10 +777,10 @@ index 8e20c4b5a6..563ec50fb2 100644
    const char* env_bcp = getenv("BOOTCLASSPATH");
    if (env_bcp != nullptr) {
 diff --git a/runtime/parsed_options_test.cc b/runtime/parsed_options_test.cc
-index 110754405a..f345cb0cc5 100644
+index 110754405a..96df7d462f 100644
 --- a/runtime/parsed_options_test.cc
 +++ b/runtime/parsed_options_test.cc
-@@ -152,6 +152,17 @@ TEST_F(ParsedOptionsTest, ParsedOptionsGenerationalCC) {
+@@ -152,6 +152,29 @@ TEST_F(ParsedOptionsTest, ParsedOptionsGenerationalCC) {
    ASSERT_TRUE(xgc.generational_gc);
  }
  
@@ -680,32 +795,46 @@ index 110754405a..f345cb0cc5 100644
 +  EXPECT_TRUE(map.GetOrDefault(RuntimeArgumentMap::WinAndAppOatExecution));
 +}
 +
++TEST_F(ParsedOptionsTest, ParsedOptionsWinAndAppJitExecution) {
++  RuntimeOptions options;
++  options.push_back(std::make_pair("-Xwinand-app-jit", nullptr));
++  options.push_back(std::make_pair("-Xwinand-app-oat", nullptr));
++
++  RuntimeArgumentMap map;
++  ASSERT_TRUE(ParsedOptions::Parse(options, false, &map));
++  EXPECT_TRUE(map.GetOrDefault(RuntimeArgumentMap::WinAndAppJitExecution));
++  EXPECT_TRUE(map.GetOrDefault(RuntimeArgumentMap::WinAndAppOatExecution));
++  EXPECT_TRUE(map.GetOrDefault(RuntimeArgumentMap::UseJitCompilation));
++}
++
  TEST_F(ParsedOptionsTest, ParsedOptionsInstructionSet) {
    using Opt = RuntimeArgumentMap;
  
 diff --git a/runtime/runtime.cc b/runtime/runtime.cc
-index 0a422f1bdf..1468853dfb 100644
+index 0a422f1bdf..3b0f166765 100644
 --- a/runtime/runtime.cc
 +++ b/runtime/runtime.cc
-@@ -1845,6 +1845,9 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+@@ -1845,6 +1845,10 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
    if (runtime_options.GetOrDefault(Opt::Interpret)) {
      GetInstrumentation()->ForceInterpretOnly();
    }
-+  if (runtime_options.GetOrDefault(Opt::WinAndAppOatExecution)) {
++  if (runtime_options.GetOrDefault(Opt::WinAndAppOatExecution) ||
++      runtime_options.GetOrDefault(Opt::WinAndAppJitExecution)) {
 +    GetInstrumentation()->ForceInterpretOnlyForBootImageMethods();
 +  }
  
    zygote_max_failed_boots_ = runtime_options.GetOrDefault(Opt::ZygoteMaxFailedBoots);
    experimental_flags_ = runtime_options.GetOrDefault(Opt::Experimental);
 diff --git a/runtime/runtime_options.def b/runtime/runtime_options.def
-index d4bb303bce..7d94ad8f8d 100644
+index d4bb303bce..5ae4094e06 100644
 --- a/runtime/runtime_options.def
 +++ b/runtime/runtime_options.def
-@@ -110,6 +110,7 @@ RUNTIME_OPTIONS_KEY (std::string,         JniTrace)
+@@ -110,6 +110,8 @@ RUNTIME_OPTIONS_KEY (std::string,         JniTrace)
  RUNTIME_OPTIONS_KEY (bool,                Relocate,                       kDefaultMustRelocate)
  RUNTIME_OPTIONS_KEY (bool,                ImageDex2Oat,                   true)
  RUNTIME_OPTIONS_KEY (bool,                Interpret,                      false) // -Xint
 +RUNTIME_OPTIONS_KEY (bool,                WinAndAppOatExecution,           false)
++RUNTIME_OPTIONS_KEY (bool,                WinAndAppJitExecution,            false)
                                                          // Disable the compiler for CC (for now).
  RUNTIME_OPTIONS_KEY (XGcOption,           GcOption)  // -Xgc:
  RUNTIME_OPTIONS_KEY (gc::space::LargeObjectSpaceType, \

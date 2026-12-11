@@ -4093,6 +4093,34 @@ int posix_fallocate(int fd, int64_t offset, int64_t length) {
     return posix_fallocate64(fd, offset, length);
 }
 
+int posix_fadvise64(int fd, int64_t offset, int64_t length, int advice) {
+    const int saved_errno = guest_errno;
+    int result = 0;
+    if (offset < 0 || length < 0 || advice < POSIX_FADV_NORMAL || advice > POSIX_FADV_NOREUSE) {
+        result = 22;
+    } else {
+        try {
+            const auto file = descriptors().get(fd);
+            if (!file) {
+                result = 9;
+            } else if (file->kind != NodeKind::handle || file->directory ||
+                       GetFileType(file->handle) != FILE_TYPE_DISK) {
+                result = 29;
+            }
+            // These hints are advisory. Windows has no equivalent required for
+            // correctness, so valid requests on regular files are successful no-ops.
+        } catch (const std::bad_alloc&) {
+            result = 12;
+        }
+    }
+    guest_errno = saved_errno;
+    return result;
+}
+
+int posix_fadvise(int fd, int64_t offset, int64_t length, int advice) {
+    return posix_fadvise64(fd, offset, length, advice);
+}
+
 int ftruncate64(int fd, int64_t length) {
     if (length < 0) return fail(22);
     try {

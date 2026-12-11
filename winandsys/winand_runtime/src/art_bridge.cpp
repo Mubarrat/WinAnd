@@ -2213,8 +2213,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             if (app_library_extraction_failure)
                 std::rethrow_exception(app_library_extraction_failure);
             std::optional<std::future<std::optional<PreparedAppOat>>> app_oat_preflight;
-            if (winand::runtime::OptimizationModeFromAppConfig(*app_config) ==
-                    winand::runtime::AppOptimizationMode::aot &&
+            if (winand::runtime::OptimizationFromAppConfig(*app_config).aot &&
                 !app_identity.package_id.empty() && !runtime->app_libraries.apk_paths.empty()) {
                 const auto cache_root = winand::runtime::ResolveAppOatCacheDirectory(
                     *app_config, WinAndDataRoot());
@@ -2253,8 +2252,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             }
             std::optional<winand::runtime::AppStartup> app_startup;
             std::optional<PreparedAppOat> startup_app_oat;
-            if (winand::runtime::OptimizationModeFromAppConfig(*app_config) ==
-                    winand::runtime::AppOptimizationMode::aot &&
+            const auto optimization = winand::runtime::OptimizationFromAppConfig(*app_config);
+            if (optimization.aot &&
                 !app_identity.package_id.empty() && !runtime->app_libraries.apk_paths.empty()) {
                 try {
                     libraries.RequireVerifiedAppOat();
@@ -2303,7 +2302,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     app_identity.target_sdk_version, app_identity.startup_initializers,
                     winand::runtime::ParallelGcThreadCountFromAppConfig(*app_config),
                     gc_collector,
-                    startup_app_oat.has_value() && kPatchedArtSupportsCompiledAppOat});
+                    startup_app_oat.has_value() && kPatchedArtSupportsCompiledAppOat,
+                    optimization.jit});
             }
             bool context_created = false;
             bool activity_resumed = false;
@@ -2313,6 +2313,9 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 runtime->vm, context_created, activity_resumed);
             RecordDiagnostic(runtime->vm ? L"art.vm.created" : L"art.vm.failed", stage,
                              runtime->vm ? L"information" : L"error", result);
+            if (runtime->vm && optimization.jit)
+                RecordDiagnostic(L"art.jit.enabled", L"art.vm.startup", L"information",
+                    L"ART started with app JIT enabled and WinAnd guest TLS emission configured.");
             RecordDiagnostic(activity_resumed ? L"app.activity.resumed" : L"app.activity.unavailable",
                 L"activity.launch", activity_resumed ? L"information" : L"warning", result);
             if (activity_resumed) {

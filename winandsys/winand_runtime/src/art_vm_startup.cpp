@@ -3,6 +3,7 @@
 #include "art_guest_paths.h"
 
 #include "encoding.h"
+#include "libc/stdlib.h"
 #include "libc/tls.h"
 
 #include <cstdio>
@@ -18,6 +19,19 @@
 #include <vector>
 
 namespace winand::runtime {
+
+namespace {
+
+bool SetGuestEnvironment(const char* name, const char* value) {
+    const HMODULE bionic = ::GetModuleHandleW(L"libbionic-win.dll");
+    if (!bionic) return false;
+    using SetEnvironment = int (BIONIC_CALL *)(const char*, const char*, int);
+    const auto set_environment = reinterpret_cast<SetEnvironment>(
+        ::GetProcAddress(bionic, "setenv"));
+    return set_environment && set_environment(name, value, 1) == 0;
+}
+
+} // namespace
 
 bool detail::IsOptionalProcessLifecycleFailure(std::wstring_view initializer_name,
                                                std::wstring_view error) noexcept {
@@ -2020,14 +2034,21 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
             boot += jar;
         }
     }
-    char interpreted[] = "-Xint";
     char no_image_compilation[] = "-Xnoimage-dex2oat";
     // The staged Android boot image has not been translated for Windows yet.
     // Keep platform classes in the interpreter even when an app ODEX is
     // prepared and loaded; executing the unmodified boot image crashes while
     // constructing the initial system ContextImpl.
-    std::vector<JavaVmOption> options{{boot.data(), nullptr}, {interpreted, nullptr},
-                                      {no_image_compilation, nullptr}};
+    std::vector<JavaVmOption> options{{boot.data(), nullptr}, {no_image_compilation, nullptr}};
+    char interpreted[] = "-Xint";
+    char app_jit[] = "-Xwinand-app-jit";
+    if (app && app->jit_compilation) {
+        if (!SetGuestEnvironment("WINAND_ART_EMIT_FS_TLS", "1"))
+            return L"ART JIT could not enable WinAnd guest TLS code generation.";
+        options.push_back({app_jit, nullptr});
+    } else {
+        options.push_back({interpreted, nullptr});
+    }
     char compiled_app_oat[] = "-Xwinand-app-oat";
     if (app && app->compiled_app_oat)
         options.push_back({compiled_app_oat, nullptr});

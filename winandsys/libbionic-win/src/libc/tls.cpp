@@ -20,7 +20,7 @@
 extern "C" unsigned long _tls_index;
 extern "C" uintptr_t winand_read_fs();
 extern "C" void winand_write_fs(uintptr_t);
-bool winand_is_guest_code_range(uintptr_t pc, size_t length) noexcept;
+extern "C" bool winand_is_guest_code_range(uintptr_t pc, size_t length);
 
 __asm__(R"(
     .att_syntax

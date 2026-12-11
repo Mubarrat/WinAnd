@@ -1,5 +1,6 @@
 #include "libc/errno.h"
 #include "libc/fcntl.h"
+#include "libc/link.h"
 #include "libc/unistd.h"
 
 #include <Windows.h>
@@ -10,6 +11,12 @@
 #include <string>
 
 void run_fcntl_lock_tests() {
+    const auto code = reinterpret_cast<const void*>(&run_fcntl_lock_tests);
+    if (winand_register_guest_jit_code_range(code, 1) != 0 ||
+        !winand_is_guest_code_range(reinterpret_cast<uintptr_t>(code), 1)) std::abort();
+    winand_unregister_guest_jit_code_range(code, 1);
+    if (winand_is_guest_code_range(reinterpret_cast<uintptr_t>(code), 1)) std::abort();
+
     wchar_t temporary[MAX_PATH]{};
     const DWORD length = GetTempPathW(static_cast<DWORD>(std::size(temporary)), temporary);
     if (!length || length >= std::size(temporary)) std::abort();
@@ -26,6 +33,15 @@ void run_fcntl_lock_tests() {
                            O_NOFOLLOW | O_LARGEFILE, 0600);
     if (first < 0) std::abort();
     if ((fcntl(first, F_GETFL) & O_LARGEFILE) == 0) std::abort();
+    errno = 77;
+    if (posix_fadvise(first, 0, 128, POSIX_FADV_SEQUENTIAL) != 0 || errno != 77)
+        std::abort();
+    if (posix_fadvise(first, -1, 0, POSIX_FADV_NORMAL) != EINVAL || errno != 77)
+        std::abort();
+    if (posix_fadvise(first, 0, 0, 99) != EINVAL || errno != 77)
+        std::abort();
+    if (posix_fadvise(-1, 0, 0, POSIX_FADV_NORMAL) != EBADF || errno != 77)
+        std::abort();
 
     bionic_flock request{F_WRLCK, SEEK_SET, 0, 128, 0};
     if (fcntl(first, F_SETLK, &request) != 0) std::abort();

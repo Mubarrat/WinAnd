@@ -93,6 +93,7 @@ struct AppStartup {
     std::optional<std::size_t> parallel_gc_threads;
     std::optional<AppGcCollector> gc_collector;
     bool compiled_app_oat = false;
+    bool jit_compilation = false;
 };
 
 bool PrepareAppDataDirectories(const std::filesystem::path& root, std::wstring& error);

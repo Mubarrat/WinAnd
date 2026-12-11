@@ -908,9 +908,9 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
         const auto config = aot_test_root.path / L"app.config";
         std::ofstream file(config, std::ios::binary | std::ios::trunc);
         const auto cache_json = winand::encode_text(cache.generic_wstring(), winand::Encoding::Utf8);
-        file << "{\"runtime\":{\"optimization\":{\"mode\":\"aot\",\"cache_directory\":\""
+        file << "{\"runtime\":{\"optimization\":{\"aot\":true,\"jit\":true,\"mode\":\"aot\",\"cache_directory\":\""
              << cache_json << "\"}},\"graphics\":{\"renderer\":\"software\"}}";
-        Check(static_cast<bool>(file), "Write temporary AOT app config");
+        Check(static_cast<bool>(file), "Write temporary AOT+JIT app config");
         const DWORD previous_length = ::GetEnvironmentVariableW(L"WINAND_APP_CONFIG", nullptr, 0);
         std::wstring previous(previous_length, L'\0');
         if (previous_length) {
@@ -949,6 +949,7 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
         bool compiled_app_oat_executed = false;
         bool compiled_app_oat_capability_reported = false;
         bool compiled_app_oat_supported = false;
+        bool app_jit_enabled_reported = false;
         bool first_frame_seen = false;
         std::optional<std::chrono::steady_clock::time_point> first_frame_at;
         wchar_t startup_profile_value[2]{};
@@ -1033,6 +1034,8 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                         const auto diagnostic_name = String(record, {L"event"});
                         cache_event_seen = cache_event_seen || diagnostic_name == required_cache_event;
                         oat_event_seen = oat_event_seen || diagnostic_name == L"art.oat.loaded";
+                        app_jit_enabled_reported = app_jit_enabled_reported ||
+                            diagnostic_name == L"art.jit.enabled";
                     }
                 }
                 if (frame_chunk && !first_frame_seen) {
@@ -1057,6 +1060,8 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                 if (frame_chunk) {
                     const bool expect_compiled_execution =
                         expect_compiled_app_oat && compiled_app_oat_supported;
+                    if (aot && !app_jit_enabled_reported)
+                        throw std::runtime_error("AOT/JIT launch did not confirm that ART started with app JIT enabled.");
                     if (required_cache_event == L"app.oat.cache.hit" &&
                         !compiled_app_oat_capability_reported)
                         throw std::runtime_error("AOT cache-hit launch did not report whether its ART build "

@@ -54,6 +54,21 @@ void AppOptimizationDefaultsToInterpreterAndAcceptsExplicitAot() {
     Require(winand::runtime::OptimizationModeFromAppConfig(interpreted) ==
             winand::runtime::AppOptimizationMode::interpreted,
         "Explicit interpreter mode was ignored");
+
+    const auto combined = winand::Value::deserializeJsonc(
+        LR"({"runtime":{"optimization":{"aot":true,"jit":true}}})");
+    const auto selected = winand::runtime::OptimizationFromAppConfig(combined);
+    Require(selected.aot && selected.jit,
+        "Independently enabled AOT and JIT were not both selected");
+
+    const auto jit_only = winand::Value::deserializeJsonc(
+        LR"({"runtime":{"optimization":{"jit":true}}})");
+    const auto jit = winand::runtime::OptimizationFromAppConfig(jit_only);
+    Require(!jit.aot && jit.jit, "JIT-only configuration unexpectedly enabled AOT");
+
+    const auto legacy_aot = winand::runtime::OptimizationFromAppConfig(aot);
+    Require(legacy_aot.aot && !legacy_aot.jit,
+        "Legacy mode=aot compatibility changed");
 }
 
 void AppOatCacheDirectoryIsOptionalAndMustBeAbsolute() {
@@ -98,11 +113,13 @@ void AppOptimizationConfigRejectsMalformedValues() {
     for (const auto* json : {
              LR"({"runtime":{"optimization":true}})",
              LR"({"runtime":{"optimization":{"mode":"jit"}}})",
+             LR"({"runtime":{"optimization":{"jit":"yes"}}})",
              LR"({"runtime":{"optimization":{"cache_directory":3}}})"}) {
         bool rejected = false;
         try {
             const auto value = winand::Value::deserializeJsonc(json);
             (void)winand::runtime::OptimizationModeFromAppConfig(value);
+            (void)winand::runtime::OptimizationFromAppConfig(value);
             (void)winand::runtime::AppOatCacheDirectoryFromAppConfig(value);
         } catch (const std::runtime_error&) {
             rejected = true;

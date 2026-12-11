@@ -34,6 +34,11 @@ struct Image {
 
 std::recursive_mutex images_mutex;
 std::vector<std::shared_ptr<const Image>> images;
+struct GuestCodeRange {
+    uintptr_t begin;
+    size_t size;
+};
+std::vector<GuestCodeRange> guest_jit_ranges;
 unsigned long long loads = 0;
 unsigned long long unloads = 0;
 
@@ -52,8 +57,13 @@ std::shared_ptr<const void> bionic::pin_elf_image(uintptr_t address) {
     return {};
 }
 
-bool winand_is_guest_code_range(uintptr_t pc, size_t length) noexcept {
+extern "C" BIONIC_API bool winand_is_guest_code_range(uintptr_t pc, size_t length) {
     std::lock_guard lock(images_mutex);
+    for (const auto& range : guest_jit_ranges) {
+        if (pc >= range.begin && pc - range.begin < range.size &&
+            length <= range.size - (pc - range.begin))
+            return true;
+    }
     for (const auto& image : images) {
         if (pc < image->base) continue;
         const auto offset = pc - image->base;
@@ -65,6 +75,31 @@ bool winand_is_guest_code_range(uintptr_t pc, size_t length) noexcept {
         }
     }
     return false;
+}
+
+extern "C" BIONIC_API int winand_register_guest_jit_code_range(const void* begin, size_t size) {
+    const auto address = reinterpret_cast<uintptr_t>(begin);
+    if (!address || !size || size > UINTPTR_MAX - address) return -1;
+    try {
+        std::lock_guard lock(images_mutex);
+        const auto duplicate = std::ranges::find_if(guest_jit_ranges, [&](const auto& range) {
+            return range.begin == address && range.size == size;
+        });
+        if (duplicate != guest_jit_ranges.end()) return -1;
+        guest_jit_ranges.push_back({address, size});
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return -1;
+    }
+}
+
+extern "C" BIONIC_API void winand_unregister_guest_jit_code_range(const void* begin, size_t size) {
+    const auto address = reinterpret_cast<uintptr_t>(begin);
+    std::lock_guard lock(images_mutex);
+    const auto range = std::ranges::find_if(guest_jit_ranges, [&](const auto& entry) {
+        return entry.begin == address && entry.size == size;
+    });
+    if (range != guest_jit_ranges.end()) guest_jit_ranges.erase(range);
 }
 
 bool winand_is_guest_code(uintptr_t pc) noexcept {
