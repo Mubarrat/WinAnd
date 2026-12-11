@@ -52,7 +52,7 @@ pipeline remain incomplete.
 | Area | Current result |
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
-| ART and app launch | Staged Android 17 x86-64 ART runs in interpreter mode. The opt-in `runtime.optimization.mode: "aot"` path generates and caches app ODEX/VDEX artifacts with guest `dex2oat64`, validates and translates the ODEX, and ART loads the prepared ODEX through the guest linker. Ordered code-bearing split APK inputs are passed with a matching `PCL[...]` context; resource-only APKs are omitted from dex2oat while every APK remains bound into cache identity. Input construction is unit-tested, but a code-bearing split APK has not yet passed the end-to-end DAP gate. Compiled app-code execution is not enabled: the staged Android boot image has not been translated, so the VM remains in `-Xint` to preserve framework startup. |
+| ART and app launch | Staged Android 17 x86-64 ART runs in interpreter mode. The opt-in `runtime.optimization.mode: "aot"` path generates and caches app ODEX/VDEX artifacts with guest `dex2oat64`; cache verification and generation run after the first Activity frame, and ODEX remains unmapped until compiled execution is supported. Ordered code-bearing split APK inputs are passed with a matching `PCL[...]` context; resource-only APKs are omitted from dex2oat while every APK remains bound into cache identity. Input construction is unit-tested, but a code-bearing split APK has not yet passed the end-to-end DAP gate. Compiled app-code execution is not enabled: ART rejects the staged boot OAT because its read-barrier state differs from the Windows runtime, and compiled boot code lacks WinAnd translation. The VM remains in `-Xint` to preserve framework startup. |
 | Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. Idle mouse motion now maps to Android `HOVER_ENTER`/`HOVER_MOVE`/`HOVER_EXIT` via generic-motion dispatch; its mapping regression passes, but a live app hover integration test is not yet present. The detached software fallback dispatches directly to DecorView when ViewRootImpl has no input pipeline; the Breezy click launches location search, produces a changed software frame, and completes a newer Choreographer `doFrame`. `art_first_frame` and `art_interaction` pass. A normal attached ViewRootImpl requires the Android 17 SurfaceControl/BLAST path, which the current WindowSession cannot provide. Native Android `InputChannel` transport, broad input coverage, and full Activity/window lifecycle remain incomplete. Frames still use Bitmap/Canvas and CPU pixel extraction before D3D upload. |
 | Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. It also has a tested bounded desktop Section/Event channel and in-memory task/window state, but framework launch/window transactions do not yet use that state. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
 | GPU and JIT | ANGLE chromium_7258#3 can be pinned and optionally staged beside the runtime; a typed EGL/GLES subset is available as an ART unresolved-symbol fallback and passes guest-ELF D3D11 probes. Existing Android `libEGL.so`/GLES exports retain precedence, so this does not forward HWUI rendering calls. Android native-window/HWUI integration and DirectComposition GPU presentation are not implemented, and GPU requests still select software. ART JIT remains disabled because generated code does not yet receive verified WinAnd FS/GS/syscall handling. |
@@ -67,11 +67,10 @@ Per-app runtime loading can tune framework ELF mapping with
 clamped to the machine's available hardware threads. This controls parallel
 mapping within dependency waves; Android library initialization still follows
 dependency order. `runtime.loading.gc_threads` independently sets ART's
-parallel GC worker count (integer 1–32); the default is capped at eight and at
-the machine's available logical processors. Breezy's first-frame DAP profile
-showed a 0.3-second median reduction across three runs with eight workers
-compared with ART's host-sized default. Apps with heavier GC workloads can
-raise the per-app setting.
+parallel GC worker count (integer 1–32); when omitted, ART chooses its default
+from the host processor count. Breezy profiling showed variable results for
+eight versus host-sized GC worker counts, so WinAnd leaves the default
+unchanged. Apps can set the per-app value to tune the tradeoff.
 
 ANGLE is optional and is not fetched by normal CMake configure. Its x64 vcpkg
 manifest and exact revision are in [winandsys/angle](winandsys/angle/README.md).

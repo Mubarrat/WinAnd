@@ -107,16 +107,17 @@ copies the Linux-host `dex2oat` into
 The Linux host `dex2oat` is not invoked by Windows. An opt-in OAT path uses
 Android-target `dex2oat64` from the staged system image through
 `winand_aot_worker.exe` and caches verified ODEX/VDEX and translation
-artifacts. On a cache miss, the app renders its first frame with the
-interpreter before OAT generation begins in the background. It publishes only
-to the immutable cache while that ART process is alive; the next launch
-validates and installs the cached files before ART opens them. Closing the app
-cancels active guest-tool processes. WinAnd still starts ART with `-Xint`: the
+artifacts. The app renders its first frame with the interpreter before cache
+verification or OAT generation begins in the background. It publishes only to
+the immutable cache while that ART process is alive. Closing the app cancels
+active guest-tool processes. WinAnd still starts ART with `-Xint`: the
 staged Android boot image has not been translated for Windows, so compiled
 app-code execution is not enabled or claimed. The AOT DAP gate verifies the
-cold first-frame-before-generation order and a cache-hit relaunch that loads
-the OAT before its first frame; this does not prove execution of compiled app
-methods. OAT input selection supports ordered code-bearing split APKs and
+cold first-frame-before-generation order and a cache-hit relaunch. Cache hits
+are verified after the first frame and remain unmapped while ART is in
+interpreter mode; this avoids startup hashing and more than a million unused
+OAT TLS translations.
+OAT input selection supports ordered code-bearing split APKs and
 omits resource-only APKs; a code-bearing split package has not yet passed the
 end-to-end DAP gate. Patched ART JIT execution remains unsupported.
 
@@ -468,6 +469,10 @@ statsd APEX packages using those portable tools. EROFS APEX extraction checks
 that `fsck.erofs.exe` and its `cygwin1.dll` runtime are staged together, and
 retries the Windows `0xc0000142` DLL-initialization failure up to two times.
 Other extraction errors fail immediately with the child process output. The
+stager restores Android's relative `framework/x86_64/boot*.vdex` and APEX
+`javalib/x86_64/boot*.vdex` aliases from parent files when EROFS extraction
+omits those symlinks. The `winandsys.aosp_boot_vdex_aliases` CTest covers the
+restoration and ensures existing aliases are preserved. The
 statsd APEX retains its
 `lib64` shared libraries, including `libstats_jni.so` for framework `StatsLog`;
 `libstatspull.so` and `libstatssocket.so` continue to resolve through
@@ -515,9 +520,9 @@ Use the [headless DevTools adapter](../devtools/README.md) or its VS Code
 extension to capture a packaged launch. The adapter reports import results,
 startup stages, and failures through DAP. A loopback HTTP API is planned.
 Per-app `runtime.loading.gc_threads` can tune ART's parallel GC worker count
-from 1 to 32; its default is capped at eight and at the available processor
-count. `runtime.loading.elf_workers` independently controls parallel ELF
-mapping and defaults to 16.
+from 1 to 32; when omitted, ART uses its host-based default.
+`runtime.loading.elf_workers` independently controls parallel ELF mapping and
+defaults to 16.
 
 The bridge prefers `android/libart.so` beside its DLL and falls back to
 `system/apex/com.android.art/lib64/libart.so` in the staged runtime.

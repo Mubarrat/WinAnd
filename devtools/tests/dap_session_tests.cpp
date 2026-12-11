@@ -885,11 +885,25 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
     };
     TemporaryDirectory aot_test_root;
     EnvironmentValue app_config_environment;
+    EnvironmentValue data_root_environment;
     if (aot) {
         aot_test_root.path = std::filesystem::temp_directory_path() /
             (L"winand-art-aot-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
              std::to_wstring(::GetTickCount64()));
         std::filesystem::create_directories(aot_test_root.path);
+        const auto data_root = aot_test_root.path / L"data";
+        std::filesystem::create_directories(data_root);
+        const DWORD previous_data_length = ::GetEnvironmentVariableW(L"WINAND_DATA", nullptr, 0);
+        std::wstring previous_data(previous_data_length, L'\0');
+        if (previous_data_length) {
+            const DWORD copied = ::GetEnvironmentVariableW(L"WINAND_DATA",
+                previous_data.data(), previous_data_length);
+            Check(copied > 0 && copied < previous_data_length, "Read prior WINAND_DATA");
+            previous_data.resize(copied);
+        }
+        data_root_environment = {L"WINAND_DATA", std::move(previous_data), previous_data_length != 0};
+        Check(::SetEnvironmentVariableW(L"WINAND_DATA", data_root.c_str()) != FALSE,
+            "Set isolated AOT WINAND_DATA");
         const auto cache = aot_test_root.path / L"cache";
         const auto config = aot_test_root.path / L"app.config";
         std::ofstream file(config, std::ios::binary | std::ios::trunc);
@@ -910,7 +924,8 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
             "Set AOT app config for packaged runtime");
     }
 
-    const auto run_to_first_frame = [&](std::wstring_view required_cache_event) {
+    const auto run_to_first_frame = [&](std::wstring_view required_cache_event,
+                                        bool expect_compiled_app_oat) {
         DapSession session(adapter, tcp, 15s);
         session.Initialize();
         const auto launch_started = std::chrono::steady_clock::now();
@@ -927,10 +942,13 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
         Handle target(::OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid)));
         Check(target.value != nullptr, "Open packaged runtime process");
 
-        const auto deadline = std::chrono::steady_clock::now() + 180s;
+        const auto deadline = std::chrono::steady_clock::now() + 300s;
         std::wstring output;
         bool cache_event_seen = false;
         bool oat_event_seen = false;
+        bool compiled_app_oat_executed = false;
+        bool compiled_app_oat_capability_reported = false;
+        bool compiled_app_oat_supported = false;
         bool first_frame_seen = false;
         std::optional<std::chrono::steady_clock::time_point> first_frame_at;
         wchar_t startup_profile_value[2]{};
@@ -953,8 +971,37 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
             if (name == L"output") {
                 const auto chunk = String(event, {L"body", L"output"});
                 output += chunk;
-                if (chunk.find(L"Validated the app OAT cache in ") != std::wstring::npos)
+                compiled_app_oat_executed = compiled_app_oat_executed ||
+                    chunk.find(L"Executed compiled app OAT method:") != std::wstring::npos;
+                if (chunk.find(L"compiled app methods are enabled.") != std::wstring::npos) {
+                    compiled_app_oat_capability_reported = true;
+                    compiled_app_oat_supported = true;
+                } else if (chunk.find(L"compiled app methods remain disabled.") != std::wstring::npos) {
+                    compiled_app_oat_capability_reported = true;
+                    compiled_app_oat_supported = false;
+                }
+                if (chunk.find(L"App OAT cache hit;") != std::wstring::npos)
+                    cache_event_seen = required_cache_event == L"app.oat.cache.hit";
+                if (chunk.find(L"App OAT cache miss;") != std::wstring::npos &&
+                    required_cache_event == L"app.oat.cache.hit")
+                    throw std::runtime_error("Expected a verified app OAT cache hit, but this launch reported "
+                        "a cache miss. Output: " +
+                        winand::encode_text(output, winand::Encoding::Utf8));
+                const bool deferred_cache_check_reported =
+                    chunk.find(L"Deferred app OAT verification completed in ") != std::wstring::npos;
+                if (deferred_cache_check_reported)
                     std::wcerr << chunk;
+                if (required_cache_event == L"app.oat.cache.hit" && deferred_cache_check_reported &&
+                    chunk.find(L"cache=hit") != std::wstring::npos)
+                    cache_event_seen = true;
+                if (required_cache_event == L"app.oat.cache.generated" && deferred_cache_check_reported &&
+                    chunk.find(L"cache=generated") != std::wstring::npos)
+                    cache_event_seen = true;
+                if (required_cache_event == L"app.oat.cache.generated" &&
+                    chunk.find(L"Deferred app OAT preparation failed") != std::wstring::npos) {
+                    throw std::runtime_error("Background app OAT preparation failed after the first frame. "
+                        "Output: " + winand::encode_text(output, winand::Encoding::Utf8));
+                }
                 if (startup_profile && chunk.find(L"APK and native-library source") != std::wstring::npos)
                     std::wcerr << chunk;
                 if (startup_profile && chunk.find(L"[WinAnd ART]") != std::wstring::npos) {
@@ -973,10 +1020,14 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                     L"Rendered the Android Activity through the software fallback at ") != std::wstring::npos;
                 const bool oat_diagnostic_chunk =
                     chunk.find(L"Validated and installed cached app OAT") != std::wstring::npos ||
+                    chunk.find(L"Verified app OAT cache") != std::wstring::npos ||
                     chunk.find(L"Prepared verified app OAT cache") != std::wstring::npos ||
                     chunk.find(L"Loaded verified, translated OAT ELF") != std::wstring::npos;
-                if (!required_cache_event.empty() && (!cache_event_seen || !oat_event_seen) &&
-                    (frame_chunk || oat_diagnostic_chunk)) {
+                if (!required_cache_event.empty() &&
+                    (!cache_event_seen || (expect_compiled_app_oat &&
+                     (!oat_event_seen || !compiled_app_oat_executed))) &&
+                    (frame_chunk || oat_diagnostic_chunk || deferred_cache_check_reported ||
+                     compiled_app_oat_executed)) {
                     const auto diagnostics = Items(session.Call(L"winand/diagnostics"), {L"events"});
                     for (const auto& record : diagnostics) {
                         const auto diagnostic_name = String(record, {L"event"});
@@ -985,6 +1036,13 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                     }
                 }
                 if (frame_chunk && !first_frame_seen) {
+                    const auto cache_check_position = chunk.find(
+                        L"Deferred app OAT verification completed in ");
+                    const auto frame_position = chunk.find(
+                        L"Rendered the Android Activity through the software fallback at ");
+                    if (cache_check_position != std::wstring::npos &&
+                        frame_position != std::wstring::npos && cache_check_position < frame_position)
+                        throw std::runtime_error("AOT cache verification completed before the first Activity frame");
                     first_frame_at = std::chrono::steady_clock::now();
                     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                         *first_frame_at - launch_started).count();
@@ -997,22 +1055,23 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                         winand::encode_text(output, winand::Encoding::Utf8));
                 }
                 if (frame_chunk) {
-                    if (!required_cache_event.empty()) {
-                        if (required_cache_event == L"app.oat.cache.generated") {
-                            if (oat_event_seen)
-                                throw std::runtime_error("A cold AOT launch loaded an OAT before its first frame");
-                        } else {
-                            if (!cache_event_seen) {
-                                throw std::runtime_error("AOT launch did not report structured event '" +
-                                    winand::encode_text(required_cache_event, winand::Encoding::Utf8) +
-                                    "'. Output: " + winand::encode_text(output, winand::Encoding::Utf8));
-                            }
-                            if (!oat_event_seen) {
-                                throw std::runtime_error("ART rendered the cached AOT app without reporting "
-                                    "art.oat.loaded. Output: " + winand::encode_text(output, winand::Encoding::Utf8));
-                            }
-                        }
+                    const bool expect_compiled_execution =
+                        expect_compiled_app_oat && compiled_app_oat_supported;
+                    if (required_cache_event == L"app.oat.cache.hit" &&
+                        !compiled_app_oat_capability_reported)
+                        throw std::runtime_error("AOT cache-hit launch did not report whether its ART build "
+                            "supports compiled app methods. Output: " +
+                            winand::encode_text(output, winand::Encoding::Utf8));
+                    if (!required_cache_event.empty() && oat_event_seen != expect_compiled_execution) {
+                        const auto mode_error = expect_compiled_execution
+                            ? std::string("AOT cache-hit launch rendered before loading app OAT. Output: ")
+                            : std::string("Interpreter-mode AOT launch unexpectedly loaded app OAT before its first frame. Output: ");
+                        throw std::runtime_error(mode_error +
+                            winand::encode_text(output, winand::Encoding::Utf8));
                     }
+                    if (expect_compiled_execution && !compiled_app_oat_executed)
+                        throw std::runtime_error("AOT cache-hit launch did not execute a compiled app method. Output: " +
+                            winand::encode_text(output, winand::Encoding::Utf8));
                     wchar_t profile_enabled[2]{};
                     if (::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", profile_enabled,
                             static_cast<DWORD>(std::size(profile_enabled))) == 1 &&
@@ -1030,11 +1089,17 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                         }
                     }
                     std::wcerr << L"Observed app.frame.rendered for process " << pid << L"\n";
-                    if (required_cache_event == L"app.oat.cache.generated" && !cache_event_seen)
+                    if (!required_cache_event.empty() && !cache_event_seen)
                         continue;
                 }
-                if (first_frame_seen && required_cache_event == L"app.oat.cache.generated" &&
-                    cache_event_seen) {
+                if (first_frame_seen && !required_cache_event.empty() && cache_event_seen) {
+                    const bool expect_compiled_execution =
+                        expect_compiled_app_oat && compiled_app_oat_supported;
+                    if (oat_event_seen != expect_compiled_execution ||
+                        compiled_app_oat_executed != expect_compiled_execution)
+                        throw std::runtime_error("AOT cache and compiled execution observations do not match "
+                            "the requested launch mode. Output: " +
+                            winand::encode_text(output, winand::Encoding::Utf8));
                     if (first_frame_at) {
                         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - *first_frame_at).count();
@@ -1090,11 +1155,11 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
     };
 
     if (!aot) {
-        run_to_first_frame({});
+        run_to_first_frame({}, false);
         return;
     }
-    run_to_first_frame(L"app.oat.cache.generated");
-    run_to_first_frame(L"app.oat.cache.hit");
+    run_to_first_frame(L"app.oat.cache.generated", false);
+    run_to_first_frame(L"app.oat.cache.hit", true);
 }
 
 struct WindowSearch {

@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 include("${CMAKE_CURRENT_LIST_DIR}/AospProcessRetry.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/AospPreparedCache.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/RestoreBootVdexAliases.cmake")
 
 function(extract_ext4 image destination)
     # Extract regular files first. Android symlinks can refer to other
@@ -60,6 +61,7 @@ function(extract_image image destination)
     else()
         message(FATAL_ERROR "Unsupported Android filesystem image: ${image}")
     endif()
+    restore_boot_vdex_aliases("${destination}")
 endfunction()
 
 # Keep staging beside the destination so a successful publish is a rename.
@@ -140,7 +142,7 @@ set(legacy_build_extraction_cache "${OUTPUT}.extraction-cache")
 file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/PrepareAospLibrary.cmake" worker_hash)
 # Bump this only when the selected AOSP files, their staged paths, or the
 # preparation policy changes. Cache orchestration edits do not change outputs.
-set(staged_tree_policy_version 4)
+set(staged_tree_policy_version 5)
 set(stage_identity
 	"${image_sha256}\n${extraction_key}\n${staged_tree_policy_version}\n${worker_hash}\n${PREPARE_NATIVE}\n${fips_symbols_viewer_url}")
 if(PATCHED_ART_LIBRARY)
@@ -433,6 +435,11 @@ else()
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/PrepareAospLibrary.cmake")
+
+# Apply Android's boot VDEX symlink layout after either extraction or cache
+# restore. EROFS extraction omits the x86_64 aliases, and an older extraction
+# cache may therefore lack them too.
+restore_boot_vdex_aliases("${work}/staged")
 
 if(NOT prepared_cache_hit AND PATCHED_ART_LIBRARY)
     set(staged_libart "${work}/staged/apex/com.android.art/lib64/libart.so")

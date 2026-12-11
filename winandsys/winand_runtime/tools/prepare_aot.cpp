@@ -488,8 +488,13 @@ static std::vector<char> PackAotTls(std::span<const char> image, std::span<const
     for (const auto [is_fs, sites] : {std::pair{false, gs}, std::pair{true, fs_sites}}) {
         uint64_t previous = 0;
         for (const auto& site : sites) {
-            Need(site.size >= 5 && site.size <= 15 && site.address >= previous,
-                 "invalid or overlapping guest TLS site");
+            if (site.size < 5 || site.size > 15 || site.address < previous) {
+                std::ostringstream message;
+                message << "invalid or overlapping guest TLS site at 0x" << std::hex
+                        << site.address << " after 0x" << previous << " (size=" << std::dec
+                        << static_cast<unsigned>(site.size) << "): " << site.instruction;
+                throw std::runtime_error(message.str());
+            }
             const bool mapped = std::ranges::any_of(segments, [&](const Segment& s) {
                 return s.begin <= site.address && site.address + site.size <= s.end &&
                     site.offset == s.offset + site.address - s.begin;
@@ -640,7 +645,8 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder, const fs::path
     } snapshot_cleanup{snapshot};
     const auto decoder_image=DecoderSnapshot(image);
     WriteAtomic(snapshot,decoder_image);
-    const bool oat_elf = elf.extension() == L".odex";
+    const bool boot_oat = elf.extension() == L".oat";
+    const bool oat_elf = elf.extension() == L".odex" || boot_oat;
     std::pair<std::vector<Site>, std::vector<Site>> analysis;
     std::vector<Site> oat_fs_sites;
     std::string output;
@@ -650,13 +656,13 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder, const fs::path
         fs_map.reserve(1024);
         analysis.first.reserve(65536);
         oat_fs_sites.reserve(1024);
-        Need(!oatdump.empty(), "Android ODEX planning requires method-bounded oatdump output");
+        Need(!oatdump.empty(), "Android OAT planning requires method-bounded oatdump output");
         std::ifstream dump(oatdump, std::ios::binary);
         Need(static_cast<bool>(dump), "cannot open oatdump method-range output");
         const auto ranges = ReadOatdumpCodeRanges(dump, image, segments);
-        Need(!ranges.empty(), "oatdump did not report compiled method code ranges");
+        Need(!ranges.empty() || boot_oat, "oatdump did not report compiled method code ranges");
         size_t range_index = 0;
-        Run(decoder, {L"-D", L"-j", L".text", snapshot.wstring()},
+        if (!ranges.empty()) Run(decoder, {L"-D", L"-j", L".text", snapshot.wstring()},
             [&](std::string_view line) {
                 const auto colon = line.find(':');
                 if (colon == line.npos) return;
@@ -694,7 +700,7 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder, const fs::path
     auto& gs_sites = analysis.first;
     [[maybe_unused]] auto& unused_syscalls = analysis.second;
     auto fs_sites = oat_elf ? std::move(oat_fs_sites) : AnalyzeFs(output,image,segments);
-    if (oat_elf) std::cerr << "AOT ODEX TLS candidates: " << gs_sites.size() + fs_sites.size() << '\n';
+    if (oat_elf) std::cerr << "ART OAT TLS candidates: " << gs_sites.size() + fs_sites.size() << '\n';
     const auto syscall_result=winand::cli::PrepareApkSyscalls(image,{});
     const std::span<const char> translated=syscall_result.executable.empty() ?
         std::span<const char>(image) : std::span<const char>(syscall_result.executable);
@@ -1175,7 +1181,7 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
                 break;
             }
         Need(fileoff.has_value(), "decoded instruction outside executable ELF");
-        Site site = MakeSite(address, *fileoff, code);
+        Site site = MakeSite(address, *fileoff, code, std::move(instruction));
         if (sequential_sites && !syscall) {
             if (!sequential_sites->empty() && sequential_sites->back().address >= address) {
                 Need(sequential_sites->back().address == address &&

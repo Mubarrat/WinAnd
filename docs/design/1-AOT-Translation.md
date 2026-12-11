@@ -49,6 +49,11 @@ The Cygwin-based EROFS extractor is checked for its adjacent `cygwin1.dll`;
 Windows `STATUS_DLL_INIT_FAILED` (`0xc0000142`) is retried up to two times to
 recover from transient child-process startup failures on CI runners. Other
 EROFS errors stop staging with the child's captured output.
+The stager restores Android's `framework/x86_64/boot*.vdex` and APEX
+`javalib/x86_64/boot*.vdex` aliases from their parent files when the extractor
+omits the image's relative symlinks. This is applied after fresh extraction
+and cache restore; `winandsys.aosp_boot_vdex_aliases` covers copy, preservation,
+and unrelated-file cases.
 The loader binds Windows TLS displacements at load time. See the
 [staging guide](../../winand/SUPPORT.md#offline-native-preparation) for tool
 and layout configuration.
@@ -97,6 +102,16 @@ packaged Breezy Weather DAP profiles mapped 235 framework images across 21
 waves in 2.36–2.78 seconds with 16 workers. Full graph discovery took 134–137
 ms, including 15–16 ms reading ELF sources. This makes discovery a smaller
 optimization target than mapping and the measured ART startup phases.
+
+The ELF loader caches each resolved undefined dynamic-symbol index while
+applying relocations, preserving the existing dependency-scoped lookup order
+and Bionic fallback. With the same Debug build, two alternating Breezy DAP
+profiles measured median framework graph mapping of 797 ms without the cache
+and 656 ms with it; framework ELF load fell from 1.00 s to 0.84 s. First-frame
+medians were 6.50 s and 6.21 s, respectively, but varied between individual
+runs. `WINAND_DISABLE_ELF_IMPORT_CACHE=1` disables the cache only when
+`WINAND_PROFILE_ELF=1` for this comparison. The small sample and host variance
+make the total-startup change inconclusive.
 
 - **Offline SIMD scanning.** Benchmark AVX2 candidate filtering in file-backed
   executable ranges against the existing scanner and decoder. Prefix bytes
@@ -187,16 +202,12 @@ after methods become hot.
 
 [`art-winand.patch`](../../art-winand.patch) applies from the root of
 AOSP's `platform/art` repository. Its base commit is
-`b753cf97923c3695338d21466fa14c57b480a59a`, on the `android17-release`
-branch. The pinned AOSP `platform/manifest` revision is
-`ad156f32caaa06dae91c02d443f6a8fe210eaa54`, which selects that release
-branch. The later `android-latest-release` manifest update selected
-`android17-qpr2-release`, whose ART revision does not match this patch base.
-The system-image staging path currently follows `android-latest-release`, so
-the artifacts built from `android17-release` are not established as compatible
-with the newer QPR2 image. A successful ART build does not validate replacing
-QPR2's `libart.so` with this artifact; runtime integration must wait for a
-matching ART patch base or explicit compatibility verification.
+`17abc0efe3aaf5bf18abc9de2c3c9d01f7af84d2`, on the
+`android17-qpr2-release` branch. The pinned AOSP `platform/manifest` revision
+is `ca5ae5d0d9caa5c93c6af2c1770b698ebe58b821`. This aligns the patched ART
+source with the Android 17 QPR2 framework image used by WinAnd. The patch was
+checked against the exact ART commit before updating the build pins; the
+artifact still requires a successful build and Breezy runtime verification.
 
 The patch adds an opt-in x86-64 emitter mode shared by the optimizing
 compiler, JNI stub compiler, intrinsics, and compiler-generated trampolines.
@@ -217,17 +228,29 @@ The repository script `scripts/build-art-wsl.sh` syncs a pinned, explicit
 subset of manifest projects for ART, Soong, Bionic, Abseil, GoogleTest headers,
 TinyXML2, the Rust/C++ bridge, Rust host toolchain and crate sources, ART native
 dependencies including `libcpu_features`, dlmalloc, zstd, procinfo, Rust standard
-libraries, SQLite and host sysroot,
+libraries, SQLite, Expat, Perfetto, StatsD, modules-utils, proto_logging,
+JDK 25, legacy Maven jars, and host sysroot,
 required system/external
 libraries, host tools (including Soong's default Siso executor), bootstrap Go
 dependencies, the required PGO profile makefile, and Soong plugin providers for
-AIDL, XSD, and compatibility-suite modules; it does not sync the full AOSP
+AIDL, XSD, and compatibility-suite modules, plus GWP-ASan, Scudo, and
+optimized string routines and LLVM libc for target libc, `frameworks/native`
+for binder dependencies, `system/libartpalette` for ART's platform layer,
+`system/libsysprop` and `system/tools/sysprop` for platform properties, and
+`system/tools/hidl` for module types used by HIDL declarations discovered in
+`frameworks/native`, with `hardware/interfaces`, `system/hardware/interfaces`,
+and `kernel/configs` providing their definitions and shared configuration;
+it does not sync the full AOSP
 platform. It selects the 64-bit Soong-only `module_x86_64` product rather than
 a full GSI product,
 which would require unrelated device and Virtualization package makefiles. It
 checks the exact `platform/art` base, applies the patch for the Soong build,
-and reverts it on exit. It emits `libart.so`, host `dex2oat`, provenance,
-checksums, and AOSP notices. Repository projects are initialized with shallow
+and reverts it on exit. Older auxiliary projects already present in the sparse
+checkout are tolerated and left untouched, but are no longer synced as
+build inputs. It explicitly builds the Android x86-64 APEX variant
+of `libart.so` and host `dex2oat`; building the full `com.android.art` APEX
+would add unrelated image-packaging dependencies. It emits both artifacts,
+provenance, checksums, and AOSP notices. Repository projects are initialized with shallow
 history (`repo init --depth=1`). The `dex2oat` artifact is the Linux host tool
 that runs under WSL to generate app OAT files, not target `dex2oat64`. The
 script temporarily sets `unsafe_ignore_missing_latest_api: true` on the
@@ -238,18 +261,30 @@ validate `service-art`. It also disables Error Prone for the unrelated ART
 `ahat` host tool, avoiding its external Error Prone dependency graph, and
 temporarily excludes the fake StatsD APEX fixture used only by ART chroot
 tests, whose product-specific properties fail validation for this standalone
-product. It disables the unrequested `com.android.runtime` APEX, whose
+product. It sets Soong's `PRODUCT_SOURCE_ROOT_DIRS` to exclude the serial
+service, vehicle HAL, and device compatibility matrices from the standalone
+ART build. Those directories depend on ownership metadata and VINTF schemas
+outside the sparse source set. The script sets the exclusions in the product
+makefile and restores it on exit.
+The script disables the unrequested `com.android.runtime` APEX, whose
 crash-dump dependencies belong to product packaging, not the requested ART
 outputs. The sparse manifest includes `system/sepolicy` because the requested
 ART APEX uses its file-context modules. For this standalone target product,
 the script temporarily sets `min_sdk_version: "Baklava"` on the shared ART
 APEX defaults. All changed or hidden AOSP build files are restored on exit.
+The pinned sparse Rust prebuilt checkout no longer defines the
+`rust_static_std` C++ defaults module still referenced by `libunwindstack`.
+The script temporarily restores that defaults declaration using Soong's
+`cc_defaults_rust_static_std` module type, which selects the matching Rust
+standard library for host architecture variants, and restores the prebuilt
+blueprint on exit.
 These are target-only build workarounds and known limitations of the sparse
 build; they do not alter the emitted ART library or host compiler binaries.
-manual GitHub Actions workflow runs the same
-script. The sparse build has not yet completed successfully in this checkout,
-and its actual disk needs remain unmeasured, so the patch outputs and patched
-runtime are not build- or runtime-verified. The current Windows runtime still
+The manual GitHub Actions workflow runs the same script. At the pinned ART
+revision, `art/NOTICE` is the license text declared in `art/Android.bp`. The
+script checks for it before compiling and copies it under both artifact names
+required by the existing package format. The patched runtime remains unverified until a matching
+staged image passes the Windows launch gates. The current Windows runtime still
 uses interpreter mode.
 
 Set `WINAND_PATCHED_ART_DIR` to a generated or downloaded artifact directory
@@ -305,27 +340,52 @@ generation in the background. It does not replace OAT/VDEX files while ART has
 them mapped; the next launch validates the cache and installs its files before
 ART starts. Shutdown cancels active guest-tool processes and leaves the
 interpreter app running if background preparation fails. The opt-in Breezy DAP
-gate verifies first-frame-before-generation and then a cache-hit launch that
-loads the OAT before its first frame. Generation is opt-in; interpreter mode
-remains the default and fallback when generation fails. The default cache root
+gate verifies first-frame-before-generation and then a cache-hit launch. The
+cache-hit artifact is validated and retained, but is not exposed to ART while
+the runtime forces `-Xint`: the guest ELF loader would otherwise spend several
+hundred milliseconds translating more than one million OAT TLS sites for code
+that cannot execute. Loading becomes eligible after translated boot-image support enables
+compiled execution. Generation is opt-in; interpreter mode remains the default
+and fallback when generation fails. The default cache root
 is under `%LOCALAPPDATA%\WinAnd\data`; app configuration can select another
 writable location. Cache identity includes ordered APK hashes, staged system
 and boot-image identity, target compiler and ART hashes, translator format
 version, and compiler options. Original APKs remain byte-identical.
-With the corrected DAP harness and overlapping APK source preparation, the
-Breezy gate measured 10.05 seconds from launch request to first frame on a
-cold cache miss and 10.54 seconds on a validated cache hit; cache preflight
-measured 27 ms and 326 ms respectively. Background ODEX generation completed
-108.2 seconds after the cold first frame. The cache-hit timing does not
+With the corrected DAP harness and overlapping APK source preparation, earlier
+Breezy profiles measured 10.05 seconds from launch request to first frame on a
+cold cache miss and 10.54 seconds on a validated cache hit. A later profile on
+a heavily loaded Windows host measured 19.99 seconds; ART ELF loading took
+1.36 seconds, framework ELF loading 4.63 seconds, VM creation 2.64 seconds,
+main-thread setup 1.63 seconds, and launcher class/activity setup 4.78 seconds.
+The cached OAT alone took about 0.8 seconds in the ELF loader, including 344 ms
+of translation across 1.13 million GS/TLS sites. Cache preflight measured 324 ms
+in one run and 1.20 seconds in a Release-runtime profile. Interpreter launches
+now defer cache hashing and validation until after the first Activity frame,
+then retain a cache hit without mapping that OAT. A post-change cache-hit run reached its first frame in 10.28
+seconds, with APK class-loader setup at 47 ms; this is not a controlled A/B
+comparison because host load differed. These measurements are host-sensitive and do not
 demonstrate execution of compiled app methods.
 
 The runtime deliberately keeps ART in `-Xint` for both modes. The staged
 Android boot image contains compiled Linux x86-64 methods that have not been
-translated for Windows; disabling `-Xint` makes system-context initialization
-fail before the app class loader is created. ART can still map the prepared app
-ODEX through the guest linker, but the first-frame gate verifies ODEX loading,
-not execution of its compiled app methods. Compiled app-code execution remains
-blocked on boot-image and generated-code translation. The compiler invocation
+translated for Windows. After restoring the boot VDEX aliases, guest
+`dex2oat64` finds the boot image but rejects its OAT because that file records
+read barriers disabled while the Windows ART runtime uses them; compilation
+falls back to imageless mode. This is consistent with an AOSP boot image built
+for userfaultfd-based CMC while WinAnd's Windows runtime selects CC with read
+barriers when userfaultfd is unavailable. A boot image built for the runtime's
+GC mode is required before compiled boot or app OAT can run. Disabling `-Xint`
+in an earlier Breezy run made system-context initialization fail before the
+app class loader was created.
+The runtime retains prepared app ODEX caches but does not map app ODEX while
+`-Xint` is active. In interpreter mode, cache verification and generation are
+deferred until after the first Activity frame. Two repaired-image AOT DAP gates
+measured first frames at 14.71/15.34 seconds and 7.32/16.67 seconds for
+cache-generation/cache-hit launches, showing substantial host variance rather
+than an established speedup. Both gates pass cache generation and cache-hit
+verification, but compiled app-code execution remains blocked on matching
+boot-image GC configuration and translated boot and generated code. The
+compiler invocation
 inspects ordered APK ZIP central directories, passes each code-bearing base or
 split APK as paired `--dex-file` and `--dex-location` arguments, and constructs
 the matching Android `PCL[path:...]` class-loader context. Resource-only APKs
@@ -349,8 +409,8 @@ unique same-volume temporary directory, rehashed, manifested, and atomically
 renamed while a per-key Windows file lock serializes publishers. Cache and
 compiler selection are connected to app launch. `-Xint` remains enabled even
 when an app OAT is prepared because platform boot-image code is not translated
-for Windows. A successful OAT-loaded first frame is not evidence that compiled
-app methods executed.
+for Windows. A verified cache hit is retained without mapping its translated
+ELF until compiled execution is supported.
 
 ## Integrity and trust
 

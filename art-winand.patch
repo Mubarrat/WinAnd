@@ -454,3 +454,258 @@ index cb64eb0..a174dfe 100644
    __ j(UnaryConditionToX86_64Condition(cond), X86_64JNIMacroLabel::Cast(label)->AsX86_64());
  }
  
+diff --git a/runtime/art_method.cc b/runtime/art_method.cc
+index 5d9472c..cc94b4a 100644
+--- a/runtime/art_method.cc
++++ b/runtime/art_method.cc
+@@ -17,7 +17,9 @@
+ #include "art_method.h"
+
+ #include <algorithm>
++#include <atomic>
+ #include <cstddef>
++#include <cstdio>
+
+ #include "android-base/stringprintf.h"
+
+@@ -415,7 +417,7 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
+       }
+
+       // Ensure that we won't be accidentally calling quick compiled code when -Xint.
+-      if (kIsDebugBuild && runtime->GetInstrumentation()->IsForcedInterpretOnly()) {
++      if (kIsDebugBuild && runtime->GetInstrumentation()->InterpretOnly(this)) {
+         CHECK(!runtime->UseJitCompilation());
+         const void* oat_quick_code =
+             (IsNative() || !IsInvokable() || IsProxyMethod() || IsObsolete())
+@@ -425,6 +427,20 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
+             << "Don't call compiled code when -Xint " << PrettyMethod();
+       }
+
++      if (runtime->GetInstrumentation()->AllowsCompiledAppMethods() && !IsNative() &&
++          GetDeclaringClass()->GetClassLoader() != nullptr) {
++        const void* oat_quick_code = GetOatMethodQuickCode(
++            runtime->GetClassLinker()->GetImagePointerSize());
++        static std::atomic_flag reported_compiled_app_oat = ATOMIC_FLAG_INIT;
++        if (oat_quick_code != nullptr && oat_quick_code == GetEntryPointFromQuickCompiledCode() &&
++            !reported_compiled_app_oat.test_and_set()) {
++          const std::string pretty_method = PrettyMethod();
++          std::fprintf(stderr, "[WinAnd ART] Executed compiled app OAT method: %s\n",
++                       pretty_method.c_str());
++          std::fflush(stderr);
++        }
++      }
++
+ #ifdef ART_USE_SIMULATOR
+       DCHECK(Runtime::IsSimulatorMode());
+       CodeSimulator* simulator = Thread::Current()->GetSimExecutor();
+diff --git a/runtime/class_linker.cc b/runtime/class_linker.cc
+index 4b3c667..f10f0a7 100644
+--- a/runtime/class_linker.cc
++++ b/runtime/class_linker.cc
+@@ -4428,15 +4428,15 @@ void ClassLinker::LoadClassHelper::FillMethods(ObjPtr<mirror::Class> klass,
+   static constexpr size_t kMethodAlignment = ArtMethod::Alignment(kPointerSize);
+   static constexpr size_t kMethodSize = ArtMethod::Size(kPointerSize);
+   instrumentation::Instrumentation* instr = nullptr;
+-  bool use_stubs = false;
+   if (!is_aot_compiler_) {
+     instr = runtime_->GetInstrumentation();
+-    use_stubs = instr->InitialEntrypointNeedsInstrumentationStubs();
+   }
+   for (size_t i = 0, size = methods_.size(); i != size; ++i) {
+     const ArtMethodData& src = methods_[i];
+     ArtMethod* dst = &methods->At(i, kMethodSize, kMethodAlignment);
+     dst->SetDeclaringClass(klass);
++    const bool use_stubs = instr != nullptr &&
++        instr->InitialEntrypointNeedsInstrumentationStubs(dst);
+     uint32_t access_flags = src.access_flags;
+     dst->SetAccessFlags(access_flags);
+     dst->SetDexMethodIndex(src.dex_method_index);
+diff --git a/runtime/instrumentation-inl.h b/runtime/instrumentation-inl.h
+index 3b035ea..10e3fd9 100644
+--- a/runtime/instrumentation-inl.h
++++ b/runtime/instrumentation-inl.h
+@@ -81,8 +81,8 @@ inline const void* Instrumentation::GetInitialEntrypoint(uint32_t method_access_
+ }
+
+ 
+-inline bool Instrumentation::InitialEntrypointNeedsInstrumentationStubs() {
+-  return IsForcedInterpretOnly() || EntryExitStubsInstalled();
++inline bool Instrumentation::InitialEntrypointNeedsInstrumentationStubs(ArtMethod* method) {
++  return InterpretOnly(method) || EntryExitStubsInstalled();
+ }
+
+ inline void Instrumentation::InitializeMethodsCode(ArtMethod* method,
+@@ -98,7 +98,7 @@ inline void Instrumentation::InitializeMethodsCode(ArtMethod* method,
+     // but the resolved status is always kept (as "resolved erroneous" if needed).
+     CHECK(!method->GetDeclaringClass()->IsResolved());
+     CHECK_NE(entrypoint, interpreter::GetNterpEntryPoint()) << method->PrettyMethod();
+-    if (InitialEntrypointNeedsInstrumentationStubs()) {
++    if (InitialEntrypointNeedsInstrumentationStubs(method)) {
+       const void* expected =
+           method->IsNative() ? GetQuickGenericJniStub() : GetQuickToInterpreterBridge();
+       CHECK_EQ(entrypoint, expected) << method->PrettyMethod() << " " << method->IsNative();
+diff --git a/runtime/instrumentation.cc b/runtime/instrumentation.cc
+index 1e90935..eca6f98 100644
+--- a/runtime/instrumentation.cc
++++ b/runtime/instrumentation.cc
+@@ -110,6 +110,7 @@ Instrumentation::Instrumentation()
+     : run_exit_hooks_(false),
+       instrumentation_level_(InstrumentationLevel::kInstrumentNothing),
+       forced_interpret_only_(false),
++      allow_compiled_app_methods_(false),
+       have_method_entry_listeners_(0),
+       have_method_exit_listeners_(0),
+       have_method_unwind_listeners_(false),
+@@ -312,7 +313,17 @@ bool Instrumentation::InterpretOnly(ArtMethod* method) REQUIRES_SHARED(Locks::mu
+   if (method->IsNative()) {
+     return false;
+   }
+-  return InterpretOnly() || IsDeoptimized(method);
++  if (InterpreterStubsInstalled() || IsDeoptimized(method)) {
++    return true;
++  }
++  if (!forced_interpret_only_) {
++    return false;
++  }
++  if (!allow_compiled_app_methods_) {
++    return true;
++  }
++  ObjPtr<mirror::Class> declaring_class = method->GetDeclaringClass();
++  return declaring_class == nullptr || declaring_class->GetClassLoader() == nullptr;
+ }
+
+ static bool CanUseNterp(ArtMethod* method) REQUIRES_SHARED(Locks::mutator_lock_) {
+@@ -364,7 +375,7 @@ void Instrumentation::ReinitializeMethodsCode(ArtMethod* method) {
+   }
+
+   // Use instrumentation entrypoints if instrumentation is installed.
+-  if (UNLIKELY(EntryExitStubsInstalled() || IsForcedInterpretOnly() || IsDeoptimized(method))) {
++  if (UNLIKELY(EntryExitStubsInstalled() || InterpretOnly(method))) {
+     UpdateEntryPoints(
+         method, method->IsNative() ? GetQuickGenericJniStub() : GetQuickToInterpreterBridge());
+     return;
+diff --git a/runtime/instrumentation.h b/runtime/instrumentation.h
+index c37c883..09d908b 100644
+--- a/runtime/instrumentation.h
++++ b/runtime/instrumentation.h
+@@ -341,11 +341,11 @@ class Instrumentation {
+   const void* GetInitialEntrypoint(uint32_t method_access_flags, const void* aot_code);
+
+   // Check if the best initial entrypoint needs to be overridden with stubs.
+-  bool InitialEntrypointNeedsInstrumentationStubs()
++  bool InitialEntrypointNeedsInstrumentationStubs(ArtMethod* method)
+       REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(Roles::uninterruptible_);
+
+   // Initialize the method's entrypoint with aot code or runtime stub.
+-  // The caller must check and apply `InitialEntrypointNeedsInstrumentationStubs()`
++  // The caller must check and apply `InitialEntrypointNeedsInstrumentationStubs(method)`
+   // in the same `Roles::uninterruptible_` section of code.
+   void InitializeMethodsCode(ArtMethod* method, const void* entrypoint, PointerSize pointer_size)
+       REQUIRES_SHARED(Locks::mutator_lock_) REQUIRES(Roles::uninterruptible_);
+@@ -376,6 +376,11 @@ class Instrumentation {
+     forced_interpret_only_ = true;
+   }
+
++  void ForceInterpretOnlyForBootImageMethods() {
++    forced_interpret_only_ = true;
++    allow_compiled_app_methods_ = true;
++  }
++
+   bool EntryExitStubsInstalled() const {
+     return instrumentation_level_ == InstrumentationLevel::kInstrumentWithEntryExitHooks ||
+            instrumentation_level_ == InstrumentationLevel::kInstrumentWithInterpreter;
+@@ -395,6 +400,10 @@ class Instrumentation {
+     return forced_interpret_only_;
+   }
+
++  bool AllowsCompiledAppMethods() const {
++    return allow_compiled_app_methods_;
++  }
++
+   bool RunExitHooks() const {
+     return run_exit_hooks_;
+   }
+@@ -732,6 +741,9 @@ class Instrumentation {
+   // Did the runtime request we only run in the interpreter? ie -Xint mode.
+   bool forced_interpret_only_;
+
++  // Under WinAnd's -Xint mode, allow verified app-loader OAT methods while boot methods stay interpreted.
++  bool allow_compiled_app_methods_;
++
+   // For method entry / exit events, we maintain fast trace listeners in a separate list to make
+   // implementation of fast trace listeners more efficient by JITing the code to handle fast trace
+   // events. We use a uint8_t (and not bool) to encode if there are none / fast / slow listeners.
+diff --git a/runtime/parsed_options.cc b/runtime/parsed_options.cc
+index cd3853c..192123d 100644
+--- a/runtime/parsed_options.cc
++++ b/runtime/parsed_options.cc
+@@ -139,6 +139,9 @@ std::unique_ptr<RuntimeParser> ParsedOptions::MakeParser(bool ignore_unrecognize
+       .Define("-Xint")
+           .WithValue(true)
+           .IntoKey(M::Interpret)
++      .Define("-Xwinand-app-oat")
++          .WithValue(true)
++          .IntoKey(M::WinAndAppOatExecution)
+       .SetCategory("Dalvik")
+       .Define("-Xzygote")
+           .WithHelp("Start as zygote")
+@@ -706,6 +709,11 @@ bool ParsedOptions::DoParse(const RuntimeOptions& options,
+     args.Set(M::UseJitCompilation, false);
+   }
+
++  if (args.GetOrDefault(M::WinAndAppOatExecution) && !args.GetOrDefault(M::Interpret)) {
++    Usage("-Xwinand-app-oat requires -Xint so boot-image methods remain interpreted\n");
++    UNREACHABLE();
++  }
++
+   // Set a default boot class path if we didn't get an explicit one via command line.
+   const char* env_bcp = getenv("BOOTCLASSPATH");
+   if (env_bcp != nullptr) {
+diff --git a/runtime/parsed_options_test.cc b/runtime/parsed_options_test.cc
+index 1107544..f345cb0 100644
+--- a/runtime/parsed_options_test.cc
++++ b/runtime/parsed_options_test.cc
+@@ -152,6 +152,17 @@ TEST_F(ParsedOptionsTest, ParsedOptionsGenerationalCC) {
+   ASSERT_TRUE(xgc.generational_gc);
+ }
+
++TEST_F(ParsedOptionsTest, ParsedOptionsWinAndAppOatExecution) {
++  RuntimeOptions options;
++  options.push_back(std::make_pair("-Xint", nullptr));
++  options.push_back(std::make_pair("-Xwinand-app-oat", nullptr));
++
++  RuntimeArgumentMap map;
++  ASSERT_TRUE(ParsedOptions::Parse(options, false, &map));
++  EXPECT_TRUE(map.GetOrDefault(RuntimeArgumentMap::Interpret));
++  EXPECT_TRUE(map.GetOrDefault(RuntimeArgumentMap::WinAndAppOatExecution));
++}
++
+ TEST_F(ParsedOptionsTest, ParsedOptionsInstructionSet) {
+   using Opt = RuntimeArgumentMap;
+
+diff --git a/runtime/runtime.cc b/runtime/runtime.cc
+index ea10528..ad4050a 100644
+--- a/runtime/runtime.cc
++++ b/runtime/runtime.cc
+@@ -1831,6 +1831,9 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+   if (runtime_options.GetOrDefault(Opt::Interpret)) {
+     GetInstrumentation()->ForceInterpretOnly();
+   }
++  if (runtime_options.GetOrDefault(Opt::WinAndAppOatExecution)) {
++    GetInstrumentation()->ForceInterpretOnlyForBootImageMethods();
++  }
+
+   zygote_max_failed_boots_ = runtime_options.GetOrDefault(Opt::ZygoteMaxFailedBoots);
+   experimental_flags_ = runtime_options.GetOrDefault(Opt::Experimental);
+diff --git a/runtime/runtime_options.def b/runtime/runtime_options.def
+index e3cb8af..5a5209b 100644
+--- a/runtime/runtime_options.def
++++ b/runtime/runtime_options.def
+@@ -110,6 +110,7 @@ RUNTIME_OPTIONS_KEY (std::string,         JniTrace)
+ RUNTIME_OPTIONS_KEY (bool,                Relocate,                       kDefaultMustRelocate)
+ RUNTIME_OPTIONS_KEY (bool,                ImageDex2Oat,                   true)
+ RUNTIME_OPTIONS_KEY (bool,                Interpret,                      false) // -Xint
++RUNTIME_OPTIONS_KEY (bool,                WinAndAppOatExecution,           false)
+                                                         // Disable the compiler for CC (for now).
+ RUNTIME_OPTIONS_KEY (XGcOption,           GcOption)  // -Xgc:
+ RUNTIME_OPTIONS_KEY (gc::space::LargeObjectSpaceType, \

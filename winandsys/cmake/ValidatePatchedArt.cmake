@@ -18,10 +18,10 @@ file(STRINGS "${ART_DIR}/BUILD-METADATA.txt" metadata)
 file(SHA256 "${PATCH_FILE}" expected_patch_hash)
 set(expected_metadata
     "format=winand-art-prebuilts-v1"
-    "aosp_manifest_revision=ad156f32caaa06dae91c02d443f6a8fe210eaa54"
-    "art_base_commit=b753cf97923c3695338d21466fa14c57b480a59a"
+    "aosp_manifest_revision=ca5ae5d0d9caa5c93c6af2c1770b698ebe58b821"
+    "art_base_commit=17abc0efe3aaf5bf18abc9de2c3c9d01f7af84d2"
     "art_patch_sha256=${expected_patch_hash}"
-    "target_product=aosp_x86_64-trunk_staging")
+    "target_product=module_x86_64")
 foreach(line IN LISTS expected_metadata)
     if(NOT line IN_LIST metadata)
         message(FATAL_ERROR "Patched ART metadata does not contain the expected '${line}'")

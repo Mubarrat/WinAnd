@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "app_config.h"
 #include "export.h"
 
 namespace winand::runtime {
@@ -90,6 +91,8 @@ struct AppStartup {
     std::uint32_t target_sdk_version = 0;
     std::vector<std::wstring> startup_initializers;
     std::optional<std::size_t> parallel_gc_threads;
+    std::optional<AppGcCollector> gc_collector;
+    bool compiled_app_oat = false;
 };
 
 bool PrepareAppDataDirectories(const std::filesystem::path& root, std::wstring& error);

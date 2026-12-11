@@ -512,7 +512,21 @@ int munmap(void* address, size_t length) {
     --entry;
     auto& mapping = entry->second;
     const size_t offset = start - entry->first;
-    if (offset >= mapping.length || rounded != mapping.length - offset) return fail(22);
+    if (offset >= mapping.length ||
+        (offset == 0 ? rounded > mapping.length : rounded != mapping.length - offset))
+        return fail(22);
+    if (!offset && rounded < mapping.length) {
+        if (mapping.section) return fail(95);
+        if (!VirtualFree(address, rounded, MEM_DECOMMIT))
+            return fail(memory_error(GetLastError()));
+        auto node = mappings.extract(entry);
+        node.key() = start + rounded;
+        node.mapped().length -= rounded;
+        node.mapped().region.start += rounded;
+        node.mapped().region.offset += rounded;
+        mappings.insert(std::move(node));
+        return 0;
+    }
     if (offset) {
         if (mapping.section) return fail(95);
         if (!VirtualFree(address, rounded, MEM_DECOMMIT)) return fail(memory_error(GetLastError()));

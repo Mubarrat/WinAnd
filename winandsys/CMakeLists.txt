@@ -1,5 +1,7 @@
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+set(WINAND_PATCHED_ART_DIR "" CACHE PATH
+    "Optional WinAnd ART artifact directory containing libart.so, dex2oat, checksums, and provenance")
 
 # ANGLE is opt-in until the Android native-window/HWUI path is complete.
 # Package bits come from the pinned manifest under angle/; ordinary CMake
@@ -94,8 +96,6 @@ if(MSVC)
 endif()
 
 set(WINAND_AOSP_SYSTEM_IMAGE "" CACHE FILEPATH "Optional local x86-64 system.img; empty downloads current AOSP CI image")
-set(WINAND_PATCHED_ART_DIR "" CACHE PATH
-    "Optional WinAnd ART artifact directory containing libart.so, dex2oat, checksums, and provenance")
 option(WINAND_FETCH_AOSP_PREBUILTS "Download or stage AOSP libraries and binary plans during the build" ON)
 if(WINAND_PATCHED_ART_DIR AND NOT WINAND_FETCH_AOSP_PREBUILTS)
     message(FATAL_ERROR "WINAND_PATCHED_ART_DIR requires WINAND_FETCH_AOSP_PREBUILTS=ON")

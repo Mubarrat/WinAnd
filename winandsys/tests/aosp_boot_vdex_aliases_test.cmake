@@ -1,0 +1,37 @@
+cmake_minimum_required(VERSION 3.24)
+
+if(NOT DEFINED TEST_ROOT)
+    message(FATAL_ERROR "TEST_ROOT is required")
+endif()
+get_filename_component(TEST_ROOT "${TEST_ROOT}" ABSOLUTE)
+file(REMOVE_RECURSE "${TEST_ROOT}")
+set(system "${TEST_ROOT}/system")
+file(MAKE_DIRECTORY "${system}/framework/x86_64" "${system}/apex/com.android.art/javalib/x86_64")
+file(WRITE "${system}/framework/boot.vdex" "framework boot vdex\n")
+file(WRITE "${system}/apex/com.android.art/javalib/boot-core-libart.vdex" "ART boot vdex\n")
+file(WRITE "${system}/framework/oat/x86_64/boot-framework.vdex" "unrelated oat vdex\n")
+
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/RestoreBootVdexAliases.cmake")
+restore_boot_vdex_aliases("${system}")
+if(NOT EXISTS "${system}/framework/x86_64/boot.vdex" OR
+   NOT EXISTS "${system}/apex/com.android.art/javalib/x86_64/boot-core-libart.vdex")
+    message(FATAL_ERROR "The missing Android boot VDEX symlink aliases were not restored")
+endif()
+file(READ "${system}/framework/x86_64/boot.vdex" framework_contents)
+file(READ "${system}/apex/com.android.art/javalib/x86_64/boot-core-libart.vdex" art_contents)
+if(NOT framework_contents STREQUAL "framework boot vdex\n" OR
+   NOT art_contents STREQUAL "ART boot vdex\n")
+    message(FATAL_ERROR "The restored boot VDEX aliases do not match their target files")
+endif()
+
+# Never replace an alias already supplied by the extracted image.
+file(WRITE "${system}/framework/x86_64/boot.vdex" "existing alias\n")
+restore_boot_vdex_aliases("${system}")
+file(READ "${system}/framework/x86_64/boot.vdex" existing_contents)
+if(NOT existing_contents STREQUAL "existing alias\n")
+    message(FATAL_ERROR "An existing boot VDEX alias was overwritten")
+endif()
+if(EXISTS "${system}/framework/oat/x86_64/x86_64/boot-framework.vdex")
+    message(FATAL_ERROR "A non-boot OAT VDEX received an unrelated alias")
+endif()
+file(REMOVE_RECURSE "${TEST_ROOT}")

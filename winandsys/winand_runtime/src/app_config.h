@@ -18,6 +18,11 @@ enum class AppOptimizationMode {
     aot,
 };
 
+enum class AppGcCollector {
+    cc,
+    cmc,
+};
+
 AppGraphicsMode GraphicsModeFromAppConfig(const winand::Value& config);
 AppOptimizationMode OptimizationModeFromAppConfig(const winand::Value& config);
 std::optional<std::filesystem::path> AppOatCacheDirectoryFromAppConfig(
@@ -26,5 +31,6 @@ std::filesystem::path ResolveAppOatCacheDirectory(
     const winand::Value& config, const std::filesystem::path& data_root);
 std::optional<std::size_t> ElfWorkerLimitFromAppConfig(const winand::Value& config);
 std::optional<std::size_t> ParallelGcThreadCountFromAppConfig(const winand::Value& config);
+std::optional<AppGcCollector> GcCollectorFromAppConfig(const winand::Value& config);
 
 } // namespace winand::runtime

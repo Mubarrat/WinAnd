@@ -13,10 +13,10 @@ file(WRITE "${artifact_dir}/AOSP-ART-NOTICE" "notice")
 file(SHA256 "${PATCH_FILE}" patch_hash)
 file(WRITE "${artifact_dir}/BUILD-METADATA.txt"
     "format=winand-art-prebuilts-v1\n"
-    "aosp_manifest_revision=ad156f32caaa06dae91c02d443f6a8fe210eaa54\n"
-    "art_base_commit=b753cf97923c3695338d21466fa14c57b480a59a\n"
+    "aosp_manifest_revision=ca5ae5d0d9caa5c93c6af2c1770b698ebe58b821\n"
+    "art_base_commit=17abc0efe3aaf5bf18abc9de2c3c9d01f7af84d2\n"
     "art_patch_sha256=${patch_hash}\n"
-    "target_product=aosp_x86_64-trunk_staging\n")
+    "target_product=module_x86_64\n")
 file(SHA256 "${artifact_dir}/libart.so" libart_hash)
 file(SHA256 "${artifact_dir}/dex2oat" dex2oat_hash)
 file(WRITE "${artifact_dir}/SHA256SUMS"

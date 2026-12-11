@@ -2028,12 +2028,19 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
     // constructing the initial system ContextImpl.
     std::vector<JavaVmOption> options{{boot.data(), nullptr}, {interpreted, nullptr},
                                       {no_image_compilation, nullptr}};
+    char compiled_app_oat[] = "-Xwinand-app-oat";
+    if (app && app->compiled_app_oat)
+        options.push_back({compiled_app_oat, nullptr});
+    std::string gc_collector_option;
+    if (app && app->gc_collector) {
+        gc_collector_option = *app->gc_collector == AppGcCollector::cmc
+            ? "-Xgc:CMC" : "-Xgc:CC";
+        options.push_back({gc_collector_option.data(), nullptr});
+    }
     std::string parallel_gc_threads;
-    if (app) {
-        const auto hardware_threads = (std::max)(1u, std::thread::hardware_concurrency());
-        const auto default_threads = (std::min)(size_t{8}, static_cast<size_t>(hardware_threads));
-        const auto selected_threads = app->parallel_gc_threads.value_or(default_threads);
-        parallel_gc_threads = "-XX:ParallelGCThreads=" + std::to_string(selected_threads);
+    if (app && app->parallel_gc_threads) {
+        parallel_gc_threads = "-XX:ParallelGCThreads=" +
+            std::to_string(*app->parallel_gc_threads);
         options.push_back({parallel_gc_threads.data(), nullptr});
     }
     // The debugger owns the listener. ART only makes an outbound loopback connection.

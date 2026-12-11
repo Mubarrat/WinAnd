@@ -50,6 +50,15 @@ std::optional<std::string> command_line() {
         result.append(utf8(arg, static_cast<int>(std::wcslen(arg))));
         result.push_back('\0');
     }
+    char gc_mode[4]{};
+    const DWORD gc_mode_size = ::GetEnvironmentVariableA(
+        "WINAND_ART_GC_MODE", gc_mode, static_cast<DWORD>(std::size(gc_mode)));
+    if ((gc_mode_size == 2 && std::string_view(gc_mode, gc_mode_size) == "CC") ||
+        (gc_mode_size == 3 && std::string_view(gc_mode, gc_mode_size) == "CMC")) {
+        result += "-Xgc:";
+        result.append(gc_mode, gc_mode_size);
+        result.push_back('\0');
+    }
     return result;
 }
 

@@ -217,6 +217,40 @@ winand_set_art_apex_min_sdk() {
     fi
 }
 
+winand_add_rust_static_std_default() {
+    local blueprint="$1"
+    local backup="$2"
+    local definition
+
+    [[ -f "$blueprint" ]] || {
+        printf 'error: missing Rust toolchain blueprint: %s\n' "$blueprint" >&2
+        return 1
+    }
+    if grep -Fq 'name: "rust_static_std",' "$blueprint"; then
+        return 0
+    fi
+    [[ -n "$backup" ]] || {
+        printf 'error: missing backup path for Rust toolchain blueprint\n' >&2
+        return 1
+    }
+
+    cp -p -- "$blueprint" "$backup" || return 1
+    definition=$'\ncc_defaults_rust_static_std {\n    name: "rust_static_std",\n}\n'
+    if ! printf '%s' "$definition" >>"$blueprint"; then
+        if cp -p -- "$backup" "$blueprint"; then
+            rm -f -- "$backup"
+        fi
+        return 1
+    fi
+    grep -Fq 'name: "rust_static_std",' "$blueprint" || {
+        if cp -p -- "$backup" "$blueprint"; then
+            rm -f -- "$backup"
+        fi
+        printf 'error: could not add rust_static_std default to %s\n' "$blueprint" >&2
+        return 1
+    }
+}
+
 winand_restore_service_art_api_workaround() {
     local blueprint="$1"
     local backup="$2"

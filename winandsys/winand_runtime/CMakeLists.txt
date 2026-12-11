@@ -129,6 +129,9 @@ add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_input_dispatcher
     src/app_dex_file.cpp src/app_oat_inputs.cpp src/guest_process_start.cpp src/guest_fips.cpp
     src/art_runtime_properties.cpp src/art_vm_startup.cpp src/angle_egl_bridge.cpp)
 winand_apply_defaults(winand_art_bridge)
+if(WINAND_PATCHED_ART_DIR)
+    target_compile_definitions(winand_art_bridge PRIVATE WINAND_HAS_PATCHED_APP_OAT_ART=1)
+endif()
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common
     winandsys_ipc libbionic-win bcrypt version)
 add_dependencies(winand_runtime winand_art_bridge)
@@ -136,6 +139,8 @@ add_executable(winand_aot_worker tools/aot_worker.cpp)
 winand_apply_defaults(winand_aot_worker)
 target_include_directories(winand_aot_worker PRIVATE include)
 target_link_libraries(winand_aot_worker PRIVATE winand_art_bridge)
+get_filename_component(winand_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+find_program(WINAND_BUNDLED_OBJDUMP NAMES llvm-objdump HINTS "${winand_compiler_bin}" REQUIRED)
 if(MSVC)
     install(FILES "${WINAND_BUNDLED_OBJDUMP}"
         DESTINATION winandsys/bin
@@ -170,8 +175,6 @@ target_include_directories(winand_native_prep PRIVATE
     "${PROJECT_SOURCE_DIR}/winand/winand/include"
     "${PROJECT_SOURCE_DIR}/winand/winand/src")
 target_link_libraries(winand_native_prep PRIVATE winand_common bcrypt winhttp)
-get_filename_component(winand_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
-find_program(WINAND_BUNDLED_OBJDUMP NAMES llvm-objdump HINTS "${winand_compiler_bin}" REQUIRED)
 add_custom_command(TARGET winand_native_prep POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${WINAND_BUNDLED_OBJDUMP}"

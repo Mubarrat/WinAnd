@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly manifest_revision="ad156f32caaa06dae91c02d443f6a8fe210eaa54"
-readonly art_revision="b753cf97923c3695338d21466fa14c57b480a59a"
+readonly manifest_revision="ca5ae5d0d9caa5c93c6af2c1770b698ebe58b821"
+readonly art_revision="17abc0efe3aaf5bf18abc9de2c3c9d01f7af84d2"
 # Keep this checkout limited to Soong, ART, and the source/prebuilt projects
 # needed by libart and host dex2oat. Do not replace this with an unqualified
 # `repo sync`: a full platform checkout is hundreds of GiB.
@@ -16,10 +16,13 @@ readonly aosp_projects=(
     device/generic/common
     device/generic/x86_64
     external/abseil-cpp
+    external/arm-optimized-routines
     external/boringssl
     external/cpu_features
     external/dlmalloc
+    external/expat
     external/fmtlib
+    external/gwp_asan
     external/go-cmp
     external/googletest
     external/golang-protobuf
@@ -30,10 +33,13 @@ readonly aosp_projects=(
     external/lz4
     external/libpng
     external/libxml2
+    external/llvm-libc
+    external/perfetto
     external/pogreb
     external/protobuf
     external/rust/android-crates-io
     external/rust/cxx
+    external/scudo
     external/selinux
     external/sqlite
     external/starlark-go
@@ -42,40 +48,78 @@ readonly aosp_projects=(
     external/lzma
     external/zstd
     external/zlib
+    frameworks/libs/modules-utils
+    frameworks/native
+    frameworks/proto_logging
+    hardware/interfaces
+    kernel/configs
     libnativehelper
     libcore
+    packages/modules/StatsD
+    packages/modules/common
     prebuilts/build-tools
     prebuilts/clang/host/linux-x86
     prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8
     prebuilts/go/linux-x86
     prebuilts/jdk/jdk21
+    prebuilts/jdk/jdk25
+    prebuilts/misc
     prebuilts/r8
     prebuilts/rust
     prebuilts/rust-toolchain/linux-x86
     prebuilts/siso
     prebuilts/sdk
+    prebuilts/tools
     system/core
+    system/hardware/interfaces
+    system/apex
     system/libbase
+    system/libartpalette
     system/libprocinfo
+    system/libsysprop
     system/logging
     system/libziparchive
     system/sepolicy
     system/tools/aidl
+    system/tools/hidl
+    system/tools/sysprop
     system/tools/xsdc
     system/unwinding
     test/app_compat/csuite
     toolchain/pgo-profiles
+)
+# These projects were fetched while checking the former whole-APEX build
+# target. Keep accepting them in an existing sparse checkout without syncing
+# them or deleting any of the user's AOSP source.
+readonly aosp_preserved_projects=(
+    dalvik
+    external/avb
+    external/e2fsprogs
+    external/erofs-utils
+    external/f2fs-tools
+    system/extras
 )
 # These projects provide Soong plugins for module types used by Android.bp
 # files in the scanned ART/system source roots: AIDL, XSD, and compatibility
 # suite tests. toolchain/pgo-profiles is required by
 # build/make/core/soong_config.mk; prebuilts/rust-toolchain/linux-x86 supplies
 # rustc for dex2oat's generated Rust static libraries; external/rust/android-
-# crates-io supplies protoc-gen-rs for Rust protobuf generation; abseil-cpp
-# supplies aprotoc's absl_log_initialize dependency; cpu_features supplies
-# ART's libcpu_features and dlmalloc dependencies; external/zstd,
-# prebuilts/rust, and system/libprocinfo provide libzstd, rust_static_std, and
-# libprocinfo for libunwindstack;
+# crates-io supplies protoc-gen-rs for Rust protobuf generation; packages/modules/StatsD
+# supplies ART's stats libraries; frameworks/libs/modules-utils supplies
+# libmodules-utils-build; packages/modules/common provides shared SDK metadata;
+# perfetto supplies heapprofd_client_api; abseil-cpp supplies aprotoc's
+# absl_log_initialize dependency; dalvik supplies the dexdeps host tool needed
+# expat supplies host libjavacore's XML parser; frameworks/native provides
+# target binder dependencies; hardware/interfaces and system/hardware/interfaces
+# provide HAL modules and shared Soong configuration, with system/tools/hidl and
+# kernel/configs supplying the corresponding Soong plugins/rules;
+# cpu_features and dlmalloc supply ART native dependencies; external/zstd and
+# system/libprocinfo provide libzstd and libprocinfo for libunwindstack; system/apex
+# provides module types imported by packages/modules/common. The
+# temporary rust_static_std declaration selects Rust stdlib variants.
+# proto_logging supplies ART's stats-log-api-gen; prebuilts/misc supplies xsdc's
+# legacy commons-cli jar. JDK 25 provides xsdc's host runtime
+# for the sparse system/apex project;
 # external/go-cmp is a bootstrap dependency of golang-protobuf's generated
 # module graph; prebuilts/siso is Soong's default Linux build executor.
 
@@ -104,6 +148,10 @@ runtime_apex_workaround_applied=0
 runtime_apex_backup=""
 art_apex_min_sdk_workaround_applied=0
 art_apex_backup=""
+rust_static_std_workaround_applied=0
+rust_toolchain_backup=""
+product_makefile=""
+product_backup=""
 
 fail() {
     printf 'error: %s\n' "$*" >&2
@@ -143,7 +191,7 @@ done
 
 mkdir -p "$(dirname -- "$aosp_root")" "$aosp_root"
 
-export WINAND_ART_ALLOWED_PROJECTS=" ${aosp_projects[*]} "
+export WINAND_ART_ALLOWED_PROJECTS=" ${aosp_projects[*]} ${aosp_preserved_projects[*]} "
 validate_existing_projects() {
     local project_list="$1"
     local unexpected_projects=""
@@ -208,6 +256,9 @@ done <<<"$existing_projects"
 actual_art_revision="$(git -C "${aosp_root}/art" rev-parse HEAD)"
 [[ "$actual_art_revision" == "$art_revision" ]] || \
     fail "platform/art must be ${art_revision}; manifest selected ${actual_art_revision}"
+# The pinned ART Android.bp declares NOTICE as its license text.
+art_notice="${aosp_root}/art/NOTICE"
+[[ -s "$art_notice" ]] || fail "AOSP ART license and notices are missing: ${art_notice}"
 git -C "${aosp_root}/art" diff --quiet || \
     fail "platform/art has local tracked changes; use a clean AOSP checkout"
 [[ -z "$(git -C "${aosp_root}/art" status --porcelain --untracked-files=all)" ]] || \
@@ -219,6 +270,21 @@ git -C "${aosp_root}/art" apply "$patch_file"
 patched_by_script=1
 
 restore_patch() {
+    if [[ -n "$product_backup" ]]; then
+        winand_restore_service_art_api_workaround "$product_makefile" "$product_backup" || \
+            printf 'warning: could not restore ART product makefile; backup at %s\n' "$product_backup" >&2
+    fi
+    if (( rust_static_std_workaround_applied )); then
+        if winand_restore_service_art_api_workaround \
+            "${aosp_root}/prebuilts/rust-toolchain/linux-x86/Android.bp" \
+            "$rust_toolchain_backup"; then
+            rust_static_std_workaround_applied=0
+            rust_toolchain_backup=""
+        else
+            printf 'warning: failed to restore prebuilts/rust-toolchain/linux-x86/Android.bp; backup preserved at %s\n' \
+                "$rust_toolchain_backup" >&2
+        fi
+    fi
     if (( art_apex_min_sdk_workaround_applied )); then
         if winand_restore_service_art_api_workaround \
             "${aosp_root}/art/build/apex/Android.bp" "$art_apex_backup"; then
@@ -292,6 +358,10 @@ restore_patch() {
         rm -f -- "$art_apex_backup"
         art_apex_backup=""
     fi
+    if (( ! rust_static_std_workaround_applied )) && [[ -n "$rust_toolchain_backup" ]]; then
+        rm -f -- "$rust_toolchain_backup"
+        rust_toolchain_backup=""
+    fi
 }
 trap restore_patch EXIT
 trap 'exit 130' INT
@@ -329,6 +399,7 @@ winand_hide_unrequested_blueprint "$fake_statsd_blueprint" "$fake_statsd_hidden_
 fake_statsd_blueprint_hidden=1
 printf 'Temporarily excluding the ART fake StatsD APEX test fixture from Soong analysis\n'
 
+
 runtime_apex_blueprint="${aosp_root}/bionic/apex/Android.bp"
 runtime_apex_backup="$(mktemp)" || fail "cannot create temporary Bionic APEX backup"
 cp -p -- "$runtime_apex_blueprint" "$runtime_apex_backup" || \
@@ -348,19 +419,39 @@ winand_set_art_apex_min_sdk "$art_apex_blueprint" "$art_apex_backup" || \
     fail "cannot set the Baklava min_sdk_version for ART APEX variants"
 printf 'Temporarily setting min_sdk_version=Baklava on shared ART APEX defaults\n'
 
+rust_toolchain_blueprint="${aosp_root}/prebuilts/rust-toolchain/linux-x86/Android.bp"
+if ! grep -Fq 'name: "rust_static_std",' "$rust_toolchain_blueprint"; then
+    rust_toolchain_backup="$(mktemp)" || fail "cannot create temporary Rust toolchain backup"
+    rust_static_std_workaround_applied=1
+    winand_add_rust_static_std_default \
+        "$rust_toolchain_blueprint" "$rust_toolchain_backup" || \
+        fail "cannot add missing rust_static_std host defaults module"
+    printf 'Temporarily restoring the sparse tree rust_static_std defaults module\n'
+fi
+
 export OVERRIDE_PRODUCT_EXTRA_VNDK_VERSIONS=" "
+# Soong reads PRODUCT_SOURCE_ROOT_DIRS from product configuration, which
+# overrides a value inherited from the shell.
+product_makefile="${aosp_root}/build/make/target/product/module_x86_64.mk"
+product_backup_path="$(mktemp)"
+cp -p -- "$product_makefile" "$product_backup_path" || fail "cannot back up ART product makefile"
+product_backup="$product_backup_path"
+cat >>"$product_makefile" <<'EOF'
+
+# Unrelated services and matrices depend on metadata outside this sparse tree.
+PRODUCT_SOURCE_ROOT_DIRS += \
+    -frameworks/native/services/serialservice/ \
+    -hardware/interfaces/automotive/vehicle/ \
+    -hardware/interfaces/compatibility_matrices/
+EOF
 cd "$aosp_root"
 source build/envsetup.sh
 lunch "$winand_aosp_lunch_target"
+libart_target="out/soong/.intermediates/art/runtime/libart/android_x86_64_shared_apex36/unstripped/libart.so"
 ALLOW_MISSING_DEPENDENCIES=true TARGET_BUILD_UNBUNDLED=true \
-    m -j"$jobs" libart dex2oat
+    m -j"$jobs" "$libart_target" dex2oat
 
-product="${TARGET_PRODUCT:?lunch did not set TARGET_PRODUCT}"
-product_out="${aosp_root}/out/target/product/${product}"
-libart="${product_out}/apex/com.android.art/lib64/libart.so"
-if [[ ! -f "$libart" ]]; then
-    libart="${product_out}/system/apex/com.android.art/lib64/libart.so"
-fi
+libart="${aosp_root}/${libart_target}"
 # This is the Linux host tool run by Soong under WSL, not Android's target dex2oat64.
 dex2oat="${aosp_root}/out/host/linux-x86/bin/dex2oat"
 [[ -f "$libart" ]] || fail "Soong did not produce target ART library at ${libart}"
@@ -368,21 +459,18 @@ dex2oat="${aosp_root}/out/host/linux-x86/bin/dex2oat"
 
 readelf -h "$libart" | grep -q 'Machine:.*X86-64' || fail "libart.so is not x86-64 ELF"
 readelf -h "$dex2oat" | grep -q 'Machine:.*X86-64' || fail "dex2oat is not x86-64 ELF"
-[[ -f "${aosp_root}/art/LICENSE" && -f "${aosp_root}/art/NOTICE" ]] || \
-    fail "AOSP ART LICENSE and NOTICE files are required for the artifact"
-
 mkdir -p "$output_dir"
 install -m 0644 "$libart" "${output_dir}/libart.so"
 install -m 0755 "$dex2oat" "${output_dir}/dex2oat"
-install -m 0644 "${aosp_root}/art/LICENSE" "${output_dir}/AOSP-ART-LICENSE"
-install -m 0644 "${aosp_root}/art/NOTICE" "${output_dir}/AOSP-ART-NOTICE"
+install -m 0644 "$art_notice" "${output_dir}/AOSP-ART-LICENSE"
+install -m 0644 "$art_notice" "${output_dir}/AOSP-ART-NOTICE"
 patch_sha256="$(sha256sum "$patch_file" | cut -d ' ' -f 1)"
 cat >"${output_dir}/BUILD-METADATA.txt" <<EOF
 format=winand-art-prebuilts-v1
 aosp_manifest_revision=${manifest_revision}
 art_base_commit=${art_revision}
 art_patch_sha256=${patch_sha256}
-target_product=${product}
+target_product=${TARGET_PRODUCT}
 EOF
 (cd "$output_dir" && sha256sum libart.so dex2oat > SHA256SUMS)
 

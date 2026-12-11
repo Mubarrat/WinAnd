@@ -18,6 +18,7 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <vector>
 
 namespace winand::elf {
 namespace {
@@ -28,6 +29,12 @@ using Init = void (BIONIC_CALL *)();
 bool ProfileElf() noexcept {
     wchar_t value[2]{};
     return ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", value, 2) == 1 && value[0] == L'1';
+}
+
+bool DisableProfiledImportCache() noexcept {
+    wchar_t value[2]{};
+    return ::GetEnvironmentVariableW(L"WINAND_DISABLE_ELF_IMPORT_CACHE", value, 2) == 1 &&
+        value[0] == L'1';
 }
 
 std::mutex syscall_traps_mutex;
@@ -355,6 +362,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
              std::span<const FusedSyscallSite> fused_syscalls, bool fs_hardware, bool syscall_direct) :
     path_(guest_path) {
     const bool profile = !report_missing && ProfileElf();
+    const bool cache_imports = !profile || !DisableProfiledImportCache();
     const auto start_time = profile ? ::GetTickCount64() : 0;
     File file(bytes);
     const auto strings = file.At(file.Tag(5), file.Tag(10));
@@ -413,6 +421,10 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
         const auto count = DynamicSymbolCount(file);
         const auto symbols = file.At(file.Tag(6), count * 24);
         std::set<std::string_view> missing_symbols;
+        std::vector<std::uintptr_t> resolved_imports(count);
+        std::vector<unsigned char> resolved_import_state(count);
+        size_t import_resolution_calls = 0;
+        size_t import_resolution_cache_hits = 0;
         const auto symbol_address = [&](std::uint64_t index) -> std::uintptr_t {
             if (!index || index >= count) throw std::runtime_error("Invalid ELF symbol index");
             const auto symbol = symbols.subspan(static_cast<size_t>(index) * 24, 24);
@@ -427,11 +439,25 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     throw std::runtime_error("ELF symbol is outside loadable memory: " + std::string(name));
                 return reinterpret_cast<std::uintptr_t>(base + value);
             }
-            const auto address = name == "__tls_get_addr" ? reinterpret_cast<void*>(&__tls_get_addr)
-                                                           : (resolve ? resolve(name) : nullptr);
+            std::uintptr_t address = 0;
+            if (name == "__tls_get_addr") {
+                address = reinterpret_cast<std::uintptr_t>(&__tls_get_addr);
+            } else {
+                if (profile) ++import_resolution_calls;
+                if (cache_imports && resolved_import_state[index]) {
+                    if (profile) ++import_resolution_cache_hits;
+                    address = resolved_imports[index];
+                } else {
+                    address = reinterpret_cast<std::uintptr_t>(resolve ? resolve(name) : nullptr);
+                    if (cache_imports) {
+                        resolved_imports[index] = address;
+                        resolved_import_state[index] = 1;
+                    }
+                }
+            }
             if (!address && (kind >> 4) != 2)
                 missing_symbols.insert(name);
-            return reinterpret_cast<std::uintptr_t>(address);
+            return address;
         };
         for (const auto& segment : file.segments) {
             if (segment.file_size)
@@ -1057,12 +1083,15 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
         if (profile) {
             const auto done = ::GetTickCount64();
             std::fprintf(stderr, "[WinAnd ELF] %s: deps(inclusive)=%llu ms, map+reloc=%llu ms, "
-                "translate=%llu ms, protect+register=%llu ms, GS=%zu, FS=%zu, syscalls=%zu, initializers=%zu\n",
+                "translate=%llu ms, protect+register=%llu ms, GS=%zu, FS=%zu, syscalls=%zu, "
+                "initializers=%zu, import_resolutions=%zu, import_cache_hits=%zu, import_cache=%s\n",
                 path_.c_str(), static_cast<unsigned long long>(dependencies_done - start_time),
                 static_cast<unsigned long long>(relocations_done - dependencies_done),
                 static_cast<unsigned long long>(translation_done - relocations_done),
                 static_cast<unsigned long long>(done - translation_done),
-                gs_sites.size(), fs_sites.size(), syscall_sites.size(), initializers.size());
+                gs_sites.size(), fs_sites.size(), syscall_sites.size(), initializers.size(),
+                import_resolution_calls, import_resolution_cache_hits,
+                cache_imports ? "enabled" : "disabled");
             std::fflush(stderr);
         }
         initializers_ = std::move(initializers);

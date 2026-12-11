@@ -207,6 +207,7 @@ add_custom_command(
         "${CMAKE_CURRENT_LIST_DIR}/AospExtractionCacheKey.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/AospPreparedCache.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/AospProcessRetry.cmake"
+        "${CMAKE_CURRENT_LIST_DIR}/RestoreBootVdexAliases.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/ValidatePatchedArt.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/RemoveAospReparsePoints.ps1"
         ${WINAND_AOSP_IMAGE_NOTICES} ${aosp_patched_art_dependencies} ${aosp_native_dependencies}
@@ -275,3 +276,7 @@ add_test(NAME winandsys.aosp_prepared_cache
     COMMAND "${CMAKE_COMMAND}"
         "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/aosp-prepared-cache-test"
         -P "${CMAKE_CURRENT_LIST_DIR}/../tests/aosp_prepared_cache_test.cmake")
+add_test(NAME winandsys.aosp_boot_vdex_aliases
+    COMMAND "${CMAKE_COMMAND}"
+        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/aosp-boot-vdex-aliases-test"
+        -P "${CMAKE_CURRENT_LIST_DIR}/../tests/aosp_boot_vdex_aliases_test.cmake")

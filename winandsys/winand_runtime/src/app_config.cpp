@@ -115,4 +115,19 @@ std::optional<std::size_t> ParallelGcThreadCountFromAppConfig(const winand::Valu
     return static_cast<std::size_t>(*threads);
 }
 
+std::optional<AppGcCollector> GcCollectorFromAppConfig(const winand::Value& config) {
+    const auto* loading = LoadingConfig(config);
+    if (!loading) return std::nullopt;
+    const auto* collector_value = loading->lookup({L"gc_collector"});
+    if (!collector_value) return std::nullopt;
+    const auto* collector = std::get_if<std::wstring>(&collector_value->data);
+    if (!collector)
+        throw std::runtime_error(
+            "App config 'runtime.loading.gc_collector' must be 'cc' or 'cmc'");
+    if (*collector == L"cc") return AppGcCollector::cc;
+    if (*collector == L"cmc") return AppGcCollector::cmc;
+    throw std::runtime_error(
+        "App config 'runtime.loading.gc_collector' must be 'cc' or 'cmc'");
+}
+
 } // namespace winand::runtime

@@ -169,6 +169,38 @@ void ParallelGcThreadCountIsIndependentAndBounded() {
     }
 }
 
+void GcCollectorCanBeSelectedIndependently() {
+    const auto empty = winand::Value{winand::Value::Object{}};
+    Require(!winand::runtime::GcCollectorFromAppConfig(empty),
+        "Missing GC collector setting should preserve the ART default");
+
+    const auto cc = winand::Value::deserializeJsonc(
+        LR"({"runtime":{"loading":{"gc_collector":"cc"}}})");
+    Require(winand::runtime::GcCollectorFromAppConfig(cc) ==
+            winand::runtime::AppGcCollector::cc,
+        "Configured CC collector was not applied");
+
+    const auto cmc = winand::Value::deserializeJsonc(
+        LR"({"runtime":{"loading":{"gc_collector":"cmc"}}})");
+    Require(winand::runtime::GcCollectorFromAppConfig(cmc) ==
+            winand::runtime::AppGcCollector::cmc,
+        "Configured CMC collector was not applied");
+
+    for (const auto* json : {
+             LR"({"runtime":{"loading":true}})",
+             LR"({"runtime":{"loading":{"gc_collector":"other"}}})",
+             LR"({"runtime":{"loading":{"gc_collector":4}}})"}) {
+        bool rejected = false;
+        try {
+            (void)winand::runtime::GcCollectorFromAppConfig(
+                winand::Value::deserializeJsonc(json));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected, "Malformed runtime.loading.gc_collector was accepted");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -179,6 +211,7 @@ int main() {
         AppOptimizationConfigRejectsMalformedValues();
         ElfWorkerLimitIsIndependentAndBounded();
         ParallelGcThreadCountIsIndependentAndBounded();
+        GcCollectorCanBeSelectedIndependently();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

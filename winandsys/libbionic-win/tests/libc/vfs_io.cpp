@@ -178,6 +178,39 @@ void proc_cmdline_ends_with_nul() {
     require(close(fd) == 0);
 }
 
+void proc_cmdline_includes_selected_art_gc_mode() {
+    std::array<char, 32768> previous{};
+    const DWORD previous_size = GetEnvironmentVariableA(
+        "WINAND_ART_GC_MODE", previous.data(), static_cast<DWORD>(previous.size()));
+    const bool had_previous = previous_size != 0 && previous_size < previous.size();
+    require(SetEnvironmentVariableA("WINAND_ART_GC_MODE", "CMC") != FALSE);
+
+    const int fd = open("/proc/self/cmdline", O_RDONLY);
+    require(fd >= 3);
+    std::string contents;
+    char buffer[512]{};
+    for (;;) {
+        const auto received = read(fd, buffer, sizeof(buffer));
+        if (received <= 0) {
+            require(received == 0);
+            break;
+        }
+        contents.append(buffer, static_cast<std::size_t>(received));
+    }
+    require(close(fd) == 0);
+
+    std::string expected("-Xgc:CMC", 8);
+    expected.push_back('\0');
+    require(contents.find(expected) != std::string::npos);
+
+    if (had_previous) {
+        previous[previous_size] = '\0';
+        require(SetEnvironmentVariableA("WINAND_ART_GC_MODE", previous.data()) != FALSE);
+    } else {
+        require(SetEnvironmentVariableA("WINAND_ART_GC_MODE", nullptr) != FALSE);
+    }
+}
+
 void proc_exe_readlink_writes_only_target_bytes() {
     // Arrange
     char target[] = "????????";
@@ -1077,6 +1110,27 @@ void anonymous_mapping_tracks_guest_page_protections() {
     require(initial == 0 && retained == 42);
     require(changed == 0 && queried != 0 && protection.Protect == PAGE_READONLY);
     require(unmapped == 0);
+}
+
+void anonymous_mapping_can_unmap_a_prefix_and_keep_the_tail() {
+    // Arrange
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const auto page = static_cast<size_t>(info.dwPageSize);
+    auto* memory = static_cast<unsigned char*>(
+        mmap(nullptr, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(memory != MAP_FAILED);
+    memory[page] = 37;
+    memory[2 * page] = 73;
+
+    // Act
+    const int prefix = munmap(memory, page);
+    const auto retained = memory[page] == 37 && memory[2 * page] == 73;
+    const int protected_tail = mprotect(memory + page, page, PROT_READ);
+    const int tail = munmap(memory + page, 2 * page);
+
+    // Assert
+    require(prefix == 0 && retained && protected_tail == 0 && tail == 0);
 }
 
 void private_file_mapping_survives_close_and_preserves_file_contents() {
@@ -3078,6 +3132,7 @@ void run_vfs_io_tests() {
     virtual_directory_rewinds_and_owns_descriptor();
     disk_directory_lists_executable_with_file_identity();
     anonymous_mapping_tracks_guest_page_protections();
+    anonymous_mapping_can_unmap_a_prefix_and_keep_the_tail();
     mapping_residency_reports_locked_pages();
     memory_advice_zeroes_only_the_selected_anonymous_pages();
     remapping_preserves_contents_and_supports_shrink_then_regrow();
@@ -3104,6 +3159,7 @@ void run_vfs_io_tests() {
     scandirat_filters_and_sorts_virtual_directory_entries();
     seekdir_restores_cookie_for_reentrant_read();
     proc_maps_reports_file_view_offset_and_identity();
+    proc_cmdline_includes_selected_art_gc_mode();
     guest_entropy_apis_validate_flags_and_lengths();
     statvfs_reports_the_same_disk_by_path_and_descriptor();
     statfs_identifies_proc_pipe_and_disk_filesystems();

@@ -40,6 +40,7 @@
 #include <fstream>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <optional>
 #include <map>
 #include <memory>
@@ -54,6 +55,12 @@
 #include <winver.h>
 
 namespace {
+
+#if defined(WINAND_HAS_PATCHED_APP_OAT_ART)
+constexpr bool kPatchedArtSupportsCompiledAppOat = true;
+#else
+constexpr bool kPatchedArtSupportsCompiledAppOat = false;
+#endif
 
 void RecordDiagnostic(std::wstring event, std::wstring stage, std::wstring severity,
                       std::wstring message, std::wstring module = {}, std::wstring symbol = {}) noexcept {
@@ -1712,7 +1719,7 @@ std::optional<PreparedAppOat> PrepareAppOat(
     if (::RunWindowsTool(runtime_folder / L"winand_aot_worker.exe",
             {L"--run-elf", system.wstring(), oatdump.wstring(), L"4",
              L"/apex/com.android.art/bin/oatdump",
-             L"--oat-file=" + *guest_oat,
+             L"--oat-file=" + *guest_output,
              L"--output=" + *guest_oatdump_path, L"--dump-method-and-offset-as-json",
              L"6", L"ANDROID_ROOT=/system", L"ANDROID_DATA=/data",
              L"ANDROID_ART_ROOT=/apex/com.android.art",
@@ -2052,6 +2059,17 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
         if (!app_config)
             return Fail(error, capacity, L"Cannot load app config:\n" + app_config_error,
                         ERROR_INVALID_DATA);
+        const auto gc_collector = winand::runtime::GcCollectorFromAppConfig(*app_config);
+        const char* gc_mode = !gc_collector ? nullptr :
+            (*gc_collector == winand::runtime::AppGcCollector::cmc ? "CMC" : "CC");
+        if (!::SetEnvironmentVariableA("WINAND_ART_GC_MODE", gc_mode))
+            return Fail(error, capacity, L"Cannot configure the ART garbage collector mode.",
+                        ::GetLastError());
+        if (gc_collector) {
+            RecordDiagnostic(L"runtime.gc.collector.selected", L"art.vm.startup", L"information",
+                std::wstring(L"Selected ") + (*gc_collector == winand::runtime::AppGcCollector::cmc
+                    ? L"CMC" : L"CC") + L" before ART load so boot-image collector metadata matches.");
+        }
         const auto graphics_mode = winand::runtime::GraphicsModeFromAppConfig(*app_config);
         runtime->graphics_requested = graphics_mode == winand::runtime::AppGraphicsMode::gpu;
         // The current runtime has no Win32-compatible EGL/GLES interop backend.
@@ -2194,6 +2212,23 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             app_library_extraction.join();
             if (app_library_extraction_failure)
                 std::rethrow_exception(app_library_extraction_failure);
+            std::optional<std::future<std::optional<PreparedAppOat>>> app_oat_preflight;
+            if (winand::runtime::OptimizationModeFromAppConfig(*app_config) ==
+                    winand::runtime::AppOptimizationMode::aot &&
+                !app_identity.package_id.empty() && !runtime->app_libraries.apk_paths.empty()) {
+                const auto cache_root = winand::runtime::ResolveAppOatCacheDirectory(
+                    *app_config, WinAndDataRoot());
+                const auto apk_paths = runtime->app_libraries.apk_paths;
+                const auto data_root = WinAndDataRoot();
+                app_oat_preflight.emplace(std::async(std::launch::async,
+                    [system, runtime_folder = std::filesystem::path(guest->runtime_folder),
+                     cache_root, data_root, apk_paths] {
+                        return PrepareAppOat(system, runtime_folder, cache_root, data_root,
+                            apk_paths, false, true);
+                    }));
+                RecordDiagnostic(L"app.oat.cache.preflight.started", L"app.oat.generation",
+                    L"information", L"Checking for a verified app OAT cache entry alongside ART startup.");
+            }
             stage = L"art.vm.startup";
             RecordDiagnostic(L"art.vm.started", stage, L"information", L"Calling JNI_CreateJavaVM");
             const winand::GuestGsTranslationScope gs;
@@ -2217,6 +2252,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 stage = L"art.vm.startup";
             }
             std::optional<winand::runtime::AppStartup> app_startup;
+            std::optional<PreparedAppOat> startup_app_oat;
             if (winand::runtime::OptimizationModeFromAppConfig(*app_config) ==
                     winand::runtime::AppOptimizationMode::aot &&
                 !app_identity.package_id.empty() && !runtime->app_libraries.apk_paths.empty()) {
@@ -2225,25 +2261,29 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     const auto data_root = WinAndDataRoot();
                     const auto cache_root = winand::runtime::ResolveAppOatCacheDirectory(
                         *app_config, data_root);
-                    const auto preflight_started = std::chrono::steady_clock::now();
-                    const auto prepared = PrepareAppOat(system, guest->runtime_folder,
-                        cache_root, data_root, runtime->app_libraries.apk_paths, false, true);
-                    const auto preflight_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - preflight_started).count();
-                    RecordDiagnostic(L"app.oat.cache.preflight.completed", L"app.oat.generation",
-                        L"information", L"Validated the app OAT cache in " +
-                        std::to_wstring(preflight_elapsed) + L" ms; cache=" +
-                        (prepared ? L"hit" : L"miss"));
-                    if (prepared) {
-                        libraries.AllowVerifiedAppOat(prepared->selected_oat);
+                    startup_app_oat = app_oat_preflight
+                        ? app_oat_preflight->get()
+                        : PrepareAppOat(system, guest->runtime_folder, cache_root, data_root,
+                            runtime->app_libraries.apk_paths, false, true);
+                    if (startup_app_oat) {
+                        if (kPatchedArtSupportsCompiledAppOat)
+                            libraries.AllowVerifiedAppOat(startup_app_oat->selected_oat);
                         RecordDiagnostic(L"app.oat.cache.hit", L"app.oat.generation", L"information",
-                            L"Validated and installed cached app OAT " + prepared->selected_oat.wstring());
+                            kPatchedArtSupportsCompiledAppOat
+                                ? L"Verified the cached app OAT before ART startup; compiled app methods are enabled."
+                                : L"Verified the cached app OAT; this build uses stock ART, so compiled app "
+                                  L"methods remain disabled.",
+                            startup_app_oat->selected_oat.wstring());
+                        std::fprintf(stderr, "[WinAnd ART] App OAT cache hit; compiled app methods %s.\n",
+                            kPatchedArtSupportsCompiledAppOat ? "are enabled" : "remain disabled");
                     } else {
                         runtime->pending_app_oat = PendingAppOat{system, guest->runtime_folder,
                             cache_root, data_root, runtime->app_libraries.apk_paths};
-                        RecordDiagnostic(L"app.oat.generation.deferred", L"app.oat.generation",
-                            L"information", L"App OAT cache miss; first Activity frame will use the interpreter "
-                            L"while WinAndSys prepares the verified OAT in the background.");
+                        RecordDiagnostic(L"app.oat.cache.miss", L"app.oat.generation", L"information",
+                            L"No valid app OAT cache entry was found; generation will run after the first "
+                            L"Activity frame.");
+                        std::fprintf(stderr, "[WinAnd ART] App OAT cache miss; generation is deferred until "
+                            "after the first Activity frame.\n");
                     }
                 } catch (const std::exception& failure) {
                     RecordDiagnostic(L"app.oat.generation.fallback", L"app.oat.generation", L"warning",
@@ -2261,7 +2301,9 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     app_identity.package_id, app_identity.launcher_activity, app_identity.application_class,
                     app_identity.application_theme, app_identity.activity_theme,
                     app_identity.target_sdk_version, app_identity.startup_initializers,
-                    winand::runtime::ParallelGcThreadCountFromAppConfig(*app_config)});
+                    winand::runtime::ParallelGcThreadCountFromAppConfig(*app_config),
+                    gc_collector,
+                    startup_app_oat.has_value() && kPatchedArtSupportsCompiledAppOat});
             }
             bool context_created = false;
             bool activity_resumed = false;
@@ -2543,16 +2585,22 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
             try {
                 runtime.app_oat_worker = std::thread([pending = std::move(pending), cancelled] {
                     try {
+                        const auto preparation_started = std::chrono::steady_clock::now();
                         const auto prepared = PrepareAppOat(pending.system, pending.runtime_folder,
                             pending.cache_root, pending.data_root, pending.apk_paths, true, false,
                             cancelled.get());
                         if (!prepared)
                             throw std::runtime_error("App OAT preparation returned no cache generation");
+                        const auto preparation_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - preparation_started).count();
                         RecordDiagnostic(prepared->cache_hit ? L"app.oat.cache.hit" : L"app.oat.cache.generated",
                             L"app.oat.generation", L"information",
-                            L"Prepared verified app OAT cache for " + prepared->selected_oat.wstring());
-                        std::fprintf(stderr, "[WinAnd ART] Deferred app OAT preparation completed: %ls\n",
-                            prepared->selected_oat.c_str());
+                            L"Verified app OAT cache in " + std::to_wstring(preparation_elapsed) +
+                            L" ms; cache=" + (prepared->cache_hit ? L"hit; " : L"generated; ") +
+                            prepared->selected_oat.wstring());
+                        std::fprintf(stderr, "[WinAnd ART] Deferred app OAT verification completed in %lld ms; cache=%s\n",
+                            static_cast<long long>(preparation_elapsed),
+                            prepared->cache_hit ? "hit" : "generated");
                     } catch (const std::exception& failure) {
                         if (cancelled->load(std::memory_order_acquire)) return;
                         RecordDiagnostic(L"app.oat.generation.fallback", L"app.oat.generation", L"warning",

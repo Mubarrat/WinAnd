@@ -14,6 +14,7 @@ hidden_blueprint="${temporary_dir}/unrequested/Android.bp"
 hidden_path="${hidden_blueprint}.winand-skip"
 runtime_backup="${temporary_dir}/runtime-Android.bp.backup"
 art_apex_backup="${temporary_dir}/art-apex-Android.bp.backup"
+rust_toolchain_backup="${temporary_dir}/rust-toolchain-Android.bp.backup"
 cat >"$blueprint" <<'EOF'
 java_sdk_library {
     name: "service-art",
@@ -123,5 +124,19 @@ sed -n '/name: "other-apex-defaults",/,/^}/p' "$blueprint" | grep -Fq 'min_sdk_v
 }
 winand_restore_service_art_api_workaround "$blueprint" "$art_apex_backup"
 cmp -- "$blueprint" "${temporary_dir}/art-apex-Android.bp.expected"
+
+cat >"$blueprint" <<'EOF'
+rust_stdlib_prebuilt_host {
+    name: "libstd.linux-x86",
+}
+EOF
+cp -- "$blueprint" "${temporary_dir}/rust-toolchain-Android.bp.expected"
+winand_add_rust_static_std_default "$blueprint" "$rust_toolchain_backup"
+grep -Fq 'cc_defaults_rust_static_std {' "$blueprint"
+grep -Fq 'name: "rust_static_std",' "$blueprint"
+winand_add_rust_static_std_default "$blueprint" "${temporary_dir}/unused.backup"
+[[ ! -e "${temporary_dir}/unused.backup" ]]
+winand_restore_service_art_api_workaround "$blueprint" "$rust_toolchain_backup"
+cmp -- "$blueprint" "${temporary_dir}/rust-toolchain-Android.bp.expected"
 
 printf 'AOSP build workaround checks passed\n'

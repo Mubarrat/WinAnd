@@ -22,10 +22,14 @@ direct-call bridges, while standalone sites retain VEH dispatch. BoringCrypto
 plans include mode-specific integrity hashes. APK-to-EXE builds embed prepared
 application-native artifacts, and packaged startup loads supported x86-64 APK
 libraries through the ELF loader. An opt-in WinAndSys first-launch path runs
-Android-target `dex2oat64`, publishes a content-keyed ODEX/VDEX cache, translates
-and installs the app ODEX, and verifies ART loading it before Breezy's first
-frame. ART remains in `-Xint`, so compiled app methods are not yet executed;
-translating the Android boot image is the next prerequisite. See the [native translation design](design/1-AOT-Translation.md)
+Android-target `dex2oat64`, publishes a content-keyed ODEX/VDEX cache, and
+defers cache verification and generation until after the first Activity frame.
+App ODEX mapping is deferred while ART remains in `-Xint`, so compiled app
+methods are not yet executed;
+the staged boot VDEX aliases are restored when filesystem extraction omits
+Android's symlinks. ART still rejects the image OAT because its read-barrier
+state differs from the Windows runtime, and its compiled boot code lacks
+WinAnd translation. See the [native translation design](design/1-AOT-Translation.md)
 for coverage, hashes, and remaining unsupported instruction forms.
 
 ### Interactive software-rendered Android Activity
@@ -84,7 +88,16 @@ repeat interpreter launches after this change reached their first frame in
 The Breezy AOT gate measured 10.05 seconds on its cold cache miss and 10.54
 seconds with a validated cache hit; cache preflight took 27 ms and 326 ms,
 respectively. First-launch ODEX generation completed 108.2 seconds after the
-cold first frame, in the background. These AOT timings do not demonstrate compiled app execution:
+cold first frame, in the background. A recent profile on a heavily loaded
+Windows host took 19.99 seconds to first frame: ART and framework ELF loading
+took 1.36 and 4.63 seconds, VM creation 2.64 seconds, main-thread setup 1.63
+seconds, and app class/lifecycle startup 4.78 seconds. A cached OAT took about
+0.8 seconds in the ELF loader even though ART was in `-Xint`; its translation
+covered 1.13 million GS/TLS sites in 344 ms. Cache hits are now validated but
+not mapped until compiled
+execution is enabled. Cache verification is now also deferred until after the
+first Activity frame because interpreter mode cannot consume the artifact.
+These timings vary with host load and do not demonstrate compiled app execution:
 ART still runs with `-Xint`, so native boot-image and generated-code
 translation remain the main requirements for materially faster cold starts.
 An exploratory 32-worker profile mapped the framework in 2.70–2.75 seconds,
@@ -94,10 +107,34 @@ per-image creation time separately, avoiding queue wait in the plan timer.
 On a 12-core/20-logical-processor Windows host, one-run limits of 8, 12, 20,
 and 32 (the last clamped to 20) mapped the framework in 2.29, 2.53, 2.83,
 and 2.35 seconds. First-frame results varied from 10.38 to 11.36 seconds,
-so this sweep did not establish a better ELF worker default. Three profiled
-first-frame runs with eight ART parallel-GC threads had a 10.47-second median,
-versus 10.77 seconds with ART's host-sized default; the startup default is now
-capped at eight, with `runtime.loading.gc_threads` available per app.
+so this sweep did not establish a better ELF worker default. A parallel-GC
+thread sweep (1, 4, 8, and ART's host-sized default) also varied substantially
+between runs; the `runtime.loading.gc_threads` override is available for
+per-app tuning, and omission preserves ART's default.
+
+A December 11 Debug DAP A/B profile targeted repeated ELF import resolution.
+The loader now resolves each undefined dynamic-symbol index once per image
+and reuses the result for later relocations. `WINAND_DISABLE_ELF_IMPORT_CACHE=1`
+disables this cache only while `WINAND_PROFILE_ELF=1`, to compare the same build.
+Across two alternating runs, median framework graph mapping fell from 797 ms
+to 656 ms and median framework ELF load fell from 1.00 s to 0.84 s. First-frame
+medians fell from 6.50 s to 6.21 s, but individual runs varied enough that this
+total-startup difference is inconclusive. These are two-run measurements, not
+a stable benchmark. ART remains in `-Xint`, and startup is still far from a
+split second.
+
+Boot VDEX aliases omitted by EROFS extraction are now restored from the
+matching parent files, including when the extracted tree is restored from
+cache. The regression check passes. Two repaired-image AOT gates measured
+first frames at 14.71/15.34 s and 7.32/16.67 s for cache-generation and
+cache-hit launches. Background generation took 210 and 115 seconds; cache-hit
+verification finished 862 and 279 ms after the first frame. The run-to-run
+spread shows no established speedup. Guest `dex2oat64` finds the boot image but
+rejects the OAT because its read-barrier state differs from the Windows ART
+runtime, then falls back to imageless compilation. The mismatch is consistent
+with the AOSP image using userfaultfd-based CMC while WinAnd selects CC with
+read barriers on Windows; the next compatibility target is a boot image built
+for that GC mode.
 
 ## Current priorities
 
@@ -123,14 +160,15 @@ capped at eight, with `runtime.loading.gc_threads` available per app.
 4. **Finish runtime-owned first-launch ODEX support.** Runtime configuration,
    stable APK persistence, the content-addressed cache, the Android-target
    `dex2oat64` worker, native TLS/syscall planning, interpreter fallback, cache
-   reuse, and ART ODEX loading are connected. On an AOT cache miss, Breezy now
-   reaches its first frame before ODEX generation starts; the verified cache is
-   installed on the following launch, which loads the OAT before its first
-   frame. The Windows DAP gate covers that two-launch sequence. Ordered
-   code-bearing split APKs and matching class-loader context are implemented
+   reuse, and interpreter-mode cache validation are connected. On AOT launches,
+   Breezy reaches its first frame before cache verification or ODEX generation
+   starts; artifacts remain in the content-addressed cache and OAT is not
+   mapped while ART is forced to `-Xint`. The Windows DAP gate covers that
+   two-launch sequence. Ordered code-bearing split APKs and matching
+   class-loader context are implemented
    and unit-tested; the end-to-end gate still uses a single APK. The compiler
-   and cache path is opt-in. ART still runs in `-Xint`, so loading an ODEX does
-   not mean its compiled methods execute. Remaining work is translating the
+   and cache path is opt-in. ART still runs in `-Xint`, so app ODEX files remain
+   cached but are not mapped. Remaining work is translating the
    Android boot image and generated code before compiled app execution can be
    enabled. See the [AOT design](design/1-AOT-Translation.md).
 5. **Reduce cold startup time.** With APK/native source staging overlapped with
