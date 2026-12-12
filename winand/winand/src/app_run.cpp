@@ -8,16 +8,20 @@
 #include "stub/locator.h"
 #include "stub/runtime_host.h"
 
+#include <windows.h>
+
 #include <shellapi.h>
 #include <fcntl.h>
 #include <io.h>
 #include <share.h>
 
+#include <cstdint>
 #include <cstdio>
 
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 namespace winand::cli {
 namespace {
@@ -36,6 +40,7 @@ public:
         saved_ = _dup(_fileno(stdout));
         if (saved_ < 0)
             throw std::runtime_error("Cannot save stdout for JSON output");
+        saved_std_output_ = GetStdHandle(STD_OUTPUT_HANDLE);
         int destination = _fileno(stderr);
         if (destination < 0 || _get_osfhandle(destination) == -1) {
             if (_wsopen_s(&sink_, L"NUL", _O_WRONLY | _O_BINARY, _SH_DENYNO, 0) != 0)
@@ -43,15 +48,17 @@ public:
             destination = sink_;
         }
         if (destination < 0 || _dup2(destination, _fileno(stdout)) != 0) {
-            _close(saved_);
-            if (sink_ >= 0) _close(sink_);
+            Restore();
             throw std::runtime_error("Cannot redirect guest stdout for JSON output");
         }
         // Use the redirected descriptor's own handle for direct Win32 writers.
-        if (!SetStdHandle(STD_OUTPUT_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout))))) {
+        const auto destination_handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout)));
+        if (destination_handle == INVALID_HANDLE_VALUE ||
+            !SetStdHandle(STD_OUTPUT_HANDLE, destination_handle)) {
             Restore();
             throw std::runtime_error("Cannot redirect Win32 guest stdout for JSON output");
         }
+        RedirectUniversalCrt(destination_handle);
     }
 
     ~GuestOutput() {
@@ -66,16 +73,106 @@ public:
     GuestOutput& operator=(const GuestOutput&) = delete;
 
 private:
-    void Restore() const {
-        _dup2(saved_, _fileno(stdout));
-        SetStdHandle(STD_OUTPUT_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout))));
-        _close(saved_);
+    using CrtDuplicate = int(__cdecl*)(int);
+    using CrtDuplicateTo = int(__cdecl*)(int, int);
+    using CrtClose = int(__cdecl*)(int);
+    using CrtFlushAll = int(__cdecl*)();
+    using CrtOpenOsfHandle = int(__cdecl*)(std::intptr_t, int);
+
+    void RedirectUniversalCrt(HANDLE destination) {
+        ucrt_ = ::LoadLibraryW(L"ucrtbase.dll");
+        if (!ucrt_) {
+            Restore();
+            throw std::runtime_error("Cannot load the Universal CRT to redirect guest stdout");
+        }
+        ucrt_dup_ = reinterpret_cast<CrtDuplicate>(::GetProcAddress(ucrt_, "_dup"));
+        ucrt_dup2_ = reinterpret_cast<CrtDuplicateTo>(::GetProcAddress(ucrt_, "_dup2"));
+        ucrt_close_ = reinterpret_cast<CrtClose>(::GetProcAddress(ucrt_, "_close"));
+        ucrt_flush_all_ = reinterpret_cast<CrtFlushAll>(::GetProcAddress(ucrt_, "_flushall"));
+        ucrt_open_osfhandle_ = reinterpret_cast<CrtOpenOsfHandle>(
+            ::GetProcAddress(ucrt_, "_open_osfhandle"));
+        if (!ucrt_dup_ || !ucrt_dup2_ || !ucrt_close_ || !ucrt_flush_all_ ||
+            !ucrt_open_osfhandle_) {
+            Restore();
+            throw std::runtime_error("Universal CRT stdout redirection APIs are unavailable");
+        }
+        ucrt_saved_ = ucrt_dup_(1);
+        HANDLE duplicate = INVALID_HANDLE_VALUE;
+        if (!::DuplicateHandle(::GetCurrentProcess(), destination, ::GetCurrentProcess(),
+                &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            Restore();
+            throw std::runtime_error("Cannot duplicate the guest stdout destination handle");
+        }
+        const int destination_fd = ucrt_open_osfhandle_(
+            reinterpret_cast<std::intptr_t>(duplicate), _O_WRONLY | _O_BINARY);
+        if (destination_fd < 0) {
+            ::CloseHandle(duplicate);
+            Restore();
+            throw std::runtime_error("Cannot open the guest stdout destination in the Universal CRT");
+        }
+        ucrt_redirected_ = ucrt_dup2_(destination_fd, 1) == 0;
+        ucrt_close_(destination_fd);
+        if (!ucrt_redirected_) {
+            Restore();
+            throw std::runtime_error("Cannot redirect Universal CRT stdout for JSON output");
+        }
+    }
+
+    void Restore() {
+        if (saved_ < 0 && ucrt_saved_ < 0 && !ucrt_ && sink_ < 0)
+            return;
+        std::cout.flush();
+        std::fflush(stdout);
+        if (ucrt_flush_all_)
+            (void)ucrt_flush_all_();
+        if (ucrt_saved_ >= 0 && ucrt_dup2_ && ucrt_close_) {
+            if (ucrt_redirected_)
+                (void)ucrt_dup2_(ucrt_saved_, 1);
+            (void)ucrt_close_(ucrt_saved_);
+            ucrt_saved_ = -1;
+        } else if (ucrt_redirected_ && ucrt_dup2_ && ucrt_close_) {
+            if (saved_std_output_ != INVALID_HANDLE_VALUE && saved_std_output_ != nullptr) {
+                HANDLE duplicate = INVALID_HANDLE_VALUE;
+                if (::DuplicateHandle(::GetCurrentProcess(), saved_std_output_,
+                        ::GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                    const int source_fd = ucrt_open_osfhandle_(
+                        reinterpret_cast<std::intptr_t>(duplicate), _O_WRONLY | _O_BINARY);
+                    if (source_fd >= 0) {
+                        (void)ucrt_dup2_(source_fd, 1);
+                        (void)ucrt_close_(source_fd);
+                    } else {
+                        ::CloseHandle(duplicate);
+                    }
+                }
+            } else {
+                (void)ucrt_close_(1);
+            }
+        }
+        ucrt_redirected_ = false;
+        if (saved_ >= 0) {
+            (void)_dup2(saved_, _fileno(stdout));
+            (void)_close(saved_);
+            saved_ = -1;
+        }
+        if (saved_std_output_ != INVALID_HANDLE_VALUE)
+            SetStdHandle(STD_OUTPUT_HANDLE, saved_std_output_);
         if (sink_ >= 0)
-            _close(sink_);
+            _close(std::exchange(sink_, -1));
+        if (ucrt_)
+            ::FreeLibrary(std::exchange(ucrt_, nullptr));
     }
 
     int saved_ = -1;
     int sink_ = -1;
+    HANDLE saved_std_output_ = INVALID_HANDLE_VALUE;
+    HMODULE ucrt_ = nullptr;
+    CrtDuplicate ucrt_dup_ = nullptr;
+    CrtDuplicateTo ucrt_dup2_ = nullptr;
+    CrtClose ucrt_close_ = nullptr;
+    CrtFlushAll ucrt_flush_all_ = nullptr;
+    CrtOpenOsfHandle ucrt_open_osfhandle_ = nullptr;
+    int ucrt_saved_ = -1;
+    bool ucrt_redirected_ = false;
 };
 
 void Print(Output& output, std::wstring_view message) {

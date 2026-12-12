@@ -212,10 +212,10 @@ there is no target-registration edit to make.
 - Consumes: Android buffer producer/WindowSession path from Task 5 and task visuals from Task 6.
 - Produces: D3D11-shareable task buffers with explicit synchronization, imported into DirectComposition; no Bitmap pixel extraction, CPU mapping, or rendered-pixel IPC copy in GPU mode.
 
-- [ ] Add a testable GPU frame counter/readback instrumentation and a gate asserting zero CPU readbacks in GPU mode.
+- [x] Add a testable GPU frame counter/readback instrumentation and a gate asserting zero CPU readbacks in GPU mode for Breezy's current single-window host path. `art_hwui_resize` exercises the real HWND resize and checks `readbacks=0` at the new dimensions.
 - [ ] Verify ANGLE/device initialization failure selects the configured software fallback and device removal retires/recreates task surfaces safely.
 - [ ] Implement buffer sharing, fences, and DirectComposition updates; keep ownership and handle cleanup correct across app exit and broker restart.
-- [ ] Run ANGLE tests, GPU integration tests, full CTest, and Breezy regression gates in both GPU and software configurations.
+- [ ] Complete ANGLE task-surface sharing/fence/device-loss fallback, then run ANGLE tests, full CTest, and Breezy regression gates in both GPU and software configurations. Current verification is partial: focused software interaction, ANGLE EGL/window, HWUI first-frame, and HWUI resize gates pass; Android BufferQueue/BLAST and the desktop task host are still prerequisites for the planned cross-process task-surface path.
 
 ### Task 9: Update capability documentation and release gates
 

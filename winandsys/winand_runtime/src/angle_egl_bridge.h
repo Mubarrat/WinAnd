@@ -32,7 +32,7 @@ public:
 
     bool Initialize(std::wstring& error) noexcept;
     bool Initialize(ID3D11Device* host_device, std::wstring& error) noexcept;
-    void BindComposition(IDXGISwapChain1* chain) noexcept { chain_ = chain; }
+    void BindComposition(IDXGISwapChain1* chain) noexcept;
     std::uint64_t swaps() const noexcept { return swaps_.load(); }
     std::uint64_t readbacks() const noexcept { return readbacks_.load(); }
     void* ResolveGuestSymbol(std::string_view symbol) noexcept;

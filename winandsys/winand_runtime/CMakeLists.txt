@@ -153,12 +153,24 @@ if(WINAND_ANGLE_PACKAGE_ROOT)
     # Generate the list from the installed Khronos declarations. The C++ compiler
     # derives each ABI wrapper's complete signature from the same header.
     set(gles_header "${WINAND_ANGLE_PACKAGE_ROOT}/include/GLES3/gl32.h")
-    file(STRINGS "${gles_header}" gles_prototypes REGEX "^GL_APICALL .*GL_APIENTRY gl")
-    set(gles_symbols "")
+    set(gles_extension_header "${WINAND_ANGLE_PACKAGE_ROOT}/include/GLES2/gl2ext.h")
+    set(angle_extension_header "${WINAND_ANGLE_PACKAGE_ROOT}/include/GLES2/gl2ext_angle.h")
+    file(STRINGS "${gles_header}" gles_prototypes REGEX "GL_APIENTRY[ \t]+gl[A-Za-z0-9_]+")
+    file(STRINGS "${gles_extension_header}" gles_extension_prototypes
+        REGEX "GL_APIENTRY[ \t]+gl[A-Za-z0-9_]+")
+    file(STRINGS "${angle_extension_header}" angle_extension_prototypes
+        REGEX "GL_APIENTRY[ \t]+gl[A-Za-z0-9_]+")
+    list(APPEND gles_prototypes ${gles_extension_prototypes} ${angle_extension_prototypes})
+    set(gles_function_names "")
     foreach(prototype IN LISTS gles_prototypes)
-        if(prototype MATCHES "GL_APIENTRY (gl[A-Za-z0-9_]+) ")
-            string(APPEND gles_symbols "WINAND_GL(${CMAKE_MATCH_1})\n")
+        if(prototype MATCHES "GL_APIENTRY[ \t]+(gl[A-Za-z0-9_]+)")
+            list(APPEND gles_function_names "${CMAKE_MATCH_1}")
         endif()
+    endforeach()
+    list(REMOVE_DUPLICATES gles_function_names)
+    set(gles_symbols "")
+    foreach(function_name IN LISTS gles_function_names)
+        string(APPEND gles_symbols "WINAND_GL(${function_name})\n")
     endforeach()
     file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/gles_symbols.inc"
         CONTENT "@gles_symbols@" @ONLY)
@@ -362,8 +374,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
             add_custom_target(winand_guest_angle_provider_fixture DEPENDS "${guest_angle_provider_fixture}")
             target_sources(winand_engine_fixture PRIVATE src/angle_egl_bridge.cpp)
             target_include_directories(winand_engine_fixture PRIVATE src
-                "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include")
-            target_compile_definitions(winand_engine_fixture PRIVATE WINAND_TEST_ANGLE)
+                "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include"
+                "${WINAND_ANGLE_PACKAGE_ROOT}/include" "${CMAKE_CURRENT_BINARY_DIR}")
+            target_compile_definitions(winand_engine_fixture PRIVATE
+                WINAND_TEST_ANGLE WINAND_ANGLE_HWUI)
             target_link_libraries(winand_engine_fixture PRIVATE libbionic-win)
             add_dependencies(winand_engine_fixture winand_guest_angle_egl_fixture)
             add_test(NAME winand_runtime.guest_angle_window
@@ -375,7 +389,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
                 src/angle_egl_bridge.cpp)
             winand_apply_defaults(winand_guest_angle_egl_tests)
             target_include_directories(winand_guest_angle_egl_tests PRIVATE include src
-                "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include")
+                "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include"
+                "${WINAND_ANGLE_PACKAGE_ROOT}/include"
+                "${CMAKE_CURRENT_BINARY_DIR}")
+            target_compile_definitions(winand_guest_angle_egl_tests PRIVATE WINAND_ANGLE_HWUI)
             target_link_libraries(winand_guest_angle_egl_tests PRIVATE winand_elf libbionic-win d3d11 dcomp)
             add_dependencies(winand_guest_angle_egl_tests winand_guest_angle_egl_fixture
                 winand_guest_angle_provider_fixture)

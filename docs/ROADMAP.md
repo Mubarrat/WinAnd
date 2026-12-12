@@ -27,7 +27,25 @@ defers generation until after the first Activity frame. With patched ART,
 a cache hit verifies the ODEX before startup. The Breezy test observed a
 compiled constructor and the first Activity frame with FS slot 88 translated.
 JIT startup is reported when configured, while
-compiled JIT method execution remains unverified. The staged boot VDEX aliases
+compiled JIT method execution remains unverified until the rebuilt patched ART
+artifact passes the DevTools execution gate. The gate sets both JIT thresholds
+to zero, waits for the first Activity frame, posts a Breezy click, and requires
+both Android input dispatch and an app-loader method execution marker. The ART
+source patch now emits that marker after the interpreter-to-compiled bridge
+returns, covering managed-to-managed dispatch. In ART's JIT-at-first-use mode,
+zero compiles synchronously from the interpreter on first entry to a compilable
+method; nonzero thresholds use the normal asynchronous hotness path. The
+latest instrumented run reached its first frame in 25.755 seconds with cold
+host/runtime caches; an immediate repeat took 8.648 seconds. In the cold run,
+framework ELF loading took 8.078 seconds, `JNI_CreateJavaVM` 4.328 seconds,
+and parallel system typeface initialization 5.500 seconds. These phase costs
+overlap and the instrumented values are diagnostic, not a speed claim. Both
+runs used the existing ART binary, so the new JIT execution marker remains
+unverified until the pinned ART build completes and the DevTools gate passes.
+`WINAND_ART_VERBOSE_JIT=1` requests ART's verbose JIT logs, but the current
+Windows log bridge did not surface compiler VLOG messages in that run.
+An opt-in `runtime.optimization.jit_threshold` config sets both ART JIT
+thresholds for profiling. The staged boot VDEX aliases
 are restored when filesystem extraction omits
 Android's symlinks. ART still rejects the image OAT because its read-barrier
 state differs from the Windows runtime, and its compiled boot code lacks
@@ -47,10 +65,11 @@ frame worker and Looper wake worker share a condition variable with different
 predicates, so host frame requests and acknowledgements wake all waiters. The
 broker does not provide a native Android InputChannel; broader input coverage
 and Activity/window lifecycle remain incomplete. Same-process Activity
-transitions reuse the attached Window.
-Frames use Bitmap/Canvas and CPU pixel extraction. The normal
-WindowManager/Surface/gralloc pipeline and direct GPU rendering are not
-implemented.
+transitions reuse the attached Window. Software mode uses Bitmap/Canvas and
+CPU pixel extraction. Opt-in GPU mode now presents Breezy HWUI through
+ANGLE/D3D11 directly into the host swap chain. DevTools first-frame and resize
+gates pass with `readbacks=0`; the full Android
+WindowManager/Surface/gralloc/BLAST pipeline remains incomplete.
 
 ### Per-runtime broker and diagnostics
 
@@ -143,13 +162,15 @@ for that GC mode.
    WindowSession lacks a native InputChannel and compositor-backed
    SurfaceControl/BLASTBufferQueue. Implement those contracts before claiming
    normal attached ViewRootImpl input and rendering.
-2. **Present Android HWUI through ANGLE and D3D11.** Validate the guest EGL/GLES
-   ABI bridge, pin and stage Windows ANGLE, implement host-backed native-window
-   buffers, and present D3D resources without CPU readback. The guest EGL fixture draws directly
-   into a composition swap chain. Activity rendering still uses software. SurfaceComposer
-   returns client and limited layer Binder identities, but WindowSession still
-   supplies no SurfaceControl or GraphicBufferProducer. Preserve the software
-   fallback while completing the Android window/input contracts.
+2. **Complete Android's production surface contract.** Breezy HWUI now runs
+   through ANGLE/D3D11 into a client-buffer EGL surface wrapping host swap-chain
+   buffer zero. The first-frame and resize tests pass with zero readbacks, and
+   software fallback remains available. This host-backed bridge does not yet
+   implement Android `ANativeWindow`, gralloc, BufferQueue, SurfaceControl, or
+   BLAST producer contracts; add those to enable normal attached
+   ViewRootImpl/WindowManager rendering. SurfaceComposer returns client and
+   limited layer Binder identities, but WindowSession still supplies no
+   SurfaceControl or GraphicBufferProducer.
 3. **Complete Android's window contract.** Replace the one-Window Activity
    transition workaround with correct WindowManager/Surface lifecycle support.
    The existing window route lacks an Android InputChannel.
@@ -676,9 +697,9 @@ Its BitTube FD objects use the AOSP `BINDER_TYPE_FD` value, and the
 `stealReceiveChannel` reply includes the non-null Parcelable marker before the
 FD objects. `winandsys.runtime_namespace` verifies their offsets, import, and
 VSync socket delivery. With a writable `WINAND_DATA` mount, the DevTools DAP
-`app.frame.rendered` check passed for packaged Breezy Weather in the last green
-baseline after the runtime-thread handoff. The latest full test run stops at the
-first-frame gate. AndroidX Startup skips the optional
+`app.frame.rendered` check passes for packaged Breezy Weather after the
+runtime-thread handoff. The software first-frame and interaction gates pass;
+the direct HWUI first-frame and resize gates also pass. AndroidX Startup skips the optional
 `ProcessLifecycleInitializer` when provider discovery is unavailable and
 completes four other initializers. A DevTools launch creates and resumes
 Breezy Weather's launcher Activity, renders a 1008x729 software frame, and
@@ -686,8 +707,9 @@ uploads it to the visible Win32 host window. The fallback reads Bitmap pixels
 into CPU memory and uploads them to D3D. It does not implement a real Android
 `WindowManager`/`Surface` pipeline. Permission-dialog
 attachment still encounters a display-listener `DeadSystemException`. Direct
-GPU rendering through Android `ANativeWindow`/BufferQueue and EGL/GLES into a
-shareable D3D resource remains unimplemented. ART startup, main-Looper
+GPU rendering uses an EGL client-buffer surface over the host swap-chain
+buffer, with zero CPU readbacks; Android's native `ANativeWindow`, gralloc,
+BufferQueue, and BLAST producer contracts remain unimplemented. ART startup, main-Looper
 pumping, input dispatch, and software drawing run on a dedicated Android
 runtime thread. The host queues Win32 input and frame requests, then borrows
 the renderer's persistent software pixel buffer until the window thread
@@ -757,17 +779,12 @@ selected when GPU rendering is unavailable or disabled by setting
 `graphics.renderer` to `"software"` in the app's JSONC config. The repository
 pins ANGLE chromium_7258#3 and can optionally stage its x64 runtime DLLs; a
 typed EGL/GLES subset is connected to the ART relocation resolver and passes
-guest-ELF probes. The runtime can bind ANGLE to the host device. The direct frame contract
-is exercised by a test engine. It
-still has no Android `ANativeWindow`, gralloc allocator/mapper, BufferQueue, or
-complete EGL/GLES implementation that renders Android HWUI into a D3D texture. The legacy
-Bitmap fallback now skips `ViewRootImpl`'s eager hardware allocator
-pre-initialization because it renders into a software Bitmap. DevTools confirms
-that this path produces a Breezy Weather Activity frame and uploads it to the
-Win32 swap chain. The fallback copies Bitmap pixels to CPU memory and uploads
-them to D3D, so direct GPU rendering remains unimplemented. The graphics
-backend must give Android rendering a host-compatible surface and let the host
-present GPU resources without CPU pixel readback or upload.
+guest-ELF probes. GPU mode renders Breezy HWUI into an EGL client-buffer surface
+wrapping the composition swap-chain buffer. DevTools first-frame and resize
+gates pass with no CPU readback or upload. The software fallback remains
+Bitmap based and uses a CPU upload. This bridge is not Android's full
+`ANativeWindow`, gralloc, BufferQueue, SurfaceControl, or BLAST implementation,
+which is still needed for normal attached Android window rendering.
 
 Full Android graphics and media compatibility requires additional work.
 

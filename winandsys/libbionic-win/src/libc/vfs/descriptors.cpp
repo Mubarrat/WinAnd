@@ -314,6 +314,7 @@ struct FileDescription {
     NodeKind kind = NodeKind::handle;
     std::atomic<int> flags{O_RDONLY};
     bool directory = false;
+    bool memfd = false;
     std::string guest_path;
     std::string snapshot;
     int64_t position = 0;
@@ -1752,6 +1753,7 @@ HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size, int& s
             return error(19);
         } else {
             path = file->guest_path;
+            if (file->memfd) section_protection = PROT_EXEC;
         }
         HANDLE duplicate = INVALID_HANDLE_VALUE;
         if (!DuplicateHandle(GetCurrentProcess(), file->handle, GetCurrentProcess(), &duplicate,
@@ -3810,6 +3812,7 @@ int memfd_create(const char* name, unsigned flags) {
     try {
         auto file = std::make_shared<FileDescription>();
         file->flags = O_RDWR | ((flags & MFD_CLOEXEC) ? O_CLOEXEC : 0);
+        file->memfd = true;
         file->guest_path = "/memfd:" + std::string(name, length) + " (deleted)";
         wchar_t directory[MAX_PATH + 1]{};
         const DWORD directory_length = GetTempPathW(ARRAYSIZE(directory), directory);
@@ -3821,7 +3824,7 @@ int memfd_create(const char* name, unsigned flags) {
             swprintf_s(filename, L"winand-memfd-%016llx%016llx.tmp",
                        static_cast<unsigned long long>(token[0]), static_cast<unsigned long long>(token[1]));
             const auto path = std::wstring(directory, directory_length) + filename;
-            file->handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+            file->handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
                 FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
             if (file->handle != INVALID_HANDLE_VALUE) return descriptors().insert(std::move(file));

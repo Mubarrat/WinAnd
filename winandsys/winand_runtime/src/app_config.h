@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <optional>
 #include <cstddef>
+#include <cstdint>
 
 namespace winand::runtime {
 
@@ -21,6 +22,7 @@ enum class AppOptimizationMode {
 struct AppOptimization {
     bool aot = false;
     bool jit = false;
+    std::optional<std::uint16_t> jit_threshold;
 };
 
 enum class AppGcCollector {

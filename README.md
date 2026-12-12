@@ -52,10 +52,10 @@ pipeline remain incomplete.
 | Area | Current result |
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
-| ART and app launch | ART creates the VM with app JIT enabled when configured, and the opt-in `runtime.optimization.mode: "aot"` path generates and caches app ODEX/VDEX artifacts after the first Activity frame. A cache-hit launch now selects the executable ODEX and enters a compiled Breezy Weather constructor. The DAP gate reaches the first Activity frame. Boot classes remain interpreted because the staged boot OAT read-barrier state differs from the Windows runtime. JIT startup is observed, but compiled JIT method execution is not yet verified. |
-| Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. Idle mouse motion now maps to Android `HOVER_ENTER`/`HOVER_MOVE`/`HOVER_EXIT` via generic-motion dispatch; the Breezy DAP test checks all three actions. The detached software fallback dispatches directly to DecorView when ViewRootImpl has no input pipeline; the Breezy click launches location search, produces a changed software frame, and completes a newer Choreographer `doFrame`. `art_first_frame` and `art_interaction` pass. A normal attached ViewRootImpl requires the Android 17 SurfaceControl/BLAST path, which the current WindowSession cannot provide. Native Android `InputChannel` transport, broad input coverage, and full Activity/window lifecycle remain incomplete. Frames still use Bitmap/Canvas and CPU pixel extraction before D3D upload. |
+| ART and app launch | ART creates the VM with app JIT enabled when configured, and the opt-in `runtime.optimization.mode: "aot"` path generates and caches app ODEX/VDEX artifacts after the first Activity frame. A cache-hit launch now selects the executable ODEX and enters a compiled Breezy Weather constructor. The DAP gate reaches the first Activity frame. Boot classes remain interpreted because the staged boot OAT read-barrier state differs from the Windows runtime. JIT startup is observed; the ART source patch now reports app methods executed through the interpreter-to-compiled bridge, but the rebuilt binary still needs end-to-end DevTools verification. |
+| Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. Idle mouse motion maps to Android hover enter/move/exit; Breezy click/hover gates pass through the detached DecorView fallback and advance Choreographer. GPU mode now renders Breezy HWUI through ANGLE/D3D11 directly into the DirectComposition swap-chain buffer; DevTools first-frame and resize tests pass with `readbacks=0`. Software mode remains supported. Normal attached ViewRootImpl input and the Android SurfaceControl/BLAST/BufferQueue path are still incomplete. |
 | Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. It also has a tested bounded desktop Section/Event channel and in-memory task/window state, but framework launch/window transactions do not yet use that state. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
-| GPU and JIT | ANGLE chromium_7258#3 can be pinned and optionally staged beside the runtime; a typed EGL/GLES subset is available as an ART unresolved-symbol fallback and passes guest-ELF D3D11 probes. Existing Android `libEGL.so`/GLES exports retain precedence, so this does not forward HWUI rendering calls. The host accepts direct swap-chain frames. Breezy still uses software because Android native-window and HWUI integration are incomplete. ART reports app JIT enabled when configured, but compiled JIT method execution is not verified; the patched ART cache-hit test executes a compiled Breezy Weather constructor and reaches the first Activity frame. |
+| GPU and JIT | ANGLE chromium_7258#3 can be staged beside the runtime. GPU mode initializes HWUI on ANGLE/D3D11 and presents directly to the host swap chain without CPU pixel readback; Breezy first-frame and resize DevTools gates pass. This uses a host-backed EGL client-buffer surface, not a complete Android native-window/BufferQueue implementation. The patched ART cache-hit test executes a compiled Breezy Weather constructor and reaches the first Activity frame. The JIT execution marker now covers ART's interpreter-to-compiled bridge; end-to-end verification awaits rebuilding the patched ART binary. |
 
 See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics), the
 [Binder design](docs/design/2-nt-namespace-binder.md),
@@ -75,8 +75,10 @@ unchanged. Apps can set the per-app value to tune the tradeoff.
 ANGLE is optional and is not fetched by normal CMake configure. Its x64 vcpkg
 manifest and exact revision are in [winandsys/angle](winandsys/angle/README.md).
 After installing that manifest, set `WINAND_ANGLE_PACKAGE_ROOT` to its
-installed root to stage ANGLE DLLs and the license notice. This enables the
-EGL bridge probes; it does not enable GPU rendering.
+installed root to stage ANGLE DLLs and the license notice. Select
+`graphics.renderer: "gpu"` in the app config and set `WINAND_HWUI=1` in the
+WinAnd process environment to enable the verified Breezy HWUI path.
+`WINAND_HWUI_EGL_DIAGNOSTICS=1` enables bounded EGL diagnostics.
 
 The Windows CMake build downloads the x86-64 AOSP Cuttlefish image from
 `aosp-android-latest-release` and stages it under
@@ -175,9 +177,20 @@ staged separately under `build/winand/winandsys/aosp-tools/linux-x86/` for use
 from WSL; Windows does not execute this Linux binary. By default, ART starts in interpreter mode.
 
 The patched runtime can opt into app JIT with `runtime.optimization.jit`.
-JIT primarily improves hot methods after warm-up; it does not remove cold
-class-loading work. Native staging also rejects unsupported indexed `%fs`
-instruction forms rather than silently leaving them untranslated.
+`runtime.optimization.jit_threshold` optionally sets ART's warmup and optimize
+thresholds together (an integer from 0 to 65535); when omitted, ART keeps its
+own defaults. At zero, ART's JIT-at-first-use mode compiles synchronously from
+the interpreter on first entry to a compilable method; nonzero thresholds use
+ART's asynchronous hotness path. Lower values increase compile work. JIT does
+not remove cold class-loading work. The ART patch now emits its JIT execution
+marker after app-loader code returns through `ArtInterpreterToCompiledCodeBridge`,
+covering direct managed calls; the rebuilt binary still needs end-to-end DevTools
+verification. The latest instrumented startup took 25.755 seconds with cold
+host/runtime caches and 8.648 seconds on immediate repeat. Framework ELF load,
+ART VM initialization, and typeface initialization dominate these profiles;
+see [support diagnostics](winand/SUPPORT.md#art-startup-diagnostics). Native
+staging also rejects unsupported indexed `%fs` instruction forms rather than
+silently leaving them untranslated.
 
 ## Build and test on Windows
 

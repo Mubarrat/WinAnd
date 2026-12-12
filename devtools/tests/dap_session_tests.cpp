@@ -861,12 +861,15 @@ void ArtStartup(const std::filesystem::path& adapter, const std::filesystem::pat
     session.Call(L"stackTrace",Thread(java)); session.Call(L"continue",Thread(java)); session.Finish();
 }
 
+HWND WaitForProcessWindow(DWORD process);
+
 void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                          const std::filesystem::path& program,
                          std::wstring_view expected, bool tcp) {
     const bool aot = expected == L"app.frame.rendered.aot";
-    Check(expected == L"app.frame.rendered" || aot,
-        "--wait-event supports app.frame.rendered and app.frame.rendered.aot");
+    const bool jit_execution = expected == L"app.jit.method.executed";
+    Check(expected == L"app.frame.rendered" || aot || jit_execution,
+        "--wait-event supports app.frame.rendered, app.frame.rendered.aot and app.jit.method.executed");
 
     struct EnvironmentValue {
         std::wstring name;
@@ -889,8 +892,9 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
     TemporaryDirectory aot_test_root;
     EnvironmentValue app_config_environment;
     EnvironmentValue data_root_environment;
-    if (aot) {
-        const DWORD root_length = ::GetEnvironmentVariableW(L"WINAND_ART_TEST_ROOT", nullptr, 0);
+    if (aot || jit_execution) {
+        const DWORD root_length = aot
+            ? ::GetEnvironmentVariableW(L"WINAND_ART_TEST_ROOT", nullptr, 0) : 0;
         if (root_length) {
             std::wstring root(root_length, L'\0');
             const DWORD copied = ::GetEnvironmentVariableW(L"WINAND_ART_TEST_ROOT",
@@ -918,13 +922,18 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
         data_root_environment = {L"WINAND_DATA", std::move(previous_data), previous_data_length != 0};
         Check(::SetEnvironmentVariableW(L"WINAND_DATA", data_root.c_str()) != FALSE,
             "Set isolated AOT WINAND_DATA");
-        const auto cache = aot_test_root.path / L"cache";
         const auto config = aot_test_root.path / L"app.config";
         std::ofstream file(config, std::ios::binary | std::ios::trunc);
-        const auto cache_json = winand::encode_text(cache.generic_wstring(), winand::Encoding::Utf8);
-        file << "{\"runtime\":{\"optimization\":{\"aot\":true,\"jit\":true,\"mode\":\"aot\",\"cache_directory\":\""
-             << cache_json << "\"}},\"graphics\":{\"renderer\":\"software\"}}";
-        Check(static_cast<bool>(file), "Write temporary AOT+JIT app config");
+        if (jit_execution) {
+            file << "{\"runtime\":{\"optimization\":{\"jit\":true,\"jit_threshold\":0}},"
+                    "\"graphics\":{\"renderer\":\"software\"}}";
+        } else {
+            const auto cache = aot_test_root.path / L"cache";
+            const auto cache_json = winand::encode_text(cache.generic_wstring(), winand::Encoding::Utf8);
+            file << "{\"runtime\":{\"optimization\":{\"aot\":true,\"jit\":true,\"mode\":\"aot\",\"cache_directory\":\""
+                 << cache_json << "\"}},\"graphics\":{\"renderer\":\"software\"}}";
+        }
+        Check(static_cast<bool>(file), "Write temporary ART optimization app config");
         const DWORD previous_length = ::GetEnvironmentVariableW(L"WINAND_APP_CONFIG", nullptr, 0);
         std::wstring previous(previous_length, L'\0');
         if (previous_length) {
@@ -942,14 +951,25 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                                         bool expect_compiled_app_oat) {
         DapSession session(adapter, tcp, 15s);
         session.Initialize();
+        wchar_t debug_attach_value[2]{};
+        const bool attach_debugger = ::GetEnvironmentVariableW(L"WINAND_ART_TEST_DEBUG_ATTACH",
+            debug_attach_value, static_cast<DWORD>(std::size(debug_attach_value))) == 1 &&
+            debug_attach_value[0] == L'1';
         const auto launch_started = std::chrono::steady_clock::now();
         Object launch_arguments{{L"program", Text(std::filesystem::absolute(program).wstring())},
-            {L"noDebug", Value{true}}, {L"stopOnEntry", Value{false}},
+            {L"noDebug", Value{!attach_debugger}}, {L"stopOnEntry", Value{false}},
             {L"mixedDebug", Value{false}}};
+        Object launch_environment;
         wchar_t verbose_oat[2]{};
         if (::GetEnvironmentVariableW(L"WINAND_ART_VERBOSE_OAT", verbose_oat,
                 static_cast<DWORD>(std::size(verbose_oat))) == 1 && verbose_oat[0] == L'1')
-            launch_arguments.emplace(L"env", Value{Object{{L"WINAND_ART_VERBOSE_OAT", Text(L"1")}}});
+            launch_environment.emplace(L"WINAND_ART_VERBOSE_OAT", Text(L"1"));
+        wchar_t verbose_jit[2]{};
+        if (::GetEnvironmentVariableW(L"WINAND_ART_VERBOSE_JIT", verbose_jit,
+                static_cast<DWORD>(std::size(verbose_jit))) == 1 && verbose_jit[0] == L'1')
+            launch_environment.emplace(L"WINAND_ART_VERBOSE_JIT", Text(L"1"));
+        if (!launch_environment.empty())
+            launch_arguments.emplace(L"env", Value{std::move(launch_environment)});
         session.Call(L"launch", std::move(launch_arguments));
         const auto launch_response_at = std::chrono::steady_clock::now();
         std::wcerr << L"DAP launch response after " << std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -980,6 +1000,9 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
         bool compiled_app_oat_capability_reported = false;
         bool compiled_app_oat_supported = false;
         bool app_jit_enabled_reported = false;
+        bool jit_probe_input_sent = false;
+        bool jit_probe_input_dispatched = false;
+        bool jit_method_executed = false;
         bool first_frame_seen = false;
         std::optional<std::chrono::steady_clock::time_point> first_frame_at;
         wchar_t startup_profile_value[2]{};
@@ -988,23 +1011,33 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
             startup_profile_value[0] == L'1';
         for (;;) {
             if (std::chrono::steady_clock::now() >= deadline) {
-                std::string detail = "Timed out waiting for runtime event 'app.frame.rendered'.";
-                wchar_t debug_attach_value[2]{};
-                const bool attach_debugger = ::GetEnvironmentVariableW(L"WINAND_ART_TEST_DEBUG_ATTACH",
-                    debug_attach_value, static_cast<DWORD>(std::size(debug_attach_value))) == 1 &&
-                    debug_attach_value[0] == L'1';
+                std::string detail = jit_execution
+                    ? "Timed out waiting for a JIT-compiled app method and the first Activity frame."
+                    : "Timed out waiting for runtime event 'app.frame.rendered'.";
                 if (attach_debugger) {
                     try {
-                        DapSession debugger(adapter, tcp, 30s);
-                        debugger.Initialize();
-                        debugger.Call(L"attach", {{L"processId", Value{pid}},
-                            {L"stopOnEntry", Value{false}}});
-                        debugger.Call(L"pause");
-                        const auto stopped_thread = debugger.Stop(L"pause");
-                        const auto threads = Items(debugger.Call(L"threads"), {L"threads"});
+                        session.Call(L"pause");
+                        Value stop_event;
+                        for (;;) {
+                            stop_event = session.NextEvent(30s);
+                            const auto event_name = String(stop_event, {L"event"});
+                            if (event_name == L"stopped") break;
+                            if (event_name == L"exited" || event_name == L"terminated")
+                                throw std::runtime_error("Target exited while collecting startup stacks");
+                        }
+                        const auto stopped_thread = Number(stop_event, {L"body", L"threadId"});
+                        const auto diagnostics = Items(session.Call(L"winand/diagnostics"), {L"events"});
+                        detail += "\nWinAnd diagnostics:";
+                        for (const auto& diagnostic : diagnostics) {
+                            detail += "\n  " + winand::encode_text(
+                                String(diagnostic, {L"event"}) + L" [" +
+                                String(diagnostic, {L"stage"}) + L"] " +
+                                String(diagnostic, {L"message"}), winand::Encoding::Utf8);
+                        }
+                        const auto threads = Items(session.Call(L"threads"), {L"threads"});
                         for (const auto& item : threads) {
                             const auto thread = Number(item, {L"id"});
-                            const auto frames = Items(debugger.Call(L"stackTrace",
+                            const auto frames = Items(session.Call(L"stackTrace",
                                 {{L"threadId", Value{thread}}}), {L"stackFrames"});
                             detail += "\nthread " + std::to_string(static_cast<unsigned long long>(thread)) +
                                 (thread == stopped_thread ? " (paused)" : "") + ":";
@@ -1033,6 +1066,14 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
             const auto name = String(event, {L"event"});
             if (name == L"output") {
                 const auto chunk = String(event, {L"body", L"output"});
+                const bool jit_method_marker =
+                    chunk.find(L"Executed JIT-compiled app method:") != std::wstring::npos;
+                const auto input_position = chunk.find(L"Win32 input kind 1 at (");
+                const auto dispatched_position = chunk.find(L"value=1 via Android input dispatch");
+                const bool input_dispatched_in_chunk = input_position != std::wstring::npos &&
+                    dispatched_position != std::wstring::npos;
+                jit_probe_input_dispatched = jit_probe_input_dispatched || input_dispatched_in_chunk;
+                jit_method_executed = jit_method_executed || jit_method_marker;
                 output += chunk;
                 compiled_app_oat_executed = compiled_app_oat_executed ||
                     chunk.find(L"Executed compiled app OAT method:") != std::wstring::npos;
@@ -1079,8 +1120,15 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                         offset = end + 1;
                     }
                 }
-                const bool frame_chunk = chunk.find(
-                    L"Rendered the Android Activity through the software fallback at ") != std::wstring::npos;
+                const bool software_frame_chunk = chunk.find(
+                    L"Rendered the Android Activity through the software fallback at ") !=
+                    std::wstring::npos;
+                const bool hwui_frame_chunk = chunk.find(L"HWUI direct frame ") !=
+                    std::wstring::npos;
+                if (hwui_frame_chunk && chunk.find(L"readbacks=0") == std::wstring::npos)
+                    throw std::runtime_error("HWUI direct frame reported a GPU readback. Output: " +
+                        winand::encode_text(chunk, winand::Encoding::Utf8));
+                const bool frame_chunk = software_frame_chunk || hwui_frame_chunk;
                 const bool oat_diagnostic_chunk =
                     chunk.find(L"Validated and installed cached app OAT") != std::wstring::npos ||
                     chunk.find(L"Verified app OAT cache") != std::wstring::npos ||
@@ -1104,8 +1152,9 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                 if (frame_chunk && !first_frame_seen) {
                     const auto cache_check_position = chunk.find(
                         L"Deferred app OAT verification completed in ");
-                    const auto frame_position = chunk.find(
-                        L"Rendered the Android Activity through the software fallback at ");
+                    const auto frame_position = software_frame_chunk
+                        ? chunk.find(L"Rendered the Android Activity through the software fallback at ")
+                        : chunk.find(L"HWUI direct frame ");
                     if (cache_check_position != std::wstring::npos &&
                         frame_position != std::wstring::npos && cache_check_position < frame_position)
                         throw std::runtime_error("AOT cache verification completed before the first Activity frame");
@@ -1115,6 +1164,28 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                     std::wcerr << L"First Activity frame after launch request: " << elapsed << L" ms\n";
                 }
                 first_frame_seen = first_frame_seen || frame_chunk;
+                if (jit_execution && first_frame_seen && !jit_probe_input_sent) {
+                    HWND window = WaitForProcessWindow(static_cast<DWORD>(pid));
+                    Check(window != nullptr, "JIT test could not find the Breezy Weather window");
+                    RECT client{};
+                    Check(::GetClientRect(window, &client) != FALSE,
+                        "JIT test could not read the Breezy Weather client area");
+                    const int x = (client.right - client.left) / 2;
+                    const int y = (client.bottom - client.top) * 48 / 100;
+                    const auto point = MAKELPARAM(x, y);
+                    Check(::PostMessageW(window, WM_MOUSEMOVE, 0, point) &&
+                          ::PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, point) &&
+                          ::PostMessageW(window, WM_LBUTTONUP, 0, point),
+                        "JIT test could not post the Breezy Weather warm-up click");
+                    jit_probe_input_sent = true;
+                }
+                if (jit_execution && first_frame_seen && jit_probe_input_dispatched &&
+                    jit_method_executed) {
+                    session.Finish();
+                    Check(::WaitForSingleObject(target.value, 10000) == WAIT_OBJECT_0,
+                        "Runtime process did not exit after DAP disconnect");
+                    return;
+                }
                 if (output.find(L"Android WindowManager.addView failed while attaching") !=
                     std::wstring::npos) {
                     throw std::runtime_error("Android WindowManager rejected the first window: " +
@@ -1157,6 +1228,16 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                         }
                     }
                     std::wcerr << L"Observed app.frame.rendered for process " << pid << L"\n";
+                    if (jit_execution && !jit_method_executed) {
+                        const auto diagnostics = Items(session.Call(L"winand/diagnostics"), {L"events"});
+                        const bool jit_enabled = std::ranges::any_of(diagnostics,
+                            [](const auto& record) {
+                                return String(record, {L"event"}) == L"art.jit.enabled";
+                            });
+                        Check(jit_enabled,
+                            "JIT execution gate did not observe the ART JIT-enabled diagnostic");
+                        continue;
+                    }
                     if (!required_cache_event.empty() && !cache_event_seen)
                         continue;
                 }
@@ -1179,7 +1260,8 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                         "Runtime process did not exit after DAP disconnect");
                     return;
                 }
-                if (frame_chunk) {
+                if (frame_chunk && (!jit_execution ||
+                    (jit_probe_input_dispatched && jit_method_executed))) {
                     session.Finish();
                     Check(::WaitForSingleObject(target.value, 10000) == WAIT_OBJECT_0,
                         "Runtime process did not exit after DAP disconnect");
@@ -1258,6 +1340,139 @@ HWND WaitForProcessWindow(DWORD process) {
         ::Sleep(100);
     }
     return nullptr;
+}
+
+void BreezyHwuiResize(const std::filesystem::path& adapter,
+                      const std::filesystem::path& program, bool tcp) {
+    struct EnvironmentValue {
+        std::wstring name;
+        std::wstring previous;
+        bool existed = false;
+        ~EnvironmentValue() {
+            if (!name.empty())
+                ::SetEnvironmentVariableW(name.c_str(), existed ? previous.c_str() : nullptr);
+        }
+    };
+    struct TemporaryDirectory {
+        std::filesystem::path path;
+        ~TemporaryDirectory() {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    };
+    const auto save_environment = [](std::wstring_view name) {
+        EnvironmentValue value;
+        value.name = name;
+        const DWORD length = ::GetEnvironmentVariableW(value.name.c_str(), nullptr, 0);
+        value.existed = length != 0;
+        if (length) {
+            value.previous.resize(length);
+            const DWORD copied = ::GetEnvironmentVariableW(value.name.c_str(),
+                value.previous.data(), length);
+            Check(copied > 0 && copied < length, "Read prior HWUI test environment");
+            value.previous.resize(copied);
+        }
+        return value;
+    };
+    auto data_environment = save_environment(L"WINAND_DATA");
+    auto config_environment = save_environment(L"WINAND_APP_CONFIG");
+    TemporaryDirectory temporary{
+        std::filesystem::temp_directory_path() /
+            (L"winand-hwui-resize-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+             std::to_wstring(::GetTickCount64()))};
+    std::filesystem::create_directories(temporary.path / L"data");
+    const auto config = temporary.path / L"app.config";
+    {
+        std::ofstream file(config, std::ios::binary | std::ios::trunc);
+        file << "{\"graphics\":{\"renderer\":\"gpu\"}}";
+        Check(static_cast<bool>(file), "Write HWUI resize app config");
+    }
+    Check(::SetEnvironmentVariableW(L"WINAND_DATA",
+        (temporary.path / L"data").c_str()) != FALSE, "Set HWUI resize data root");
+    Check(::SetEnvironmentVariableW(L"WINAND_APP_CONFIG", config.c_str()) != FALSE,
+        "Set HWUI resize app config");
+
+    DapSession session(adapter, tcp, 30s);
+    session.Initialize();
+    const auto launch_started = std::chrono::steady_clock::now();
+    session.Call(L"launch", {{L"program", Text(std::filesystem::absolute(program).wstring())},
+        {L"noDebug", Value{true}}, {L"stopOnEntry", Value{false}}});
+    session.Call(L"configurationDone");
+    const auto pid = static_cast<DWORD>(Number(session.Event(L"process"),
+        {L"body", L"systemProcessId"}));
+    Handle target(::OpenProcess(SYNCHRONIZE, FALSE, pid));
+    Check(target.value != nullptr, "Open HWUI resize process");
+
+    std::wstring output;
+    const auto deadline = std::chrono::steady_clock::now() + 60s;
+    const auto next_output = [&]() {
+        for (;;) {
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("Timed out waiting for direct HWUI frames. Output: " +
+                    winand::encode_text(output, winand::Encoding::Utf8));
+            Value event;
+            try {
+                event = session.NextEvent(5s);
+            } catch (const std::runtime_error& failure) {
+                if (std::string_view(failure.what()).starts_with("DAP message timeout")) continue;
+                throw;
+            }
+            const auto name = String(event, {L"event"});
+            if (name == L"output") {
+                output += String(event, {L"body", L"output"});
+                return;
+            }
+            if (name == L"exited" || name == L"terminated")
+                throw std::runtime_error("Breezy exited during direct HWUI resize: " +
+                    winand::encode_text(output, winand::Encoding::Utf8));
+        }
+    };
+    while (output.find(L"HWUI direct frame ") == std::wstring::npos) next_output();
+    const auto first_hwui_frame_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - launch_started).count();
+    Check(output.find(L"readbacks=0") != std::wstring::npos,
+        "The first HWUI frame used a GPU readback");
+    HWND window = WaitForProcessWindow(pid);
+    Check(window != nullptr, "Breezy host window did not appear after its direct HWUI frame");
+    RECT outer{};
+    Check(::GetWindowRect(window, &outer) != FALSE, "Read HWUI window bounds");
+    const int new_outer_width = outer.right - outer.left - 128;
+    const int new_outer_height = outer.bottom - outer.top - 64;
+    Check(new_outer_width > 600 && new_outer_height > 500, "HWUI resize target is too small");
+    const auto output_start = output.size();
+    Check(::SetWindowPos(window, nullptr, 0, 0, new_outer_width, new_outer_height,
+        SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER) != FALSE,
+        "Resize Breezy host window for direct HWUI frame check");
+    RECT client{};
+    Check(::GetClientRect(window, &client) != FALSE, "Read resized HWUI client bounds");
+    const auto dimensions = std::to_wstring(client.right) + L"x" +
+        std::to_wstring(client.bottom);
+    const auto direct_frame = L" at " + dimensions + L" readbacks=0";
+    const auto host_present = L"Presented resized Activity " + dimensions +
+        L" via DirectComposition";
+    while (output.find(direct_frame, output_start) == std::wstring::npos ||
+           output.find(host_present, output_start) == std::wstring::npos) next_output();
+    std::wcerr << L"First direct HWUI frame after launch request: " << first_hwui_frame_ms
+               << L" ms; observed DirectComposition presentation at " << dimensions
+               << L" after resizing Breezy Weather.\n";
+    wchar_t startup_profile_value[2]{};
+    if (::GetEnvironmentVariableW(L"WINAND_PROFILE_STARTUP", startup_profile_value,
+            static_cast<DWORD>(std::size(startup_profile_value))) == 1 &&
+        startup_profile_value[0] == L'1') {
+        size_t offset = 0;
+        while (offset < output.size()) {
+            const auto end = output.find(L'\n', offset);
+            const auto line = std::wstring_view(output).substr(offset,
+                end == std::wstring::npos ? output.size() - offset : end - offset);
+            if (line.find(L"[WinAnd ART]") != std::wstring_view::npos)
+                std::wcerr << line << L'\n';
+            if (end == std::wstring::npos) break;
+            offset = end + 1;
+        }
+    }
+    session.Finish();
+    Check(::WaitForSingleObject(target.value, 10000) == WAIT_OBJECT_0,
+        "Breezy did not stop after the HWUI resize test disconnected");
 }
 
 struct ClientCapture {
@@ -1642,7 +1857,7 @@ void BreezyInteraction(const std::filesystem::path& adapter,
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        Check(argc >= 3, "Usage: dap_session_tests adapter program [--native|--stop|--source-step|--inspection|--exception|--jdwp|--art|--wait-event name|--breezy-interaction] [--tcp] [--source path] [expected-event]");
+        Check(argc >= 3, "Usage: dap_session_tests adapter program [--native|--stop|--source-step|--inspection|--exception|--jdwp|--art|--wait-event name|--breezy-interaction|--breezy-hwui-resize] [--tcp] [--source path] [expected-event]");
         Winsock winsock;
         const auto adapter = std::filesystem::absolute(argv[1]);
         const auto program = std::filesystem::absolute(argv[2]);
@@ -1673,6 +1888,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (mode == L"--exception") UnhandledException(adapter, program, tcp);
         else if (mode == L"--wait-event") WaitForRuntimeEvent(adapter, program, expected, tcp);
         else if (mode == L"--breezy-interaction") BreezyInteraction(adapter, program, tcp);
+        else if (mode == L"--breezy-hwui-resize") BreezyHwuiResize(adapter, program, tcp);
         else { Check(mode.empty() || mode == L"--native", "Unknown test mode"); Diagnostic(adapter, program, source, mode == L"--native", tcp, expected); }
         return 0;
     } catch (const std::exception& failure) { std::cerr << failure.what() << '\n'; return 1; }

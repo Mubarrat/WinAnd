@@ -224,9 +224,37 @@ serve that slot. Translator version 3 accepts the aligned FS slot at offset 88
 in both preparation and runtime thunk validation. Older cached app plans
 must be regenerated. With the thunk fallback, the Breezy Weather DAP
 cache-hit test observed a compiled Application constructor and first
-Activity frame. The JIT startup diagnostic confirms configuration only.
-Execution of a JIT-compiled method remains unverified. The
-patch does not change prebuilt ART runtime assembly.
+Activity frame. The JIT startup diagnostic confirms configuration only. The ART source patch
+now emits its one-time execution marker after a method returns through
+`ArtInterpreterToCompiledCodeBridge`, covering app-loader methods reached by
+managed-to-managed calls. The DevTools `art_jit_execution` gate requires this
+marker plus confirmed Android input dispatch. The updated ART binary has not
+yet been rebuilt with this marker, so end-to-end JIT execution remains
+unverified. The patch does not change prebuilt ART runtime assembly.
+
+App config may set `runtime.optimization.jit_threshold` to an integer from 0 to
+65535. WinAnd passes that value to ART as both the JIT warmup and optimize
+threshold. At zero, ART selects its JIT-at-first-use mode: the interpreter
+calls the compiler synchronously when a compilable method is first entered; a
+later call can run its compiled entrypoint. Nonzero thresholds use ART's normal
+hotness and asynchronous compilation flow. The default remains ART's own
+threshold when the key is omitted. Small values are intended for focused
+profiling because they trigger more compilation work; they are not a cold-start
+optimization setting. The Breezy `art_jit_execution` gate now posts a click
+after the first frame and confirms Android dispatches it and launches
+`SearchActivity`. The ART source patch now emits its marker after an app-loader
+method returns through `ArtInterpreterToCompiledCodeBridge`, including
+managed-to-managed calls. The DevTools gate requires that marker and input
+dispatch. An instrumented run reached its first frame in 25.755 seconds with
+cold host/runtime caches; an immediate repeat took 8.648 seconds. The cold
+profile measured 8.078 seconds for framework ELF loading, 4.328 seconds for
+`JNI_CreateJavaVM`, and 5.500 seconds for parallel system typeface
+initialization. These phases overlap. Both runs used the previous ART binary,
+so neither tested the new marker; the rebuilt artifact still needs end-to-end
+verification. Setting
+`WINAND_ART_VERBOSE_JIT=1` requests ART's `-verbose:jit` output. The current
+Windows log bridge did not surface ART's compiler VLOG messages during the
+earlier run.
 
 The repository script `scripts/build-art-wsl.sh` syncs a pinned, explicit
 subset of manifest projects for ART, Soong, Bionic, Abseil, GoogleTest headers,
@@ -374,9 +402,13 @@ seconds, with APK class-loader setup at 47 ms; this is not a controlled A/B
 comparison because host load differed. These measurements are host-sensitive and do not
 demonstrate execution of compiled app methods.
 
-The runtime deliberately keeps ART in `-Xint` for both modes. The staged
+ART keeps platform and boot-image methods interpreted because the staged
 Android boot image contains compiled Linux x86-64 methods that have not been
-translated for Windows. After restoring the boot VDEX aliases, guest
+translated for Windows. App execution defaults to `-Xint`; opt-in app JIT and
+verified app ODEX execution are separate patched-ART modes. The first-frame
+test does not prove JIT compilation or execution. Two JIT-enabled Breezy
+profiles reached the first frame in 9.265 and 9.257 seconds, with interpreter
+entrypoints in the initial app-method probes. After restoring the boot VDEX aliases, guest
 `dex2oat64` finds the boot image but rejects its OAT because that file records
 read barriers disabled while the Windows ART runtime uses them; compilation
 falls back to imageless mode. This is consistent with an AOSP boot image built
@@ -384,6 +416,11 @@ for userfaultfd-based CMC while WinAnd's Windows runtime selects CC with read
 barriers when userfaultfd is unavailable. A boot image built for the runtime's
 GC mode is required for compiled boot code. The patched runtime can
 execute compiled app methods separately while interpreting platform code.
+WinAnd does not provide process `fork()`. Its guest `madvise` implementation
+therefore accepts `MADV_DONTFORK` and `MADV_DOFORK` as validated no-op hints.
+ART uses `MADV_DONTFORK` while setting up the writable data view for the JIT
+code cache; rejecting that hint prevents JIT initialization even when the
+requested JIT options and TLS translation are valid.
 The compiler invocation
 inspects ordered APK ZIP central directories, passes each code-bearing base or
 split APK as paired `--dex-file` and `--dex-location` arguments, and constructs

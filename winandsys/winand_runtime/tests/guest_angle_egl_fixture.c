@@ -31,6 +31,8 @@ extern EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint* attributes,
                                   void** configs, EGLint size, EGLint* count);
 extern EGLBoolean eglBindAPI(unsigned int api);
 extern EGLBoolean eglMakeCurrent(EGLDisplay display, void* draw, void* read, void* context);
+extern void* eglCreateWindowSurface(EGLDisplay display, void* config, void* window,
+                                    const EGLint* attributes);
 extern void* eglCreatePbufferSurface(EGLDisplay display, void* config, const EGLint* attributes);
 extern void* eglCreateContext(EGLDisplay display, void* config, void* share, const EGLint* attributes);
 extern EGLBoolean eglSwapBuffers(EGLDisplay display, void* surface);
@@ -211,6 +213,30 @@ void* guest_angle_render_fixture(void) {
     void* handle = (void*)0;
     if (!eglQuerySurfacePointerANGLE(display, surface, 0x3200, &handle)) return (void*)0;
     return handle;
+}
+
+__attribute__((visibility("default")))
+int guest_angle_swap_host_window_surface(void) {
+    EGLDisplay display = eglGetDisplay((void*)0);
+    EGLint config_attributes[] = {
+        0x3033, 1, 0x3040, 4, 0x3024, 8, 0x3023, 8,
+        0x3022, 8, 0x3021, 8, 0x3038};
+    void* config = (void*)0;
+    EGLint count = 0;
+    if (!eglChooseConfig(display, config_attributes, &config, 1, &count) || count != 1)
+        return -1;
+    if (!eglBindAPI(0x30A0)) return -2;
+    EGLint context_attributes[] = {0x3098, 2, 0x3038};
+    void* context = eglCreateContext(display, config, (void*)0, context_attributes);
+    if (!context) return -3;
+    EGLint surface_attributes[] = {0x3038};
+    void* surface = eglCreateWindowSurface(display, config, (void*)1, surface_attributes);
+    if (!surface) return -4;
+    if (!eglMakeCurrent(display, surface, surface, context)) return -5;
+    glClearColor(0.2f, 0.4f, 0.8f, 1.0f);
+    glClear(0x00004000);
+    if (!eglSwapBuffers(display, surface)) return -6;
+    return 0;
 }
 
 __attribute__((visibility("default")))

@@ -10,8 +10,11 @@ DecorView when ViewRootImpl has no input pipeline; it does not create or
 exercise a native Android `InputChannel`. The interaction test checks dispatch of all three mouse hover actions.
 Idle mouse motion now maps to `ACTION_HOVER_ENTER`, `ACTION_HOVER_MOVE`, and
 `ACTION_HOVER_EXIT` and uses the existing generic-motion dispatch path. The host also forwards up to 16 touch contacts, preserving IDs and
-encoding the changed index for pointer down and up. Touch pressure is synthetic. Wheel, keyboard, character, IME, and general window lifecycle coverage
-remains incomplete.
+encoding the changed index for pointer down and up. Touch pressure is synthetic.
+Mapped `WM_KEYDOWN`/`WM_KEYUP` messages become Android `KeyEvent`s, and
+`WM_CHAR` commits text through `InputConnection`. `VK_BROWSER_BACK` maps to
+Android `KEYCODE_BACK`. Wheel, IME composition, and general window lifecycle
+coverage remain incomplete.
 
 The native host creates its HWND and DirectComposition resources hidden while
 ART starts. It no longer paints the packaged app icon or fades the first
@@ -44,32 +47,48 @@ chain for three presents, then verifies that resize succeeds. The `guest_angle_w
 Win32 host and checks three presents. The `direct_composition` test exercises
 the same frame contract with D3D11 alone. A `CompositionBackBuffer` frame has no pixel pointer, stride
 or byte count. The host skips upload and acknowledges after Present. Surface
-detach and resize are serialized on the runtime worker. The Activity renderer
-still returns `Bgra8` frames and takes the software upload path. `ArtLibraries` has
-an explicit ANGLE-first policy for supported `libhwui.so` EGL/GLES imports when
-GPU provider mode is enabled. Unsupported graphics imports fail rather than
-mixing providers; software mode and other importers retain guest dependency and
-Bionic precedence. Production GPU provider mode remains disabled until the
-native-window and complete HWUI paths are ready. GPU-requesting sessions
-initialize ANGLE against the host device after the surface callback. The bridge
-does not replace Android's exported `libEGL.so` API; full EGL/GLES forwarding,
-Android native-window integration, and HWUI rendering remain incomplete.
-The staged Android 17 `libhwui.so` has 139 distinct dynamic EGL/GLES imports;
-32 currently map to typed bridge wrappers and 107 remain unsupported. Missing
-calls include window-surface creation, native-client-buffer/fence APIs, and
-many GLES shader, buffer, framebuffer, texture, and uniform functions. The
-resolver's GPU-only `libhwui.so` policy fails closed for unsupported graphics
-imports. Production GPU provider mode remains disabled until the full import
-set and Android surface path are supported.
+detach and resize are serialized on the runtime worker. The Breezy interaction
+gate now resizes the window twice and waits for a software frame to be
+presented at each client size. Surface changes wake the Android frame loop and
+are processed after the prior Present. The Activity renderer still returns
+`Bgra8` frames in software mode. GPU mode uses a separate direct HWUI frame
+contract.
+
+When GPU mode is selected and `WINAND_HWUI=1` is set, the DevTools
+`art_hwui_resize` gate initializes HWUI on ANGLE/D3D11 and presents Breezy
+directly into the host composition swap-chain buffer; it verifies the first
+frame reports `readbacks=0`. The same gate resizes the actual window, releases
+the EGL client-buffer surface before DXGI `ResizeBuffers`, and verifies a new
+frame at the updated dimensions. HWUI uses the host-isolated display/vsync
+configuration and a host-backed EGL client-buffer surface. This is not yet Android's normal
+`ANativeWindow`/gralloc/BufferQueue/BLAST producer path, and normal attached
+ViewRootImpl rendering is still unavailable.
+
+A profiled direct-GPU Breezy launch on December 12, 2026 reached its first
+direct HWUI frame 5.860 seconds after the DAP launch request. The run measured
+ART ELF loading at 281 ms, framework ELF loading at 875 ms, VM creation at
+1.015 seconds, main-thread initialization at 937 ms, parallel typeface setup
+at 1.062 seconds, Activity creation at 547 ms, and launcher setup at 1.141
+seconds. These phase timings overlap and should not be added together. The
+first-frame latency remains above the 1–3 second goal. Reproduce the GPU path
+with `ctest --test-dir build/winand-jit-local -C Release -R
+winand_devtools.art_hwui_resize -V`; set `WINAND_PROFILE_STARTUP=1` to print
+the phase timings with the direct-frame and resize checks.
+
+Set `WINAND_HWUI_EGL_DIAGNOSTICS=1` to log ANGLE context
+creation, `eglMakeCurrent`, its EGL error, and the current GL version/vendor.
+This identifies whether Skia context creation begins with an invalid EGL
+context or with GL interface validation. It is diagnostic only and does not
+select GPU mode by itself.
+
 The mission refers to four phases,
 but detailed requirements for Phases 3 and 4 have not been supplied; this
 design covers Phases 1 and 2 only.
 
-The current Breezy Weather baseline is a resumed launcher Activity rendered
-through a software Bitmap into the Win32 window. The goal is to retain that
-software path as a fallback while making the normal path interactive and able
-to present Android HWUI frames through ANGLE on D3D11 without copying pixels to
-CPU memory.
+The current Breezy Weather baseline is a resumed launcher Activity. Software
+mode renders through a Bitmap; GPU mode renders Android HWUI through ANGLE on
+D3D11 directly into the Win32 composition swap chain without copying pixels to
+CPU memory. The software path remains available as a fallback.
 
 ## Current implementation
 
@@ -113,11 +132,13 @@ CPU memory.
   WindowManager/Surface and gralloc path is incomplete.
 - Android 17 x86-64 EGL, GLES, `libhwui`, `libgui`, and `libnativewindow` ELF
   files are staged. The optional `WINAND_ANGLE_PACKAGE_ROOT` CMake path stages
-  the pinned ANGLE runtime DLLs and license notice beside the ART bridge. The
-  `ArtLibraries` resolver can now resolve the bridge's typed EGL/GLES subset.
-  The bridge is not initialized by normal app startup and the subset is not a
-  complete Android EGL/GLES implementation. Native-window integration, real
-  HWUI rendering, and DirectComposition GPU presentation remain unimplemented.
+  the pinned ANGLE runtime DLLs and license notice beside the ART bridge. With
+  GPU renderer config and `WINAND_HWUI=1`, the bridge initializes ANGLE and
+  renders HWUI into an EGL client-buffer surface over DirectComposition
+  swap-chain buffer zero. The DevTools first-frame and resize gates verify the
+  updated dimensions and `readbacks=0`. This is a single-window host-backed
+  surface; the normal Android `ANativeWindow`/gralloc/BufferQueue/BLAST path,
+  attached ViewRootImpl lifecycle, and complete EGL/GLES ABI remain incomplete.
 
 ## Goals
 
@@ -127,10 +148,11 @@ CPU memory.
 2. Let Android's invalidation and Choreographer scheduling drive redraws from
    the existing display vsync source. Deliver each completed frame to the
    Win32 host without waiting for `Present` on the Android runtime thread.
-3. For `graphics.renderer = "gpu"`, give Android HWUI an ANGLE EGL/D3D11
-   surface whose completed D3D resource can be presented through WinAnd's
-   DirectComposition tree without CPU pixel readback. Retain the existing
-   software renderer for explicit software mode and GPU initialization failure.
+3. Keep the current single-window ANGLE EGL/D3D11 host-backed HWUI path working
+   through resize and lifecycle transitions without CPU pixel readback. Then
+   implement Android's `ANativeWindow`/BufferQueue/BLAST surface contract so
+   Android-owned completed buffers can be presented through WinAnd's
+   DirectComposition tree. Retain software rendering as the fallback.
 4. Keep the current Breezy Weather first-frame behavior and the full CTest
    suite passing at each phase boundary.
 
@@ -231,10 +253,11 @@ target architecture.
 
 ## Phase 2 design
 
-- **Partially implemented:** pin the Windows ANGLE D3D11 dependency and stage
-  the required DLLs and copyright notice beside the runtime when explicitly
-  configured. The bridge's current typed subset resolves through `ArtLibraries`.
-  Production EGL initialization and HWUI use remain planned.
+- **Partially implemented:** pin and stage the Windows ANGLE D3D11 runtime when
+  explicitly configured. The bridge initializes ANGLE for HWUI and presents
+  into a host swap-chain client buffer; first-frame and resize gates report
+  zero pixel readbacks. The Android native-window and producer lifecycle is
+  still absent, so this does not provide a general Android EGL window surface.
 - **Partially implemented:** `ISurfaceComposer.createConnection()` returns a
   client Binder; `ISurfaceComposerClient.createSurface()` accepts a null-parent
   request and returns a layer Binder identity and ID. The broker does not yet
@@ -242,10 +265,11 @@ target architecture.
   `ViewRootImpl` obtains its rendering `Surface` through a valid
   `SurfaceControl` and `BLASTBufferQueue`, but WinAnd's `WindowSession` still
   returns layout/configuration values without a window `SurfaceControl`.
-- Implement the Android-facing native-window and EGL integration required by
-  the selected backend. This must connect real HWUI buffer production to a
-  D3D11 resource; merely loading ANGLE or rendering an unrelated test triangle
-  does not satisfy the gate.
+- Replace the host-backed EGL surface with Android-facing native-window and
+  BufferQueue/BLAST integration. Connect Android-owned HWUI buffer production
+  and its synchronization to D3D11 resources; the present client-buffer path
+  is an intermediate single-window integration, not that Android surface
+  contract.
 - Present the completed D3D resource through the existing
   DirectComposition visual tree. Use GPU synchronization and resource sharing
   or GPU-side copies only; do not map the rendered surface into CPU memory or
@@ -261,35 +285,41 @@ target architecture.
 
 ### Phase 1
 
-- [ ] Build with the documented `build-ninja-clang-debug` preset and pass the
-  full `ctest --test-dir build/winand --output-on-failure` suite. The latest
-  focused run passes `art_first_frame`; `art_interaction` reaches the changed
-  SearchActivity frame but fails its post-input `doFrame` assertion; it is the
-  sole failure in the full 54-test suite.
-- [ ] Add focused tests for input ordering/coalescing, pointer capture cancellation,
-  wheel axes, key repeat/up state, UTF-16/IME commit, frame-request wakeups,
-  and frame ownership across resize and shutdown.
-- [ ] Pass the Windows DevTools/UI integration test that launches Breezy Weather,
+- [x] The Breezy DevTools click/hover gate launches `SearchActivity`, checks a
+  changed software-frame fingerprint, and observes a newer Choreographer
+  `doFrame`. The 8-test focused rendering/input/ANGLE set passes.
+- [ ] Pass full CTest. The latest full run excluding only
+  `art_jit_execution` passed 64/64 tests, including `winand.cli`; the JIT
+  execution gate still times out after dispatching input and opening
+  `SearchActivity` without observing a compiled-method marker.
+- [ ] Add remaining focused tests for input ordering/coalescing, pointer
+  capture cancellation, wheel axes, key repeat/up state, UTF-16/IME commit,
+  frame-request wakeups, and frame ownership across resize and shutdown.
+- [ ] Complete normal attached ViewRootImpl dispatch through Android's
+  `InputChannel`; the current passing Breezy interaction test uses the detached
+  DecorView fallback.
+- [x] Pass the Windows DevTools/UI integration test that launches Breezy Weather,
   posts click messages to the actual Win32 host HWND, observes Android input
   dispatch and SearchActivity launch, verifies advancing Choreographer
   `doFrame` timestamps, and confirms a changed software-frame fingerprint for
-  the new Activity. The test does not depend on desktop
-  occlusion or window activation.
+  the new Activity. The test does not depend on desktop occlusion or window
+  activation.
 - [ ] Re-run the existing Breezy Weather first-frame check and compare its window
   size, launcher Activity, and rendered baseline with the recorded pre-change
   result.
 
 ### Phase 2
 
-- Run the complete CTest suite and the Phase 1 Breezy Weather interaction
-  check with both GPU mode and explicit software fallback.
-- Require runtime diagnostics to identify ANGLE's D3D11 backend and the
-  presented Android surface. Require counters or instrumentation proving
-  zero CPU maps/readbacks and zero Bitmap pixel extraction in GPU mode.
-- Use a test-only D3D capture to compare the first and post-click frames. Keep
+- [ ] Run the complete CTest suite and the Phase 1 Breezy Weather interaction
+  check with both GPU mode and explicit software fallback. Focused interaction,
+  first-frame, and HWUI resize gates pass; all 64 tests other than the JIT
+  execution gate pass together.
+- [x] Runtime frame events identify direct HWUI host presentation and report
+  `readbacks=0`; the ANGLE/D3D11 Breezy first-frame and resize gates pass.
+- [x] Use a test-only D3D capture to verify the rendered buffer. Keep
   capture readback outside the production renderer path and report it as test
   instrumentation, not as a property of normal presentation.
-- Verify initialization fallback on unavailable ANGLE/device/surface, while
+- [ ] Verify initialization fallback on unavailable ANGLE/device/surface, while
   ensuring rendering failures after successful GPU initialization are
   reported rather than silently hiding a broken GPU path.
 

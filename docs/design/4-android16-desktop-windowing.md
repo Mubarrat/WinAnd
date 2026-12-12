@@ -2,8 +2,9 @@
 
 ## Review status
 
-**Partially implemented.** The Breezy software frame-loop baseline is green.
-The broker owns a tested in-memory task/window state model and a bounded,
+**Partially implemented.** The Breezy software frame-loop baseline and the
+opt-in direct HWUI/D3D11 frame and resize gates pass. The broker owns a tested
+in-memory task/window state model and a bounded,
 cross-process Section/Event channel with mutex-protected queues. Binder
 launch/window transactions do not yet use that model, and there is no desktop
 host/taskbar integration. This design captures the requested Android 16 desktop
@@ -55,9 +56,13 @@ and tested at that boundary.
 - `BuiltinWindowSession` returns screen-sized configuration and layout records,
   but no `SurfaceControl`, buffer producer, or `InputChannel`.
 - `winand_framework.dll` creates one native host window and DirectComposition
-  swap chain. The current software path draws a DecorView Bitmap and uploads
-  its pixels; it does not expose an Android task/surface tree to a desktop
-  shell. The HWND remains hidden during ART startup, and the host shows it only
+  swap chain. Software mode draws a DecorView Bitmap and uploads its pixels.
+  With `graphics.renderer: "gpu"`, `WINAND_HWUI=1`, and the staged ANGLE
+  package, HWUI renders to an EGL client-buffer surface wrapping swap-chain
+  buffer zero; DevTools verifies a first frame and window resize with
+  `readbacks=0`. This does not expose an Android task/surface tree to a desktop
+  shell and does not implement `ANativeWindow`, gralloc, BufferQueue, or BLAST.
+  The HWND remains hidden during ART startup, and the host shows it only
   after presenting the first Activity frame. The centered app-icon splash and
   first-frame fade have been removed. Idle Win32 pointer motion is mapped to
   Android hover enter/move/exit events; the Breezy DAP test checks all three

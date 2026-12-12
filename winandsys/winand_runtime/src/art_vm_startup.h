@@ -94,6 +94,7 @@ struct AppStartup {
     std::optional<AppGcCollector> gc_collector;
     bool compiled_app_oat = false;
     bool jit_compilation = false;
+    std::optional<std::uint16_t> jit_threshold;
 };
 
 bool PrepareAppDataDirectories(const std::filesystem::path& root, std::wstring& error);
@@ -104,7 +105,7 @@ std::optional<std::string> BuildArtBootClassPath(
 
 std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
                          void* register_framework, void** android_runtime_vm_slot,
-                         const AppStartup* app,
+                         const AppStartup* app, bool isolated_hwui,
                          std::unique_ptr<JavaVmSession>& session,
                          bool& system_context_created, bool& activity_resumed);
 

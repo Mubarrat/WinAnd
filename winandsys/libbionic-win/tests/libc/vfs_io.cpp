@@ -1053,6 +1053,9 @@ void memory_advice_zeroes_only_the_selected_anonymous_pages() {
     // Act
     const int hint = posix_madvise(view, page, POSIX_MADV_DONTNEED);
     const bool retained = view[0] == 11;
+    const int dont_fork = madvise(view, page, MADV_DONTFORK);
+    const int do_fork = madvise(view, page, MADV_DOFORK);
+    const bool fork_hints_preserved = view[0] == 11;
     const int reset = madvise(view + page, 1, MADV_DONTNEED);
     const int alignment = madvise(view + 1, page, MADV_NORMAL);
     const int alignment_error = errno;
@@ -1060,7 +1063,8 @@ void memory_advice_zeroes_only_the_selected_anonymous_pages() {
     const int unmapped = munmap(view, page * 2);
 
     // Assert
-    require(hint == 0 && retained && reset == 0 && zeroed);
+    require(hint == 0 && retained && dont_fork == 0 && do_fork == 0 &&
+            fork_hints_preserved && reset == 0 && zeroed);
     require(alignment == -1 && alignment_error == 22 && unmapped == 0);
 }
 
@@ -2744,6 +2748,62 @@ static void guest_memfd_shares_bytes_between_descriptor_and_mapping() {
     require(closed == 0 && memory[0] == 'A' && munmap(memory, page) == 0);
 }
 
+static void guest_memfd_supports_dual_writable_and_executable_views() {
+    constexpr size_t page = 4096;
+    const int fd = memfd_create("jit-code-cache", MFD_CLOEXEC);
+    require(fd >= 3 && ftruncate(fd, page) == 0);
+    auto* writable = static_cast<unsigned char*>(mmap(
+        nullptr, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED);
+    writable[0] = 0xc3;  // RET
+
+    auto* executable = static_cast<unsigned char*>(mmap(
+        nullptr, page, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(executable != MAP_FAILED);
+    const bool aliases_share_data = executable[0] == 0xc3;
+    MEMORY_BASIC_INFORMATION protection{};
+    const bool is_executable =
+        VirtualQuery(executable, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_EXECUTE_READ;
+
+    const int executable_unmapped = munmap(executable, page);
+    const int writable_unmapped = munmap(writable, page);
+    const int closed = close(fd);
+
+    require(aliases_share_data && is_executable);
+    require(executable_unmapped == 0 && writable_unmapped == 0 && closed == 0);
+}
+
+static void guest_memfd_fixed_tail_remap_splits_shared_view() {
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const size_t granularity = system.dwAllocationGranularity;
+    const int fd = memfd_create("jit-fixed-tail", MFD_CLOEXEC);
+    require(fd >= 3 && ftruncate(fd, static_cast<int64_t>(granularity * 2)) == 0);
+    auto* writable = static_cast<unsigned char*>(mmap(
+        nullptr, granularity * 2, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* data_view = static_cast<unsigned char*>(mmap(
+        nullptr, granularity * 2, PROT_READ, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && data_view != MAP_FAILED);
+    writable[granularity] = 0xc3;
+
+    auto* code_view = static_cast<unsigned char*>(mmap(
+        data_view + granularity, granularity, PROT_READ | PROT_EXEC,
+        MAP_SHARED | MAP_FIXED, fd, static_cast<int64_t>(granularity)));
+    require(code_view == data_view + granularity);
+    MEMORY_BASIC_INFORMATION protection{};
+    const bool is_executable = VirtualQuery(code_view, &protection, sizeof(protection)) != 0 &&
+                               protection.Protect == PAGE_EXECUTE_READ;
+    const bool shares_written_code = code_view[0] == 0xc3;
+
+    const int code_unmapped = munmap(code_view, granularity);
+    const int data_unmapped = munmap(data_view, granularity);
+    const int writer_unmapped = munmap(writable, granularity * 2);
+    const int closed = close(fd);
+    require(is_executable && shares_written_code);
+    require(code_unmapped == 0 && data_unmapped == 0 && writer_unmapped == 0 && closed == 0);
+}
+
 static void guest_ftruncate_defers_shrink_until_shared_mapping_is_released() {
     constexpr size_t page = 4096;
     const auto directory = create_test_directory();
@@ -3135,6 +3195,8 @@ void run_vfs_io_tests() {
     anonymous_mapping_can_unmap_a_prefix_and_keep_the_tail();
     mapping_residency_reports_locked_pages();
     memory_advice_zeroes_only_the_selected_anonymous_pages();
+    guest_memfd_supports_dual_writable_and_executable_views();
+    guest_memfd_fixed_tail_remap_splits_shared_view();
     remapping_preserves_contents_and_supports_shrink_then_regrow();
     private_file_mapping_survives_close_and_preserves_file_contents();
     fixed_private_file_mapping_replaces_pages_inside_an_anonymous_reservation();

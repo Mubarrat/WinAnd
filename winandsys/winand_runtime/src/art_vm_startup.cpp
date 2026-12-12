@@ -94,10 +94,51 @@ struct JValue {
     } value;
 };
 
+std::wstring TakeJavaException(void* env);
+
 static_assert(sizeof(JValue) == sizeof(void*));
 static_assert(JValue{}.value.l == nullptr);
 
 static_assert(sizeof(JavaVmOption) == 16 && sizeof(JavaVmArguments) == 24);
+
+std::wstring SetHwuiIsolatedProcess(void* env) {
+    const auto* table = *static_cast<void***>(env);
+    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
+    using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using CallStaticVoid = void (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using DeleteLocalRef = void (BIONIC_CALL *)(void*, void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+    auto* clazz = reinterpret_cast<FindClass>(table[6])(
+        env, "android/graphics/HardwareRenderer");
+    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+    if (!clazz || exception_check(env)) {
+        const auto detail = TakeJavaException(env);
+        return detail.empty()
+            ? L"Android HardwareRenderer is unavailable for isolated GPU setup."
+            : L"Android HardwareRenderer lookup failed: " + detail + L".";
+    }
+    auto* method = reinterpret_cast<GetStaticMethod>(table[113])(
+        env, clazz, "nSetIsolatedProcess", "(Z)V");
+    if (!method || exception_check(env)) {
+        const auto detail = TakeJavaException(env);
+        reinterpret_cast<DeleteLocalRef>(table[23])(env, clazz);
+        return detail.empty()
+            ? L"Android HardwareRenderer has no nSetIsolatedProcess entry point."
+            : L"Android HardwareRenderer isolated-process lookup failed: " + detail + L".";
+    }
+    JValue argument{};
+    argument.value.z = 1;
+    reinterpret_cast<CallStaticVoid>(table[143])(env, clazz, method, &argument);
+    const bool failed = exception_check(env) != 0;
+    const auto detail = failed ? TakeJavaException(env) : std::wstring{};
+    reinterpret_cast<DeleteLocalRef>(table[23])(env, clazz);
+    if (failed) {
+        return detail.empty()
+            ? L"Android could not configure HWUI for an isolated host display."
+            : L"Android HWUI isolated-process setup failed: " + detail + L".";
+    }
+    return {};
+}
 
 
 std::wstring TakeJavaException(void* env) {
@@ -234,6 +275,16 @@ std::wstring InitializeApplicationSharedMemory(JavaVmSession& session) {
 }
 
 std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_created) {
+    char jit_trace_value[2]{};
+    const bool trace_jit = ::GetEnvironmentVariableA("WINAND_ART_VERBOSE_JIT", jit_trace_value,
+        static_cast<DWORD>(std::size(jit_trace_value))) == 1 && jit_trace_value[0] == '1';
+    const auto trace_phase = [&](const char* phase) {
+        if (trace_jit) {
+            std::fprintf(stderr, "[WinAnd ART] InitializeMainThread %s\n", phase);
+            std::fflush(stderr);
+        }
+    };
+    trace_phase("begin");
     void* env = session.env();
     system_context_created = false;
     const auto* table = *static_cast<void***>(env);
@@ -249,8 +300,10 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
     const auto has_exception = reinterpret_cast<ExceptionCheck>(table[228]);
     auto* looper = reinterpret_cast<FindClass>(table[6])(env, "android/os/Looper");
+    trace_phase("Looper class");
     auto* prepare = looper ? get_static_method(env, looper, "prepareMainLooper", "()V") : nullptr;
     if (prepare) reinterpret_cast<CallVoid>(table[143])(env, looper, prepare, nullptr);
+    trace_phase("prepareMainLooper");
 
     constexpr auto signature = "()Landroid/os/Looper;";
     auto* get_main = prepare && !has_exception(env)
@@ -259,6 +312,7 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     const auto call = reinterpret_cast<CallObject>(table[116]);
     auto* main = get_current ? call(env, looper, get_main, nullptr) : nullptr;
     auto* current = main && !has_exception(env) ? call(env, looper, get_current, nullptr) : nullptr;
+    trace_phase("getMainLooper and myLooper");
     if (has_exception(env)) {
         reinterpret_cast<ExceptionAction>(table[16])(env);
         reinterpret_cast<ExceptionAction>(table[17])(env);
@@ -276,6 +330,7 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     handler_arguments[0].value.l = main;
     auto* handler = handler_constructor
         ? new_object(env, handler_class, handler_constructor, handler_arguments) : nullptr;
+    trace_phase("Handler constructed");
     auto* enqueue = handler_class && handler
         ? reinterpret_cast<GetMethod>(table[33])(env, handler_class, "sendEmptyMessage", "(I)Z") : nullptr;
     auto* dispatch = looper_class
@@ -298,6 +353,7 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     const auto identity = call_static_long(env, binder_class, clear_identity, nullptr);
     const auto threshold_override = reinterpret_cast<CallStaticInt>(table[131])(
         env, looper_class, threshold, nullptr);
+    trace_phase("Looper and Binder setup");
     if (has_exception(env) || !session.SetMainLooperObjects(
             main, handler, looper_class, dispatch, enqueue, identity, threshold_override)) {
         reinterpret_cast<ExceptionAction>(table[17])(env);
@@ -306,6 +362,7 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     std::wstring result = L" Android main Looper prepared on the launch thread.";
     if (auto error = InitializeApplicationSharedMemory(session); !error.empty())
         return result + error;
+    trace_phase("ApplicationSharedMemory");
     using NewObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
     const auto find_class = reinterpret_cast<FindClass>(table[6]);
     const auto get_instance_method = reinterpret_cast<GetMethod>(table[33]);
@@ -313,6 +370,7 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     auto* constructor = activity_thread ? get_instance_method(env, activity_thread, "<init>", "()V") : nullptr;
     auto* instance = constructor
         ? reinterpret_cast<NewObject>(table[30])(env, activity_thread, constructor, nullptr) : nullptr;
+    trace_phase("ActivityThread constructed");
     if (has_exception(env)) {
         reinterpret_cast<ExceptionAction>(table[16])(env);
         reinterpret_cast<ExceptionAction>(table[17])(env);
@@ -336,6 +394,7 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     auto* get_context = get_instance_method(env, activity_thread, "getSystemContext", "()Landroid/app/ContextImpl;");
     auto* context = get_context
         ? reinterpret_cast<CallObject>(table[36])(env, instance, get_context, nullptr) : nullptr;
+    trace_phase("system ContextImpl lookup");
     if (has_exception(env)) {
         const auto detail = TakeJavaException(env);
         result += detail.empty() ? L" System context creation raised a Java exception."
@@ -1970,7 +2029,7 @@ std::optional<std::string> BuildArtBootClassPath(
 
 std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
                          void* register_framework, void** android_runtime_vm_slot,
-                         const AppStartup* app,
+                         const AppStartup* app, bool isolated_hwui,
                          std::unique_ptr<JavaVmSession>& session,
                          bool& system_context_created, bool& activity_resumed) {
     session.reset();
@@ -1999,12 +2058,31 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
         options.push_back({verbose_art, nullptr});
         std::fprintf(stderr, "[WinAnd ART] ART OAT and class-linker verbose logging enabled.\n");
     }
+    wchar_t verbose_art_jit[2]{};
+    char verbose_jit[] = "-verbose:jit";
+    if (::GetEnvironmentVariableW(L"WINAND_ART_VERBOSE_JIT", verbose_art_jit,
+            static_cast<DWORD>(std::size(verbose_art_jit))) == 1 && verbose_art_jit[0] == L'1') {
+        options.push_back({verbose_jit, nullptr});
+        std::fprintf(stderr, "[WinAnd ART] ART JIT verbose logging enabled.\n");
+    }
     char interpreted[] = "-Xint";
     char app_jit[] = "-Xwinand-app-jit";
+    std::string jit_threshold_option;
+    std::string jit_warmup_threshold_option;
     if (app && app->jit_compilation) {
         if (!SetGuestEnvironment("WINAND_ART_EMIT_FS_TLS", "1"))
             return L"ART JIT could not enable WinAnd guest TLS code generation.";
         options.push_back({app_jit, nullptr});
+        if (app->jit_threshold) {
+            jit_threshold_option = "-Xjitthreshold:" + std::to_string(*app->jit_threshold);
+            options.push_back({jit_threshold_option.data(), nullptr});
+            // ART's JIT optimize threshold can be lowered independently from
+            // its warmup threshold. Match it here so test/tuning values also
+            // schedule compilation instead of only gathering profiles.
+            jit_warmup_threshold_option =
+                "-Xjitwarmupthreshold:" + std::to_string(*app->jit_threshold);
+            options.push_back({jit_warmup_threshold_option.data(), nullptr});
+        }
     } else {
         options.push_back({interpreted, nullptr});
     }
@@ -2058,8 +2136,15 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
     session = std::make_unique<JavaVmSession>(vm, env,
         reinterpret_cast<JavaVmSession::DestroyFunction>(functions[3]),
         android_runtime_vm_slot);
+    char jit_trace_value[2]{};
+    const bool trace_jit = ::GetEnvironmentVariableA("WINAND_ART_VERBOSE_JIT", jit_trace_value,
+        static_cast<DWORD>(std::size(jit_trace_value))) == 1 && jit_trace_value[0] == '1';
     std::wstring registration_result;
     if (register_framework) {
+        if (trace_jit) {
+            std::fprintf(stderr, "[WinAnd ART] registerFrameworkNatives begin\n");
+            std::fflush(stderr);
+        }
         using Register = int (BIONIC_CALL *)(void*);
         const auto registration_start = ::GetTickCount64();
         const int registered = reinterpret_cast<Register>(register_framework)(env);
@@ -2067,6 +2152,11 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
         std::fflush(stderr);
         registration_result = L" registerFrameworkNatives returned " + std::to_wstring(registered) + L".";
         if (registered == 0) {
+            if (isolated_hwui) {
+                const auto isolated_result = SetHwuiIsolatedProcess(env);
+                if (!isolated_result.empty()) return isolated_result;
+                registration_result += L" HWUI configured for WinAnd's host display and vsync.";
+            }
             std::wstring typeface_result;
             std::uint64_t typeface_elapsed = 0;
             std::jthread typeface_worker;
@@ -2084,6 +2174,10 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
                 }
             }
             const auto main_start = ::GetTickCount64();
+            if (trace_jit) {
+                std::fprintf(stderr, "[WinAnd ART] InitializeMainThread begin\n");
+                std::fflush(stderr);
+            }
             registration_result += InitializeMainThread(*session, system_context_created);
             std::fprintf(stderr, "[WinAnd ART] InitializeMainThread: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - main_start));
             std::fflush(stderr);
@@ -2096,6 +2190,10 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
             }
             if (system_context_created && app) {
                 const auto app_start = ::GetTickCount64();
+                if (trace_jit) {
+                    std::fprintf(stderr, "[WinAnd ART] LoadLauncherClass begin\n");
+                    std::fflush(stderr);
+                }
                 registration_result += LoadLauncherClass(*session, *app, activity_resumed);
                 std::fprintf(stderr, "[WinAnd ART] LoadLauncherClass: %llu ms\n",
                     static_cast<unsigned long long>(::GetTickCount64() - app_start));

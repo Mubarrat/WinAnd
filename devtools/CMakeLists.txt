@@ -104,6 +104,11 @@ if(WINAND_ART_TEST_PROGRAM)
         "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
         --wait-event app.frame.rendered)
     set_tests_properties(winand_devtools.art_first_frame PROPERTIES TIMEOUT 180)
+    add_test(NAME winand_devtools.art_jit_execution COMMAND winand_devtools_dap_tests
+        "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
+        --wait-event app.jit.method.executed)
+    set_tests_properties(winand_devtools.art_jit_execution PROPERTIES TIMEOUT 180
+        ENVIRONMENT "WINAND_SERVICE_RUNTIME=${CMAKE_BINARY_DIR}/winandsys/bin;WINAND_ART_TEST_TIMEOUT_SECONDS=90")
     add_test(NAME winand_devtools.art_aot_first_frame COMMAND winand_devtools_dap_tests
         "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
         --wait-event app.frame.rendered.aot)
@@ -111,7 +116,15 @@ if(WINAND_ART_TEST_PROGRAM)
     add_test(NAME winand_devtools.art_interaction COMMAND winand_devtools_dap_tests
         "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
         --breezy-interaction)
-    set_tests_properties(winand_devtools.art_interaction PROPERTIES TIMEOUT 300)
+    set_tests_properties(winand_devtools.art_interaction PROPERTIES TIMEOUT 300
+        ENVIRONMENT "WINAND_ART_TEST_POST_CLICK=1;WINAND_SERVICE_RUNTIME=${CMAKE_BINARY_DIR}/winandsys/bin")
+    if(WINAND_ANGLE_PACKAGE_ROOT)
+        add_test(NAME winand_devtools.art_hwui_resize COMMAND winand_devtools_dap_tests
+            "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
+            --breezy-hwui-resize)
+        set_tests_properties(winand_devtools.art_hwui_resize PROPERTIES TIMEOUT 180
+            ENVIRONMENT "WINAND_HWUI=1;WINAND_SERVICE_RUNTIME=${CMAKE_BINARY_DIR}/winandsys/bin")
+    endif()
 endif()
 
 add_executable(winand_devtools_core_tests tests/debugger_core_tests.cpp

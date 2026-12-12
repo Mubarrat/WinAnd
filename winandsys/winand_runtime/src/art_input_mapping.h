@@ -19,6 +19,7 @@ constexpr int AndroidKeyCode(int virtual_key) noexcept {
     if (virtual_key >= 'A' && virtual_key <= 'Z') return 29 + virtual_key - 'A';
     if (virtual_key >= '0' && virtual_key <= '9') return 7 + virtual_key - '0';
     switch (virtual_key) {
+    case VK_BROWSER_BACK: return 4;
     case VK_BACK: return 67;
     case VK_TAB: return 61;
     case VK_RETURN: return 66;

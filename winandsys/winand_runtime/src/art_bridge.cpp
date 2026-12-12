@@ -2310,13 +2310,13 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     winand::runtime::ParallelGcThreadCountFromAppConfig(*app_config),
                     gc_collector,
                     startup_app_oat.has_value() && kPatchedArtSupportsCompiledAppOat,
-                    optimization.jit});
+                    optimization.jit, optimization.jit_threshold});
             }
             bool context_created = false;
             bool activity_resumed = false;
             const auto result = winand::runtime::StartJavaVm(
                 system, create, register_framework, android_runtime_vm_slot,
-                app_startup ? &*app_startup : nullptr,
+                app_startup ? &*app_startup : nullptr, runtime->graphics_requested,
                 runtime->vm, context_created, activity_resumed);
             RecordDiagnostic(runtime->vm ? L"art.vm.created" : L"art.vm.failed", stage,
                              runtime->vm ? L"information" : L"error", result);
@@ -2535,6 +2535,8 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
                           WinAndPixelFormatV1::CompositionBackBuffer};
                 RecordDiagnostic(L"app.frame.rendered", L"activity.render", L"information",
                     L"HWUI direct frame " + std::to_wstring(runtime.graphics_bridge->swaps()) +
+                    L" at " + std::to_wstring(runtime.surface->width) + L"x" +
+                    std::to_wstring(runtime.surface->height) +
                     L" readbacks=" + std::to_wstring(runtime.graphics_bridge->readbacks()));
                 return 0;
             }

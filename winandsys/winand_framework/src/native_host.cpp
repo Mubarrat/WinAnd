@@ -495,6 +495,10 @@ private:
         }
         if (!result_) {
             if (frame_matches_surface) {
+                result_ = ApplyFrameTransform(
+                    frame.format == WinAndPixelFormatV1::CompositionBackBuffer);
+            }
+            if (!result_ && frame_matches_surface) {
                 const auto presented = swap_chain_->Present(1, 0);
                 if (FAILED(presented)) result_ = presented;
                 if (SUCCEEDED(presented) && resize_pending_) {
@@ -543,6 +547,22 @@ private:
         context->UpdateSubresource(back_buffer.Get(), 0, nullptr, frame.pixels,
                                    frame.row_bytes, 0);
         return 0;
+    }
+
+    HRESULT ApplyFrameTransform(bool direct_gpu) {
+        if (direct_gpu == visual_flipped_ &&
+            (!direct_gpu || transform_height_ == height_)) return S_OK;
+        D2D_MATRIX_3X2_F transform{};
+        transform.m11 = 1.0f;
+        transform.m22 = direct_gpu ? -1.0f : 1.0f;
+        transform.dy = direct_gpu ? static_cast<float>(height_) : 0.0f;
+        auto result = visual_->SetTransform(transform);
+        if (SUCCEEDED(result)) result = composition_->Commit();
+        if (SUCCEEDED(result)) {
+            visual_flipped_ = direct_gpu;
+            transform_height_ = direct_gpu ? height_ : 0;
+        }
+        return result;
     }
 
     void SendInput(WinAndInputKindV1 kind, POINT point, int value, UINT flags) {
@@ -705,6 +725,8 @@ private:
     bool active_ = false;
     bool minimized_ = false;
     bool resize_pending_ = false;
+    bool visual_flipped_ = false;
+    UINT transform_height_ = 0;
     bool closed_ = false;
     bool runtime_ready_ = false;
     bool window_visible_ = false;

@@ -84,6 +84,19 @@ AppOptimization OptimizationFromAppConfig(const winand::Value& config) {
                 "App config 'runtime.optimization.aot' and 'jit' values must be booleans");
         *destination = *enabled;
     }
+    if (const auto* threshold_value = optimization->lookup({L"jit_threshold"})) {
+        const auto* threshold = std::get_if<double>(&threshold_value->data);
+        if (!threshold || !std::isfinite(*threshold) || std::floor(*threshold) != *threshold ||
+            *threshold < 0 || *threshold > 65535) {
+            throw std::runtime_error(
+                "App config 'runtime.optimization.jit_threshold' must be an integer from 0 to 65535");
+        }
+        if (!result.jit) {
+            throw std::runtime_error(
+                "App config 'runtime.optimization.jit_threshold' requires jit=true");
+        }
+        result.jit_threshold = static_cast<std::uint16_t>(*threshold);
+    }
     return result;
 }
 

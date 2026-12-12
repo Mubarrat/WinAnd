@@ -6,6 +6,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <memory>
 #include <new>
 #include <utility>
 
@@ -35,6 +36,13 @@ struct Mapping {
     bool flush;
     bionic::vfs::MappingRegion region;
     HANDLE truncate_file = INVALID_HANDLE_VALUE;
+    std::shared_ptr<struct SectionView> shared_view;
+};
+
+struct SectionView {
+    explicit SectionView(void* value) : base(value) {}
+    ~SectionView() { if (base) UnmapViewOfFile(base); }
+    void* base;
 };
 
 std::mutex mapping_mutex;
@@ -114,7 +122,7 @@ bool protect_current_stack_reserve(void* address, size_t length, int protection)
 }
 
 bool release(const Mapping& mapping) {
-    if (mapping.section) return UnmapViewOfFile(mapping.base) != FALSE;
+    if (mapping.section) return mapping.shared_view || UnmapViewOfFile(mapping.base) != FALSE;
     return VirtualFree(mapping.base, 0, MEM_RELEASE) != FALSE;
 }
 
@@ -262,6 +270,11 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
                 readable = (section_protection & PROT_READ) != 0;
                 writable = writable && (section_protection & PROT_WRITE);
                 executable = (section_protection & PROT_EXEC) != 0;
+            } else if (section_protection & PROT_EXEC) {
+                // memfd is used by ART for dual-view JIT code. Create each
+                // section with execute rights so separate writable and RX
+                // views of the same backing file can coexist.
+                executable = true;
             }
             if ((protection & PROT_WRITE) && !writable) return map_failure(13);
             uint64_t size = section_size;
@@ -378,6 +391,72 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         return address;
     }
 
+    // ART first maps the complete JIT memfd read-only, then replaces its tail
+    // with an RX mapping of the same file offsets. MapViewOfFileEx cannot
+    // overlap an existing view, so model this same-file tail replacement as
+    // a protection change and split the guest mapping metadata. Both logical
+    // mappings retain ownership of the original Win32 section view.
+    if (fixed && !no_replace && shared && reservation && reservation->section &&
+        reservation->shared_view && reservation->region.shared &&
+        reservation->region.path.starts_with("/memfd:") &&
+        reservation->base == reinterpret_cast<void*>(reservation->region.start) &&
+        reservation->region.device == region.device &&
+        reservation->region.inode == region.inode &&
+        requested > reservation->region.start &&
+        requested + rounded == reservation->region.end &&
+        static_cast<uint64_t>(offset) == reservation->region.offset +
+            (requested - reservation->region.start)) {
+        auto existing = mappings.find(reservation->region.start);
+        if (existing == mappings.end() || existing->second.length != reservation->region.end -
+                reservation->region.start || !executable)
+            return map_failure(22);
+
+        DWORD old_protection = 0;
+        if (!VirtualProtect(address, rounded, PAGE_EXECUTE_READ, &old_protection))
+            return map_failure(memory_error(GetLastError()));
+        if (!FlushInstructionCache(GetCurrentProcess(), address, rounded)) {
+            const DWORD error = GetLastError();
+            VirtualProtect(address, rounded, old_protection, &old_protection);
+            return map_failure(memory_error(error));
+        }
+
+        Mapping tail = existing->second;
+        tail.length = rounded;
+        tail.readable = (protection & PROT_READ) != 0;
+        tail.writable = writable;
+        tail.executable = true;
+        tail.region.start = requested;
+        tail.region.end = requested + rounded;
+        tail.region.offset = static_cast<uint64_t>(offset);
+        tail.truncate_file = INVALID_HANDLE_VALUE;
+        auto tail_entry = mappings.end();
+        bool inserted = false;
+        try {
+            auto result = mappings.emplace(requested, std::move(tail));
+            tail_entry = result.first;
+            inserted = result.second;
+            if (!inserted) {
+                VirtualProtect(address, rounded, old_protection, &old_protection);
+                return map_failure(12);
+            }
+        } catch (const std::bad_alloc&) {
+            VirtualProtect(address, rounded, old_protection, &old_protection);
+            return map_failure(12);
+        }
+        if (existing->second.truncate_file != INVALID_HANDLE_VALUE &&
+            !DuplicateHandle(GetCurrentProcess(), existing->second.truncate_file,
+                             GetCurrentProcess(), &tail_entry->second.truncate_file, 0, FALSE,
+                             DUPLICATE_SAME_ACCESS)) {
+            const DWORD error = GetLastError();
+            mappings.erase(tail_entry);
+            VirtualProtect(address, rounded, old_protection, &old_protection);
+            return map_failure(memory_error(error));
+        }
+        existing->second.length = requested - existing->second.region.start;
+        existing->second.region.end = requested;
+        return address;
+    }
+
     auto allocate = [&](void* hint) -> void* {
         if (!section) {
             return VirtualAlloc(hint, rounded, MEM_RESERVE | MEM_COMMIT,
@@ -415,7 +494,16 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
     region.end = region.start + rounded;
     const HANDLE truncate_file = !anonymous && !ashmem ? file.value : INVALID_HANDLE_VALUE;
     Mapping mapping{base, rounded, section, copy, readable, writable, executable,
-                    !anonymous && !ashmem && shared, std::move(region), truncate_file};
+                    !anonymous && !ashmem && shared, std::move(region), truncate_file, {}};
+    if (section) {
+        try {
+            mapping.shared_view = std::make_shared<SectionView>(base);
+        } catch (const std::bad_alloc&) {
+            UnmapViewOfFile(base);
+            close_mapping_file(mapping);
+            return map_failure(12);
+        }
+    }
     if (truncate_file != INVALID_HANDLE_VALUE) file.value = INVALID_HANDLE_VALUE;
     if (section) {
         DWORD old;
@@ -538,6 +626,7 @@ int munmap(void* address, size_t length) {
     if (!release(mapping)) return fail(memory_error(GetLastError()));
     Mapping released = std::move(mapping);
     mappings.erase(entry);
+    released.shared_view.reset();
     apply_deferred_file_truncate(released);
     close_mapping_file(released);
     return 0;
@@ -582,7 +671,10 @@ int msync(void* address, size_t length, int flags) {
 
 int madvise(void* address, size_t length, int advice) {
     const auto start = reinterpret_cast<uintptr_t>(address);
-    if (start % system_info().dwPageSize || advice < MADV_NORMAL || advice > MADV_DONTNEED)
+    const bool known_advice =
+        (advice >= MADV_NORMAL && advice <= MADV_DONTNEED) ||
+        advice == MADV_DONTFORK || advice == MADV_DOFORK;
+    if (start % system_info().dwPageSize || !known_advice)
         return fail(22);
     if (!length) return 0;
     size_t rounded;
@@ -592,6 +684,10 @@ int madvise(void* address, size_t length, int advice) {
     std::lock_guard lock(mapping_mutex);
     const auto* mapping = containing(start, rounded);
     if (!mapping) return fail(12);
+    // WinAnd does not expose fork(). These hints therefore have no effect on
+    // the current process, but ART and other Android runtimes rely on them
+    // succeeding when configuring private code-cache mappings.
+    if (advice == MADV_DONTFORK || advice == MADV_DOFORK) return 0;
     if (advice == MADV_WILLNEED) {
         WIN32_MEMORY_RANGE_ENTRY range{address, rounded};
         return PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0)

@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
         Check(winand::runtime::ResolveArtGuestSymbol("eglGetProcAddress", {}, false,
                   bionic, &bridge) != nullptr,
               "ART guest resolver did not consult the ANGLE EGL bridge");
-        Check(winand::runtime::ResolveArtGuestSymbol("glMapBufferRange", {}, false,
+        Check(winand::runtime::ResolveArtGuestSymbol("glWinAndUnsupportedProbe", {}, false,
                   bionic, &bridge) == nullptr,
               "ANGLE guest resolver accepted an unsupported GLES import");
         const auto dependency_bytes = ReadFile(argv[2]);
@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
         Check(winand::runtime::ResolveArtGuestSymbol("eglGetProcAddress",
                   graphics_dependencies, false, bionic, &bridge, true) == angle_symbol,
               "GPU provider policy did not route the supported import to ANGLE first");
-        Check(winand::runtime::ResolveArtGuestSymbol("glMapBufferRange",
+        Check(winand::runtime::ResolveArtGuestSymbol("glWinAndUnsupportedProbe",
                   graphics_dependencies, false, bionic, &bridge, true) == nullptr,
               "GPU provider policy silently mixed an unsupported GLES import from a guest library");
         const auto bytes = ReadFile(argv[1]);
@@ -245,11 +245,24 @@ int main(int argc, char** argv) {
               "Guest EGL texture dimensions were not preserved by D3D sharing");
         Check(description.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
               "Guest EGL texture format does not match the DirectComposition swap-chain format");
+        bridge.BindComposition(chain.Get());
+        const auto swap_host_window = reinterpret_cast<EntryPointAudit>(
+            image.FindFunction("guest_angle_swap_host_window_surface"));
+        Check(swap_host_window != nullptr, "Guest host-window swap export is missing");
+        const auto swaps_before = bridge.swaps();
+        const auto readbacks_before = bridge.readbacks();
+        Check(swap_host_window() == 0,
+              "Guest eglSwapBuffers failed for the DirectComposition host surface");
+        Check(bridge.swaps() == swaps_before + 1,
+              "A guest eglSwapBuffers did not signal a completed host composition frame");
+        Check(bridge.readbacks() == readbacks_before,
+              "Direct host-surface presentation performed a GPU readback");
+        Check(SUCCEEDED(chain->Present(0, 0)), "Direct guest frame could not be presented");
         const auto shutdown = reinterpret_cast<EntryPointAudit>(
             image.FindFunction("guest_angle_shutdown"));
         Check(shutdown != nullptr, "Guest ANGLE shutdown export is missing");
         Check(shutdown() == 0, "Guest EGL terminate/release-thread wrappers failed");
-        std::puts("Guest ELF EGL/GLES calls produced a BGRA D3D11 texture opened by the host");
+        std::puts("Guest EGL/GLES rendered and swapped a host D3D11 composition buffer without readback");
         return 0;
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "guest ANGLE EGL test failed: %s\n", failure.what());

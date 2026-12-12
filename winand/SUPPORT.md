@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, a 1008×729 software frame, and the “Add a new location” click opening location search with a changed software-frame fingerprint and a newer Choreographer `doFrame`. The interaction gate checks the frame change and Android hover dispatch. The software fallback dispatches idle mouse motion as Android hover enter/move/exit through generic-motion dispatch; DevTools checks all three actions. Click input dispatches directly to DecorView when ViewRootImpl has no input pipeline. Android 17's normal attached ViewRootImpl requires a SurfaceControl/BLASTBufferQueue path that the current WindowSession does not provide. Native Android `InputChannel`, broad input coverage, and full Activity/window lifecycle remain incomplete. The broker now has a tested bounded desktop Section/Event channel and an in-memory task/window model; Android framework launch/window calls are not yet wired to them. Same-process Activity transitions reuse the attached Window. ANGLE's pinned DLLs and a typed EGL/GLES subset can be optionally staged and resolved, but Android's normal WindowManager/Surface/gralloc path, HWUI rendering, and DirectComposition GPU presentation remain incomplete. Patched ART can enable app JIT. Execution of JIT-compiled methods remains unverified. |
+| Android compatibility | DevTools verifies Breezy Activity startup, the software fallback, the location-search interaction, and Android hover dispatch. With GPU mode and the pinned ANGLE package, HWUI renders directly into the host D3D11 composition swap-chain buffer. `art_first_frame` and `art_hwui_resize` pass, reporting zero pixel readbacks and checking the new frame dimensions. This host-backed EGL client-buffer surface is not the complete Android SurfaceControl/BLAST/BufferQueue path; native Android `InputChannel`, normal attached ViewRootImpl lifecycle, IME composition, and broad input remain incomplete. Patched ART can enable app JIT; compiled JIT method execution remains unverified end to end. |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. `app build` prepares and embeds supported x86-64 APK libraries; packaged startup verifies and loads them through the ELF loader. Direct `app run` does not prepare APK native plans on demand |
 
 ## Release CRT packaging
@@ -115,6 +115,24 @@ constructor and a software Activity frame. Platform code remains interpreted.
 OAT input selection supports ordered code-bearing split APKs and
 omits resource-only APKs; a code-bearing split package has not yet passed the
 end-to-end DAP gate. JIT startup and compiled ODEX execution are separate checks.
+`runtime.optimization.jit_threshold` optionally sets both ART JIT thresholds
+from 0 to 65535 for per-app tuning. Zero selects ART's JIT-at-first-use mode,
+which compiles synchronously from the interpreter on first entry to a
+compilable method; nonzero thresholds use the normal asynchronous hotness
+path. The DevTools JIT gate posts a Breezy click after the first frame and
+requires Android input dispatch alongside the app-loader execution marker. A
+profiled run
+reached its first frame in 25.755 seconds with cold host/runtime caches; an
+immediate repeat took 8.648 seconds. The cold run measured 8.078 seconds for
+framework ELF loading, 4.328 seconds for `JNI_CreateJavaVM`, and 5.500 seconds
+for parallel system typeface initialization. The ART source patch now reports
+after an app-loader
+method returns through the interpreter-to-compiled bridge, including
+managed-to-managed JIT dispatch. The DevTools gate requires that marker and
+confirmed Android input dispatch. The updated patched ART binary still needs
+to be rebuilt and tested end to end. `WINAND_ART_VERBOSE_JIT=1` requests ART's
+verbose JIT logs; the current Windows log bridge did not expose compiler VLOG
+messages in the earlier run.
 
 The sparse checkout's runner disk needs have not yet been measured. The
 workflow no longer rejects runners using the full-tree 400 GiB requirement;
@@ -246,14 +264,16 @@ The repository pins ANGLE chromium_7258#3 for x64 in
 `-DWINAND_ANGLE_PACKAGE_ROOT=<installed-root>` to stage `libEGL.dll`,
 `libGLESv2.dll`, `libz.dll`, and ANGLE's copyright notice under `angle/` beside
 `winand_art_bridge.dll`. Ordinary CMake configuration does not download ANGLE.
-The current bridge maps a limited typed EGL/GLES subset as an ART unresolved-
-symbol fallback and passes guest-ELF probes. Existing Android guest graphics
-library exports retain precedence, so this does not forward HWUI calls. GPU-
-requesting sessions initialize ANGLE after the host surface callback, but keep
-software rendering until native-window and HWUI integration is complete. This
-option enables `winand_runtime.guest_angle_window`, which renders the guest
-ELF fixture into the host swap chain without a pixel upload. Android Activity
-rendering still uses the software path.
+The bridge maps a limited typed EGL/GLES subset as an ART unresolved-symbol
+fallback and passes guest-ELF probes. With `graphics.renderer` set to `gpu`
+and `WINAND_HWUI=1` in the WinAnd process environment, the runtime initializes
+ANGLE after the host surface callback and routes HWUI
+to a client-buffer EGL surface wrapping swap-chain buffer zero. DevTools
+verifies Breezy's first GPU frame and a resize at the updated client dimensions;
+both report zero pixel readbacks. Detach destroys that EGL surface before DXGI
+resizes the chain. This is not Android's normal native-window,
+SurfaceControl/BLAST, gralloc, or BufferQueue path. Set
+`WINAND_HWUI_EGL_DIAGNOSTICS=1` for bounded EGL startup diagnostics.
 `winand app run` forwards package ID and launcher metadata through the V2
 runtime ABI and stages APK bytes directly; APK native-library preparation is
 currently available through `winand app build`, not on-demand direct-run
@@ -383,7 +403,10 @@ start state; it does not expose Binder handles or process IDs.
 For `run --json`, select a runtime via an override, sidecar config, or
 unambiguous registration. JSON mode returns an error when runtime selection
 would require a prompt. Guest output is redirected to standard error, and
-arguments after the first literal `--` are passed through to the guest.
+arguments after the first literal `--` are passed through to the guest. The
+redirect covers Win32 `STD_OUTPUT_HANDLE`, the CLI's CRT descriptor, and the
+Universal CRT descriptor used by dynamically linked guest runtime DLLs; the
+original handles are restored when the launch finishes.
 
 ## Native host and Android engine boundary
 

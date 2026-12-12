@@ -56,15 +56,25 @@ void AppOptimizationDefaultsToInterpreterAndAcceptsExplicitAot() {
         "Explicit interpreter mode was ignored");
 
     const auto combined = winand::Value::deserializeJsonc(
-        LR"({"runtime":{"optimization":{"aot":true,"jit":true}}})");
+        LR"({"runtime":{"optimization":{"aot":true,"jit":true,"jit_threshold":1}}})");
     const auto selected = winand::runtime::OptimizationFromAppConfig(combined);
-    Require(selected.aot && selected.jit,
+    Require(selected.aot && selected.jit && selected.jit_threshold == 1,
         "Independently enabled AOT and JIT were not both selected");
 
     const auto jit_only = winand::Value::deserializeJsonc(
         LR"({"runtime":{"optimization":{"jit":true}}})");
     const auto jit = winand::runtime::OptimizationFromAppConfig(jit_only);
     Require(!jit.aot && jit.jit, "JIT-only configuration unexpectedly enabled AOT");
+
+    const auto tuned_jit = winand::Value::deserializeJsonc(
+        LR"({"runtime":{"optimization":{"jit":true,"jit_threshold":32768}}})");
+    Require(winand::runtime::OptimizationFromAppConfig(tuned_jit).jit_threshold == 32768,
+        "Configured ART JIT threshold was not retained");
+
+    const auto jit_at_first_use = winand::Value::deserializeJsonc(
+        LR"({"runtime":{"optimization":{"jit":true,"jit_threshold":0}}})");
+    Require(winand::runtime::OptimizationFromAppConfig(jit_at_first_use).jit_threshold == 0,
+        "Zero JIT threshold was not retained for first-use compilation");
 
     const auto legacy_aot = winand::runtime::OptimizationFromAppConfig(aot);
     Require(legacy_aot.aot && !legacy_aot.jit,
@@ -114,6 +124,9 @@ void AppOptimizationConfigRejectsMalformedValues() {
              LR"({"runtime":{"optimization":true}})",
              LR"({"runtime":{"optimization":{"mode":"jit"}}})",
              LR"({"runtime":{"optimization":{"jit":"yes"}}})",
+             LR"({"runtime":{"optimization":{"jit_threshold":1}}})",
+             LR"({"runtime":{"optimization":{"jit":true,"jit_threshold":65536}}})",
+             LR"({"runtime":{"optimization":{"jit":true,"jit_threshold":1.5}}})",
              LR"({"runtime":{"optimization":{"cache_directory":3}}})"}) {
         bool rejected = false;
         try {

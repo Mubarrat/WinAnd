@@ -140,6 +140,19 @@ reports unresolved symbols under the framework.imports stage.
 When `WINAND_ART_TEST_PROGRAM` points to a packaged app, CTest also registers
 `winand_devtools.art_first_frame`. This waits for `app.frame.rendered` in the
 live DAP session capture, then disconnects and verifies the owned process exits.
+When ANGLE is configured, `winand_devtools.art_hwui_resize` launches Breezy with
+the GPU renderer, verifies its first direct HWUI frame has `readbacks=0`, resizes
+the HWND, and checks that DirectComposition presents at the new client size. It
+reports launch-to-first-HWUI-frame time. Set `WINAND_PROFILE_STARTUP=1` when
+running this CTest to also print the ART phase timings captured in the same run.
+The `winand_devtools.art_jit_execution` gate enables ART JIT at first use,
+waits for a frame, posts a Breezy click, confirms Android dispatches it, and
+requires an app-loader execution marker.
+The ART source patch now emits that marker after the interpreter-to-compiled
+bridge returns, covering managed-to-managed JIT dispatch. The updated patched
+ART binary has not yet been rebuilt, so end-to-end JIT execution remains
+unverified. Set `WINAND_ART_VERBOSE_JIT=1` to request ART's `-verbose:jit`
+diagnostics during this test.
 The `winand_devtools.art_aot_first_frame` test normally creates and removes an
 isolated data/cache root while checking first-launch generation and a cache-hit
 launch. Set `WINAND_ART_TEST_ROOT` to retain that root between runs; after the

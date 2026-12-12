@@ -51,6 +51,8 @@ void TestKeyCodes() {
     Require(AndroidKeyCode(VK_LEFT) == 21 && AndroidKeyCode(VK_F12) == 142 &&
         AndroidKeyCode(VK_F13) == 0,
         "Navigation or unsupported VK mapping is incorrect");
+    Require(AndroidKeyCode(VK_BROWSER_BACK) == 4,
+        "Windows browser-back key did not map to Android KEYCODE_BACK");
     Require(IsTextProducingKey('A') && IsTextProducingKey(VK_NUMPAD1) &&
         IsTextProducingKey(VK_OEM_7) && !IsTextProducingKey(VK_LEFT) &&
         !IsTextProducingKey(VK_RETURN),
