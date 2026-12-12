@@ -135,6 +135,11 @@ void TestMousePointerState() {
         move.down_time == 110 && move.button_state == 1,
         "Pointer movement during a press lost the gesture state");
 
+    Require(!pointer.Button(1, 121).dispatch &&
+        pointer.Button(2, 122).button_state == 3 && pointer.Move(123).button_state == 3 &&
+        pointer.Button(-2, 124).button_state == 1,
+        "Mouse drag lost the primary button or repeated the press");
+
     const auto cancel = pointer.Button(0, 125);
     Require(cancel.dispatch && !cancel.generic && cancel.action == 3 && !pointer.down() &&
         cancel.down_time == 110 && cancel.button_state == 0,

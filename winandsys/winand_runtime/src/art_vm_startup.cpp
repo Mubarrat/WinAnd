@@ -291,7 +291,6 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     using FindClass = void* (BIONIC_CALL *)(void*, const char*);
     using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
     using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
-    using NewObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
     using CallVoid = void (BIONIC_CALL *)(void*, void*, void*, const void*);
     using CallObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
     using IsSameObject = unsigned char (BIONIC_CALL *)(void*, void*, void*);
@@ -322,17 +321,20 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
         return L" Android main Looper is unavailable on the launch thread.";
     auto* looper_class = looper;
     auto* handler_class = reinterpret_cast<FindClass>(table[6])(env, "android/os/Handler");
-    auto* handler_constructor = handler_class
-        ? reinterpret_cast<GetMethod>(table[33])(env, handler_class, "<init>",
-            "(Landroid/os/Looper;)V") : nullptr;
-    const auto new_object = reinterpret_cast<NewObject>(table[30]);
+    // A host wake must be deliverable even while a traversal barrier is active.
+    auto* create_async = handler_class ? get_static_method(env, handler_class,
+        "createAsync", "(Landroid/os/Looper;)Landroid/os/Handler;") : nullptr;
     JValue handler_arguments[1]{};
     handler_arguments[0].value.l = main;
-    auto* handler = handler_constructor
-        ? new_object(env, handler_class, handler_constructor, handler_arguments) : nullptr;
+    auto* handler = create_async
+        ? call(env, handler_class, create_async, handler_arguments) : nullptr;
     trace_phase("Handler constructed");
     auto* enqueue = handler_class && handler
         ? reinterpret_cast<GetMethod>(table[33])(env, handler_class, "sendEmptyMessage", "(I)Z") : nullptr;
+    auto* delayed = enqueue ? reinterpret_cast<GetMethod>(table[33])(
+        env, handler_class, "sendEmptyMessageDelayed", "(IJ)Z") : nullptr;
+    auto* pending = delayed ? reinterpret_cast<GetMethod>(table[33])(
+        env, handler_class, "hasMessages", "(I)Z") : nullptr;
     auto* dispatch = looper_class
         ? reinterpret_cast<GetStaticMethod>(table[113])(env, looper_class, "loopOnce",
             "(Landroid/os/Looper;JI)Z") : nullptr;
@@ -342,7 +344,7 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     auto* clear_identity = binder_class
         ? reinterpret_cast<GetStaticMethod>(table[113])(env, binder_class,
             "clearCallingIdentity", "()J") : nullptr;
-    if (!handler || !enqueue || !dispatch || !threshold || !clear_identity || has_exception(env)) {
+    if (!handler || !enqueue || !pending || !dispatch || !threshold || !clear_identity || has_exception(env)) {
         reinterpret_cast<ExceptionAction>(table[17])(env);
         return L" Android main Looper cannot be integrated with the Windows message pump.";
     }
@@ -355,7 +357,7 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
         env, looper_class, threshold, nullptr);
     trace_phase("Looper and Binder setup");
     if (has_exception(env) || !session.SetMainLooperObjects(
-            main, handler, looper_class, dispatch, enqueue, identity, threshold_override)) {
+            main, handler, looper_class, dispatch, enqueue, identity, threshold_override, delayed, pending)) {
         reinterpret_cast<ExceptionAction>(table[17])(env);
         return L" Android main Looper integration state could not be retained.";
     }
@@ -1732,7 +1734,7 @@ bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view c
 bool JavaVmSession::SetMainLooperObjects(void* looper, void* handler, void* looper_class,
                                          void* loop_once,
                                          void* enqueue_message, std::int64_t identity,
-                                         int threshold_override) noexcept {
+                                         int threshold_override, void* delayed, void* pending) noexcept {
     auto* retained_looper = NewGlobalReference(looper);
     auto* retained_handler = NewGlobalReference(handler);
     auto* retained_class = NewGlobalReference(looper_class);
@@ -1750,6 +1752,8 @@ bool JavaVmSession::SetMainLooperObjects(void* looper, void* handler, void* loop
     looper_class_ = retained_class;
     loop_once_ = loop_once;
     enqueue_message_ = enqueue_message;
+    delayed_message_ = delayed;
+    has_message_ = pending;
     looper_identity_ = identity;
     looper_threshold_override_ = threshold_override;
     return true;
@@ -1768,6 +1772,23 @@ bool JavaVmSession::PumpMainLooper(std::wstring& error) const {
     loop_arguments[0].value.l = main_looper_;
     loop_arguments[1].value.j = looper_identity_;
     loop_arguments[2].value.i = looper_threshold_override_;
+    if (!CancelHostTraversals(error)) return false;
+    // loopOnce's threshold controls slow-message logging, not its poll timeout.
+    // Keep at most one delayed wake queued so idle animations get another frame
+    // without adding one message per input sample. Immediate wakes use what=0.
+    if (delayed_message_ && has_message_) {
+        const auto invoke = reinterpret_cast<CallStaticBoolean>(table[39]);
+        JValue wake[2]{};
+        wake[0].value.i = 1;
+        wake[1].value.j = 16;
+        const auto raised = reinterpret_cast<ExceptionCheck>(table[228]);
+        const bool queued = invoke(env_, main_handler_, has_message_, wake) ||
+            (!raised(env_) && invoke(env_, main_handler_, delayed_message_, wake));
+        if (!queued || raised(env_)) {
+            error = raised(env_) ? TakeJavaException(env_) : L"Android rejected the frame wake.";
+            return false;
+        }
+    }
     const bool keep_running = reinterpret_cast<CallStaticBoolean>(table[119])(
         env_, looper_class_, loop_once_, loop_arguments) != 0;
     if (reinterpret_cast<ExceptionCheck>(table[228])(env_)) {
@@ -1780,62 +1801,162 @@ bool JavaVmSession::PumpMainLooper(std::wstring& error) const {
         return keep_running;
     }
 
-    // This host has no vsync source of its own, so Choreographer frame
-    // callbacks (input, animation, commit) never fire on their own:
-    // input state changes but ripple/hover animations stay frozen. Tick
-    // those stages synchronously once per pump via doCallbacks(int) so
-    // due callbacks run before the caller draws. The TRAVERSAL stage is
-    // deliberately skipped: ViewRootImpl.doTraversal ends in
-    // notifyRendererOfNoFrame(), whose HWUI frame-complete wait never
-    // completes in this environment (verified by live debugging), and
-    // our manual measure/layout/draw already substitutes for traversal.
-    {
-        using FindClass = void* (BIONIC_CALL *)(void*, const char*);
-        using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
-        using CallStaticObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
-        using GetObjectClass = void* (BIONIC_CALL *)(void*, void*);
-        using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
-        using CallVoid = void (BIONIC_CALL *)(void*, void*, void*, const void*);
-        using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
-        const auto find_class = reinterpret_cast<FindClass>(table[6]);
-        const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
-        const auto call_static_object = reinterpret_cast<CallStaticObject>(table[116]);
-        const auto get_object_class = reinterpret_cast<GetObjectClass>(table[31]);
-        const auto get_method = reinterpret_cast<GetMethod>(table[33]);
-        const auto call_void = reinterpret_cast<CallVoid>(table[63]);
-        const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
-        const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
-        const auto clear_exception = reinterpret_cast<void (*)(void*)>(table[17]);
-        auto* choreographer_class = find_class(env_, "android/view/Choreographer");
-        auto* get_instance = choreographer_class
-            ? get_static_method(env_, choreographer_class, "getInstance",
-                                "()Landroid/view/Choreographer;")
-            : nullptr;
-        auto* choreographer = get_instance
-            ? call_static_object(env_, choreographer_class, get_instance, nullptr)
-            : nullptr;
-        auto* instance_class = choreographer ? get_object_class(env_, choreographer) : nullptr;
-        auto* do_callbacks = instance_class
-            ? get_method(env_, instance_class, "doCallbacks", "(I)V")
-            : nullptr;
-        if (instance_class) delete_local(env_, instance_class);
-        if (choreographer_class) delete_local(env_, choreographer_class);
-        if (choreographer && do_callbacks && !exception_check(env_)) {
-            // Choreographer stages: 0=INPUT, 1=ANIMATION,
-            // 2=INSETS_ANIMATION, 3=TRAVERSAL (skipped, see above),
-            // 4=COMMIT.
-            for (const int stage : {0, 1, 2, 4}) {
-                JValue stage_argument{};
-                stage_argument.value.i = stage;
-                call_void(env_, choreographer, do_callbacks, &stage_argument);
-                if (exception_check(env_)) clear_exception(env_);
-            }
-        } else if (exception_check(env_)) {
-            clear_exception(env_);
-        }
-        if (choreographer) delete_local(env_, choreographer);
+    // A message can schedule another traversal. Android owns frame timing
+    // and animation state, while the host supplies measure/layout/draw.
+    return CancelHostTraversals(error) && RunScheduledFrame(error);
+}
+
+bool JavaVmSession::CancelHostTraversals(std::wstring& error) const {
+    const auto* table = *static_cast<void***>(env_);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+    // Manual measure/layout/draw replaces traversal. Let ViewRootImpl cancel
+    // its own callback and queue barrier together before dispatching messages.
+    if (reinterpret_cast<ExceptionCheck>(table[228])(env_)) {
+        error = TakeJavaException(env_);
+        return false;
     }
-    return keep_running;
+    std::vector<void*> roots;
+    if (RealViewRoots(roots)) {
+        using ClassOf = void* (BIONIC_CALL *)(void*, void*);
+        using Method = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+        using Invoke = void (BIONIC_CALL *)(void*, void*, void*, const void*);
+        using Delete = void (BIONIC_CALL *)(void*, void*);
+        const auto release = reinterpret_cast<Delete>(table[23]);
+        auto* type = reinterpret_cast<ClassOf>(table[31])(env_, roots.front());
+        auto* cancel = type ? reinterpret_cast<Method>(table[33])(
+            env_, type, "unscheduleTraversals", "()V") : nullptr;
+        if (type) release(env_, type);
+        for (auto* root : roots) {
+            if (cancel && error.empty())
+                reinterpret_cast<Invoke>(table[63])(env_, root, cancel, nullptr);
+            release(env_, root);
+            if (reinterpret_cast<ExceptionCheck>(table[228])(env_))
+                error = TakeJavaException(env_);
+        }
+        if (!cancel || !error.empty()) return false;
+    }
+    return true;
+}
+
+bool JavaVmSession::RunScheduledFrame(std::wstring& error) const {
+    const auto* table = *static_cast<void***>(env_);
+    using Find = void* (BIONIC_CALL *)(void*, const char*);
+    using Lookup = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using Object = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using Clock = std::int64_t (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using Invoke = void (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using Delete = void (BIONIC_CALL *)(void*, void*);
+    using Check = unsigned char (BIONIC_CALL *)(void*);
+    const auto find = reinterpret_cast<Find>(table[6]);
+    const auto method = reinterpret_cast<Lookup>(table[33]);
+    const auto static_method = reinterpret_cast<Lookup>(table[113]);
+    auto* type = find(env_, "android/view/Choreographer");
+    auto* instance = type ? static_method(env_, type, "getInstance", "()Landroid/view/Choreographer;") : nullptr;
+    auto* choreographer = instance ? reinterpret_cast<Object>(table[116])(env_, type, instance, nullptr) : nullptr;
+    auto* frame = choreographer ? method(env_, type, "doFrame",
+        "(JILandroid/view/DisplayEventReceiver$VsyncEventData;)V") : nullptr;
+    auto* data_type = frame ? find(env_, "android/view/DisplayEventReceiver$VsyncEventData") : nullptr;
+    auto* init = data_type ? method(env_, data_type, "<init>", "()V") : nullptr;
+    auto* data = init ? reinterpret_cast<Object>(table[30])(env_, data_type, init, nullptr) : nullptr;
+    auto* system = data ? find(env_, "java/lang/System") : nullptr;
+    auto* clock = system ? static_method(env_, system, "nanoTime", "()J") : nullptr;
+    if (clock) {
+        JValue args[3]{};
+        args[0].value.j = reinterpret_cast<Clock>(table[134])(env_, system, clock, nullptr);
+        args[2].value.l = data;
+        if (!reinterpret_cast<Check>(table[228])(env_))
+            reinterpret_cast<Invoke>(table[63])(env_, choreographer, frame, args);
+    }
+    for (auto* ref : {system, data, data_type, choreographer, type})
+        if (ref) reinterpret_cast<Delete>(table[23])(env_, ref);
+    if (reinterpret_cast<Check>(table[228])(env_)) {
+        error = TakeJavaException(env_);
+        return false;
+    }
+    if (!clock) error = L"Android Choreographer frame dispatch is unavailable.";
+    return clock != nullptr;
+}
+
+bool JavaVmSession::RealViewRoots(std::vector<void*>& roots) const {
+    roots.clear();
+    if (!env_) return false;
+    const auto* table = *static_cast<void***>(env_);
+    using FindClass = void* (BIONIC_CALL *)(void*, const char*);
+    using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using CallStaticObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using GetObjectClass = void* (BIONIC_CALL *)(void*, void*);
+    using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using GetField = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+    using GetObjectField = void* (BIONIC_CALL *)(void*, void*, void*);
+    using CallObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using CallInt = int (BIONIC_CALL *)(void*, void*, void*, const void*);
+    using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
+    using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+    const auto find_class = reinterpret_cast<FindClass>(table[6]);
+    const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
+    const auto call_static_object = reinterpret_cast<CallStaticObject>(table[116]);
+    const auto get_object_class = reinterpret_cast<GetObjectClass>(table[31]);
+    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
+    const auto get_field = reinterpret_cast<GetField>(table[94]);
+    const auto get_object_field = reinterpret_cast<GetObjectField>(table[95]);
+    const auto call_object = reinterpret_cast<CallObject>(table[36]);
+    const auto call_int = reinterpret_cast<CallInt>(table[51]);
+    const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
+    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+    const auto clear_exception = reinterpret_cast<void (*)(void*)>(table[17]);
+
+    void* list = nullptr;
+    void* global_class = find_class(env_, "android/view/WindowManagerGlobal");
+    auto* get_instance = global_class
+        ? get_static_method(env_, global_class, "getInstance",
+                            "()Landroid/view/WindowManagerGlobal;")
+        : nullptr;
+    void* global = get_instance
+        ? call_static_object(env_, global_class, get_instance, nullptr)
+        : nullptr;
+    if (global_class) delete_local(env_, global_class);
+    if (!global || exception_check(env_)) {
+        if (exception_check(env_)) clear_exception(env_);
+        if (global) delete_local(env_, global);
+        return false;
+    }
+    void* global_instance_class = get_object_class(env_, global);
+    auto* roots_field = global_instance_class
+        ? get_field(env_, global_instance_class, "mRoots",
+                    "Ljava/util/ArrayList;")
+        : nullptr;
+    if (global_instance_class) delete_local(env_, global_instance_class);
+    list = roots_field ? get_object_field(env_, global, roots_field) : nullptr;
+    delete_local(env_, global);
+    if (!list || exception_check(env_)) {
+        if (exception_check(env_)) clear_exception(env_);
+        if (list) delete_local(env_, list);
+        return false;
+    }
+    void* list_class = get_object_class(env_, list);
+    auto* size_method = list_class ? get_method(env_, list_class, "size", "()I") : nullptr;
+    auto* get_method_for_list = list_class
+        ? get_method(env_, list_class, "get", "(I)Ljava/lang/Object;")
+        : nullptr;
+    if (list_class) delete_local(env_, list_class);
+    if (!size_method || !get_method_for_list || exception_check(env_)) {
+        if (exception_check(env_)) clear_exception(env_);
+        delete_local(env_, list);
+        return false;
+    }
+    const int count = call_int(env_, list, size_method, nullptr);
+    if (!exception_check(env_) && count > 0 && count <= 64) {
+        for (int index = 0; index < count; ++index) {
+            JValue index_argument{};
+            index_argument.value.i = index;
+            void* root = call_object(env_, list, get_method_for_list, &index_argument);
+            if (root && !exception_check(env_)) roots.push_back(root);
+            else if (exception_check(env_)) clear_exception(env_);
+        }
+    }
+    if (exception_check(env_)) clear_exception(env_);
+    delete_local(env_, list);
+    return !roots.empty();
 }
 
 bool JavaVmSession::ReadChoreographerFrameTimeNanos(
@@ -1994,6 +2115,8 @@ int JavaVmSession::Destroy() noexcept {
     looper_class_ = nullptr;
     loop_once_ = nullptr;
     enqueue_message_ = nullptr;
+    delayed_message_ = nullptr;
+    has_message_ = nullptr;
     // DestroyJavaVM may have partially torn ART down even when it reports an
     // error. Never call it a second time from the session destructor.
     destroy_attempted_ = true;

@@ -3,6 +3,8 @@
 #include <Windows.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -34,6 +36,7 @@ public:
     bool Initialize(ID3D11Device* host_device, std::wstring& error) noexcept;
     void BindComposition(IDXGISwapChain1* chain) noexcept;
     std::uint64_t swaps() const noexcept { return swaps_.load(); }
+    bool WaitForSwap(std::uint64_t previous, std::chrono::milliseconds timeout);
     std::uint64_t readbacks() const noexcept { return readbacks_.load(); }
     void* ResolveGuestSymbol(std::string_view symbol) noexcept;
 
@@ -211,6 +214,8 @@ private:
     template<class Signature, class Name> struct GlCall;
     IDXGISwapChain1* chain_ = nullptr;
     std::atomic<void*> window_surface_{nullptr};
+    std::mutex swap_mutex_;
+    std::condition_variable swap_ready_;
     std::atomic<std::uint64_t> swaps_{0}, readbacks_{0};
     std::string window_extensions_;
     std::filesystem::path runtime_directory_;

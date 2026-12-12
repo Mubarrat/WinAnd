@@ -47,10 +47,28 @@ chain for three presents, then verifies that resize succeeds. The `guest_angle_w
 Win32 host and checks three presents. The `direct_composition` test exercises
 the same frame contract with D3D11 alone. A `CompositionBackBuffer` frame has no pixel pointer, stride
 or byte count. The host skips upload and acknowledges after Present. Surface
-detach and resize are serialized on the runtime worker. The Breezy interaction
-gate now resizes the window twice and waits for a software frame to be
-presented at each client size. Surface changes wake the Android frame loop and
-are processed after the prior Present. The Activity renderer still returns
+detach and resize are serialized on the runtime worker. Both Breezy interaction
+tests resize the window twice after opening location search. The GPU test
+requires a newer swap for the search Activity and DirectComposition presentation
+at each client size. ANGLE signals the waiting frame worker after flushing
+the host buffer. The worker checks the swap sequence before and after waiting
+so a frame that finished early is accepted only once.
+
+While WinAnd draws manually, the Looper pump calls
+`ViewRootImpl.unscheduleTraversals()` before dispatch. This keeps the callback
+and queue barrier in sync when the Activity changes. Removing the barrier
+directly leaves a stale token and can break SearchActivity creation.
+
+The host keeps at most one delayed asynchronous Handler wake pending (16 ms)
+so an idle queue can return to rendering. During resize, DirectComposition
+presents completed intermediate frames at native scale while Android lays out
+the latest client dimensions. The worker resizes a spare swap chain while the
+visible chain remains attached. After Present, the host commits the replacement
+and its orientation together. WM_SIZING starts layout without changing the
+proposed rectangle. WM_SIZE and WM_EXITSIZEMOVE supply the actual client
+bounds. A completed frame never repositions the HWND. The client can still
+outgrow the latest frame when rendering falls behind. Only an exact size
+match completes the resize. The Activity renderer still returns
 `Bgra8` frames in software mode. GPU mode uses a separate direct HWUI frame
 contract.
 
@@ -312,9 +330,8 @@ target architecture.
 ### Phase 2
 
 - [ ] Run the complete CTest suite and the Phase 1 Breezy Weather interaction
-  check with both GPU mode and explicit software fallback. Focused interaction,
-  first-frame, and HWUI resize gates pass; all 64 tests other than the JIT
-  execution gate pass together.
+  check with both GPU mode and explicit software fallback. Both interaction
+  gates pass independently of compiled ART execution.
 - [x] Runtime frame events identify direct HWUI host presentation and report
   `readbacks=0`; the ANGLE/D3D11 Breezy first-frame and resize gates pass.
 - [x] Use a test-only D3D capture to verify the rendered buffer. Keep

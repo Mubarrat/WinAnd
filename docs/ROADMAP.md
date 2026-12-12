@@ -66,8 +66,8 @@ predicates, so host frame requests and acknowledgements wake all waiters. The
 broker does not provide a native Android InputChannel; broader input coverage
 and Activity/window lifecycle remain incomplete. Same-process Activity
 transitions reuse the attached Window. Software mode uses Bitmap/Canvas and
-CPU pixel extraction. Opt-in GPU mode now presents Breezy HWUI through
-ANGLE/D3D11 directly into the host swap chain. DevTools first-frame and resize
+CPU pixel extraction. With ANGLE staged, GPU mode presents Breezy HWUI through
+ANGLE/D3D11 directly into the host swap chain. DevTools first-frame, search click, hover and resize
 gates pass with `readbacks=0`; the full Android
 WindowManager/Surface/gralloc/BLAST pipeline remains incomplete.
 
@@ -780,7 +780,7 @@ selected when GPU rendering is unavailable or disabled by setting
 pins ANGLE chromium_7258#3 and can optionally stage its x64 runtime DLLs; a
 typed EGL/GLES subset is connected to the ART relocation resolver and passes
 guest-ELF probes. GPU mode renders Breezy HWUI into an EGL client-buffer surface
-wrapping the composition swap-chain buffer. DevTools first-frame and resize
+wrapping the composition swap-chain buffer. DevTools first-frame, search click, hover and resize
 gates pass with no CPU readback or upload. The software fallback remains
 Bitmap based and uses a CPU upload. This bridge is not Android's full
 `ANativeWindow`, gralloc, BufferQueue, SurfaceControl, or BLAST implementation,

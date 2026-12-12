@@ -2021,6 +2021,7 @@ struct ArtSession {
     bool direct = false;
     unsigned direct_failures = 0;
     unsigned hover_actions = 0;
+    unsigned handled_hover_actions = 0;
     std::unique_ptr<winand::runtime::ArtSoftwareRenderer> software_renderer;
     std::unique_ptr<winand::runtime::ArtInputDispatcher> input_dispatcher;
     std::optional<PendingAppOat> pending_app_oat;
@@ -2406,6 +2407,13 @@ void WINAPI Input(void* opaque, const WinAndInputV1* input) {
             RecordDiagnostic(L"app.input.hover", L"activity.input", L"information",
                 L"Dispatched mouse hover action=" + std::to_wstring(hover) + L".");
         }
+        const auto handled = runtime.input_dispatcher->handled_hover_actions();
+        if (handled & ~runtime.handled_hover_actions) {
+            runtime.handled_hover_actions |= handled;
+            RecordDiagnostic(L"app.input.hover.handled", L"activity.input", L"information",
+                L"DecorView handled hover at (" + std::to_wstring(input->x) + L"," +
+                std::to_wstring(input->y) + L").");
+        }
         const auto input_kind = static_cast<std::uint32_t>(input->kind);
         const auto input_bit = input_kind < 32 ? std::uint32_t{1} << input_kind : 0;
         if (input->kind == WinAndInputKindV1::PointerButton) {
@@ -2473,7 +2481,8 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
         // Pump even when invalidated: input dispatch and resize only take
         // visual effect when Choreographer traverses during the pump.
         // Skipping it on invalidated frames left the view tree stale.
-        if (!skip_initial_looper_pump && !runtime.vm->PumpMainLooper(render_error)) {
+        const bool pumped = skip_initial_looper_pump || runtime.vm->PumpMainLooper(render_error);
+        if (!pumped) {
             if (!runtime.looper_error_logged) {
                 RecordDiagnostic(L"app.main_looper.dispatch.failed", L"activity.lifecycle", L"error",
                     render_error.empty()
@@ -2529,9 +2538,7 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
             const auto before = runtime.graphics_bridge->swaps();
             const bool drawn = runtime.software_renderer->DrawHardware(*runtime.vm,
                 runtime.surface->width, runtime.surface->height, render_error);
-            for (int i = 0; drawn && i < 500 && runtime.graphics_bridge->swaps() == before; ++i)
-                Sleep(1);
-            if (drawn && runtime.graphics_bridge->swaps() != before) {
+            if (drawn && runtime.graphics_bridge->WaitForSwap(before, std::chrono::milliseconds(500))) {
                 runtime.direct_failures = 0;
                 *frame = {nullptr, 0, runtime.surface->width, runtime.surface->height, 0,
                           WinAndPixelFormatV1::CompositionBackBuffer};
@@ -2539,7 +2546,11 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
                     L"HWUI direct frame " + std::to_wstring(runtime.graphics_bridge->swaps()) +
                     L" at " + std::to_wstring(runtime.surface->width) + L"x" +
                     std::to_wstring(runtime.surface->height) +
-                    L" readbacks=" + std::to_wstring(runtime.graphics_bridge->readbacks()));
+                    L" readbacks=" + std::to_wstring(runtime.graphics_bridge->readbacks()) +
+                    L"; Activity generation " + std::to_wstring(runtime.vm->activity_generation()) +
+                    L"; doFrameCount=" + std::to_wstring(runtime.choreographer_frame_count) +
+                    L"; frameTimeNanos=" +
+                    std::to_wstring(runtime.last_choreographer_frame_time_nanos) + L".");
                 return 0;
             }
             // A single missed swap (common right after a resize, while HWUI

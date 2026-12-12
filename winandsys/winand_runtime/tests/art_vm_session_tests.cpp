@@ -16,6 +16,7 @@ namespace {
 int destroyed = 0;
 int destroy_status = 0;
 int empty_messages = 0;
+int delayed_wakes = 0;
 int loop_dispatches = 0;
 bool loop_continues = true;
 bool java_exception = false;
@@ -227,6 +228,16 @@ void BIONIC_CALL DeleteBoundLocal(void*, void* reference) {
 }
 unsigned char BIONIC_CALL SendEmptyMessage(void*, void* handler, void* method, const void* arguments) {
     Require(handler == reinterpret_cast<void*>(3));
+    const auto* values = static_cast<const TestValue*>(arguments);
+    if (method == reinterpret_cast<void*>(8)) {
+        Require(values[0].value.i == 1);
+        return delayed_wakes != 0;
+    }
+    if (method == reinterpret_cast<void*>(7)) {
+        Require(values[0].value.i == 1 && values[1].value.j == 16);
+        ++delayed_wakes;
+        return 1;
+    }
     Require(method == reinterpret_cast<void*>(5));
     Require(static_cast<const TestValue*>(arguments)[0].value.i == 0);
     ++empty_messages;
@@ -250,6 +261,7 @@ void* BIONIC_CALL GetPendingJavaException(void*) {
 void* BIONIC_CALL NewJavaLocalReference(void*, void* reference) { return reference; }
 void BIONIC_CALL DeleteJavaReference(void*, void*) {}
 void* BIONIC_CALL FindJavaClass(void*, const char* name) {
+    if (std::strcmp(name, "android/view/WindowManagerGlobal") == 0) return nullptr;
     // PumpMainLooper's best-effort Choreographer tick also resolves these.
     if (std::strcmp(name, "java/lang/System") == 0 ||
         std::strcmp(name, "android/view/Choreographer") == 0 ||
@@ -598,7 +610,7 @@ int main() {
         java_exception = false;
         Require(session.SetMainLooperObjects(reinterpret_cast<void*>(2), reinterpret_cast<void*>(3),
             reinterpret_cast<void*>(4), reinterpret_cast<void*>(6), reinterpret_cast<void*>(5),
-            0x1122334455667788LL, 17));
+            0x1122334455667788LL, 17, reinterpret_cast<void*>(7), reinterpret_cast<void*>(8)));
         std::wstring wake_error;
         get_env_status = 0;
         attach_status = 0;
@@ -613,7 +625,7 @@ int main() {
         Require(empty_messages == 2 && loop_dispatches == 1);
         loop_continues = false;
         Require(!session.PumpMainLooper(pump_error) && pump_error == L"Android's main Looper has quit.");
-        Require(empty_messages == 2 && loop_dispatches == 2);
+        Require(empty_messages == 2 && loop_dispatches == 2 && delayed_wakes == 1);
         java_exception = true;
         Require(!session.PumpMainLooper(pump_error));
         Require(!java_exception);

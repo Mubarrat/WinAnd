@@ -1439,6 +1439,16 @@ void BreezyHwuiResize(const std::filesystem::path& adapter,
     const int new_outer_width = outer.right - outer.left - 128;
     const int new_outer_height = outer.bottom - outer.top - 64;
     Check(new_outer_width > 600 && new_outer_height > 500, "HWUI resize target is too small");
+    // Require ongoing swaps without further input before starting the resize.
+    const auto idle_start = output.size();
+    while (output.find(L"HWUI direct frame ", idle_start) == std::wstring::npos) next_output();
+    const auto drag_start = output.size();
+    for (int step = 1; step < 8; ++step) {
+        Check(::SetWindowPos(window, nullptr, 0, 0, outer.right - outer.left - step * 16,
+            outer.bottom - outer.top - step * 8, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER),
+            "Resize Breezy during live sizing");
+        ::Sleep(16);
+    }
     const auto output_start = output.size();
     Check(::SetWindowPos(window, nullptr, 0, 0, new_outer_width, new_outer_height,
         SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER) != FALSE,
@@ -1452,6 +1462,45 @@ void BreezyHwuiResize(const std::filesystem::path& adapter,
         L" via DirectComposition";
     while (output.find(direct_frame, output_start) == std::wstring::npos ||
            output.find(host_present, output_start) == std::wstring::npos) next_output();
+    const auto intermediate = std::wstring_view(output).substr(drag_start);
+    unsigned sizes = 0;
+    for (int step = 1; step < 8; ++step) {
+        const auto size = std::to_wstring(client.right + (8 - step) * 16) + L"x" +
+            std::to_wstring(client.bottom + (8 - step) * 8);
+        if (intermediate.find(L"Presented resized Activity " + size + L" via DirectComposition") !=
+            std::wstring_view::npos || intermediate.find(L"Presented live resize " + size + L" at native scale") !=
+            std::wstring_view::npos) ++sizes;
+    }
+    std::wcerr << L"Presented " << sizes << L" intermediate sizes during the resize burst.\n";
+    Check(sizes > 0, "No intermediate sizes presented during live resize");
+    const auto grow_start = output.size();
+    RECT smaller{};
+    Check(::GetWindowRect(window, &smaller), "Read window bounds before live growth");
+    for (int step = 1; step <= 8; ++step) {
+        RECT proposal = smaller;
+        proposal.right += step * 16;
+        proposal.bottom += step * 8;
+        const RECT requested = proposal;
+        Check(::SendMessageW(window, WM_SIZING, WMSZ_BOTTOMRIGHT,
+            reinterpret_cast<LPARAM>(&proposal)) && ::EqualRect(&proposal, &requested),
+            "The renderer replaced the mouse drag bounds");
+        Check(::SetWindowPos(window, nullptr, 0, 0, proposal.right - proposal.left,
+            proposal.bottom - proposal.top, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER),
+            "Apply live mouse sizing");
+        if (step != 8) ::Sleep(16);
+    }
+    ::SendMessageW(window, WM_EXITSIZEMOVE, 0, 0);
+    const auto restored = std::to_wstring(client.right + 128) + L"x" +
+        std::to_wstring(client.bottom + 64);
+    while (output.find(L"Presented resized Activity " + restored + L" via DirectComposition",
+                       grow_start) == std::wstring::npos ||
+           output.find(L" at " + restored + L" readbacks=0", grow_start) == std::wstring::npos)
+        next_output();
+    const auto release_frame = output.size();
+    while (output.find(L"HWUI direct frame ", release_frame) == std::wstring::npos) next_output();
+    RECT grown{};
+    Check(::GetWindowRect(window, &grown) && ::EqualRect(&outer, &grown),
+        "Live drag did not restore the original window bounds");
     std::wcerr << L"First direct HWUI frame after launch request: " << first_hwui_frame_ms
                << L" ms; observed DirectComposition presentation at " << dimensions
                << L" after resizing Breezy Weather.\n";
@@ -1535,24 +1584,16 @@ ClientCapture CaptureClient(HWND window, const std::filesystem::path& save_to = 
     return {width, height, std::move(pixels)};
 }
 
-[[maybe_unused]] std::size_t ChangedPixels(const ClientCapture& first, const ClientCapture& second) {
-    if (!first.width || first.width != second.width || first.height != second.height ||
-        first.pixels.size() != second.pixels.size()) return 0;
+std::size_t ChangedHoverPixels(const ClientCapture& idle, const ClientCapture& hovered,
+                               const ClientCapture& restored, int x, int y) {
+    if (!idle.width || idle.width != hovered.width || idle.width != restored.width ||
+        idle.height != hovered.height || idle.height != restored.height) return 0;
     std::size_t changed = 0;
-    for (std::size_t index = 0; index < first.pixels.size(); ++index)
-        changed += first.pixels[index] != second.pixels[index];
-    return changed;
-}
-
-[[maybe_unused]] std::size_t ChangedPixelsInTopBand(const ClientCapture& first, const ClientCapture& second) {
-    if (!first.width || first.width != second.width || first.height != second.height ||
-        first.pixels.size() != second.pixels.size()) return 0;
-    const int band_height = (std::min)(first.height / 4, 160);
-    std::size_t changed = 0;
-    for (int y = 0; y < band_height; ++y) {
-        const auto start = static_cast<std::size_t>(y) * first.width;
-        for (int x = 0; x < first.width; ++x)
-            changed += first.pixels[start + x] != second.pixels[start + x];
+    for (int row = (std::max)(0, y - 24); row < (std::min)(idle.height, y + 24); ++row) {
+        for (int col = (std::max)(0, x - 80); col < (std::min)(idle.width, x + 80); ++col) {
+            const auto i = static_cast<std::size_t>(row) * idle.width + col;
+            changed += idle.pixels[i] == restored.pixels[i] && idle.pixels[i] != hovered.pixels[i];
+        }
     }
     return changed;
 }
@@ -1587,7 +1628,7 @@ ClientCapture CaptureClient(HWND window, const std::filesystem::path& save_to = 
 }
 
 void BreezyInteraction(const std::filesystem::path& adapter,
-                       const std::filesystem::path& program, bool tcp) {
+                       const std::filesystem::path& program, bool tcp, bool gpu) {
     const auto data_root = std::filesystem::temp_directory_path() /
         (L"winand-art-interaction-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
          std::to_wstring(::GetTickCount64()));
@@ -1642,7 +1683,7 @@ void BreezyInteraction(const std::filesystem::path& adapter,
                 throw std::runtime_error("Android WindowManager rejected the first window: " +
                     winand::encode_text(output, winand::Encoding::Utf8));
             }
-            first_frame_reported = output.find(
+            first_frame_reported = output.find(gpu ? L"HWUI direct frame " :
                 L"Rendered the Android Activity through the software fallback at ") !=
                 std::wstring::npos;
         } else if (String(event, {L"event"}) == L"exited" ||
@@ -1663,43 +1704,25 @@ void BreezyInteraction(const std::filesystem::path& adapter,
             std::to_string(pid) + ", exit " + std::to_string(exit_code) + "). Output: " +
             winand::encode_text(output, winand::Encoding::Utf8));
     }
-    const auto frame_fingerprint = [&output](std::uint64_t generation)
+    // Limit metrics to one frame. GPU mode checks swap serials without reading pixels.
+    const auto frame_metric = [&](int generation, std::wstring_view metric)
         -> std::optional<std::uint64_t> {
-        const auto prefix = L"Produced a software frame for Activity generation " +
-            std::to_wstring(generation) + L"; fingerprint=";
-        const auto start = output.find(prefix);
-        if (start == std::wstring::npos) return std::nullopt;
-        const auto digits = start + prefix.size();
-        const auto end = output.find(L';', digits);
-        if (end == std::wstring::npos) return std::nullopt;
-        try {
-            return std::stoull(output.substr(digits, end - digits));
-        } catch (...) {
-            return std::nullopt;
-        }
-    };
-    const auto frame_metric = [&output](std::uint64_t generation,
-                                        std::wstring_view metric)
-        -> std::optional<std::uint64_t> {
-        const auto prefix = L"Produced a software frame for Activity generation " +
-            std::to_wstring(generation) + L"; fingerprint=";
+        const auto prefix = (gpu ? L"readbacks=0; Activity generation " :
+            L"Produced a software frame for Activity generation ") +
+            std::to_wstring(generation) + L";";
         const auto frame = output.find(prefix);
         if (frame == std::wstring::npos) return std::nullopt;
-        const auto metric_start = output.find(metric, frame + prefix.size());
-        if (metric_start == std::wstring::npos) return std::nullopt;
-        const auto digits = metric_start + metric.size();
-        const auto end = output.find_first_not_of(L"0123456789", digits);
-        if (digits == end) return std::nullopt;
-        try {
-            return std::stoull(output.substr(digits,
-                (end == std::wstring::npos ? output.size() : end) - digits));
-        } catch (...) {
-            return std::nullopt;
-        }
+        const auto start = output.rfind(L'\n', frame) + 1;
+        const auto line = std::wstring_view(output).substr(start, output.find(L'\n', frame) - start);
+        const auto pos = line.find(metric);
+        if (pos == std::wstring_view::npos) return std::nullopt;
+        return std::stoull(std::wstring(line.substr(pos + metric.size())));
     };
-    const auto initial_fingerprint = frame_fingerprint(1);
-    Check(initial_fingerprint.has_value(),
-        "Breezy Weather's initial Activity software frame was not fingerprinted");
+    const auto frame_id = [&](int generation) {
+        return frame_metric(generation, gpu ? L"HWUI direct frame " : L"fingerprint=");
+    };
+    const auto initial_id = frame_id(1);
+    Check(initial_id.has_value(), "Missing initial frame for the requested renderer");
     const auto initial_do_frame_count = frame_metric(1, L"doFrameCount=");
     Check(initial_do_frame_count.has_value(),
         "Breezy Weather's initial Activity frame did not report Choreographer progress");
@@ -1725,8 +1748,19 @@ void BreezyInteraction(const std::filesystem::path& adapter,
     // the window can cause TrackMouseEvent to send a leave immediately.
     POINT hover_position{x, clicked_y};
     Check(::ClientToScreen(window, &hover_position), "Resolve hover position");
-    if (!posted)
+    if (!posted) {
+        POINT away{20, 20};
+        Check(::ClientToScreen(window, &away) && ::SetCursorPos(away.x, away.y),
+              "Move away from the location button");
+        const auto idle = WaitForStableCapture(window, 2s);
         Check(::SetCursorPos(hover_position.x, hover_position.y), "Position hover cursor");
+        const auto hovered = WaitForStableCapture(window, 2s);
+        Check(::SetCursorPos(away.x, away.y), "Leave the location button");
+        const auto restored = WaitForStableCapture(window, 2s);
+        std::wcerr << L"Button pixels changed and restored on hover: "
+                   << ChangedHoverPixels(idle, hovered, restored, x, clicked_y)
+                   << L" in " << idle.width << L"x" << idle.height << L"\n";
+    }
     Check(::PostMessageW(window, WM_MOUSEMOVE, 0, MAKELPARAM(x, clicked_y)) &&
           ::PostMessageW(window, WM_MOUSELEAVE, 0, 0), "Post mouse hover and leave");
     if (posted) {
@@ -1778,7 +1812,7 @@ void BreezyInteraction(const std::filesystem::path& adapter,
             button_down_dispatched = input_event_seen && input_was_dispatched;
             search_activity_launched = output.find(
                 L"Activity launched: org.breezyweather.ui.search.SearchActivity") != std::wstring::npos;
-            search_activity_frame_produced = frame_fingerprint(2).has_value();
+            search_activity_frame_produced = frame_id(2).has_value();
             later_choreographer_frame_seen = output.find(later_choreographer_sequence) !=
                 std::wstring::npos;
         } else if (String(event, {L"event"}) == L"exited" ||
@@ -1798,7 +1832,7 @@ void BreezyInteraction(const std::filesystem::path& adapter,
                   SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER) != FALSE, "Resize search window");
             const auto marker = L"Presented resized Activity " +
                 std::to_wstring(client.right + delta) + L"x" +
-                std::to_wstring(client.bottom + delta / 2) + L" via ";
+                std::to_wstring(client.bottom + delta / 2) + (gpu ? L" via DirectComposition" : L" via ");
             const auto start = output.size();
             const auto deadline = std::chrono::steady_clock::now() + 10s;
             while (output.find(marker, start) == std::wstring::npos &&
@@ -1815,7 +1849,7 @@ void BreezyInteraction(const std::filesystem::path& adapter,
                 ("Missing " + winand::encode_text(marker, winand::Encoding::Utf8)).c_str());
         }
     }
-    const auto search_fingerprint = frame_fingerprint(2);
+    const auto search_id = frame_id(2);
     const auto search_do_frame_count = frame_metric(2, L"doFrameCount=");
     session.Finish();
     Check(::WaitForSingleObject(target.value, 10000) == WAIT_OBJECT_0,
@@ -1828,14 +1862,17 @@ void BreezyInteraction(const std::filesystem::path& adapter,
             L"winand-breezy-interaction-output.txt", std::ios::trunc);
         transcript << output;
     }
-    Check(button_down_dispatched && search_activity_launched && search_fingerprint.has_value() &&
+    Check(button_down_dispatched && search_activity_launched && search_id.has_value() &&
           search_do_frame_count.has_value(), ("Breezy Weather did not report the Android button dispatch, location-search Activity launch, and new Activity frame production. Output: " +
         winand::encode_text(output, winand::Encoding::Utf8)).c_str());
     for (const int action : {9, 7, 10})
         Check(output.find(L"Dispatched mouse hover action=" + std::to_wstring(action) + L".") !=
               std::wstring::npos, "Missing Android hover enter, move or exit");
-    Check(*initial_fingerprint != *search_fingerprint,
-        "Location search Activity frame fingerprint did not change from the launcher frame");
+    if (gpu)
+        Check(output.find(L"Produced a software frame") == std::wstring::npos &&
+              *search_id > *initial_id, "HWUI lost direct rendering during interaction");
+    Check(*initial_id != *search_id,
+        "Location search Activity frame identifier did not change from the launcher frame");
     Check(later_choreographer_frame_seen,
         "Choreographer did not complete a newer doFrame after the Breezy input transition");
     const auto next_sequence_at = output.find(later_choreographer_sequence);
@@ -1850,14 +1887,14 @@ void BreezyInteraction(const std::filesystem::path& adapter,
         "Choreographer's post-input frame timestamp did not advance");
     std::wcerr << L"Observed Breezy Weather click at client (" << x << L"," << clicked_y
                << L") in " << client.right - client.left << L"x" << client.bottom - client.top
-               << L", Android ViewRootImpl dispatch, SearchActivity launch, and changed software-frame fingerprint.\n";
+               << L", Android dispatch, SearchActivity launch, and a new frame.\n";
 }
 
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        Check(argc >= 3, "Usage: dap_session_tests adapter program [--native|--stop|--source-step|--inspection|--exception|--jdwp|--art|--wait-event name|--breezy-interaction|--breezy-hwui-resize] [--tcp] [--source path] [expected-event]");
+        Check(argc >= 3, "Usage: dap_session_tests adapter program [--native|--stop|--source-step|--inspection|--exception|--jdwp|--art|--wait-event name|--breezy-interaction|--breezy-hwui-interaction|--breezy-hwui-resize] [--tcp] [--source path] [expected-event]");
         Winsock winsock;
         const auto adapter = std::filesystem::absolute(argv[1]);
         const auto program = std::filesystem::absolute(argv[2]);
@@ -1887,7 +1924,8 @@ int wmain(int argc, wchar_t** argv) {
         else if (mode == L"--inspection") NativeInspection(adapter, program, source, tcp);
         else if (mode == L"--exception") UnhandledException(adapter, program, tcp);
         else if (mode == L"--wait-event") WaitForRuntimeEvent(adapter, program, expected, tcp);
-        else if (mode == L"--breezy-interaction") BreezyInteraction(adapter, program, tcp);
+        else if (mode == L"--breezy-interaction") BreezyInteraction(adapter, program, tcp, false);
+        else if (mode == L"--breezy-hwui-interaction") BreezyInteraction(adapter, program, tcp, true);
         else if (mode == L"--breezy-hwui-resize") BreezyHwuiResize(adapter, program, tcp);
         else { Check(mode.empty() || mode == L"--native", "Unknown test mode"); Diagnostic(adapter, program, source, mode == L"--native", tcp, expected); }
         return 0;

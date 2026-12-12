@@ -84,6 +84,12 @@ AngleEglBridge::~AngleEglBridge() {
     if (egl_module_) FreeLibrary(egl_module_);
 }
 
+bool AngleEglBridge::WaitForSwap(std::uint64_t previous, std::chrono::milliseconds timeout) {
+    if (swaps() != previous) return true;
+    std::unique_lock lock(swap_mutex_);
+    return swap_ready_.wait_for(lock, timeout, [&] { return swaps() != previous; });
+}
+
 void AngleEglBridge::BindComposition(IDXGISwapChain1* chain) noexcept {
     if (chain_ == chain) return;
 
@@ -391,7 +397,16 @@ struct AngleEglBridge::GlCall<Result (WINAPI*)(Args...), Name> {
 void* WINAND_GUEST_EGL_ABI AngleEglBridge::GuestWindowSurface(
     void* display, void* config, void* window, const int*) noexcept {
     auto* bridge = Active();
-    if (!bridge || !bridge->chain_ || !window || bridge->window_surface_) return nullptr;
+    if (!bridge || !bridge->chain_ || !window) return nullptr;
+    // The renderer periodically recreates its Surface (see
+    // ArtSoftwareRenderer): HWUI then asks for a fresh window surface.
+    // Destroy the previous pbuffer first so the new one wraps the
+    // current back buffer instead of being rejected.
+    if (auto* old_surface = bridge->window_surface_.exchange(
+            nullptr, std::memory_order_acq_rel)) {
+        if (bridge->display_ && bridge->destroy_surface_)
+            bridge->destroy_surface_(bridge->display_, old_surface);
+    }
     Microsoft::WRL::ComPtr<ID3D11Texture2D> buffer;
     if (FAILED(bridge->chain_->GetBuffer(0, IID_PPV_ARGS(&buffer)))) return nullptr;
     const int attrs[]{egl_none};
@@ -658,7 +673,11 @@ unsigned int AngleEglBridge::GuestSwapBuffers(void* display, void* surface) noex
         // EGL cannot present that texture; the Win32 owner presents it after
         // this frame-completion signal returns.
         gl_flush_();
-        swaps_.fetch_add(1, std::memory_order_release);
+        {
+            std::lock_guard lock(swap_mutex_);
+            swaps_.fetch_add(1, std::memory_order_release);
+        }
+        swap_ready_.notify_one();
         last_error_.store(egl_success, std::memory_order_relaxed);
         if (HwuiEglDiagnosticsEnabled()) {
             std::fprintf(stderr, "[WinAnd ANGLE EGL] direct host frame swap #%llu\n",

@@ -68,8 +68,9 @@ and tested at that boundary.
   first-frame fade have been removed. Idle Win32 pointer motion is mapped to
   Android hover enter/move/exit events; the Breezy DAP test checks all three
   dispatches. App-specific hover styling remains unverified.
-- Breezy has first-frame and interaction gates. The click test confirms a changed software
-  frame and a newer `Choreographer.doFrame` after opening location search.
+- Breezy has first-frame and interaction gates. The click tests verify a changed
+  software frame or a newer direct HWUI swap, plus Choreographer progress
+  and two resizes after opening location search.
   Retain these gates at each implementation boundary; the normal attached
   input and surface path remains incomplete.
 

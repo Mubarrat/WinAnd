@@ -95,27 +95,17 @@ public:
         if (SUCCEEDED(immediate.As(&protection))) protection->SetMultithreadProtected(TRUE);
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
-        ComPtr<IDXGIFactory2> factory;
+
         if (FAILED(result = device_.As(&dxgi)) ||
             FAILED(result = dxgi->GetAdapter(&adapter)) ||
-            FAILED(result = adapter->GetParent(IID_PPV_ARGS(&factory))))
+            FAILED(result = adapter->GetParent(IID_PPV_ARGS(&factory_))))
             return result;
 
         RECT area{};
         GetClientRect(handle, &area);
         width_ = static_cast<UINT>(area.right);
         height_ = static_cast<UINT>(area.bottom);
-        DXGI_SWAP_CHAIN_DESC1 description{};
-        description.Width = width_;
-        description.Height = height_;
-        description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        description.SampleDesc.Count = 1;
-        description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        description.BufferCount = 2;
-        description.Scaling = DXGI_SCALING_STRETCH;
-        description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-        description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-        if (FAILED(result = factory->CreateSwapChainForComposition(device_.Get(), &description, nullptr, &swap_chain_)) ||
+        if (FAILED(result = CreateChain(width_, height_, swap_chain_)) ||
             FAILED(result = DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&composition_))) ||
             FAILED(result = composition_->CreateTargetForHwnd(handle, TRUE, &target_)) ||
             FAILED(result = composition_->CreateVisual(&visual_)) ||
@@ -124,6 +114,7 @@ public:
             FAILED(result = composition_->Commit()))
             return result;
 
+        visible_chain_ = swap_chain_.Get();
         AttachSurface();
         return S_OK;
     }
@@ -169,10 +160,23 @@ public:
     }
 
 private:
+    HRESULT CreateChain(UINT width, UINT height, ComPtr<IDXGISwapChain1>& chain) {
+        DXGI_SWAP_CHAIN_DESC1 description{};
+        description.Width = width;
+        description.Height = height;
+        description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        description.SampleDesc.Count = 1;
+        description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        description.BufferCount = 2;
+        description.Scaling = DXGI_SCALING_STRETCH;
+        description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        return factory_->CreateSwapChainForComposition(device_.Get(), &description, nullptr, &chain);
+    }
+
     void AttachSurface() {
-        const WinAndSurfaceV1 surface{handle, device_.Get(), swap_chain_.Get(), width_, height_};
         attached_ = true;
-        QueueSurface(&surface);
+        RequestSize(width_, height_);
     }
 
     void QueueWork(WorkItem item) {
@@ -275,6 +279,7 @@ private:
             bool has_surface = false;
             bool resize_failed = false;
             UINT surface_width = 0, surface_height = 0;
+            ComPtr<IDXGISwapChain1> spare;
             for (;;) {
                 std::deque<WorkItem> work;
                 bool render = false;
@@ -288,7 +293,7 @@ private:
                     work = work_queue_.TakeAll();
                     render = frame_requested_.Consume();
                 }
-                for (const auto& item : work) {
+                for (auto& item : work) {
                     if (resize_failed) break;
                     switch (item.kind) {
                     case WorkKind::Input:
@@ -304,20 +309,34 @@ private:
                         if (has_surface) session_.Surface(nullptr);
                         has_surface = item.has_surface;
                         surface_changed = has_surface;
-                        // The engine releases all back-buffer references on detach.
-                        // Frame acknowledgement orders resize after the previous Present.
-                        if (has_surface && surface_width &&
-                            (surface_width != item.surface.width || surface_height != item.surface.height)) {
-                            auto* chain = static_cast<IDXGISwapChain1*>(item.surface.dxgi_swap_chain);
-                            const auto status = chain->ResizeBuffers(0, item.surface.width,
-                                item.surface.height, DXGI_FORMAT_UNKNOWN, 0);
+                        // Never resize the visible chain. Prepare the next size on
+                        // the spare and publish it only after a complete frame.
+                        if (has_surface && !surface_width) {
+                            DXGI_SWAP_CHAIN_DESC1 initial{};
+                            if (SUCCEEDED(swap_chain_->GetDesc1(&initial))) {
+                                surface_width = initial.Width;
+                                surface_height = initial.Height;
+                            }
+                        }
+                        if (has_surface && (surface_width != item.surface.width ||
+                                            surface_height != item.surface.height)) {
+                            // Several size messages can precede a single frame.
+                            // Reuse an unpublished target until the UI accepts it.
+                            const bool rotate = visible_chain_ == swap_chain_.Get();
+                            auto& target = rotate ? spare : swap_chain_;
+                            const auto status = target
+                                ? target->ResizeBuffers(0, item.surface.width, item.surface.height,
+                                    DXGI_FORMAT_UNKNOWN, 0)
+                                : CreateChain(item.surface.width, item.surface.height, target);
                             if (FAILED(status)) {
                                 resize_failed = true;
                                 SetWorkerFailure(status, L"Cannot resize the Android composition surface.");
                                 break;
                             }
+                            if (rotate) swap_chain_.Swap(spare);
                         }
                         if (has_surface) {
+                            item.surface.dxgi_swap_chain = swap_chain_.Get();
                             surface_width = item.surface.width;
                             surface_height = item.surface.height;
                         }
@@ -399,6 +418,34 @@ private:
 
     void OnPaint(CWnd, HDC, const RECT&) {}
 
+    // Start layout while Windows is negotiating the size. Only WM_SIZE
+    // determines the actual bounds, including snapping and the final release.
+    bool OnSizing(CWnd window, UINT, RECT& proposed) {
+        RECT outer{}, client{};
+        if (!window_visible_ || minimized_ || !GetWindowRect(window.handle, &outer) ||
+            !GetClientRect(window.handle, &client)) return false;
+        const int width = client.right + (proposed.right - proposed.left) - (outer.right - outer.left);
+        const int height = client.bottom + (proposed.bottom - proposed.top) - (outer.bottom - outer.top);
+        if (width > 0 && height > 0) RequestSize(width, height);
+        return true;
+    }
+
+    void RequestSize(UINT width, UINT height) {
+        if (requested_width_ == width && requested_height_ == height) return;
+        requested_width_ = width;
+        requested_height_ = height;
+        resize_pending_ = true;
+        const WinAndSurfaceV1 surface{handle, device_.Get(), nullptr, width, height};
+        QueueSurface(&surface);
+    }
+
+    void OnExitSizeMove(CWnd window) {
+        RECT client{};
+        if (attached_ && !minimized_ && GetClientRect(window.handle, &client) &&
+            client.right > 0 && client.bottom > 0)
+            RequestSize(client.right, client.bottom);
+    }
+
     void OnDestroy(CWnd window) {
         KillTimer(window.handle, 1);
         event_window_.store(nullptr, std::memory_order_release);
@@ -430,12 +477,10 @@ private:
         const bool restored = minimized_ && type != SIZE_MINIMIZED;
         minimized_ = type == SIZE_MINIMIZED;
         if (minimized_ || width <= 0 || height <= 0) return;
-        if (!restored && static_cast<UINT>(width) == width_ &&
-            static_cast<UINT>(height) == height_) return;
-        resize_pending_ = true;
         width_ = width;
         height_ = height;
-        AttachSurface();
+        if (restored) requested_width_ = 0;
+        RequestSize(width_, height_);
     }
 
     void OnTimer(CWnd, UINT_PTR id) {
@@ -469,13 +514,11 @@ private:
             has_frame = frame_available_;
         }
         if (!has_frame) return;
-        // A resize can complete while the runtime thread is finishing a frame
-        // for the previous surface. Drop that stale frame and let the next
-        // timer request render at the current dimensions.
-        const bool frame_matches_surface = attached_ && !minimized_ &&
-            frame.width == width_ && frame.height == height_;
+        // The worker waits for acknowledgement before ResizeBuffers, so the
+        // completed frame still owns this buffer even if WM_SIZE raced it.
+        const bool can_present = attached_ && !minimized_;
         const bool reveal_after_present = window_visible_ || activation_queued_;
-        if (frame_matches_surface && frame.format == WinAndPixelFormatV1::Bgra8) {
+        if (can_present && frame.format == WinAndPixelFormatV1::Bgra8) {
             result_ = UploadFrame(frame);
         }
         // A direct renderer may reuse buffer 0 only after Present rotates it.
@@ -486,7 +529,7 @@ private:
             }
             work_ready_.notify_all();
         };
-        if (!result_ && frame_matches_surface && !activation_queued_) {
+        if (!result_ && can_present && !activation_queued_) {
             WorkItem resume;
             resume.kind = WorkKind::Activity;
             resume.activity = WinAndActivityV1::Resume;
@@ -494,14 +537,19 @@ private:
             activation_queued_ = true;
         }
         if (!result_) {
-            if (frame_matches_surface) {
-                result_ = ApplyFrameTransform(
-                    frame.format == WinAndPixelFormatV1::CompositionBackBuffer);
-            }
-            if (!result_ && frame_matches_surface) {
-                const auto presented = swap_chain_->Present(1, 0);
+            if (can_present) {
+                auto presented = swap_chain_->Present(resize_pending_ ? 0 : 1, 0);
+                if (SUCCEEDED(presented))
+                    presented = PublishFrame(frame.format == WinAndPixelFormatV1::CompositionBackBuffer,
+                                             frame.height);
+                const bool current_size = frame.width == width_ && frame.height == height_ &&
+                    frame.width == requested_width_ && frame.height == requested_height_;
                 if (FAILED(presented)) result_ = presented;
-                if (SUCCEEDED(presented) && resize_pending_) {
+                if (SUCCEEDED(presented) && resize_pending_ && !current_size) {
+                    std::fprintf(stderr, "[WinAnd host] Presented live resize %ux%u at native scale\n",
+                        frame.width, frame.height);
+                }
+                if (SUCCEEDED(presented) && current_size && resize_pending_) {
                     resize_pending_ = false;
                     std::fprintf(stderr, "[WinAnd host] Presented resized Activity %ux%u via %s\n",
                         width_, height_, frame.format == WinAndPixelFormatV1::CompositionBackBuffer
@@ -527,7 +575,6 @@ private:
 
     int UploadFrame(const WinAndFrameV1& frame) {
         if (!frame.width || !frame.height || frame.format != WinAndPixelFormatV1::Bgra8 ||
-            frame.width != width_ || frame.height != height_ ||
             frame.row_bytes < frame.width * 4ULL ||
             frame.height > UINT_MAX / frame.row_bytes ||
             frame.byte_count < static_cast<std::uint64_t>(frame.row_bytes) * frame.height)
@@ -549,18 +596,22 @@ private:
         return 0;
     }
 
-    HRESULT ApplyFrameTransform(bool direct_gpu) {
-        if (direct_gpu == visual_flipped_ &&
-            (!direct_gpu || transform_height_ == height_)) return S_OK;
+    HRESULT PublishFrame(bool direct_gpu, UINT buffer_height) {
+        // The window can grow again while HWUI draws. Flip about the actual
+        // buffer edge and let the client clip it, keeping one pixel per pixel.
+        if (visible_chain_ == swap_chain_.Get() && direct_gpu == visual_flipped_ &&
+            (!direct_gpu || transform_height_ == buffer_height)) return S_OK;
         D2D_MATRIX_3X2_F transform{};
         transform.m11 = 1.0f;
         transform.m22 = direct_gpu ? -1.0f : 1.0f;
-        transform.dy = direct_gpu ? static_cast<float>(height_) : 0.0f;
-        auto result = visual_->SetTransform(transform);
+        transform.dy = direct_gpu ? static_cast<float>(buffer_height) : 0.0f;
+        auto result = visual_->SetContent(swap_chain_.Get());
+        if (SUCCEEDED(result)) result = visual_->SetTransform(transform);
         if (SUCCEEDED(result)) result = composition_->Commit();
         if (SUCCEEDED(result)) {
+            visible_chain_ = swap_chain_.Get();
             visual_flipped_ = direct_gpu;
-            transform_height_ = direct_gpu ? height_ : 0;
+            transform_height_ = direct_gpu ? buffer_height : 0;
         }
         return result;
     }
@@ -712,6 +763,7 @@ private:
     std::condition_variable work_ready_;
     BoundedCoalescingQueue<WorkItem> work_queue_{4096};
     WinAndFrameV1 pending_frame_{};
+    UINT requested_width_ = 0, requested_height_ = 0;
     std::wstring worker_error_;
     int worker_status_ = 0;
     bool stop_requested_ = false;
@@ -738,7 +790,10 @@ private:
     UINT height_ = 0;
     int result_ = 0;
     ComPtr<ID3D11Device> device_;
+    ComPtr<IDXGIFactory2> factory_;
+    // Worker changes the render chain only between acknowledged frames.
     ComPtr<IDXGISwapChain1> swap_chain_;
+    IDXGISwapChain1* visible_chain_ = nullptr;
     ComPtr<IDCompositionDevice> composition_;
     ComPtr<IDCompositionTarget> target_;
     ComPtr<IDCompositionVisual> visual_;

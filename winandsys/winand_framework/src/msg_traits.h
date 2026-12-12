@@ -197,6 +197,18 @@ struct MsgTraits<WM_SIZE> {
 };
 
 template<>
+struct MsgTraits<WM_EXITSIZEMOVE> {
+    template<class Impl>
+    static constexpr bool CanHandle = requires(Impl& impl, CWnd window) {
+        impl.OnExitSizeMove(window);
+    };
+
+    static std::optional<LRESULT> Dispatch(auto& impl, CWnd window, WPARAM, LPARAM) noexcept {
+        return InvokeMsgHandler([&] { return impl.OnExitSizeMove(window); });
+    }
+};
+
+template<>
 struct MsgTraits<WM_SIZING> {
     template<class Impl>
     static constexpr bool CanHandle = requires(Impl& impl, CWnd window, UINT edge, RECT& rect) {
@@ -942,7 +954,7 @@ struct MessageList {
 using DefaultMessages = MessageList<
     WM_NCCREATE, WM_CREATE, WM_CLOSE, WM_DESTROY, WM_NCDESTROY,
     WM_PAINT, WM_NCPAINT, WM_ERASEBKGND, WM_PRINTCLIENT, WM_SETREDRAW,
-    WM_SIZE, WM_SIZING, WM_MOVE, WM_MOVING, WM_GETMINMAXINFO,
+    WM_SIZE, WM_SIZING, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING, WM_GETMINMAXINFO,
     WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_NCCALCSIZE, WM_NCHITTEST,
     WM_DPICHANGED, WM_SHOWWINDOW,
     WM_MOUSEMOVE, WM_MOUSELEAVE, WM_MOUSEHOVER,

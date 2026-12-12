@@ -3,6 +3,7 @@
 #include "art_software_renderer.h"
 #include "art_vm_startup.h"
 #include "encoding.h"
+#include "libc/tls.h"
 
 #include <bit>
 #include <cstdio>
@@ -708,7 +709,8 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
         if (FailOnJavaException(env, L"View.draw(HardwareCanvas)", error)) return false;
         auto* post = GetMethod(env, surface_class, "unlockCanvasAndPost", "(Landroid/graphics/Canvas;)V");
         if (post) CallVoid(env, surface_, post, args);
-        return !FailOnJavaException(env, L"unlockCanvasAndPost", error) && post;
+        if (FailOnJavaException(env, L"unlockCanvasAndPost", error) || !post) return false;
+        return true;
     }
     JValue draw_call[1]{};
     draw_call[0].value.l = canvas_;

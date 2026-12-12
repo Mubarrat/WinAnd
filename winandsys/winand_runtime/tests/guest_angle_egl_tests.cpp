@@ -253,6 +253,9 @@ int main(int argc, char** argv) {
         const auto readbacks_before = bridge.readbacks();
         Check(swap_host_window() == 0,
               "Guest eglSwapBuffers failed for the DirectComposition host surface");
+        Check(bridge.WaitForSwap(swaps_before, std::chrono::milliseconds(0)) &&
+              !bridge.WaitForSwap(swaps_before + 1, std::chrono::milliseconds(1)),
+              "Swap wait lost a completed frame or accepted a stale one");
         Check(bridge.swaps() == swaps_before + 1,
               "A guest eglSwapBuffers did not signal a completed host composition frame");
         Check(bridge.readbacks() == readbacks_before,

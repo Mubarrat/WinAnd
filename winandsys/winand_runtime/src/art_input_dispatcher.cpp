@@ -176,7 +176,7 @@ bool HasViewRootInputPipeline(void* env, void* root, std::wstring& error) {
 }
 
 bool DispatchToDecor(void* env, void* decor, void* event, const char* method_name,
-                     const char* signature, std::wstring& error) {
+                     const char* signature, std::wstring& error, bool* handled = nullptr) {
     auto* view_class = FindClass(env, "android/view/View");
     auto* dispatch = view_class ? GetMethod(env, view_class, method_name, signature) : nullptr;
     if (!dispatch || !decor) {
@@ -186,7 +186,8 @@ bool DispatchToDecor(void* env, void* decor, void* event, const char* method_nam
     }
     JValue arguments[1]{};
     arguments[0].value.l = event;
-    (void)CallBoolean(env, decor, dispatch, arguments);
+    const bool consumed = CallBoolean(env, decor, dispatch, arguments);
+    if (handled) *handled = consumed;
     return FinishCall(env, error, L"Android DecorView input dispatch raised a Java exception.");
 }
 
@@ -286,6 +287,7 @@ bool ArtInputDispatcher::Dispatch(JavaVmSession& vm, const WinAndInputV1& input,
     last_used_view_root_raw_dispatch_ = false;
     last_event_dispatched_ = false;
     hover_actions_ = 0;
+    handled_hover_actions_ = 0;
     switch (input.kind) {
     case WinAndInputKindV1::PointerMove:
         if (!DispatchPointer(vm, input, error)) return false;
@@ -407,7 +409,7 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
     event_arguments[4].value.l = properties_array;
     event_arguments[5].value.l = coords_array;
     event_arguments[6].value.i = AndroidMetaState(input.modifiers);
-    event_arguments[7].value.i = pointer_event.generic ? pointer_event.button_state : 0;
+    event_arguments[7].value.i = is_touch ? 0 : pointer_event.button_state;
     event_arguments[8].value.f = 1.0f;
     event_arguments[9].value.f = 1.0f;
     event_arguments[10].value.i = -1; // Virtual mouse device.
@@ -435,11 +437,12 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
         Recycle(env, event, motion_class);
         return false;
     }
+    bool handled = false;
     const bool dispatched = has_root_input
         ? QueueInputEvent(vm, root, event, last_used_view_root_raw_dispatch_, error)
         : DispatchToDecor(env, decor, event,
             pointer_event.generic ? "dispatchGenericMotionEvent" : "dispatchTouchEvent",
-            "(Landroid/view/MotionEvent;)Z", error);
+            "(Landroid/view/MotionEvent;)Z", error, &handled);
     if (!dispatched) {
         Recycle(env, event, motion_class);
         return false;
@@ -449,8 +452,10 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
     last_event_dispatched_ = true;
 
     if (pointer_event.generic && (pointer_event.action == 9 || pointer_event.action == 7 ||
-                                  pointer_event.action == 10))
+                                  pointer_event.action == 10)) {
         hover_actions_ |= 1u << pointer_event.action;
+        if (handled) handled_hover_actions_ |= 1u << pointer_event.action;
+    }
     if (!pointer_event.generic && pointer_event.action == 1) {
         const auto module = ::GetModuleHandleW(L"libbionic-win.dll");
         using TakeActivityLaunch = int (BIONIC_CALL *)(wchar_t*, uint32_t,
@@ -557,6 +562,7 @@ bool ArtInputDispatcher::DispatchWheel(JavaVmSession& vm, const WinAndInputV1& i
     arguments[4].value.l = properties_array;
     arguments[5].value.l = coords_array;
     arguments[6].value.i = AndroidMetaState(input.modifiers);
+    arguments[7].value.i = pointer_state_.buttons();
     arguments[8].value.f = 1.0f;
     arguments[9].value.f = 1.0f;
     arguments[10].value.i = -1; // Virtual mouse device.

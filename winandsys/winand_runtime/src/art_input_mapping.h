@@ -217,7 +217,7 @@ private:
 class MousePointerState final {
 public:
     MousePointerEvent Move(std::uint64_t) noexcept {
-        if (down_) return {2, false, 1, down_time_, true}; // ACTION_MOVE.
+        if (down_) return {2, false, buttons(), down_time_, true}; // ACTION_MOVE.
         if (!hovering_) {
             hovering_ = true;
             return {9, true, buttons_, 0, true}; // ACTION_HOVER_ENTER has no down time.
@@ -228,7 +228,7 @@ public:
     MousePointerEvent Leave(std::uint64_t) noexcept {
         if (down_ || !hovering_) return {10, true, 0, 0, false};
         hovering_ = false;
-        return {10, true, 0, 0, true}; // ACTION_HOVER_EXIT has no down time.
+        return {10, true, buttons(), 0, true}; // ACTION_HOVER_EXIT has no down time.
     }
 
     MousePointerEvent Button(int value, std::uint64_t event_time) noexcept {
@@ -239,20 +239,21 @@ public:
             if (!buttons_) button_time_ = event_time;
             if (press) buttons_ |= mask;
             else buttons_ &= ~mask;
-            return {press ? 11 : 12, true, buttons_, button_time_, true, mask};
+            return {press ? 11 : 12, true, buttons(), button_time_, true, mask};
         }
         if (!value) buttons_ = 0;
         if (value == 1) {
+            if (down_) return {0, false, buttons(), down_time_, false};
             down_ = true;
             hovering_ = false;
             down_time_ = event_time;
-            return {0, false, 1, down_time_, true}; // ACTION_DOWN.
+            return {0, false, buttons(), down_time_, true}; // ACTION_DOWN.
         }
         if (value == -1 && down_) {
             const auto start = down_time_;
             down_ = false;
             down_time_ = 0;
-            return {1, false, 0, start, true}; // ACTION_UP.
+            return {1, false, buttons(), start, true}; // ACTION_UP.
         }
         if (value == 0 && down_) {
             const auto start = down_time_;
@@ -263,6 +264,7 @@ public:
         return {0, false, 0, event_time, false};
     }
 
+    int buttons() const noexcept { return buttons_ | (down_ ? 1 : 0); }
     bool down() const noexcept { return down_; }
     bool hovering() const noexcept { return hovering_; }
 

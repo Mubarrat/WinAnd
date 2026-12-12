@@ -117,8 +117,13 @@ if(WINAND_ART_TEST_PROGRAM)
         "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
         --breezy-interaction)
     set_tests_properties(winand_devtools.art_interaction PROPERTIES TIMEOUT 300
-        ENVIRONMENT "WINAND_ART_TEST_POST_CLICK=1;WINAND_SERVICE_RUNTIME=${CMAKE_BINARY_DIR}/winandsys/bin")
+        ENVIRONMENT "WINAND_ART_TEST_POST_CLICK=1;WINAND_APP_CONFIG=${CMAKE_CURRENT_SOURCE_DIR}/../winandsys/winand_runtime/tests/breezy_software_config.json;WINAND_SERVICE_RUNTIME=${CMAKE_BINARY_DIR}/winandsys/bin")
     if(WINAND_ANGLE_PACKAGE_ROOT)
+        add_test(NAME winand_devtools.art_hwui_interaction COMMAND winand_devtools_dap_tests
+            "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
+            --breezy-hwui-interaction)
+        set_tests_properties(winand_devtools.art_hwui_interaction PROPERTIES TIMEOUT 180
+            ENVIRONMENT "WINAND_ART_TEST_POST_CLICK=1;WINAND_HWUI=1;WINAND_SERVICE_RUNTIME=${CMAKE_BINARY_DIR}/winandsys/bin")
         add_test(NAME winand_devtools.art_hwui_resize COMMAND winand_devtools_dap_tests
             "$<TARGET_FILE:winand_devtools_adapter>" "${WINAND_ART_TEST_PROGRAM}"
             --breezy-hwui-resize)

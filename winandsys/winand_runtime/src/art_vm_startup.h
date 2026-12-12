@@ -55,7 +55,8 @@ public:
     bool SetMainLooperObjects(void* looper, void* handler, void* looper_class,
                               void* loop_once,
                               void* enqueue_message, std::int64_t identity,
-                              int threshold_override) noexcept;
+                              int threshold_override, void* delayed,
+                              void* pending) noexcept;
 
 private:
     void* vm_ = nullptr;
@@ -74,6 +75,11 @@ private:
     void* looper_class_ = nullptr;
     void* loop_once_ = nullptr;
     void* enqueue_message_ = nullptr;
+    void* delayed_message_ = nullptr;
+    void* has_message_ = nullptr;
+    bool CancelHostTraversals(std::wstring& error) const;
+    bool RunScheduledFrame(std::wstring& error) const;
+    bool RealViewRoots(std::vector<void*>& roots) const;
     std::int64_t looper_identity_ = 0;
     int looper_threshold_override_ = -1;
 };

@@ -142,7 +142,9 @@ When `WINAND_ART_TEST_PROGRAM` points to a packaged app, CTest also registers
 live DAP session capture, then disconnects and verifies the owned process exits.
 When ANGLE is configured, `winand_devtools.art_hwui_resize` launches Breezy with
 the GPU renderer, verifies its first direct HWUI frame has `readbacks=0`, resizes
-the HWND, and checks that DirectComposition presents at the new client size. It
+the HWND in steps, and checks intermediate presentation and the final client
+size. It sends WM_SIZING and WM_EXITSIZEMOVE and checks the final rectangle
+again after another HWUI frame to catch snap-back after mouse release. It
 reports launch-to-first-HWUI-frame time. Set `WINAND_PROFILE_STARTUP=1` when
 running this CTest to also print the ART phase timings captured in the same run.
 The `winand_devtools.art_jit_execution` gate enables ART JIT at first use,
@@ -165,11 +167,17 @@ debug/instrumentation mode. Combine it with `WINAND_ART_TEST_TIMEOUT_SECONDS`
 to shorten that diagnostic wait. The timeout defaults to 300 seconds and
 accepts values from 1 through 300.
 
-The Breezy interaction test posts hover messages and checks Android enter,
-move and exit dispatch before using real mouse input for the click. Set
-`WINAND_ART_TEST_POST_CLICK=1` to post move and button messages to the
-test window when Windows denies foreground activation. This mode checks
-the window procedure and Android dispatch, skipping system hit testing.
+Both Breezy interaction tests post hover enter, move and leave messages and
+click “Add a new location”. The software test checks a changed frame fingerprint.
+With ANGLE, `winand_devtools.art_hwui_interaction` requires a later HWUI swap
+for SearchActivity, zero reported readbacks and DirectComposition presentation
+at both resized client sizes. The swap serial identifies a new frame without
+sampling its pixels.
+
+CTest sets `WINAND_ART_TEST_POST_CLICK=1` for desktops without foreground
+rights. To include Windows hit testing, run the DAP test executable with the
+adapter and Breezy executable paths followed by `--breezy-hwui-interaction`,
+with that variable unset. This moves the cursor and clicks via SendInput.
 
 Send winand/jdwpVersion with arguments.port to query an existing JDWP
 endpoint on 127.0.0.1. The response contains the VM description, JDWP major
