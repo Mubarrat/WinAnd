@@ -30,7 +30,7 @@ int main() {
             auto bytes = std::to_array(load);
             bytes[1] = static_cast<unsigned char>(0x48 | ((reg >> 3) << 2));
             bytes[3] = static_cast<unsigned char>(((reg & 7) << 3) | 4);
-            for (unsigned offset = 0; offset <= 80; offset += 8) {
+            for (unsigned offset = 0; offset <= 88; offset += 8) {
                 bytes[5] = static_cast<unsigned char>(offset);
                 const auto translated = BuildGuestFsPatch(bytes, 0x2000, 0x1000, layout);
                 Check(translated.thunk_size == (reg == 12 ? 30u : 28u), "Unexpected register thunk size");
@@ -45,7 +45,7 @@ int main() {
         invalid[3] = 0x24;
         reject(invalid, 0x1000, 0x2000, layout);
         invalid = std::to_array(load);
-        invalid[5] = 88;
+        invalid[5] = 96;
         reject(invalid, 0x1000, 0x2000, layout);
         invalid = std::to_array(load);
         invalid[2] = 0x89;

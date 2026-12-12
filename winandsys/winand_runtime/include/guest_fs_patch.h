@@ -9,6 +9,9 @@
 
 namespace winand::elf {
 
+// Bionic slot 11 holds the emulated ART thread base.
+inline constexpr unsigned kLastGuestFsOffset = 11 * 8;
+
 struct GuestFsPatch {
     std::array<unsigned char, 9> instruction{};
     std::array<unsigned char, 32> thunk{};
@@ -25,13 +28,13 @@ inline GuestFsPatch BuildGuestFsPatch(std::span<const unsigned char> instruction
         (instruction[1] != 0x48 && instruction[1] != 0x4c) ||
         instruction[2] != 0x8b || (instruction[3] & 0xc7) != 4 ||
         instruction[4] != 0x25 || instruction[6] || instruction[7] || instruction[8] ||
-        instruction[5] > 80 || instruction[5] % 8)
+        instruction[5] > kLastGuestFsOffset || instruction[5] % 8)
         throw std::runtime_error("Unsupported guest FS fixed-slot load");
     const unsigned reg = ((instruction[3] >> 3) & 7) | ((instruction[1] & 4) << 1);
     if (reg == 4) throw std::runtime_error("Guest FS load cannot use RSP as scratch");
     const auto index = static_cast<uint32_t>(layout >> 32);
     const auto slot = static_cast<uint32_t>(layout);
-    if (index > INT32_MAX / 8 || slot > INT32_MAX - 80)
+    if (index > INT32_MAX / 8 || slot > INT32_MAX - kLastGuestFsOffset)
         throw std::runtime_error("Windows static TLS layout is outside FS thunk range");
     if (address > UINT64_MAX - 9 || thunk_address > UINT64_MAX - 32)
         throw std::runtime_error("Invalid guest FS thunk address");

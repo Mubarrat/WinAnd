@@ -455,7 +455,7 @@ index cb64eb0741..a174dfe14f 100644
  }
  
 diff --git a/runtime/art_method.cc b/runtime/art_method.cc
-index 6bfbadcffb..c130ae36d7 100644
+index 6bfbadcffb..faae7f9512 100644
 --- a/runtime/art_method.cc
 +++ b/runtime/art_method.cc
 @@ -17,7 +17,9 @@
@@ -468,16 +468,19 @@ index 6bfbadcffb..c130ae36d7 100644
  
  #include "android-base/stringprintf.h"
  
-@@ -426,7 +428,7 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
+@@ -426,8 +428,9 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
        }
  
        // Ensure that we won't be accidentally calling quick compiled code when -Xint.
 -      if (kIsDebugBuild && runtime->GetInstrumentation()->IsForcedInterpretOnly()) {
+-        CHECK(!runtime->UseJitCompilation());
 +      if (kIsDebugBuild && runtime->GetInstrumentation()->InterpretOnly(this)) {
-         CHECK(!runtime->UseJitCompilation());
++        CHECK(!runtime->UseJitCompilation() ||
++              runtime->GetInstrumentation()->AllowsCompiledAppMethods());
          const void* oat_quick_code =
              (IsNative() || !IsInvokable() || IsProxyMethod() || IsObsolete())
-@@ -436,6 +438,20 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
+             ? nullptr
+@@ -436,6 +439,32 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
              << "Don't call compiled code when -Xint " << PrettyMethod();
        }
  
@@ -485,8 +488,20 @@ index 6bfbadcffb..c130ae36d7 100644
 +          GetDeclaringClass()->GetClassLoader() != nullptr) {
 +        const void* oat_quick_code = GetOatMethodQuickCode(
 +            runtime->GetClassLinker()->GetImagePointerSize());
++        const void* entry_point = GetEntryPointFromQuickCompiledCode();
++        jit::Jit* jit = runtime->GetJit();
++        const bool is_jit_code = jit != nullptr &&
++            jit->GetCodeCache()->ContainsPc(entry_point);
++        static std::atomic<uint32_t> reported_app_invocations{0};
++        if (reported_app_invocations.fetch_add(1, std::memory_order_relaxed) < 32) {
++          const std::string pretty_method = PrettyMethod();
++          std::fprintf(stderr,
++                       "[WinAnd ART] App method invoke probe: method=%s entry=%p oat=%p jit=%d\n",
++                       pretty_method.c_str(), entry_point, oat_quick_code, is_jit_code);
++          std::fflush(stderr);
++        }
 +        static std::atomic_flag reported_compiled_app_oat = ATOMIC_FLAG_INIT;
-+        if (oat_quick_code != nullptr && oat_quick_code == GetEntryPointFromQuickCompiledCode() &&
++        if (oat_quick_code != nullptr && oat_quick_code == entry_point &&
 +            !reported_compiled_app_oat.test_and_set()) {
 +          const std::string pretty_method = PrettyMethod();
 +          std::fprintf(stderr, "[WinAnd ART] Executed compiled app OAT method: %s\n",
@@ -737,6 +752,102 @@ index 7391541f07..017d901e1d 100644
    friend class ScopedCodeCacheWrite;  // For GetUpdatableCodeMapping
    friend class TestZygoteMemory;
  };
+diff --git a/runtime/oat/oat_file.cc b/runtime/oat/oat_file.cc
+index 1546b80cbb..61b076cc21 100644
+--- a/runtime/oat/oat_file.cc
++++ b/runtime/oat/oat_file.cc
+@@ -2672,6 +2672,10 @@ const char* OatFile::GetCompilationReason() const {
+ OatFile::OatClass OatFile::FindOatClass(const DexFile& dex_file,
+                                         uint16_t class_def_idx,
+                                         bool* found) {
++  if (class_def_idx == DexFile::kDexNoIndex16) {
++    *found = false;
++    return OatFile::OatClass::Invalid();
++  }
+   CHECK_LT(class_def_idx, dex_file.NumClassDefs());
+   const OatDexFile* oat_dex_file = dex_file.GetOatDexFile();
+   if (oat_dex_file == nullptr || oat_dex_file->GetOatFile() == nullptr) {
+diff --git a/runtime/oat/oat_file_manager.cc b/runtime/oat/oat_file_manager.cc
+index 74bb050ee2..09955327dd 100644
+--- a/runtime/oat/oat_file_manager.cc
++++ b/runtime/oat/oat_file_manager.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "oat_file_manager.h"
+ 
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <sys/stat.h>
+ 
+@@ -392,6 +393,19 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
+     VLOG(oat) << "OatFileAssistant(" << dex_location << ").GetBestOatFile()="
+               << (oat_file != nullptr ? oat_file->GetLocation().c_str() : "")
+               << " (executable=" << (oat_file != nullptr ? oat_file->IsExecutable() : false) << ")";
++    if (getenv("WINAND_ART_VERBOSE_OAT") != nullptr &&
++        android::base::StartsWith(dex_location, "/data/packages/")) {
++      const std::string class_loader_context = context->EncodeContextForOatFile("");
++      fprintf(stderr,
++              "[WinAnd ART] OAT selection: dex=%s selected=%s executable=%d filter=%s "
++              "reason=%s status=%s context=%s\n",
++              dex_location,
++              oat_file != nullptr ? oat_file->GetLocation().c_str() : "<none>",
++              oat_file != nullptr && oat_file->IsExecutable(),
++              compilation_filter.c_str(), compilation_reason.c_str(), odex_status.c_str(),
++              class_loader_context.c_str());
++      fflush(stderr);
++    }
+ 
+     CHECK(oat_file == nullptr || odex_location == oat_file->GetLocation().c_str())
+         << "OatFileAssistant non-determinism in choosing best oat files. "
+@@ -626,6 +640,20 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
+       }
+ 
+       if (oat_file != nullptr) {
++        if (getenv("WINAND_ART_VERBOSE_OAT") != nullptr &&
++            android::base::StartsWith(dex_location, "/data/packages/")) {
++          for (const auto& dex_file : dex_files) {
++            const OatDexFile* oat_dex_file = dex_file->GetOatDexFile();
++            const OatFile* dex_oat_file = oat_dex_file != nullptr ? oat_dex_file->GetOatFile() : nullptr;
++            fprintf(stderr,
++                    "[WinAnd ART] OAT attach: dex=%s oat_dex=%p oat=%s executable=%d\n",
++                    dex_file->GetLocation().c_str(),
++                    static_cast<const void*>(oat_dex_file),
++                    dex_oat_file != nullptr ? dex_oat_file->GetLocation().c_str() : "<none>",
++                    dex_oat_file != nullptr && dex_oat_file->IsExecutable());
++          }
++          fflush(stderr);
++        }
+         VLOG(class_linker) << "Registering " << oat_file->GetLocation();
+         *out_oat_file = RegisterOatFile(std::move(oat_file));
+       }
+diff --git a/runtime/oat/oat_file_test.cc b/runtime/oat/oat_file_test.cc
+index 6a7aa48758..43e76dd633 100644
+--- a/runtime/oat/oat_file_test.cc
++++ b/runtime/oat/oat_file_test.cc
+@@ -215,6 +215,23 @@ TEST_F(OatFileTest, LoadOat) {
+   ASSERT_TRUE(odex_file.get() != nullptr);
+ }
+ 
++TEST_F(OatFileTest, FindOatClassWithoutClassDef) {
++  std::unique_ptr<OatFile> odex_file =
++      CompileAndOpenOat(GetDexSrc1(), "FindOatClassWithoutClassDef");
++  ASSERT_NE(odex_file, nullptr);
++  const auto oat_dex_files = odex_file->GetOatDexFiles();
++  ASSERT_FALSE(oat_dex_files.empty());
++  std::string error_msg;
++  std::unique_ptr<const DexFile> dex_file = oat_dex_files.front()->OpenDexFile(&error_msg);
++  ASSERT_NE(dex_file, nullptr) << error_msg;
++
++  bool found = true;
++  const OatFile::OatClass oat_class =
++      OatFile::FindOatClass(*dex_file, DexFile::kDexNoIndex16, &found);
++  EXPECT_FALSE(found);
++  EXPECT_EQ(OatClassType::kNoneCompiled, oat_class.GetType());
++}
++
+ TEST_F(OatFileTest, ChangingMultiDexUncompressed) {
+   std::string dex_location = GetScratchDir() + "/MultiDexUncompressedAligned.jar";
+ 
 diff --git a/runtime/parsed_options.cc b/runtime/parsed_options.cc
 index 8e20c4b5a6..eb9cca2132 100644
 --- a/runtime/parsed_options.cc
@@ -811,7 +922,7 @@ index 110754405a..96df7d462f 100644
    using Opt = RuntimeArgumentMap;
  
 diff --git a/runtime/runtime.cc b/runtime/runtime.cc
-index 0a422f1bdf..3b0f166765 100644
+index 0a422f1bdf..642aff8b3c 100644
 --- a/runtime/runtime.cc
 +++ b/runtime/runtime.cc
 @@ -1845,6 +1845,10 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
@@ -825,6 +936,16 @@ index 0a422f1bdf..3b0f166765 100644
  
    zygote_max_failed_boots_ = runtime_options.GetOrDefault(Opt::ZygoteMaxFailedBoots);
    experimental_flags_ = runtime_options.GetOrDefault(Opt::Experimental);
+@@ -3159,7 +3163,8 @@ void Runtime::AddCurrentRuntimeFeaturesAsDex2OatArguments(std::vector<std::strin
+ void Runtime::CreateJit() {
+   DCHECK(jit_code_cache_ == nullptr);
+   DCHECK(jit_ == nullptr);
+-  if (kIsDebugBuild && GetInstrumentation()->IsForcedInterpretOnly()) {
++  if (kIsDebugBuild && GetInstrumentation()->IsForcedInterpretOnly() &&
++      !GetInstrumentation()->AllowsCompiledAppMethods()) {
+     DCHECK(!jit_options_->UseJitCompilation());
+   }
+ 
 diff --git a/runtime/runtime_options.def b/runtime/runtime_options.def
 index d4bb303bce..5ae4094e06 100644
 --- a/runtime/runtime_options.def

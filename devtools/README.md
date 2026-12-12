@@ -140,6 +140,23 @@ reports unresolved symbols under the framework.imports stage.
 When `WINAND_ART_TEST_PROGRAM` points to a packaged app, CTest also registers
 `winand_devtools.art_first_frame`. This waits for `app.frame.rendered` in the
 live DAP session capture, then disconnects and verifies the owned process exits.
+The `winand_devtools.art_aot_first_frame` test normally creates and removes an
+isolated data/cache root while checking first-launch generation and a cache-hit
+launch. Set `WINAND_ART_TEST_ROOT` to retain that root between runs; after the
+first run generates its cache, set `WINAND_ART_TEST_CACHE_HIT_ONLY=1` to repeat
+only the cache-hit launch while diagnosing compiled execution. Set
+`WINAND_ART_TEST_DEBUG_ATTACH=1` to attach a second native DAP session only if
+the launch times out; the test pauses the running process and includes native
+thread stacks in its failure output without changing the runtime's initial
+debug/instrumentation mode. Combine it with `WINAND_ART_TEST_TIMEOUT_SECONDS`
+to shorten that diagnostic wait. The timeout defaults to 300 seconds and
+accepts values from 1 through 300.
+
+The Breezy interaction test posts hover messages and checks Android enter,
+move and exit dispatch before using real mouse input for the click. Set
+`WINAND_ART_TEST_POST_CLICK=1` to post move and button messages to the
+test window when Windows denies foreground activation. This mode checks
+the window procedure and Android dispatch, skipping system hit testing.
 
 Send winand/jdwpVersion with arguments.port to query an existing JDWP
 endpoint on 127.0.0.1. The response contains the VM description, JDWP major

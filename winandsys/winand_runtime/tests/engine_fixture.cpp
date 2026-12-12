@@ -6,6 +6,16 @@
 #include "elf_image.h"
 #include <memory>
 #endif
+#ifdef WINAND_TEST_ANGLE
+#include "angle_egl_bridge.h"
+#include "art_guest_symbol_resolver.h"
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#endif
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
 #include <atomic>
 #include <cstdint>
 #include <string_view>
@@ -13,6 +23,15 @@
 
 namespace {
 
+struct DirectSession {
+    WinAndSurfaceV1 surface{};
+    unsigned presented = 0;
+#ifdef WINAND_TEST_ANGLE
+    std::unique_ptr<winand::runtime::AngleEglBridge> bridge;
+    std::unique_ptr<winand::elf::Image> image;
+#endif
+};
+DirectSession direct;
 struct WakeTestSession {};
 WakeTestSession wake_test_session;
 std::atomic<LONG> wake_count{};
@@ -51,6 +70,28 @@ struct NativeGuest {
 int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t*, std::uint32_t) {
     if (guest->package_count != 1)
         return 91;
+    if (std::wstring_view(guest->packages[0].name) == L"direct-test.apk") {
+        direct = {};
+#ifdef WINAND_TEST_ANGLE
+        if (guest->argc == 2) {
+            try {
+                std::ifstream input(std::filesystem::path(guest->argv[0]), std::ios::binary);
+                if (!input) return 98;
+                const std::vector<char> bytes{std::istreambuf_iterator<char>(input), {}};
+                direct.bridge = std::make_unique<winand::runtime::AngleEglBridge>(guest->argv[1]);
+                direct.image = std::make_unique<winand::elf::Image>(bytes, [](std::string_view symbol) {
+                    return winand::runtime::ResolveArtGuestSymbol(symbol, {}, symbol == "memcpy",
+                        GetModuleHandleW(L"libbionic-win.dll"), direct.bridge.get());
+                });
+            } catch (...) {
+                direct = {};
+                return 99;
+            }
+        }
+#endif
+        *session = &direct;
+        return 0;
+    }
     if (std::wstring_view(guest->packages[0].name) == L"wake-test.apk") {
         *session = &wake_test_session;
         return 0;
@@ -79,6 +120,11 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t*, std::uint
 }
 
 void WINAPI Surface(void* session, const WinAndSurfaceV1* surface) {
+    if (session == &direct) {
+        direct.surface = surface ? *surface : WinAndSurfaceV1{};
+        return;
+    }
+    if (session == &wake_test_session) return;
 #ifdef WINAND_TEST_ELF_ENGINE
     auto& guest = *static_cast<NativeGuest*>(session);
     guest.has_window = surface && surface->window && surface->dxgi_swap_chain;
@@ -90,6 +136,39 @@ void WINAPI Activity(void*, WinAndActivityV1) {}
 void WINAPI Input(void*, const WinAndInputV1*) {}
 int WINAPI Frame(void* session, WinAndFrameV1* frame) {
     if (frame) *frame = {};
+    if (session == &direct) {
+        const auto& surface = direct.surface;
+        auto* chain = static_cast<IDXGISwapChain1*>(surface.dxgi_swap_chain);
+        auto* device = static_cast<ID3D11Device*>(surface.d3d11_device);
+        UINT presents = 0;
+        if (!chain || !device || FAILED(chain->GetLastPresentCount(&presents)) ||
+            presents != direct.presented) return 96;
+        if (presents == 3) return 43;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> buffer;
+        if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&buffer)))) return 97;
+#ifdef WINAND_TEST_ANGLE
+        if (direct.bridge) {
+            std::wstring error;
+            if (!direct.bridge->Initialize(device, error)) return 100;
+            using Draw = int (__attribute__((sysv_abi)) *)(void*, void*, int);
+            const auto draw = reinterpret_cast<Draw>(
+                direct.image->FindFunction("guest_angle_render_host_texture"));
+            if (!draw || draw(device, buffer.Get(), surface.width) != 0) return 101;
+        } else
+#endif
+        {
+            Microsoft::WRL::ComPtr<ID3D11RenderTargetView> view;
+            Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+            if (FAILED(device->CreateRenderTargetView(buffer.Get(), nullptr, &view))) return 97;
+            device->GetImmediateContext(&context);
+            const float color[]{0.1f, 0.2f, 0.3f * (direct.presented + 1), 1.0f};
+            context->ClearRenderTargetView(view.Get(), color);
+        }
+        ++direct.presented;
+        *frame = {nullptr, 0, surface.width, surface.height, 0,
+                  WinAndPixelFormatV1::CompositionBackBuffer};
+        return 0;
+    }
 #ifdef WINAND_TEST_ELF_ENGINE
     auto& guest = *static_cast<NativeGuest*>(session);
     using Answer = int (__attribute__((sysv_abi)) *)(int, int);
@@ -111,6 +190,13 @@ int WINAPI Frame(void* session, WinAndFrameV1* frame) {
 #endif
 }
 void WINAPI Stop(void* session) {
+    if (session == &direct) {
+#ifdef WINAND_TEST_ANGLE
+        direct.image.reset();
+        direct.bridge.reset();
+#endif
+        return;
+    }
     if (session == &wake_test_session) return;
 #ifdef WINAND_TEST_ELF_ENGINE
     delete static_cast<NativeGuest*>(session);

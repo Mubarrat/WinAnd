@@ -4,6 +4,8 @@
 
 #include <d3d11.h>
 #include <d3d11_4.h>
+#include <dxgi1_2.h>
+#include <dcomp.h>
 #include <wrl/client.h>
 
 #include <cstdio>
@@ -160,7 +162,7 @@ int main(int argc, char** argv) {
         Check(entry_points != nullptr, "Guest ANGLE host-device fixture export is missing");
         Check(entry_points() == 0,
               "ANGLE guest bridge does not expose host-device texture EGL entry points");
-        using RenderHostTexture = int (__attribute__((sysv_abi)) *)(void*, void*);
+        using RenderHostTexture = int (__attribute__((sysv_abi)) *)(void*, void*, int);
         const auto render_host_texture = reinterpret_cast<RenderHostTexture>(
             image.FindFunction("guest_angle_render_host_texture"));
         Check(render_host_texture != nullptr, "Guest host-texture render export is missing");
@@ -182,7 +184,7 @@ int main(int argc, char** argv) {
         std::atomic<bool> render_failed{false};
         std::thread guest_render_thread([&] {
             for (int index = 0; index < 12; ++index) {
-                if (render_host_texture(device.Get(), host_texture.Get()) != 0) {
+                if (render_host_texture(device.Get(), host_texture.Get(), 32) != 0) {
                     render_failed.store(true, std::memory_order_release);
                     break;
                 }
@@ -195,6 +197,38 @@ int main(int argc, char** argv) {
         guest_render_thread.join();
         Check(!render_failed.load(std::memory_order_acquire),
               "Concurrent guest ANGLE rendering failed while the host used the immediate context");
+        // Draw into the exact buffer owned by the DirectComposition visual.
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        ComPtr<IDXGISwapChain1> chain;
+        ComPtr<IDCompositionDevice> compositor;
+        ComPtr<IDCompositionVisual> visual;
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = desc.Height = 32;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        Check(SUCCEEDED(device.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+              SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory))) &&
+              SUCCEEDED(factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &chain)) &&
+              SUCCEEDED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&compositor))) &&
+              SUCCEEDED(compositor->CreateVisual(&visual)) &&
+              SUCCEEDED(visual->SetContent(chain.Get())) && SUCCEEDED(compositor->Commit()),
+              "Cannot create DirectComposition visual for guest rendering");
+        for (int index = 0; index < 3; ++index) {
+            ComPtr<ID3D11Texture2D> buffer;
+            Check(SUCCEEDED(chain->GetBuffer(0, IID_PPV_ARGS(&buffer))), "Get composition buffer");
+            Check(render_host_texture(device.Get(), buffer.Get(), 32) == 0, "Guest direct render failed");
+            buffer.Reset();
+            Check(SUCCEEDED(chain->Present(0, 0)), "DirectComposition present failed");
+        }
+        Check(SUCCEEDED(chain->ResizeBuffers(0, 32, 32, DXGI_FORMAT_UNKNOWN, 0)),
+              "ANGLE retained a DirectComposition buffer");
         VerifyHostTextureContainsGuestRender(device.Get(), host_texture.Get());
         using Render = void* (__attribute__((sysv_abi)) *)(void);
         const auto render = reinterpret_cast<Render>(

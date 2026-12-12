@@ -17,7 +17,7 @@ inline bool ShouldUseAngleProviderForImporter(std::string_view importer,
 }
 
 inline bool IsGraphicsApiSymbol(std::string_view symbol) noexcept {
-    return symbol.starts_with("egl") || symbol.starts_with("gl");
+    return symbol == "_Z13eglBeginFramePvS_" || symbol.starts_with("egl") || symbol.starts_with("gl");
 }
 
 // Preserve normal guest dependency and Bionic precedence. In an explicitly

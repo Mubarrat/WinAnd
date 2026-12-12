@@ -88,8 +88,8 @@ void BuildsOrderedSplitDexInputsAndContext() {
         {L"/data/app/resources.apk", false},
         {L"/data/app/feature.apk", true}};
     const auto result = winand::runtime::BuildAppOatCompilerInputs(inputs);
-    Require(result.class_loader_context == L"PCL[/data/app/base.apk:/data/app/feature.apk]",
-        "The class-loader context did not preserve ordered code-bearing APKs");
+    Require(result.class_loader_context == L"PCL[];PCL[]",
+        "The class-loader context did not match ART's initial DexClassLoader state");
     Require(result.arguments.size() == 4 &&
             result.arguments[0] == L"--dex-file=/data/app/base.apk" &&
             result.arguments[1] == L"--dex-location=/data/app/base.apk" &&

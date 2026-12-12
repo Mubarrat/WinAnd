@@ -9,6 +9,12 @@
 
 namespace winand::runtime {
 
+constexpr int AndroidMetaState(std::uint32_t flags) noexcept {
+    return static_cast<int>((flags >> 25) & 3) |
+        ((flags & (1u << 27)) ? 0x1000 : 0) |
+        ((flags & (1u << 28)) ? 0x10000 : 0);
+}
+
 constexpr int AndroidKeyCode(int virtual_key) noexcept {
     if (virtual_key >= 'A' && virtual_key <= 'Z') return 29 + virtual_key - 'A';
     if (virtual_key >= '0' && virtual_key <= '9') return 7 + virtual_key - '0';
@@ -133,6 +139,7 @@ struct MousePointerEvent {
     int button_state = 0;
     std::uint64_t down_time = 0;
     bool dispatch = true;
+    int action_button = 0;
 };
 
 constexpr int AndroidPointerSource(const MousePointerEvent& event) noexcept {
@@ -151,15 +158,70 @@ constexpr float AndroidWheelDistance(int windows_delta) noexcept {
     return static_cast<float>(windows_delta) / 120.0f;
 }
 
+// A pointer-up event still contains the departing contact. Compact the
+// active list only after copying the snapshot used to construct MotionEvent.
+struct TouchFrame {
+    struct Contact { int windows_id, id, x, y; };
+    std::array<Contact, 16> contacts{};
+    int count = 0;
+    int action = 0;
+    std::uint64_t down_time = 0;
+};
+
+class TouchState final {
+public:
+    enum class Change { Down, Move, Up, Cancel };
+
+    TouchFrame Update(Change change, int windows_id, int x, int y, std::uint64_t now) noexcept {
+        int index = 0;
+        unsigned used = 0;
+        while (index < active_.count && active_.contacts[index].windows_id != windows_id) {
+            used |= 1u << active_.contacts[index].id;
+            ++index;
+        }
+        if (change == Change::Down) {
+            if (index != active_.count || index == static_cast<int>(active_.contacts.size())) return {};
+            int id = 0;
+            while (used & (1u << id)) ++id;
+            if (!index) active_.down_time = now;
+            active_.contacts[index] = {windows_id, id, x, y};
+            ++active_.count;
+            active_.action = index ? 5 | (index << 8) : 0;
+            return active_;
+        }
+        if (index == active_.count) return {};
+        if (change == Change::Cancel) {
+            active_.action = 3;
+            const auto frame = active_;
+            active_.count = 0;
+            return frame;
+        }
+        active_.contacts[index].x = x;
+        active_.contacts[index].y = y;
+        if (change == Change::Move) {
+            active_.action = 2;
+            return active_;
+        }
+        active_.action = active_.count == 1 ? 1 : 6 | (index << 8);
+        const auto frame = active_;
+        --active_.count;
+        for (; index < active_.count; ++index) active_.contacts[index] = active_.contacts[index + 1];
+        return frame;
+    }
+
+private:
+    TouchFrame active_;
+};
+
 class MousePointerState final {
 public:
     MousePointerEvent Move(std::uint64_t) noexcept {
         if (down_) return {2, false, 1, down_time_, true}; // ACTION_MOVE.
         if (!hovering_) {
             hovering_ = true;
-            return {9, true, 0, 0, true}; // ACTION_HOVER_ENTER has no down time.
+            return {9, true, buttons_, 0, true}; // ACTION_HOVER_ENTER has no down time.
         }
-        return {7, true, 0, 0, true}; // ACTION_HOVER_MOVE has no down time.
+        return {7, true, buttons_, 0, true}; // ACTION_HOVER_MOVE has no down time.
     }
 
     MousePointerEvent Leave(std::uint64_t) noexcept {
@@ -169,6 +231,16 @@ public:
     }
 
     MousePointerEvent Button(int value, std::uint64_t event_time) noexcept {
+        if (value == 2 || value == -2 || value == 3 || value == -3) {
+            const int mask = (value == 2 || value == -2) ? 2 : 4;
+            const bool press = value > 0;
+            if (press == ((buttons_ & mask) != 0)) return {0, true, buttons_, 0, false};
+            if (!buttons_) button_time_ = event_time;
+            if (press) buttons_ |= mask;
+            else buttons_ &= ~mask;
+            return {press ? 11 : 12, true, buttons_, button_time_, true, mask};
+        }
+        if (!value) buttons_ = 0;
         if (value == 1) {
             down_ = true;
             hovering_ = false;
@@ -197,6 +269,8 @@ private:
     std::uint64_t down_time_ = 0;
     bool down_ = false;
     bool hovering_ = false;
+    int buttons_ = 0;
+    std::uint64_t button_time_ = 0;
 };
 
 class Utf16InputDecoder final {

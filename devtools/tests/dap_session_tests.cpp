@@ -8,6 +8,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -878,7 +879,9 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
     };
     struct TemporaryDirectory {
         std::filesystem::path path;
+        bool remove_on_destroy = true;
         ~TemporaryDirectory() {
+            if (!remove_on_destroy) return;
             std::error_code ignored;
             std::filesystem::remove_all(path, ignored);
         }
@@ -887,9 +890,20 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
     EnvironmentValue app_config_environment;
     EnvironmentValue data_root_environment;
     if (aot) {
-        aot_test_root.path = std::filesystem::temp_directory_path() /
-            (L"winand-art-aot-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
-             std::to_wstring(::GetTickCount64()));
+        const DWORD root_length = ::GetEnvironmentVariableW(L"WINAND_ART_TEST_ROOT", nullptr, 0);
+        if (root_length) {
+            std::wstring root(root_length, L'\0');
+            const DWORD copied = ::GetEnvironmentVariableW(L"WINAND_ART_TEST_ROOT",
+                root.data(), root_length);
+            Check(copied > 0 && copied < root_length, "Read persistent ART test root");
+            root.resize(copied);
+            aot_test_root.path = std::filesystem::absolute(root);
+            aot_test_root.remove_on_destroy = false;
+        } else {
+            aot_test_root.path = std::filesystem::temp_directory_path() /
+                (L"winand-art-aot-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+                 std::to_wstring(::GetTickCount64()));
+        }
         std::filesystem::create_directories(aot_test_root.path);
         const auto data_root = aot_test_root.path / L"data";
         std::filesystem::create_directories(data_root);
@@ -929,9 +943,14 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
         DapSession session(adapter, tcp, 15s);
         session.Initialize();
         const auto launch_started = std::chrono::steady_clock::now();
-        session.Call(L"launch", {{L"program", Text(std::filesystem::absolute(program).wstring())},
+        Object launch_arguments{{L"program", Text(std::filesystem::absolute(program).wstring())},
             {L"noDebug", Value{true}}, {L"stopOnEntry", Value{false}},
-            {L"mixedDebug", Value{false}}});
+            {L"mixedDebug", Value{false}}};
+        wchar_t verbose_oat[2]{};
+        if (::GetEnvironmentVariableW(L"WINAND_ART_VERBOSE_OAT", verbose_oat,
+                static_cast<DWORD>(std::size(verbose_oat))) == 1 && verbose_oat[0] == L'1')
+            launch_arguments.emplace(L"env", Value{Object{{L"WINAND_ART_VERBOSE_OAT", Text(L"1")}}});
+        session.Call(L"launch", std::move(launch_arguments));
         const auto launch_response_at = std::chrono::steady_clock::now();
         std::wcerr << L"DAP launch response after " << std::chrono::duration_cast<std::chrono::milliseconds>(
             launch_response_at - launch_started).count() << L" ms\n";
@@ -942,7 +961,18 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
         Handle target(::OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid)));
         Check(target.value != nullptr, "Open packaged runtime process");
 
-        const auto deadline = std::chrono::steady_clock::now() + 300s;
+        auto timeout = 300s;
+        wchar_t timeout_value[16]{};
+        if (const DWORD length = ::GetEnvironmentVariableW(L"WINAND_ART_TEST_TIMEOUT_SECONDS",
+                timeout_value, static_cast<DWORD>(std::size(timeout_value))); length > 0 &&
+            length < std::size(timeout_value)) {
+            wchar_t* end = nullptr;
+            const auto seconds = std::wcstoul(timeout_value, &end, 10);
+            Check(end && *end == L'\0' && seconds > 0 && seconds <= 300,
+                "WINAND_ART_TEST_TIMEOUT_SECONDS must be between 1 and 300");
+            timeout = std::chrono::seconds(seconds);
+        }
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
         std::wstring output;
         bool cache_event_seen = false;
         bool oat_event_seen = false;
@@ -958,7 +988,39 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
             startup_profile_value[0] == L'1';
         for (;;) {
             if (std::chrono::steady_clock::now() >= deadline) {
-                throw std::runtime_error("Timed out waiting for runtime event 'app.frame.rendered'. Output: " +
+                std::string detail = "Timed out waiting for runtime event 'app.frame.rendered'.";
+                wchar_t debug_attach_value[2]{};
+                const bool attach_debugger = ::GetEnvironmentVariableW(L"WINAND_ART_TEST_DEBUG_ATTACH",
+                    debug_attach_value, static_cast<DWORD>(std::size(debug_attach_value))) == 1 &&
+                    debug_attach_value[0] == L'1';
+                if (attach_debugger) {
+                    try {
+                        DapSession debugger(adapter, tcp, 30s);
+                        debugger.Initialize();
+                        debugger.Call(L"attach", {{L"processId", Value{pid}},
+                            {L"stopOnEntry", Value{false}}});
+                        debugger.Call(L"pause");
+                        const auto stopped_thread = debugger.Stop(L"pause");
+                        const auto threads = Items(debugger.Call(L"threads"), {L"threads"});
+                        for (const auto& item : threads) {
+                            const auto thread = Number(item, {L"id"});
+                            const auto frames = Items(debugger.Call(L"stackTrace",
+                                {{L"threadId", Value{thread}}}), {L"stackFrames"});
+                            detail += "\nthread " + std::to_string(static_cast<unsigned long long>(thread)) +
+                                (thread == stopped_thread ? " (paused)" : "") + ":";
+                            for (size_t index = 0; index < (std::min)(frames.size(), size_t{12}); ++index) {
+                                detail += "\n  " + winand::encode_text(String(frames[index], {L"name"}),
+                                    winand::Encoding::Utf8) + " @ " +
+                                    winand::encode_text(String(frames[index], {L"instructionPointerReference"}),
+                                    winand::Encoding::Utf8);
+                            }
+                        }
+                    } catch (const std::exception& failure) {
+                        detail += "\nCould not collect paused native stacks: ";
+                        detail += failure.what();
+                    }
+                }
+                throw std::runtime_error(detail + " Output: " +
                     winand::encode_text(output, winand::Encoding::Utf8));
             }
             Value event;
@@ -1025,7 +1087,8 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                     chunk.find(L"Prepared verified app OAT cache") != std::wstring::npos ||
                     chunk.find(L"Loaded verified, translated OAT ELF") != std::wstring::npos;
                 if (!required_cache_event.empty() &&
-                    (!cache_event_seen || (expect_compiled_app_oat &&
+                    (!cache_event_seen || (aot && !app_jit_enabled_reported) ||
+                     (expect_compiled_app_oat &&
                      (!oat_event_seen || !compiled_app_oat_executed))) &&
                     (frame_chunk || oat_diagnostic_chunk || deferred_cache_check_reported ||
                      compiled_app_oat_executed)) {
@@ -1163,7 +1226,10 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
         run_to_first_frame({}, false);
         return;
     }
-    run_to_first_frame(L"app.oat.cache.generated", false);
+    wchar_t cache_hit_only[2]{};
+    const bool skip_generation = ::GetEnvironmentVariableW(L"WINAND_ART_TEST_CACHE_HIT_ONLY",
+        cache_hit_only, static_cast<DWORD>(std::size(cache_hit_only))) == 1 && cache_hit_only[0] == L'1';
+    if (!skip_generation) run_to_first_frame(L"app.oat.cache.generated", false);
     run_to_first_frame(L"app.oat.cache.hit", true);
 }
 
@@ -1429,26 +1495,45 @@ void BreezyInteraction(const std::filesystem::path& adapter,
     Check(::GetClientRect(window, &client) != FALSE, "Read Breezy Weather client area");
     const int x = (client.right - client.left) / 2;
     const int clicked_y = (client.bottom - client.top) * 48 / 100;
-    POINT screen_position{x, clicked_y};
-    Check(::ClientToScreen(window, &screen_position) != FALSE &&
-          ::SetCursorPos(screen_position.x, screen_position.y) != FALSE,
-        "Position the Windows pointer over Breezy Weather's add-location button");
-    ::BringWindowToTop(window);
-    (void)::SetForegroundWindow(window);
-    const auto activation_deadline = std::chrono::steady_clock::now() + 2s;
-    while (::GetForegroundWindow() != window &&
-           std::chrono::steady_clock::now() < activation_deadline)
-        ::Sleep(10);
-    Check(::GetForegroundWindow() == window,
-        "Activate Breezy Weather before sending real mouse input");
-    INPUT click[2]{};
-    click[0].type = INPUT_MOUSE;
-    click[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-    click[1].type = INPUT_MOUSE;
-    click[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-    Check(::SendInput(static_cast<UINT>(std::size(click)), click, sizeof(click[0])) ==
-              static_cast<UINT>(std::size(click)),
-        "Send Breezy Weather mouse down/up through Win32 input");
+    const bool posted = ::GetEnvironmentVariableW(L"WINAND_ART_TEST_POST_CLICK", nullptr, 0) != 0;
+    if (!posted) {
+        ::BringWindowToTop(window);
+        (void)::SetForegroundWindow(window);
+        const auto activation_deadline = std::chrono::steady_clock::now() + 2s;
+        while (::GetForegroundWindow() != window &&
+               std::chrono::steady_clock::now() < activation_deadline)
+            ::Sleep(10);
+        Check(::GetForegroundWindow() == window,
+            "Activate Breezy Weather before sending real mouse input");
+    }
+    // Drive the window procedure deterministically. A real cursor outside
+    // the window can cause TrackMouseEvent to send a leave immediately.
+    POINT hover_position{x, clicked_y};
+    Check(::ClientToScreen(window, &hover_position), "Resolve hover position");
+    if (!posted)
+        Check(::SetCursorPos(hover_position.x, hover_position.y), "Position hover cursor");
+    Check(::PostMessageW(window, WM_MOUSEMOVE, 0, MAKELPARAM(x, clicked_y)) &&
+          ::PostMessageW(window, WM_MOUSELEAVE, 0, 0), "Post mouse hover and leave");
+    if (posted) {
+        // Exercise the same window procedure on a desktop without foreground rights.
+        const auto point = MAKELPARAM(x, clicked_y);
+        Check(::PostMessageW(window, WM_MOUSEMOVE, 0, point) &&
+              ::PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, point) &&
+              ::PostMessageW(window, WM_LBUTTONUP, 0, point),
+            "Post Breezy Weather button messages");
+    } else {
+        Check(::SetCursorPos(hover_position.x, hover_position.y) &&
+              ::GetForegroundWindow() == window && ::WindowFromPoint(hover_position) == window,
+              "Confirm Breezy Weather owns the click target");
+        INPUT click[2]{};
+        click[0].type = INPUT_MOUSE;
+        click[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        click[1].type = INPUT_MOUSE;
+        click[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        Check(::SendInput(static_cast<UINT>(std::size(click)), click, sizeof(click[0])) ==
+                  static_cast<UINT>(std::size(click)),
+            "Send Breezy Weather mouse down/up through Win32 input");
+    }
     ::Sleep(500);
     const auto interaction_deadline = std::chrono::steady_clock::now() + 15s;
     bool button_down_dispatched = false;
@@ -1487,6 +1572,34 @@ void BreezyInteraction(const std::filesystem::path& adapter,
         }
     }
 
+    if (search_activity_frame_produced) {
+        RECT outer{};
+        Check(::GetWindowRect(window, &outer) && ::GetClientRect(window, &client),
+              "Read search window bounds");
+        for (const int delta : {-128, 0}) {
+            const int width = outer.right - outer.left + delta;
+            const int height = outer.bottom - outer.top + delta / 2;
+            Check(::SetWindowPos(window, nullptr, 0, 0, width, height,
+                  SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER) != FALSE, "Resize search window");
+            const auto marker = L"Presented resized Activity " +
+                std::to_wstring(client.right + delta) + L"x" +
+                std::to_wstring(client.bottom + delta / 2) + L" via ";
+            const auto start = output.size();
+            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            while (output.find(marker, start) == std::wstring::npos &&
+                   std::chrono::steady_clock::now() < deadline) {
+                try {
+                    const auto event = session.NextEvent(1s);
+                    if (String(event, {L"event"}) == L"output")
+                        output += String(event, {L"body", L"output"});
+                } catch (const std::runtime_error& failure) {
+                    if (!std::string_view(failure.what()).starts_with("DAP message timeout")) throw;
+                }
+            }
+            Check(output.find(marker, start) != std::wstring::npos,
+                ("Missing " + winand::encode_text(marker, winand::Encoding::Utf8)).c_str());
+        }
+    }
     const auto search_fingerprint = frame_fingerprint(2);
     const auto search_do_frame_count = frame_metric(2, L"doFrameCount=");
     session.Finish();
@@ -1503,6 +1616,9 @@ void BreezyInteraction(const std::filesystem::path& adapter,
     Check(button_down_dispatched && search_activity_launched && search_fingerprint.has_value() &&
           search_do_frame_count.has_value(), ("Breezy Weather did not report the Android button dispatch, location-search Activity launch, and new Activity frame production. Output: " +
         winand::encode_text(output, winand::Encoding::Utf8)).c_str());
+    for (const int action : {9, 7, 10})
+        Check(output.find(L"Dispatched mouse hover action=" + std::to_wstring(action) + L".") !=
+              std::wstring::npos, "Missing Android hover enter, move or exit");
     Check(*initial_fingerprint != *search_fingerprint,
         "Location search Activity frame fingerprint did not change from the launcher frame");
     Check(later_choreographer_frame_seen,

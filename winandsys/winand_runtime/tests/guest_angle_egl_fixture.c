@@ -129,7 +129,7 @@ unsigned int guest_angle_host_device_entry_points(void) {
 }
 
 __attribute__((visibility("default")))
-int guest_angle_render_host_texture(void* host_device, void* texture) {
+int guest_angle_render_host_texture(void* host_device, void* texture, int width) {
     EGLDisplay display = eglGetDisplay((void*)0);
     EGLint major = 0;
     EGLint minor = 0;
@@ -165,7 +165,7 @@ int guest_angle_render_host_texture(void* host_device, void* texture) {
     if (eglGetCurrentDisplay() != display || eglGetCurrentContext() != context) return -10;
     if (!eglQueryContext(display, context, 0x3097, &value) || value != 0x30A0) return -11;
     if (!eglGetConfigAttrib(display, config, 0x3024, &value) || value != 8) return -12;
-    if (!eglQuerySurface(display, surface, 0x3057, &value) || value != 32) return -13;
+    if (!eglQuerySurface(display, surface, 0x3057, &value) || value != width) return -13;
     if (!eglSwapInterval(display, 0)) return -14;
     if (eglSurfaceAttrib(display, surface, 0x3093, 0x3084)) return -15;
     if (eglGetError() == 0x3000) return -18;

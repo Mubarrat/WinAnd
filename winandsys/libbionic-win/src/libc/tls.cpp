@@ -1,4 +1,5 @@
 #include "libc/tls.h"
+#include "libc/link.h"
 #include "libc/sys/random.h"
 #include "libc/stdlib.h"
 #include "libdl/image_lifetime.h"
@@ -20,7 +21,6 @@
 extern "C" unsigned long _tls_index;
 extern "C" uintptr_t winand_read_fs();
 extern "C" void winand_write_fs(uintptr_t);
-extern "C" bool winand_is_guest_code_range(uintptr_t pc, size_t length);
 
 __asm__(R"(
     .att_syntax

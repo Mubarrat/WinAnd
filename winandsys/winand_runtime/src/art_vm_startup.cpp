@@ -1986,60 +1986,19 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
     auto boot_option = BuildArtBootClassPath(system, register_framework != nullptr, boot_error);
     if (!boot_option) return boot_error;
     auto& boot = *boot_option;
-    if (register_framework) {
-        // Framework module boot JARs from the staged Android 17 image.
-        constexpr std::string_view module_jars[] = {
-            "/apex/com.android.adservices/javalib/framework-adservices.jar",
-            "/apex/com.android.adservices/javalib/framework-sdksandbox.jar",
-            "/apex/com.android.appsearch/javalib/framework-appsearch.jar",
-            "/apex/com.android.bt/javalib/framework-bluetooth.jar",
-            "/apex/com.android.configinfrastructure/javalib/framework-configinfrastructure.jar",
-            "/apex/com.android.conscrypt/javalib/framework-conscrypt-nsc.jar",
-            "/apex/com.android.crashrecovery/javalib/framework-crashrecovery.jar",
-            "/apex/com.android.devicelock/javalib/framework-devicelock.jar",
-            "/apex/com.android.healthfitness/javalib/framework-healthfitness.jar",
-            "/apex/com.android.ipsec/javalib/android.net.ipsec.ike.jar",
-            "/apex/com.android.media/javalib/updatable-media.jar",
-            "/apex/com.android.mediaprovider/javalib/framework-mediaprovider.jar",
-            "/apex/com.android.mediaprovider/javalib/framework-pdf.jar",
-            "/apex/com.android.mediaprovider/javalib/framework-pdf-v.jar",
-            "/apex/com.android.mediaprovider/javalib/framework-photopicker.jar",
-            "/apex/com.android.nfcservices/javalib/framework-nfc.jar",
-            "/apex/com.android.npumanager/javalib/framework-npumanager.jar",
-            "/apex/com.android.ondevicepersonalization/javalib/framework-ondevicepersonalization.jar",
-            "/apex/com.android.os.statsd/javalib/framework-statsd.jar",
-            "/apex/com.android.permission/javalib/framework-permission.jar",
-            "/apex/com.android.permission/javalib/framework-permission-s.jar",
-            "/apex/com.android.profiling/javalib/framework-anomaly-detector.jar",
-            "/apex/com.android.profiling/javalib/framework-profiling.jar",
-            "/apex/com.android.scheduling/javalib/framework-scheduling.jar",
-            "/apex/com.android.sdkext/javalib/framework-sdkextensions.jar",
-            "/apex/com.android.telephonycore/javalib/framework-telecom.jar",
-            "/apex/com.android.telephonycore/javalib/framework-telephony.jar",
-            "/apex/com.android.tethering/javalib/framework-connectivity.jar",
-            "/apex/com.android.tethering/javalib/framework-connectivity-b.jar",
-            "/apex/com.android.tethering/javalib/framework-connectivity-t.jar",
-            "/apex/com.android.tethering/javalib/framework-tethering.jar",
-            "/apex/com.android.uprobestats/javalib/framework-uprobestats.jar",
-            "/apex/com.android.uwb/javalib/framework-ranging.jar",
-            "/apex/com.android.uwb/javalib/framework-uwb.jar",
-            "/apex/com.android.virt/javalib/framework-virtualization.jar",
-            "/apex/com.android.webapp/javalib/framework-webapp.jar",
-            "/apex/com.android.wifi/javalib/framework-wifi.jar",
-        };
-        for (const auto jar : module_jars) {
-            if (!std::filesystem::is_regular_file(system / winand::decode_text(jar.substr(1))))
-                continue;
-            boot += ':';
-            boot += jar;
-        }
-    }
     char no_image_compilation[] = "-Xnoimage-dex2oat";
     // The staged Android boot image has not been translated for Windows yet.
     // Keep platform classes in the interpreter even when an app ODEX is
     // prepared and loaded; executing the unmodified boot image crashes while
     // constructing the initial system ContextImpl.
     std::vector<JavaVmOption> options{{boot.data(), nullptr}, {no_image_compilation, nullptr}};
+    wchar_t verbose_art_oat[2]{};
+    char verbose_art[] = "-verbose:oat,class";
+    if (::GetEnvironmentVariableW(L"WINAND_ART_VERBOSE_OAT", verbose_art_oat,
+            static_cast<DWORD>(std::size(verbose_art_oat))) == 1 && verbose_art_oat[0] == L'1') {
+        options.push_back({verbose_art, nullptr});
+        std::fprintf(stderr, "[WinAnd ART] ART OAT and class-linker verbose logging enabled.\n");
+    }
     char interpreted[] = "-Xint";
     char app_jit[] = "-Xwinand-app-jit";
     if (app && app->jit_compilation) {

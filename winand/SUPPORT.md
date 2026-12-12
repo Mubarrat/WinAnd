@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, a 1008×729 software frame, and the “Add a new location” click opening location search with a changed software-frame fingerprint and a newer Choreographer `doFrame`. Both focused frame tests pass, and the Windows Debug CTest suite passes 61/61. The software fallback dispatches idle mouse motion as Android hover enter/move/exit through generic-motion dispatch; this has mapping regression coverage but no live app hover integration test yet. Click input dispatches directly to DecorView when ViewRootImpl has no input pipeline. Android 17's normal attached ViewRootImpl requires a SurfaceControl/BLASTBufferQueue path that the current WindowSession does not provide. Native Android `InputChannel`, broad input coverage, and full Activity/window lifecycle remain incomplete. The broker now has a tested bounded desktop Section/Event channel and an in-memory task/window model; Android framework launch/window calls are not yet wired to them. Same-process Activity transitions reuse the attached Window. ANGLE's pinned DLLs and a typed EGL/GLES subset can be optionally staged and resolved, but Android's normal WindowManager/Surface/gralloc path, HWUI rendering, and DirectComposition GPU presentation remain incomplete. ART JIT is disabled pending verified translation of generated code |
+| Android compatibility | DevTools verifies interpreted ART startup, app context creation, AndroidX Startup, Breezy Weather Activity resume, a 1008×729 software frame, and the “Add a new location” click opening location search with a changed software-frame fingerprint and a newer Choreographer `doFrame`. The interaction gate checks the frame change and Android hover dispatch. The software fallback dispatches idle mouse motion as Android hover enter/move/exit through generic-motion dispatch; DevTools checks all three actions. Click input dispatches directly to DecorView when ViewRootImpl has no input pipeline. Android 17's normal attached ViewRootImpl requires a SurfaceControl/BLASTBufferQueue path that the current WindowSession does not provide. Native Android `InputChannel`, broad input coverage, and full Activity/window lifecycle remain incomplete. The broker now has a tested bounded desktop Section/Event channel and an in-memory task/window model; Android framework launch/window calls are not yet wired to them. Same-process Activity transitions reuse the attached Window. ANGLE's pinned DLLs and a typed EGL/GLES subset can be optionally staged and resolved, but Android's normal WindowManager/Surface/gralloc path, HWUI rendering, and DirectComposition GPU presentation remain incomplete. Patched ART can enable app JIT. Execution of JIT-compiled methods remains unverified. |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. `app build` prepares and embeds supported x86-64 APK libraries; packaged startup verifies and loads them through the ELF loader. Direct `app run` does not prepare APK native plans on demand |
 
 ## Release CRT packaging
@@ -107,19 +107,14 @@ copies the Linux-host `dex2oat` into
 The Linux host `dex2oat` is not invoked by Windows. An opt-in OAT path uses
 Android-target `dex2oat64` from the staged system image through
 `winand_aot_worker.exe` and caches verified ODEX/VDEX and translation
-artifacts. The app renders its first frame with the interpreter before cache
-verification or OAT generation begins in the background. It publishes only to
-the immutable cache while that ART process is alive. Closing the app cancels
-active guest-tool processes. WinAnd still starts ART with `-Xint`: the
-staged Android boot image has not been translated for Windows, so compiled
-app-code execution is not enabled or claimed. The AOT DAP gate verifies the
-cold first-frame-before-generation order and a cache-hit relaunch. Cache hits
-are verified after the first frame and remain unmapped while ART is in
-interpreter mode; this avoids startup hashing and more than a million unused
-OAT TLS translations.
+artifacts. On a cache miss, generation begins after the first frame.
+Closing the app cancels active guest-tool processes. With compatible patched
+ART, a cache hit verifies and installs the translated app ODEX before startup.
+The Breezy Weather DAP test observed execution of the compiled Application
+constructor and a software Activity frame. Platform code remains interpreted.
 OAT input selection supports ordered code-bearing split APKs and
 omits resource-only APKs; a code-bearing split package has not yet passed the
-end-to-end DAP gate. Patched ART JIT execution remains unsupported.
+end-to-end DAP gate. JIT startup and compiled ODEX execution are separate checks.
 
 The sparse checkout's runner disk needs have not yet been measured. The
 workflow no longer rejects runners using the full-tree 400 GiB requirement;
@@ -231,7 +226,12 @@ Win32 host. The interaction gate dispatches the click, opens `SearchActivity`,
 observes a changed frame fingerprint, and records a newer Choreographer
 `doFrame`. The detached software fallback
 dispatches input directly to DecorView when ViewRootImpl has no input pipeline;
-it does not create a native `InputChannel`. Mouse wheel, text, IME, and general
+it does not create a native `InputChannel`. Windows touch contacts map to Android
+multi-pointer events with stable IDs and cancellation for up to 16 contacts.
+Pressure is synthetic. Mouse button capture covers left, right and middle.
+Modifiers are sampled on the window thread. IME commits use the Windows
+result string. Live composition, candidate positioning and hardware touch
+remain unverified. Mouse wheel, text, IME, and general
 Activity input remain unverified. The runtime pumps the main Looper from synthetic
 display-vsync events and requests a software redraw after input. The host copies completed
 pixels before presenting, so its `Present(1)` does not hold the Android runtime
@@ -251,7 +251,9 @@ symbol fallback and passes guest-ELF probes. Existing Android guest graphics
 library exports retain precedence, so this does not forward HWUI calls. GPU-
 requesting sessions initialize ANGLE after the host surface callback, but keep
 software rendering until native-window and HWUI integration is complete. This
-option does not enable GPU presentation.
+option enables `winand_runtime.guest_angle_window`, which renders the guest
+ELF fixture into the host swap chain without a pixel upload. Android Activity
+rendering still uses the software path.
 `winand app run` forwards package ID and launcher metadata through the V2
 runtime ABI and stages APK bytes directly; APK native-library preparation is
 currently available through `winand app build`, not on-demand direct-run

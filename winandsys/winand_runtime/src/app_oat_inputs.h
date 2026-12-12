@@ -23,8 +23,9 @@ struct AppOatCompilerInputs {
     std::wstring class_loader_context;
 };
 
-// Build ordered dex2oat input pairs and the matching ART PCL context. The
-// first APK is the base package and must contain dex code.
+// Build ordered dex2oat input pairs and the ART PCL context for the first
+// DexClassLoader element. The first APK is the base package and must contain
+// dex code.
 AppOatCompilerInputs BuildAppOatCompilerInputs(
     std::span<const AppOatDexInput> apk_inputs);
 

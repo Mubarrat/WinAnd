@@ -3,6 +3,15 @@
 #include "libc/tls.h"
 
 #include <atomic>
+#ifdef WINAND_ANGLE_HWUI
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+#include <GLES3/gl32.h>
+#define GL_GLEXT_PROTOTYPES 1
+#include <GLES2/gl2ext.h>
+#include <type_traits>
+#endif
 #include <cstring>
 #include <exception>
 #include <utility>
@@ -229,6 +238,9 @@ bool AngleEglBridge::InitializeLocked(ID3D11Device* host_device, std::wstring& e
         return false;
     }
     const auto extensions = query_string_(display_, egl_extensions);
+    window_extensions_ = extensions ? extensions : "";
+    if (!HasExtension(extensions, "EGL_KHR_swap_buffers_with_damage"))
+        window_extensions_ += " EGL_KHR_swap_buffers_with_damage";
     supports_khr_image_base_ = HasExtension(extensions, "EGL_KHR_image_base");
     supports_khr_fence_sync_ = HasExtension(extensions, "EGL_KHR_fence_sync");
     supports_khr_wait_sync_ = HasExtension(extensions, "EGL_KHR_wait_sync");
@@ -261,7 +273,57 @@ bool AngleEglBridge::InitializeLocked(ID3D11Device* host_device, std::wstring& e
     return true;
 }
 
+#ifdef WINAND_ANGLE_HWUI
+template<class Result, class... Args, class Name>
+struct AngleEglBridge::GlCall<Result (WINAPI*)(Args...), Name> {
+    static Result WINAND_GUEST_EGL_ABI Invoke(Args... args) noexcept {
+        auto* bridge = Active();
+        if (bridge && bridge->get_proc_address_) {
+            using Proc = Result (WINAPI*)(Args...);
+            auto proc = reinterpret_cast<Proc>(bridge->get_proc_address_(Name::name()));
+            if (proc) {
+                if (std::string_view(Name::name()) == "glReadPixels") ++bridge->readbacks_;
+                return proc(args...);
+            }
+        }
+        if constexpr (!std::is_void_v<Result>) return {};
+    }
+};
+
+void* WINAND_GUEST_EGL_ABI AngleEglBridge::GuestWindowSurface(
+    void* display, void* config, void* window, const int*) noexcept {
+    auto* bridge = Active();
+    if (!bridge || !bridge->chain_ || !window || bridge->window_surface_) return nullptr;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> buffer;
+    if (FAILED(bridge->chain_->GetBuffer(0, IID_PPV_ARGS(&buffer)))) return nullptr;
+    const int attrs[]{egl_none};
+    auto* surface = bridge->GuestCreatePbufferFromClientBuffer(
+        display, 0x33a3, buffer.Get(), config, attrs);
+    bridge->window_surface_ = surface;
+    return surface;
+}
+
+// ANGLE's client-buffer surface needs no Android frame timestamp hint.
+void WINAND_GUEST_EGL_ABI AngleEglBridge::BeginFrame(void*, void*) noexcept {}
+int WINAND_GUEST_EGL_ABI AngleEglBridge::DupFence(void*, void*) noexcept { return -1; }
+void* WINAND_GUEST_EGL_ABI AngleEglBridge::NativeBuffer(void*) noexcept { return nullptr; }
+#endif
+
 void* AngleEglBridge::ResolveGuestSymbol(std::string_view symbol) noexcept {
+#ifdef WINAND_ANGLE_HWUI
+    if (symbol == "eglCreateWindowSurface") return reinterpret_cast<void*>(&GuestWindowSurface);
+    if (symbol == "_Z13eglBeginFramePvS_") return reinterpret_cast<void*>(&BeginFrame);
+    if (symbol == "eglDupNativeFenceFDANDROID") return reinterpret_cast<void*>(&DupFence);
+    if (symbol == "eglGetNativeClientBufferANDROID") return reinterpret_cast<void*>(&NativeBuffer);
+    if (symbol.starts_with("gl")) {
+#define WINAND_GL(fn) if (symbol == #fn) { \
+        struct Symbol { static const char* name() { return #fn; } }; \
+        return reinterpret_cast<void*>(&GlCall<decltype(&fn), Symbol>::Invoke); }
+#include "gles_symbols.inc"
+        WINAND_GL(glEGLImageTargetTexture2DOES)
+#undef WINAND_GL
+    }
+#endif
     if (symbol == "eglGetDisplay") return reinterpret_cast<void*>(&GuestGetDisplayEntry);
     if (symbol == "eglInitialize") return reinterpret_cast<void*>(&GuestInitializeEntry);
     if (symbol == "eglQueryString") return reinterpret_cast<void*>(&GuestQueryStringEntry);
@@ -355,7 +417,8 @@ const char* AngleEglBridge::GuestQueryString(void* display, int name) noexcept {
         last_error_.store(egl_bad_display, std::memory_order_relaxed);
         return nullptr;
     }
-    const auto* value = query_string_(display_, name);
+    const auto* value = chain_ && name == egl_extensions ? window_extensions_.c_str()
+                                                         : query_string_(display_, name);
     last_error_.store(value ? egl_success : egl_bad_attribute, std::memory_order_relaxed);
     return value;
 }
@@ -366,6 +429,15 @@ unsigned int AngleEglBridge::GuestChooseConfig(void* display, const int* attribu
     if (!fs.active() || display != display_ || !choose_config_) {
         last_error_.store(egl_bad_display, std::memory_order_relaxed);
         return 0;
+    }
+    int local[65]{};
+    if (chain_ && attributes) {
+        for (int i = 0; i < 64; i += 2) {
+            local[i] = attributes[i];
+            if (local[i] == egl_none) { attributes = local; break; }
+            local[i + 1] = attributes[i + 1];
+            if (local[i] == 0x3033) local[i + 1] = 1; // EGL_PBUFFER_BIT
+        }
     }
     const auto success = choose_config_(display_, attributes, configs, size, count);
     last_error_.store(success ? egl_success : get_error_(), std::memory_order_relaxed);
@@ -389,6 +461,21 @@ void* AngleEglBridge::GuestCreateContext(void* display, void* config, void* shar
     if (!fs.active() || display != display_ || !create_context_) {
         last_error_.store(egl_bad_display, std::memory_order_relaxed);
         return nullptr;
+    }
+    // Android consumes its telemetry hint in the EGL loader, before the driver.
+    int filtered[65]{};
+    if (chain_ && attributes) {
+        int out = 0;
+        for (int i = 0; i < 64; i += 2) {
+            if (attributes[i] == egl_none) {
+                filtered[out] = egl_none;
+                attributes = filtered;
+                break;
+            }
+            if (attributes[i] == 0x3570) continue; // EGL_TELEMETRY_HINT_ANDROID
+            filtered[out++] = attributes[i];
+            filtered[out++] = attributes[i + 1];
+        }
     }
     auto* context = create_context_(display_, config, share, attributes);
     last_error_.store(context ? egl_success : get_error_(), std::memory_order_relaxed);
@@ -496,6 +583,7 @@ unsigned int AngleEglBridge::GuestDestroySurface(void* display, void* surface) n
         return 0;
     }
     const auto success = destroy_surface_(display_, surface);
+    if (success && window_surface_ == surface) window_surface_ = nullptr;
     last_error_.store(success ? egl_success : get_error_(), std::memory_order_relaxed);
     return success;
 }
@@ -643,6 +731,13 @@ unsigned int AngleEglBridge::GuestSetDamageRegion(void* display, void* surface,
 unsigned int AngleEglBridge::GuestSwapBuffersWithDamage(void* display, void* surface,
     const int* rectangles, int count) noexcept {
     const winand::GuestFsScope fs;
+    if (fs.active() && display == display_ && surface && window_surface_ == surface) {
+        // A full-frame swap is valid for every damage rectangle.
+        gl_flush_();
+        const auto success = GuestSwapBuffers(display, surface);
+        if (success) ++swaps_;
+        return success;
+    }
     if (!fs.active() || display != display_ || !swap_buffers_with_damage_) {
         last_error_.store(egl_bad_display, std::memory_order_relaxed);
         return 0;

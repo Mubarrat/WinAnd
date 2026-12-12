@@ -6,6 +6,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -16,6 +17,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dcomp.h>
 #include <dxgi1_2.h>
 #include <imm.h>
@@ -87,6 +89,10 @@ public:
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, nullptr);
         if (FAILED(result))
             return result;
+        ComPtr<ID3D11DeviceContext> immediate;
+        device_->GetImmediateContext(&immediate);
+        ComPtr<ID3D11Multithread> protection;
+        if (SUCCEEDED(immediate.As(&protection))) protection->SetMultithreadProtected(TRUE);
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
         ComPtr<IDXGIFactory2> factory;
@@ -171,11 +177,14 @@ private:
 
     void QueueWork(WorkItem item) {
         bool accepted = false;
-        const bool wake = item.kind == WorkKind::Input;
+        // Surface changes and activation also need to interrupt loopOnce.
+        const bool wake = runtime_ready_ || item.kind == WorkKind::Input;
         {
             std::lock_guard lock(work_mutex_);
             if (stop_requested_) return;
-            accepted = work_queue_.Push(std::move(item), [](const WorkItem& candidate) {
+            const bool resize = item.kind == WorkKind::Surface && item.has_surface;
+            accepted = work_queue_.Push(std::move(item), [resize](const WorkItem& candidate) {
+                if (resize) return candidate.kind == WorkKind::Surface && candidate.has_surface;
                 return candidate.kind == WorkKind::Input &&
                     candidate.input.kind == WinAndInputKindV1::PointerMove;
             });
@@ -264,9 +273,12 @@ private:
 
             bool active = true;
             bool has_surface = false;
+            bool resize_failed = false;
+            UINT surface_width = 0, surface_height = 0;
             for (;;) {
                 std::deque<WorkItem> work;
                 bool render = false;
+                bool surface_changed = false;
                 {
                     std::unique_lock lock(work_mutex_);
                     work_ready_.wait(lock, [this] {
@@ -277,6 +289,7 @@ private:
                     render = frame_requested_.Consume();
                 }
                 for (const auto& item : work) {
+                    if (resize_failed) break;
                     switch (item.kind) {
                     case WorkKind::Input:
                         session_.Input(item.input);
@@ -288,13 +301,33 @@ private:
                         if (active) render = true;
                         break;
                     case WorkKind::Surface:
+                        if (has_surface) session_.Surface(nullptr);
                         has_surface = item.has_surface;
-                        session_.Surface(has_surface ? &item.surface : nullptr);
+                        surface_changed = has_surface;
+                        // The engine releases all back-buffer references on detach.
+                        // Frame acknowledgement orders resize after the previous Present.
+                        if (has_surface && surface_width &&
+                            (surface_width != item.surface.width || surface_height != item.surface.height)) {
+                            auto* chain = static_cast<IDXGISwapChain1*>(item.surface.dxgi_swap_chain);
+                            const auto status = chain->ResizeBuffers(0, item.surface.width,
+                                item.surface.height, DXGI_FORMAT_UNKNOWN, 0);
+                            if (FAILED(status)) {
+                                resize_failed = true;
+                                SetWorkerFailure(status, L"Cannot resize the Android composition surface.");
+                                break;
+                            }
+                        }
+                        if (has_surface) {
+                            surface_width = item.surface.width;
+                            surface_height = item.surface.height;
+                        }
+                        if (has_surface) session_.Surface(&item.surface);
                         if (has_surface) render = true;
                         break;
                     }
                 }
-                if (!render || !active || !has_surface) continue;
+                if (resize_failed) break;
+                if (!render || (!active && !surface_changed) || !has_surface) continue;
 
                 WinAndFrameV1 frame{};
                 const auto status = session_.Frame(frame);
@@ -303,14 +336,16 @@ private:
                         std::to_wstring(static_cast<unsigned long>(status)) + L").");
                     break;
                 }
-                if (!frame.pixels || !frame.width || !frame.height) {
+                const bool direct = frame.format == WinAndPixelFormatV1::CompositionBackBuffer;
+                if ((!direct && !frame.pixels) || !frame.width || !frame.height) {
                     if (session_.SupportsWake()) RequestFrame();
                     continue;
                 }
                 const auto bytes = static_cast<std::uint64_t>(frame.row_bytes) * frame.height;
-                if (frame.format != WinAndPixelFormatV1::Bgra8 ||
-                    frame.row_bytes < static_cast<std::uint64_t>(frame.width) * 4 ||
-                    bytes > 256ULL * 1024 * 1024 || frame.byte_count < bytes) {
+                if (direct ? (frame.pixels || frame.row_bytes || frame.byte_count) :
+                    (frame.format != WinAndPixelFormatV1::Bgra8 ||
+                     frame.row_bytes < static_cast<std::uint64_t>(frame.width) * 4 ||
+                     bytes > 256ULL * 1024 * 1024 || frame.byte_count < bytes)) {
                     SetWorkerFailure(ERROR_INVALID_DATA,
                         L"The Android engine returned an invalid frame buffer.");
                     break;
@@ -385,18 +420,19 @@ private:
         QueueWork(std::move(item));
     }
 
+    void OnDpiChanged(CWnd window, UINT, UINT, const RECT& bounds) {
+        SetWindowPos(window.handle, nullptr, bounds.left, bounds.top,
+            bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
     void OnSize(CWnd, UINT type, int width, int height) {
         if (!attached_) return;
+        const bool restored = minimized_ && type != SIZE_MINIMIZED;
         minimized_ = type == SIZE_MINIMIZED;
-        if (minimized_ || !width || !height || (static_cast<UINT>(width) == width_ && static_cast<UINT>(height) == height_)) return;
-        QueueSurface(nullptr);
-        attached_ = false;
-        const auto resized = swap_chain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
-        if (FAILED(resized)) {
-            result_ = resized;
-            if (handle) ::DestroyWindow(handle);
-            return;
-        }
+        if (minimized_ || width <= 0 || height <= 0) return;
+        if (!restored && static_cast<UINT>(width) == width_ &&
+            static_cast<UINT>(height) == height_) return;
+        resize_pending_ = true;
         width_ = width;
         height_ = height;
         AttachSurface();
@@ -439,18 +475,17 @@ private:
         const bool frame_matches_surface = attached_ && !minimized_ &&
             frame.width == width_ && frame.height == height_;
         const bool reveal_after_present = window_visible_ || activation_queued_;
-        if (frame_matches_surface) {
+        if (frame_matches_surface && frame.format == WinAndPixelFormatV1::Bgra8) {
             result_ = UploadFrame(frame);
         }
-        // UpdateSubresource has copied the borrowed Android pixel buffer into
-        // the DXGI back buffer. Release the runtime thread before the vsynced
-        // swap-chain Present can wait for the next display refresh.
-        {
-            std::lock_guard lock(work_mutex_);
-            frame_acknowledged_ = true;
-        }
-        // The same condition variable also serves the Looper wake worker.
-        work_ready_.notify_all();
+        // A direct renderer may reuse buffer 0 only after Present rotates it.
+        const auto acknowledge = [this] {
+            {
+                std::lock_guard lock(work_mutex_);
+                frame_acknowledged_ = true;
+            }
+            work_ready_.notify_all();
+        };
         if (!result_ && frame_matches_surface && !activation_queued_) {
             WorkItem resume;
             resume.kind = WorkKind::Activity;
@@ -462,7 +497,14 @@ private:
             if (frame_matches_surface) {
                 const auto presented = swap_chain_->Present(1, 0);
                 if (FAILED(presented)) result_ = presented;
-                else if (!window_visible_ && reveal_after_present) {
+                if (SUCCEEDED(presented) && resize_pending_) {
+                    resize_pending_ = false;
+                    std::fprintf(stderr, "[WinAnd host] Presented resized Activity %ux%u via %s\n",
+                        width_, height_, frame.format == WinAndPixelFormatV1::CompositionBackBuffer
+                            ? "DirectComposition" : "software");
+                    std::fflush(stderr);
+                }
+                if (SUCCEEDED(presented) && !window_visible_ && reveal_after_present) {
                     const auto committed = composition_->Commit();
                     if (FAILED(committed)) {
                         result_ = committed;
@@ -475,6 +517,7 @@ private:
                 }
             }
         }
+        acknowledge();
         if (result_ && handle) ::DestroyWindow(handle);
     }
 
@@ -506,6 +549,11 @@ private:
         if (!attached_ || !runtime_ready_) return;
         WorkItem item;
         item.kind = WorkKind::Input;
+        flags &= ~0x1e000000U;
+        if (GetKeyState(VK_SHIFT) < 0) flags |= 1u << 25;
+        if (GetKeyState(VK_MENU) < 0) flags |= 1u << 26;
+        if (GetKeyState(VK_CONTROL) < 0) flags |= 1u << 27;
+        if (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) flags |= 1u << 28;
         item.input = {kind, point.x, point.y, value, flags};
         QueueWork(std::move(item));
     }
@@ -529,18 +577,26 @@ private:
         SendInput(WinAndInputKindV1::PointerLeave, last_pointer_, 0, 0);
     }
 
-    void OnLButtonDown(CWnd window, UINT flags, int x, int y) {
-        SetCapture(window.handle);
-        pointer_capture_active_ = true;
-        last_pointer_ = {x, y};
-        SendButton(flags, x, y, 1);
+    std::optional<LRESULT> OnPointer(CWnd window, UINT message, UINT id) {
+        using Kind = WinAndInputKindV1;
+        if (message == WM_POINTERCAPTURECHANGED) {
+            SendInput(Kind::TouchCancel, {}, static_cast<int>(id), 0);
+            return std::nullopt;
+        }
+        POINTER_INFO info{};
+        if (!GetPointerInfo(id, &info) || info.pointerType != PT_TOUCH) return std::nullopt;
+        POINT point = info.ptPixelLocation;
+        const bool cancel = (info.pointerFlags & POINTER_FLAG_CANCELED) ||
+            !ScreenToClient(window.handle, &point);
+        const auto kind = cancel ? Kind::TouchCancel :
+            message == WM_POINTERDOWN ? Kind::TouchDown :
+            message == WM_POINTERUP ? Kind::TouchUp : Kind::TouchMove;
+        SendInput(kind, point, static_cast<int>(id), 0);
+        return 0; // Consume touch to prevent Windows promoting it to a second mouse click.
     }
-    void OnLButtonUp(CWnd window, UINT flags, int x, int y) {
-        last_pointer_ = {x, y};
-        pointer_capture_active_ = false;
-        SendButton(flags, x, y, -1);
-        if (GetCapture() == window.handle) ReleaseCapture();
-    }
+
+    void OnLButtonDown(CWnd, UINT flags, int x, int y) { SendButton(flags, x, y, 1); }
+    void OnLButtonUp(CWnd, UINT flags, int x, int y) { SendButton(flags, x, y, -1); }
     void OnLButtonDblClk(CWnd window, UINT flags, int x, int y) {
         OnLButtonDown(window, flags, x, y);
     }
@@ -555,7 +611,16 @@ private:
     void OnMButtonUp(CWnd, UINT flags, int x, int y) { SendButton(flags, x, y, -3); }
 
     void SendButton(UINT flags, int x, int y, int button) {
-        SendInput(WinAndInputKindV1::PointerButton, {x, y}, button, flags);
+        if (button > 0 && !pointer_capture_active_) {
+            SetCapture(handle);
+            pointer_capture_active_ = GetCapture() == handle;
+        }
+        last_pointer_ = {x, y};
+        SendInput(WinAndInputKindV1::PointerButton, last_pointer_, button, flags);
+        if (button < 0 && !(flags & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) {
+            pointer_capture_active_ = false;
+            if (GetCapture() == handle) ReleaseCapture();
+        }
     }
 
     void OnMouseWheel(CWnd window, UINT flags, short delta, POINT point) {
@@ -569,7 +634,19 @@ private:
     void OnKeyDown(CWnd, UINT key, UINT repeat, UINT flags) { SendKey(key, repeat, flags); }
     void OnKeyUp(CWnd, UINT key, UINT repeat, UINT flags) { SendKey(key, repeat, flags); }
 
+    LRESULT OnSysKeyDown(CWnd window, UINT key, UINT repeat, UINT flags) {
+        SendKey(key, repeat, flags);
+        return DefWindowProcW(window.handle, WM_SYSKEYDOWN, key, MAKELPARAM(repeat, flags));
+    }
+    LRESULT OnSysKeyUp(CWnd window, UINT key, UINT repeat, UINT flags) {
+        SendKey(key, repeat, flags);
+        return DefWindowProcW(window.handle, WM_SYSKEYUP, key, MAKELPARAM(repeat, flags));
+    }
+
     void SendKey(UINT key, UINT repeat, UINT flags) {
+        if (key == VK_SHIFT) key = MapVirtualKeyW(flags & 0xff, MAPVK_VSC_TO_VK_EX);
+        if (key == VK_CONTROL) key = (flags & KF_EXTENDED) ? VK_RCONTROL : VK_LCONTROL;
+        if (key == VK_MENU) key = (flags & KF_EXTENDED) ? VK_RMENU : VK_LMENU;
         SendInput(WinAndInputKindV1::Key, {}, static_cast<int>(key), MAKELONG(repeat, flags));
     }
 
@@ -598,6 +675,8 @@ private:
                 if (copied == byte_count) {
                     for (const auto character : result)
                         SendInput(WinAndInputKindV1::Text, {}, static_cast<int>(character), 0);
+                    // DefWindowProc would promote the same result to WM_IME_CHAR.
+                    return 0;
                 }
             } catch (...) {
             }
@@ -625,6 +704,7 @@ private:
     bool attached_ = false;
     bool active_ = false;
     bool minimized_ = false;
+    bool resize_pending_ = false;
     bool closed_ = false;
     bool runtime_ready_ = false;
     bool window_visible_ = false;

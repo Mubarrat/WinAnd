@@ -20,9 +20,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check ART build script helpers
         run: |
-          for script in scripts/build-art-wsl.sh scripts/aosp-projects.sh scripts/test-aosp-projects.sh scripts/aosp-build-workarounds.sh scripts/test-aosp-build-workarounds.sh; do
+          for script in scripts/build-art-wsl.sh scripts/aosp-projects.sh scripts/test-aosp-projects.sh scripts/aosp-build-workarounds.sh scripts/test-aosp-build-workarounds.sh scripts/test-art-patch-format.sh; do
             bash -n "$script"
           done
+          bash scripts/test-art-patch-format.sh
           bash scripts/test-aosp-projects.sh
           bash scripts/test-aosp-build-workarounds.sh
       - name: Build patched libart.so and dex2oat

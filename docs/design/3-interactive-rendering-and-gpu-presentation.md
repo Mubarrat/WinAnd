@@ -7,12 +7,10 @@ passes. `art_interaction` dispatches “Add a new location,” launches
 `SearchActivity`, observes a changed software-frame fingerprint, and records a
 newer Choreographer `doFrame`. The detached software fallback dispatches to
 DecorView when ViewRootImpl has no input pipeline; it does not create or
-exercise a native Android `InputChannel`. The focused interaction test passed
-three consecutive runs and the full Windows Debug CTest suite passes 61/61.
+exercise a native Android `InputChannel`. The interaction test checks dispatch of all three mouse hover actions.
 Idle mouse motion now maps to `ACTION_HOVER_ENTER`, `ACTION_HOVER_MOVE`, and
-`ACTION_HOVER_EXIT` and uses the existing generic-motion dispatch path. The
-state mapping regression passes; a live application hover test is not yet
-present. Wheel, keyboard, character, IME, and general window lifecycle coverage
+`ACTION_HOVER_EXIT` and uses the existing generic-motion dispatch path. The host also forwards up to 16 touch contacts, preserving IDs and
+encoding the changed index for pointer down and up. Touch pressure is synthetic. Wheel, keyboard, character, IME, and general window lifecycle coverage
 remains incomplete.
 
 The native host creates its HWND and DirectComposition resources hidden while
@@ -40,8 +38,14 @@ into a host-created BGRA texture, then verifies the host can enqueue a GPU copy
 and poll completion; test-only staging readback confirms the expected color.
 The fixture also renders on a worker while the host queues D3D copies on the
 same immediate context with `ID3D11Multithread` protection enabled; it passed
-ten consecutive focused runs. WinAnd's production host has not yet enabled
-and verified this protection for its runtime/window pipeline. `ArtLibraries` has
+ten consecutive focused runs. The host enables immediate-context protection when available.
+The guest EGL fixture draws directly into buffer zero of a composition swap
+chain for three presents, then verifies that resize succeeds. The `guest_angle_window` test runs the guest ELF through the actual
+Win32 host and checks three presents. The `direct_composition` test exercises
+the same frame contract with D3D11 alone. A `CompositionBackBuffer` frame has no pixel pointer, stride
+or byte count. The host skips upload and acknowledges after Present. Surface
+detach and resize are serialized on the runtime worker. The Activity renderer
+still returns `Bgra8` frames and takes the software upload path. `ArtLibraries` has
 an explicit ANGLE-first policy for supported `libhwui.so` EGL/GLES imports when
 GPU provider mode is enabled. Unsupported graphics imports fail rather than
 mixing providers; software mode and other importers retain guest dependency and
@@ -49,8 +53,7 @@ Bionic precedence. Production GPU provider mode remains disabled until the
 native-window and complete HWUI paths are ready. GPU-requesting sessions
 initialize ANGLE against the host device after the surface callback. The bridge
 does not replace Android's exported `libEGL.so` API; full EGL/GLES forwarding,
-Android native-window integration, HWUI rendering, and DirectComposition host
-presentation are not implemented.
+Android native-window integration, and HWUI rendering remain incomplete.
 The staged Android 17 `libhwui.so` has 139 distinct dynamic EGL/GLES imports;
 32 currently map to typed bridge wrappers and 107 remain unsupported. Missing
 calls include window-surface creation, native-client-buffer/fence APIs, and

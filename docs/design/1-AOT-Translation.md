@@ -181,7 +181,7 @@ plan or the existing FS and GS recovery mechanisms.
 The disassembly-based preparation is not a proof that every executable
 byte is reachable code or that all runtime-generated instructions have been
 identified. Guest JIT code and self-modifying code need separate treatment.
-ART currently starts with `-Xint`. AOSP's x86-64 JIT emits GS-relative thread
+Unpatched ART starts with `-Xint`. AOSP's x86-64 JIT emits GS-relative thread
 accesses, including runtime entry-point and exception-state accesses. Staged
 ELF thunk records do not cover executable memory emitted after startup, and
 the Bionic `mprotect` path is not a JIT publication translator. ART's
@@ -194,7 +194,7 @@ removing `-Xint` before adding a runtime code-cache publication hook, a
 validated decoder/translator, and regression coverage would allow generated
 code to read or write Windows' GS-based TEB instead of guest ART thread state.
 Generated-code syscall sites also need explicit translation and verification.
-The JIT remains disabled until these paths are implemented. Enabling JIT alone
+The patched ART build offers a separate opt-in app JIT path. Enabling JIT alone
 would not eliminate cold class-loading time because compilation is triggered
 after methods become hot.
 
@@ -218,11 +218,15 @@ thread base from WinAnd Bionic's `FS:[88]` slot and addresses fields relative
 to that pointer. The slot is updated by the existing guest `ARCH_SET_GS`
 implementation and is also the source for the existing GS thunks.
 
-The opt-in output requires WinAnd's hardware FS path and the matching TLS
-slot layout. AOT products using this ABI must be kept separate from ordinary
-Android OAT products and excluded from runtimes that cannot provide that
-layout. The runtime does not yet select this mode, enable JIT, or accept those
-OAT products. The patch does not change prebuilt ART runtime assembly.
+The opt-in output reads the emulated ART GS base from WinAnd Bionic's FS slot.
+It therefore requires the matching TLS layout and a runtime FS base that can
+serve that slot. Translator version 3 accepts the aligned FS slot at offset 88
+in both preparation and runtime thunk validation. Older cached app plans
+must be regenerated. With the thunk fallback, the Breezy Weather DAP
+cache-hit test observed a compiled Application constructor and first
+Activity frame. The JIT startup diagnostic confirms configuration only.
+Execution of a JIT-compiled method remains unverified. The
+patch does not change prebuilt ART runtime assembly.
 
 The repository script `scripts/build-art-wsl.sh` syncs a pinned, explicit
 subset of manifest projects for ART, Soong, Bionic, Abseil, GoogleTest headers,
@@ -280,12 +284,18 @@ standard library for host architecture variants, and restores the prebuilt
 blueprint on exit.
 These are target-only build workarounds and known limitations of the sparse
 build; they do not alter the emitted ART library or host compiler binaries.
-The manual GitHub Actions workflow runs the same script. At the pinned ART
+To obtain the compiled files, run `scripts/build-art-wsl.sh` locally from WSL.
+If that build cannot run locally, download the
+`winand-art-prebuilts-<commit>` artifact from the latest successful
+[Patched AOSP ART artifacts workflow](https://github.com/Mubarrat/WinAnd/actions/workflows/art-winand.yml).
+If no usable artifact is available, fork WinAnd, manually dispatch that
+workflow in the fork, and download its artifact. Keep `libart.so`, Linux host
+`dex2oat`, provenance, checksums, and notices from the same artifact together.
+
+At the pinned ART
 revision, `art/NOTICE` is the license text declared in `art/Android.bp`. The
 script checks for it before compiling and copies it under both artifact names
-required by the existing package format. The patched runtime remains unverified until a matching
-staged image passes the Windows launch gates. The current Windows runtime still
-uses interpreter mode.
+required by the existing package format.
 
 Set `WINAND_PATCHED_ART_DIR` to a generated or downloaded artifact directory
 to replace the staged APEX `libart.so`. CMake verifies the pinned manifest and
@@ -293,9 +303,10 @@ patch hashes, verifies both x86-64 ELF files and their checksums, and includes
 the replacement hash in the prepared-tree cache key. It then generates the
 regular packed binary plans for the replacement library. The Linux host
 `dex2oat` is copied to `winandsys/aosp-tools/linux-x86/` for manual WSL use;
-Windows does not execute it, and WinAnd does not yet invoke it to compile APK
-DEX files. Matching the artifact's ART revision with the staged Android
-framework image remains necessary for runtime compatibility.
+Windows does not execute this host binary. The first-launch app optimizer
+invokes the Android x86-64 `dex2oat64` staged in WinAndSys. Matching the
+artifact's ART revision with the staged Android framework image remains
+necessary for runtime compatibility.
 
 ### Stock ART OAT loading status
 
@@ -341,11 +352,8 @@ them mapped; the next launch validates the cache and installs its files before
 ART starts. Shutdown cancels active guest-tool processes and leaves the
 interpreter app running if background preparation fails. The opt-in Breezy DAP
 gate verifies first-frame-before-generation and then a cache-hit launch. The
-cache-hit artifact is validated and retained, but is not exposed to ART while
-the runtime forces `-Xint`: the guest ELF loader would otherwise spend several
-hundred milliseconds translating more than one million OAT TLS sites for code
-that cannot execute. Loading becomes eligible after translated boot-image support enables
-compiled execution. Generation is opt-in; interpreter mode remains the default
+patched ART cache-hit test checks that ART executed a compiled app method.
+Generation is opt-in; interpreter mode remains the default
 and fallback when generation fails. The default cache root
 is under `%LOCALAPPDATA%\WinAnd\data`; app configuration can select another
 writable location. Cache identity includes ordered APK hashes, staged system
@@ -374,21 +382,12 @@ read barriers disabled while the Windows ART runtime uses them; compilation
 falls back to imageless mode. This is consistent with an AOSP boot image built
 for userfaultfd-based CMC while WinAnd's Windows runtime selects CC with read
 barriers when userfaultfd is unavailable. A boot image built for the runtime's
-GC mode is required before compiled boot or app OAT can run. Disabling `-Xint`
-in an earlier Breezy run made system-context initialization fail before the
-app class loader was created.
-The runtime retains prepared app ODEX caches but does not map app ODEX while
-`-Xint` is active. In interpreter mode, cache verification and generation are
-deferred until after the first Activity frame. Two repaired-image AOT DAP gates
-measured first frames at 14.71/15.34 seconds and 7.32/16.67 seconds for
-cache-generation/cache-hit launches, showing substantial host variance rather
-than an established speedup. Both gates pass cache generation and cache-hit
-verification, but compiled app-code execution remains blocked on matching
-boot-image GC configuration and translated boot and generated code. The
-compiler invocation
+GC mode is required for compiled boot code. The patched runtime can
+execute compiled app methods separately while interpreting platform code.
+The compiler invocation
 inspects ordered APK ZIP central directories, passes each code-bearing base or
 split APK as paired `--dex-file` and `--dex-location` arguments, and constructs
-the matching Android `PCL[path:...]` class-loader context. Resource-only APKs
+the Android `PCL[];PCL[]` class-loader context. Resource-only APKs
 are omitted from dex2oat inputs while all ordered APK hashes remain in cache
 identity. Unit tests cover DEX entry detection, resource-only filtering,
 ordering, and malformed ZIPs. The Breezy end-to-end gate still covers one APK;

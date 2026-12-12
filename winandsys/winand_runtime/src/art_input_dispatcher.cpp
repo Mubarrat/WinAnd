@@ -29,7 +29,7 @@ public:
     explicit LocalFrame(void* env) : env_(env) {
         const auto* table = *static_cast<void***>(env_);
         using Push = int (BIONIC_CALL *)(void*, int);
-        active_ = reinterpret_cast<Push>(table[19])(env_, 32) == 0;
+        active_ = reinterpret_cast<Push>(table[19])(env_, 64) == 0;
     }
 
     ~LocalFrame() {
@@ -117,15 +117,6 @@ std::uint64_t UptimeMillis() noexcept {
     if (precise) precise(&ticks);
     else ::QueryUnbiasedInterruptTime(&ticks);
     return static_cast<std::uint64_t>(ticks / 10'000);
-}
-
-int MetaState() {
-    int state = 0;
-    if (::GetKeyState(VK_SHIFT) < 0) state |= 0x00000001;
-    if (::GetKeyState(VK_MENU) < 0) state |= 0x00000002;
-    if (::GetKeyState(VK_CONTROL) < 0) state |= 0x00001000;
-    if (::GetKeyState(VK_LWIN) < 0 || ::GetKeyState(VK_RWIN) < 0) state |= 0x00010000;
-    return state;
 }
 
 bool FinishCall(void* env, std::wstring& error, const wchar_t* message) {
@@ -293,8 +284,18 @@ void Recycle(void* env, void* event, void* event_class) {
 bool ArtInputDispatcher::Dispatch(JavaVmSession& vm, const WinAndInputV1& input,
                                   std::wstring& error) {
     last_used_view_root_raw_dispatch_ = false;
+    last_event_dispatched_ = false;
+    hover_actions_ = 0;
     switch (input.kind) {
     case WinAndInputKindV1::PointerMove:
+        if (!DispatchPointer(vm, input, error)) return false;
+        // The first sample both enters the window and positions the pointer.
+        // Deliver that move even if Windows immediately follows it with a leave.
+        return !(hover_actions_ & (1u << 9)) || DispatchPointer(vm, input, error);
+    case WinAndInputKindV1::TouchDown:
+    case WinAndInputKindV1::TouchMove:
+    case WinAndInputKindV1::TouchUp:
+    case WinAndInputKindV1::TouchCancel:
     case WinAndInputKindV1::PointerButton:
     case WinAndInputKindV1::PointerLeave:
         return DispatchPointer(vm, input, error);
@@ -317,7 +318,20 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
         return false;
     }
     const auto now = UptimeMillis();
-    const auto pointer_event = input.kind == WinAndInputKindV1::PointerButton
+    using Kind = WinAndInputKindV1;
+    using Change = TouchState::Change;
+    TouchFrame touch;
+    const bool is_touch = input.kind >= Kind::TouchDown && input.kind <= Kind::TouchCancel;
+    if (is_touch) {
+        const auto change = input.kind == Kind::TouchDown ? Change::Down :
+            input.kind == Kind::TouchUp ? Change::Up :
+            input.kind == Kind::TouchMove ? Change::Move : Change::Cancel;
+        touch = touch_state_.Update(change, input.value, input.x, input.y, now);
+        if (!touch.count) return true;
+    }
+    const int count = is_touch ? touch.count : 1;
+    const auto pointer_event = is_touch ? MousePointerEvent{touch.action, false, 0, touch.down_time}
+        : input.kind == WinAndInputKindV1::PointerButton
         ? pointer_state_.Button(input.value, now)
         : input.kind == WinAndInputKindV1::PointerLeave
             ? pointer_state_.Leave(now)
@@ -347,8 +361,6 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
         return false;
     }
 
-    auto* properties = NewObject(env, properties_class, properties_constructor, nullptr);
-    auto* coords = NewObject(env, coords_class, coords_constructor, nullptr);
     const auto get_field = reinterpret_cast<GetField>(table[94]);
     auto* id_field = get_field(env, properties_class, "id", "I");
     auto* tool_type_field = get_field(env, properties_class, "toolType", "I");
@@ -356,63 +368,57 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
     auto* y_field = get_field(env, coords_class, "y", "F");
     auto* pressure_field = get_field(env, coords_class, "pressure", "F");
     auto* size_field = get_field(env, coords_class, "size", "F");
-    if (properties && id_field)
-        reinterpret_cast<SetIntField>(table[109])(env, properties, id_field, 0);
-    if (coords && x_field)
-        reinterpret_cast<SetFloatField>(table[111])(env, coords, x_field,
-            static_cast<float>(input.x));
-    if (coords && y_field)
-        reinterpret_cast<SetFloatField>(table[111])(env, coords, y_field,
-            static_cast<float>(input.y));
-    if (coords && pressure_field)
-        reinterpret_cast<SetFloatField>(table[111])(env, coords, pressure_field,
-            pointer_event.generic ? 0.0f : 1.0f);
-    if (coords && size_field)
-        reinterpret_cast<SetFloatField>(table[111])(env, coords, size_field,
-            pointer_event.generic ? 0.0f : 1.0f);
+    if (!FinishCall(env, error, L"Android pointer field lookup failed.") ||
+        !id_field || !tool_type_field || !x_field || !y_field || !pressure_field || !size_field)
+        return false;
     auto* properties_array = reinterpret_cast<NewObjectArray>(table[172])(
-        env, 1, properties_class, nullptr);
+        env, count, properties_class, nullptr);
+    if (!FinishCall(env, error, L"Pointer properties allocation failed.") || !properties_array) return false;
     auto* coords_array = reinterpret_cast<NewObjectArray>(table[172])(
-        env, 1, coords_class, nullptr);
-    if (properties_array)
-        reinterpret_cast<SetObjectArray>(table[174])(env, properties_array, 0, properties);
-    if (coords_array)
-        reinterpret_cast<SetObjectArray>(table[174])(env, coords_array, 0, coords);
-    if (!FinishCall(env, error, L"Android mouse pointer properties could not be initialized.") ||
-        !properties || !coords || !id_field || !tool_type_field || !x_field || !y_field ||
-        !pressure_field || !size_field ||
-        !properties_array || !coords_array) {
-        if (error.empty()) error = L"Android mouse pointer properties are unavailable.";
-        return false;
-    }
-
-    // Windows mouse presses are delivered through View.dispatchTouchEvent by
-    // Android's ViewRootImpl. SOURCE_MOUSE would route ACTION_DOWN/UP through
-    // generic-motion handlers, which Compose click targets do not treat as a
-    // touch gesture. Keep hover events as mouse input and represent an active
-    // primary-button gesture as a finger touch sequence.
-    if (properties && tool_type_field)
-        reinterpret_cast<SetIntField>(table[109])(env, properties, tool_type_field,
-            AndroidPointerToolType(pointer_event));
-    if (!FinishCall(env, error, L"Android mouse pointer tool type could not be initialized.") ||
-        !tool_type_field) {
-        if (error.empty()) error = L"Android mouse pointer tool type is unavailable.";
-        return false;
+        env, count, coords_class, nullptr);
+    if (!FinishCall(env, error, L"Pointer coordinates allocation failed.") || !coords_array) return false;
+    const auto set_int = reinterpret_cast<SetIntField>(table[109]);
+    const auto set_float = reinterpret_cast<SetFloatField>(table[111]);
+    const auto set_element = reinterpret_cast<SetObjectArray>(table[174]);
+    for (int i = 0; i < count; ++i) {
+        auto* properties = NewObject(env, properties_class, properties_constructor, nullptr);
+        if (!FinishCall(env, error, L"Pointer properties creation failed.") || !properties) return false;
+        auto* coords = NewObject(env, coords_class, coords_constructor, nullptr);
+        if (!FinishCall(env, error, L"Pointer coordinates creation failed.") || !coords) return false;
+        const auto& contact = touch.contacts[i];
+        set_int(env, properties, id_field, is_touch ? contact.id : 0);
+        set_int(env, properties, tool_type_field, AndroidPointerToolType(pointer_event));
+        set_float(env, coords, x_field, static_cast<float>(is_touch ? contact.x : input.x));
+        set_float(env, coords, y_field, static_cast<float>(is_touch ? contact.y : input.y));
+        const int action = pointer_event.action & 0xff;
+        const bool lifted = action == 1 || action == 3 ||
+            (action == 6 && (pointer_event.action >> 8) == i);
+        set_float(env, coords, pressure_field, pointer_event.generic || lifted ? 0.0f : 1.0f);
+        set_float(env, coords, size_field, pointer_event.generic ? 0.0f : 1.0f);
+        set_element(env, properties_array, i, properties);
+        set_element(env, coords_array, i, coords);
+        if (!FinishCall(env, error, L"Android pointer initialization failed.")) return false;
     }
     JValue event_arguments[15]{};
     event_arguments[0].value.j = static_cast<long long>(pointer_event.down_time);
     event_arguments[1].value.j = static_cast<long long>(now);
     event_arguments[2].value.i = pointer_event.action;
-    event_arguments[3].value.i = 1;
+    event_arguments[3].value.i = count;
     event_arguments[4].value.l = properties_array;
     event_arguments[5].value.l = coords_array;
-    event_arguments[6].value.i = MetaState();
+    event_arguments[6].value.i = AndroidMetaState(input.modifiers);
     event_arguments[7].value.i = pointer_event.generic ? pointer_event.button_state : 0;
     event_arguments[8].value.f = 1.0f;
     event_arguments[9].value.f = 1.0f;
     event_arguments[10].value.i = -1; // Virtual mouse device.
     event_arguments[12].value.i = AndroidPointerSource(pointer_event);
     auto* event = CallStaticObject(env, motion_class, obtain, event_arguments);
+    if (event && pointer_event.action_button) {
+        auto* set_button = GetMethod(env, motion_class, "setActionButton", "(I)V");
+        JValue button[1]{};
+        button[0].value.i = pointer_event.action_button;
+        if (set_button) CallVoid(env, event, set_button, button);
+    }
     if (!FinishCall(env, error, L"Android could not construct a mouse MotionEvent.") || !event) {
         Recycle(env, event, motion_class);
         if (error.empty()) error = L"Android could not construct a mouse MotionEvent.";
@@ -442,7 +448,10 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
     if (!has_root_input) Recycle(env, event, motion_class);
     last_event_dispatched_ = true;
 
-    if (input.kind == WinAndInputKindV1::PointerButton && input.value == -1) {
+    if (pointer_event.generic && (pointer_event.action == 9 || pointer_event.action == 7 ||
+                                  pointer_event.action == 10))
+        hover_actions_ |= 1u << pointer_event.action;
+    if (!pointer_event.generic && pointer_event.action == 1) {
         const auto module = ::GetModuleHandleW(L"libbionic-win.dll");
         using TakeActivityLaunch = int (BIONIC_CALL *)(wchar_t*, uint32_t,
                                                        wchar_t*, uint32_t);
@@ -547,7 +556,7 @@ bool ArtInputDispatcher::DispatchWheel(JavaVmSession& vm, const WinAndInputV1& i
     arguments[3].value.i = 1;
     arguments[4].value.l = properties_array;
     arguments[5].value.l = coords_array;
-    arguments[6].value.i = MetaState();
+    arguments[6].value.i = AndroidMetaState(input.modifiers);
     arguments[8].value.f = 1.0f;
     arguments[9].value.f = 1.0f;
     arguments[10].value.i = -1; // Virtual mouse device.
@@ -593,7 +602,7 @@ bool ArtInputDispatcher::DispatchKey(JavaVmSession& vm, const WinAndInputV1& inp
     if (input.kind == WinAndInputKindV1::Text)
         return DispatchText(vm, input, error);
 
-    const auto meta_state = MetaState();
+    const auto meta_state = AndroidMetaState(input.modifiers);
     constexpr int meta_ctrl_alt = 0x00001002;
     if (IsTextProducingKey(input.value) && !(meta_state & meta_ctrl_alt) &&
         !(meta_state & 0x00010000))

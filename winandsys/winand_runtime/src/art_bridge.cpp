@@ -1639,8 +1639,8 @@ std::optional<PreparedAppOat> PrepareAppOat(
     identity.runtime_sha256 = winand::runtime::Sha256FileHex(art);
     identity.compiler_sha256 = winand::runtime::Sha256FileHex(compiler);
     identity.compiler_options = L"x86_64;speed;" + compiler_inputs.class_loader_context +
-        L";boot-image=x86_64/boot.art;translator=1";
-    identity.translator_version = 1;
+        L";boot-image=x86_64/boot.art;winand-fs-tls=1;translator=3";
+    identity.translator_version = 3;
     const auto key = winand::runtime::ComputeAppOatCacheKey(identity);
     const auto expected_oat = [&] {
         return apk_paths.front().parent_path() / L"oat" / L"x86_64" /
@@ -1689,10 +1689,10 @@ std::optional<PreparedAppOat> PrepareAppOat(
         L"--compiler-filter=speed", L"--class-loader-context=" + compiler_inputs.class_loader_context,
         L"--runtime-arg", L"-Xms64m", L"--runtime-arg", L"-Xmx512m",
         L"--runtime-arg", winand::decode_text(*boot_class_path),
-        L"6", L"ANDROID_ROOT=/system", L"ANDROID_DATA=/data",
+        L"7", L"ANDROID_ROOT=/system", L"ANDROID_DATA=/data",
         L"ANDROID_ART_ROOT=/apex/com.android.art",
         L"WINAND_SYSTEM=" + system.wstring(), L"WINAND_DATA=" + data_root.wstring(),
-        L"TMPDIR=/data/local/tmp"};
+        L"TMPDIR=/data/local/tmp", L"WINAND_ART_EMIT_FS_TLS=1"};
     compiler_arguments.insert(compiler_arguments.end(), compiler_tail.begin(), compiler_tail.end());
     if (::RunWindowsTool(runtime_folder / L"winand_aot_worker.exe", compiler_arguments,
                          30 * 60 * 1000, temporary / L"dex2oat.log", cancelled) != 0) {
@@ -2018,6 +2018,8 @@ struct ArtSession {
     std::unique_ptr<winand::runtime::JavaVmSession> vm;
     std::optional<WinAndSurfaceV1> surface;
     bool graphics_requested = false;
+    bool direct = false;
+    unsigned hover_actions = 0;
     std::unique_ptr<winand::runtime::ArtSoftwareRenderer> software_renderer;
     std::unique_ptr<winand::runtime::ArtInputDispatcher> input_dispatcher;
     std::optional<PendingAppOat> pending_app_oat;
@@ -2072,18 +2074,15 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
         }
         const auto graphics_mode = winand::runtime::GraphicsModeFromAppConfig(*app_config);
         runtime->graphics_requested = graphics_mode == winand::runtime::AppGraphicsMode::gpu;
-        // The current runtime has no Win32-compatible EGL/GLES interop backend.
-        // GPU is the per-app default; an explicit software setting skips GPU selection.
-        constexpr bool win32_gpu_backend_available = false;
-        const bool use_software = graphics_mode ==
-                winand::runtime::AppGraphicsMode::software || !win32_gpu_backend_available;
-        const auto requested_mode = graphics_mode ==
-                winand::runtime::AppGraphicsMode::gpu ? L"gpu" : L"software";
+#ifdef WINAND_ANGLE_HWUI
+        runtime->graphics_requested = runtime->graphics_requested &&
+            ::GetEnvironmentVariableW(L"WINAND_HWUI", nullptr, 0) != 0;
+#else
+        runtime->graphics_requested = false;
+#endif
         RecordDiagnostic(L"graphics.mode.selected", L"graphics.initialization", L"information",
-            L"requested=" + std::wstring(requested_mode) + L"; active=" +
-            (use_software ? L"software" : L"gpu") +
-            (win32_gpu_backend_available ? L"; GPU backend available" :
-                L"; Win32 EGL/GLES backend unavailable, software fallback selected"));
+            runtime->graphics_requested ? L"requested=gpu; HWUI pending"
+                                        : L"requested=software; active=software");
         const auto& system = runtime->system;
         const auto app_identity = ReadAndroidPackageIdentity(guest->host_exe, guest->app_metadata);
         if (!app_identity.package_id.empty() && !app_identity.launcher_activity.empty()) {
@@ -2134,9 +2133,11 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 BridgeDirectory() / L"angle");
             runtime->libraries = std::make_unique<ArtLibraries>(system, runtime->library_dirs,
                 std::filesystem::path{}, nullptr, runtime->graphics_bridge.get(),
-                !use_software, false,
+                runtime->graphics_requested, runtime->graphics_requested,
                 winand::runtime::ElfWorkerLimitFromAppConfig(*app_config).value_or(16));
             auto& libraries = *runtime->libraries;
+            const auto optimization = winand::runtime::OptimizationFromAppConfig(*app_config);
+            std::optional<std::future<std::optional<PreparedAppOat>>> app_oat_preflight;
             std::exception_ptr app_library_extraction_failure;
             const auto app_library_extraction_started = std::chrono::steady_clock::now();
             std::jthread app_library_extraction([&] {
@@ -2153,6 +2154,28 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     std::wstring(succeeded ? L"Prepared APK and native-library sources in " :
                         L"APK and native-library source preparation failed after ") +
                     std::to_wstring(elapsed) + L" ms.");
+                // Validate as soon as the APKs are stable, while the other thread
+                // is still mapping the framework. Join before consuming the future.
+                if (!succeeded) return;
+                try {
+                    if (optimization.aot &&
+                        !app_identity.package_id.empty() && !runtime->app_libraries.apk_paths.empty()) {
+                        const auto cache_root = winand::runtime::ResolveAppOatCacheDirectory(
+                            *app_config, WinAndDataRoot());
+                        const auto apk_paths = runtime->app_libraries.apk_paths;
+                        const auto data_root = WinAndDataRoot();
+                        app_oat_preflight.emplace(std::async(std::launch::async,
+                            [system, runtime_folder = std::filesystem::path(guest->runtime_folder),
+                             cache_root, data_root, apk_paths] {
+                                return PrepareAppOat(system, runtime_folder, cache_root, data_root,
+                                    apk_paths, false, true);
+                            }));
+                        RecordDiagnostic(L"app.oat.cache.preflight.started", L"app.oat.generation",
+                            L"information", L"Checking for a verified app OAT cache entry alongside ART startup.");
+                    }
+                } catch (const std::exception&) {
+                    // The synchronous path below retries and reports the error.
+                }
             });
             const bool fs_hardware = winand_guest_fs_hardware_available();
             RecordDiagnostic(L"runtime.fast_paths.selected", L"art.vm.startup", L"information",
@@ -2212,22 +2235,6 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             app_library_extraction.join();
             if (app_library_extraction_failure)
                 std::rethrow_exception(app_library_extraction_failure);
-            std::optional<std::future<std::optional<PreparedAppOat>>> app_oat_preflight;
-            if (winand::runtime::OptimizationFromAppConfig(*app_config).aot &&
-                !app_identity.package_id.empty() && !runtime->app_libraries.apk_paths.empty()) {
-                const auto cache_root = winand::runtime::ResolveAppOatCacheDirectory(
-                    *app_config, WinAndDataRoot());
-                const auto apk_paths = runtime->app_libraries.apk_paths;
-                const auto data_root = WinAndDataRoot();
-                app_oat_preflight.emplace(std::async(std::launch::async,
-                    [system, runtime_folder = std::filesystem::path(guest->runtime_folder),
-                     cache_root, data_root, apk_paths] {
-                        return PrepareAppOat(system, runtime_folder, cache_root, data_root,
-                            apk_paths, false, true);
-                    }));
-                RecordDiagnostic(L"app.oat.cache.preflight.started", L"app.oat.generation",
-                    L"information", L"Checking for a verified app OAT cache entry alongside ART startup.");
-            }
             stage = L"art.vm.startup";
             RecordDiagnostic(L"art.vm.started", stage, L"information", L"Calling JNI_CreateJavaVM");
             const winand::GuestGsTranslationScope gs;
@@ -2252,7 +2259,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             }
             std::optional<winand::runtime::AppStartup> app_startup;
             std::optional<PreparedAppOat> startup_app_oat;
-            const auto optimization = winand::runtime::OptimizationFromAppConfig(*app_config);
+
             if (optimization.aot &&
                 !app_identity.package_id.empty() && !runtime->app_libraries.apk_paths.empty()) {
                 try {
@@ -2319,9 +2326,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             RecordDiagnostic(activity_resumed ? L"app.activity.resumed" : L"app.activity.unavailable",
                 L"activity.launch", activity_resumed ? L"information" : L"warning", result);
             if (activity_resumed) {
-                if (use_software)
-                    runtime->software_renderer =
-                        std::make_unique<winand::runtime::ArtSoftwareRenderer>();
+                runtime->software_renderer = std::make_unique<winand::runtime::ArtSoftwareRenderer>();
                 runtime->input_dispatcher = std::make_unique<winand::runtime::ArtInputDispatcher>();
             }
             if (!runtime->vm || !context_created)
@@ -2347,18 +2352,28 @@ void WINAPI Surface(void* opaque, const WinAndSurfaceV1* surface) {
     if (!opaque) return;
     auto& runtime = *static_cast<ArtSession*>(opaque);
     if (!surface) {
+        if (runtime.direct && runtime.vm) {
+            const winand::GuestFsScope fs;
+            const winand::GuestGsTranslationScope gs;
+            if (fs.active()) runtime.software_renderer->ReleaseSurface(*runtime.vm);
+            runtime.graphics_bridge->BindComposition(nullptr);
+            runtime.direct = false;
+        }
         runtime.surface.reset();
         return;
     }
     runtime.surface = *surface;
+    // A new swap chain size needs a traversal even with an empty Android queue.
+    runtime.render_invalidated.store(true, std::memory_order_release);
     if (!runtime.graphics_requested || !runtime.graphics_bridge || !surface->d3d11_device)
         return;
     std::wstring error;
     if (runtime.graphics_bridge->Initialize(
             static_cast<ID3D11Device*>(surface->d3d11_device), error)) {
+        runtime.graphics_bridge->BindComposition(static_cast<IDXGISwapChain1*>(surface->dxgi_swap_chain));
+        runtime.direct = true;
         RecordDiagnostic(L"graphics.angle.bridge.initialized", L"graphics.initialization",
-            L"information", L"ANGLE EGL is bound to the host D3D11 device. Android native-window/HWUI "
-            L"surface integration is unavailable; software rendering remains selected.");
+            L"information", L"ANGLE EGL is bound to the host D3D11 device. Starting HWUI.");
     } else {
         RecordDiagnostic(L"graphics.angle.bridge.failed", L"graphics.initialization",
             L"warning", error + L"; software rendering remains selected.");
@@ -2381,6 +2396,13 @@ void WINAPI Input(void* opaque, const WinAndInputV1* input) {
                 runtime.input_error_logged = true;
             }
             return;
+        }
+        const auto new_hover = runtime.input_dispatcher->hover_actions() & ~runtime.hover_actions;
+        for (const unsigned hover : {9u, 7u, 10u}) {
+            if (!(new_hover & (1u << hover))) continue;
+            runtime.hover_actions |= 1u << hover;
+            RecordDiagnostic(L"app.input.hover", L"activity.input", L"information",
+                L"Dispatched mouse hover action=" + std::to_wstring(hover) + L".");
         }
         const auto input_kind = static_cast<std::uint32_t>(input->kind);
         const auto input_bit = input_kind < 32 ? std::uint32_t{1} << input_kind : 0;
@@ -2502,6 +2524,25 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
             runtime.host_wake_pending.exchange(false, std::memory_order_acq_rel))
             return 0;
         render_error.clear();
+        if (runtime.direct) {
+            const auto before = runtime.graphics_bridge->swaps();
+            const bool drawn = runtime.software_renderer->DrawHardware(*runtime.vm,
+                runtime.surface->width, runtime.surface->height, render_error);
+            for (int i = 0; drawn && i < 500 && runtime.graphics_bridge->swaps() == before; ++i)
+                Sleep(1);
+            if (drawn && runtime.graphics_bridge->swaps() != before) {
+                *frame = {nullptr, 0, runtime.surface->width, runtime.surface->height, 0,
+                          WinAndPixelFormatV1::CompositionBackBuffer};
+                RecordDiagnostic(L"app.frame.rendered", L"activity.render", L"information",
+                    L"HWUI direct frame " + std::to_wstring(runtime.graphics_bridge->swaps()) +
+                    L" readbacks=" + std::to_wstring(runtime.graphics_bridge->readbacks()));
+                return 0;
+            }
+            RecordDiagnostic(L"graphics.hwui.failed", L"activity.render", L"warning",
+                L"No HWUI swap. " + render_error);
+            runtime.software_renderer->ReleaseSurface(*runtime.vm);
+            runtime.direct = false;
+        }
         if (!runtime.software_renderer_started_logged) {
             RecordDiagnostic(L"app.software_renderer.started", L"activity.render", L"information",
                 L"The software renderer is starting its first Activity draw.");

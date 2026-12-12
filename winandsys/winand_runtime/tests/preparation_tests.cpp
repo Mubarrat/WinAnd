@@ -95,7 +95,8 @@ BORINGSSL_bcm_text_start:
 guest_code:
 )";
     assembly += unsupported ? "mov %fs:(%rdi), %rax\n" : "mov %fs:0x28, %rax\n";
-    assembly += R"(mov %gs:0x18, %r10
+    assembly += R"(mov %fs:0x58, %r11
+mov %gs:0x18, %r10
 syscall
 ret
 .size guest_code, .-guest_code
@@ -248,8 +249,8 @@ void CheckPreparation(wchar_t **argv) {
                 "Native binary AOT preparation failed");
         const auto tls=Read(library.wstring()+L".winand-tls.bin");
         const auto syscalls=Read(library.wstring()+L".winand-syscalls.bin");
-        Require(tls.starts_with("WATLS002") && tls.size()==112+2*115 &&
-                static_cast<unsigned char>(tls[8])==2 &&
+        Require(tls.starts_with("WATLS002") && tls.size()==112+3*115 &&
+                static_cast<unsigned char>(tls[8])==3 &&
                 syscalls.starts_with("WASYSP01") && syscalls.size()==120+2*24 &&
                 static_cast<unsigned char>(syscalls[16])==1 && static_cast<unsigned char>(syscalls[20])==1 &&
                 !fs::exists(library.wstring()+L".winand-gs.json") &&
@@ -263,7 +264,7 @@ void CheckPreparation(wchar_t **argv) {
         Require(Run(native_prep,{L"aot-plan",nterp_boundary.wstring(),L"--objdump",decoder.wstring()})==0,
                 "Native AOT preparation failed to recover a GS instruction after overlapping prefix bytes");
         const auto nterp_tls=Read(nterp_boundary.wstring()+L".winand-tls.bin");
-        Require(nterp_tls.starts_with("WATLS002") && nterp_tls.size()>112+2*115,
+        Require(nterp_tls.starts_with("WATLS002") && nterp_tls.size()>112+3*115,
                 "Native AOT preparation did not retain the recovered Nterp GS load");
 
         Require(Run(native_prep,{L"fips-plan",library.wstring()})==0,

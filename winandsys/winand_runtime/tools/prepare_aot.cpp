@@ -1,6 +1,7 @@
 #include "native_preparation.h"
 #include "package_file.h"
 #include "guest_fips.h"
+#include "guest_fs_patch.h"
 #include "winand/guest_syscall_fast_path.h"
 #include "aosp_symbol_archive.h"
 
@@ -331,7 +332,8 @@ TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t 
     if (fs) {
         Need(encoding.size() == 9 && encoding[0] == 0x64 &&
              (encoding[1] == 0x48 || encoding[1] == 0x4c) && encoding[2] == 0x8b &&
-             (encoding[3] & 0xc7) == 4 && encoding[4] == 0x25 && encoding[5] <= 80 &&
+             (encoding[3] & 0xc7) == 4 && encoding[4] == 0x25 &&
+             encoding[5] <= winand::elf::kLastGuestFsOffset &&
              encoding[5] % 8 == 0 && !encoding[6] && !encoding[7] && !encoding[8],
              "unsupported guest FS load");
         const unsigned reg = ((encoding[3] >> 3) & 7) | ((encoding[1] & 4) << 1);
@@ -574,7 +576,8 @@ static void AnalyzeFsDecodedLine(std::string_view line, std::span<const char> im
             encoding[1] >= 0xa0 && encoding[1] <= 0xa3) return;
         if (!(encoding.size()==9 && encoding[0]==0x64 &&
               (encoding[1]==0x48 || encoding[1]==0x4c) && encoding[2]==0x8b &&
-              (encoding[3]&0xc7)==4 && encoding[4]==0x25 && encoding[5]<=80 &&
+              (encoding[3]&0xc7)==4 && encoding[4]==0x25 &&
+              encoding[5] <= winand::elf::kLastGuestFsOffset &&
               encoding[5]%8==0 && !encoding[6] && !encoding[7] && !encoding[8])) {
             if (ignore_unsupported) return;
             std::ostringstream message;
@@ -1146,6 +1149,16 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
         const bool syscall = instruction == "syscall";
         if (!syscall && instruction.find("%gs:") == std::string::npos &&
             instruction.find("gs:") == std::string::npos) return;
+        // ART's GS TLS operands are explicit absolute displacements. OAT
+        // methods may also end in inline relative-branch tables; starting a
+        // disassembly at one of those table entries can decode the byte pair
+        // 65 ad (or another GS-prefixed string opcode) as a short LODS/MOVS
+        // instruction. It is data, not a TLS access, and cannot be rewritten
+        // by the fixed-width TLS thunk format.
+        if (sequential_sites && !syscall && code.size() == 2 &&
+            static_cast<uint8_t>(code[0]) == 0x65 &&
+            static_cast<uint8_t>(code[1]) >= 0xa4 &&
+            static_cast<uint8_t>(code[1]) <= 0xaf) return;
         // Method ranges can contain inline literal pools. A real ART GS slot
         // encoding begins with the GS prefix; decoder output that reaches GS
         // after an unrelated segment override is a data-byte interpretation.

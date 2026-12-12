@@ -52,10 +52,10 @@ pipeline remain incomplete.
 | Area | Current result |
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
-| ART and app launch | Staged Android 17 x86-64 ART runs in interpreter mode. The opt-in `runtime.optimization.mode: "aot"` path generates and caches app ODEX/VDEX artifacts with guest `dex2oat64`; cache verification and generation run after the first Activity frame, and ODEX remains unmapped until compiled execution is supported. Ordered code-bearing split APK inputs are passed with a matching `PCL[...]` context; resource-only APKs are omitted from dex2oat while every APK remains bound into cache identity. Input construction is unit-tested, but a code-bearing split APK has not yet passed the end-to-end DAP gate. Compiled app-code execution is not enabled: ART rejects the staged boot OAT because its read-barrier state differs from the Windows runtime, and compiled boot code lacks WinAnd translation. The VM remains in `-Xint` to preserve framework startup. |
-| Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. Idle mouse motion now maps to Android `HOVER_ENTER`/`HOVER_MOVE`/`HOVER_EXIT` via generic-motion dispatch; its mapping regression passes, but a live app hover integration test is not yet present. The detached software fallback dispatches directly to DecorView when ViewRootImpl has no input pipeline; the Breezy click launches location search, produces a changed software frame, and completes a newer Choreographer `doFrame`. `art_first_frame` and `art_interaction` pass. A normal attached ViewRootImpl requires the Android 17 SurfaceControl/BLAST path, which the current WindowSession cannot provide. Native Android `InputChannel` transport, broad input coverage, and full Activity/window lifecycle remain incomplete. Frames still use Bitmap/Canvas and CPU pixel extraction before D3D upload. |
+| ART and app launch | ART creates the VM with app JIT enabled when configured, and the opt-in `runtime.optimization.mode: "aot"` path generates and caches app ODEX/VDEX artifacts after the first Activity frame. A cache-hit launch now selects the executable ODEX and enters a compiled Breezy Weather constructor. The DAP gate reaches the first Activity frame. Boot classes remain interpreted because the staged boot OAT read-barrier state differs from the Windows runtime. JIT startup is observed, but compiled JIT method execution is not yet verified. |
+| Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. Idle mouse motion now maps to Android `HOVER_ENTER`/`HOVER_MOVE`/`HOVER_EXIT` via generic-motion dispatch; the Breezy DAP test checks all three actions. The detached software fallback dispatches directly to DecorView when ViewRootImpl has no input pipeline; the Breezy click launches location search, produces a changed software frame, and completes a newer Choreographer `doFrame`. `art_first_frame` and `art_interaction` pass. A normal attached ViewRootImpl requires the Android 17 SurfaceControl/BLAST path, which the current WindowSession cannot provide. Native Android `InputChannel` transport, broad input coverage, and full Activity/window lifecycle remain incomplete. Frames still use Bitmap/Canvas and CPU pixel extraction before D3D upload. |
 | Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. It also has a tested bounded desktop Section/Event channel and in-memory task/window state, but framework launch/window transactions do not yet use that state. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
-| GPU and JIT | ANGLE chromium_7258#3 can be pinned and optionally staged beside the runtime; a typed EGL/GLES subset is available as an ART unresolved-symbol fallback and passes guest-ELF D3D11 probes. Existing Android `libEGL.so`/GLES exports retain precedence, so this does not forward HWUI rendering calls. Android native-window/HWUI integration and DirectComposition GPU presentation are not implemented, and GPU requests still select software. ART JIT remains disabled because generated code does not yet receive verified WinAnd FS/GS/syscall handling. |
+| GPU and JIT | ANGLE chromium_7258#3 can be pinned and optionally staged beside the runtime; a typed EGL/GLES subset is available as an ART unresolved-symbol fallback and passes guest-ELF D3D11 probes. Existing Android `libEGL.so`/GLES exports retain precedence, so this does not forward HWUI rendering calls. The host accepts direct swap-chain frames. Breezy still uses software because Android native-window and HWUI integration are incomplete. ART reports app JIT enabled when configured, but compiled JIT method execution is not verified; the patched ART cache-hit test executes a compiled Breezy Weather constructor and reaches the first Activity frame. |
 
 See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics), the
 [Binder design](docs/design/2-nt-namespace-binder.md),
@@ -141,9 +141,22 @@ run downloads that subset and can still take time; the exact disk requirement
 for the sparse build has not yet been measured. Existing allowlisted checkouts
 are reinitialized to the pinned Android 17 release manifest and reused;
 `repo init --depth=1` limits
-project history to shallow clones. The manual GitHub Actions
-workflow runs the same sparse build on a selected Linux runner; download its
-`winand-art-prebuilts-*` workflow artifact from the Actions run.
+project history to shallow clones.
+
+The patched files are available in three ways:
+
+1. Run `bash scripts/build-art-wsl.sh` locally from the WinAnd repository root
+   in WSL.
+2. If the local build is unavailable, open the repository's [Patched AOSP ART
+   artifacts workflow](https://github.com/Mubarrat/WinAnd/actions/workflows/art-winand.yml)
+   and download the `winand-art-prebuilts-<commit>` artifact from its latest
+   successful run.
+3. If that artifact is unavailable, fork WinAnd, manually run the same workflow
+   in the fork, and download the artifact from that run.
+
+Each route produces the same versioned artifact set with `libart.so`, Linux
+host `dex2oat`, provenance, checksums, and notices. Keep the files from one
+artifact together so CMake can validate their matching revisions and hashes.
 
 To stage patched ART with the regular Windows build, point CMake at the
 downloaded or locally generated artifact folder. The local build script writes
@@ -159,11 +172,9 @@ CMake verifies the manifest, ART base commit, patch hash, artifact checksums,
 licenses, and x86-64 ELF headers. It substitutes `libart.so` before producing
 the normal packed WinAnd plans and caches. The Linux `dex2oat` executable is
 staged separately under `build/winand/winandsys/aosp-tools/linux-x86/` for use
-from WSL; Windows does not execute this Linux binary. The current runtime still
-starts ART with `-Xint`, so staging patched ART does not enable JIT by itself.
+from WSL; Windows does not execute this Linux binary. By default, ART starts in interpreter mode.
 
-The current launch uses `-Xint`. Enabling ART JIT requires a compatible AOSP
-emitter and verified handling for JIT-generated FS/GS/syscall instructions.
+The patched runtime can opt into app JIT with `runtime.optimization.jit`.
 JIT primarily improves hot methods after warm-up; it does not remove cold
 class-loading work. Native staging also rejects unsupported indexed `%fs`
 instruction forms rather than silently leaving them untranslated.
@@ -267,9 +278,8 @@ integration are not implemented.
 
 Remaining work includes completing Android's InputChannel and
 WindowManager/Surface integration, implementing direct GPU presentation,
-generating and
-translating the Android boot image before enabling compiled app OAT execution,
-and safely translating JIT-generated code before enabling ART JIT. See the
+translating the Android boot image and verifying execution of JIT-compiled
+methods. See the
 [roadmap](docs/ROADMAP.md) for current status and limitations.
 
 

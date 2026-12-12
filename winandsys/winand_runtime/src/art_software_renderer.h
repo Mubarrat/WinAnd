@@ -26,6 +26,9 @@ public:
     bool Render(JavaVmSession& vm, std::uint32_t width, std::uint32_t height,
                 SoftwareFrame& frame, std::wstring& error);
     void Reset(JavaVmSession& vm) noexcept;
+    void ReleaseSurface(JavaVmSession& vm) noexcept;
+    bool DrawHardware(JavaVmSession& vm, std::uint32_t width, std::uint32_t height,
+                      std::wstring& error);
 
 private:
     bool AttachDecorView(JavaVmSession& vm, void* decor_view,
@@ -34,6 +37,10 @@ private:
     bool Resize(JavaVmSession& vm, std::uint32_t width, std::uint32_t height,
                 std::wstring& error);
 
+    bool Draw(JavaVmSession& vm, std::uint32_t width, std::uint32_t height,
+              SoftwareFrame& frame, std::wstring& error, bool hardware);
+    void* surface_ = nullptr;
+    void* surface_texture_ = nullptr;
     void* view_root_ = nullptr;
     void* decor_view_ = nullptr;
     void* bitmap_ = nullptr;

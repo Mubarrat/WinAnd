@@ -10,7 +10,28 @@ void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+void TestTouch() {
+    using winand::runtime::TouchState;
+    using Change = TouchState::Change;
+    TouchState state;
+    Require(!state.Update(Change::Move, 7, 0, 0, 1).count, "Stray move");
+    const auto first = state.Update(Change::Down, 500, 1, 2, 10);
+    Require(first.action == 0 && first.count == 1, "Initial contact");
+    const auto second = state.Update(Change::Down, 7, 3, 4, 20);
+    Require(second.action == 0x105 && second.down_time == 10, "Pointer down index");
+    const auto up = state.Update(Change::Up, 500, 5, 6, 30);
+    Require(up.action == 6 && up.count == 2 && up.contacts[0].x == 5, "Pointer up snapshot");
+    const auto move = state.Update(Change::Move, 7, 8, 9, 40);
+    Require(move.count == 1 && move.contacts[0].id == 1 && move.down_time == 10, "Stable touch ID");
+    Require(state.Update(Change::Down, 11, 1, 2, 42).contacts[1].id == 0, "ID reuse");
+    Require(state.Update(Change::Cancel, 11, 0, 0, 43).action == 3, "Capture loss");
+    Require(!state.Update(Change::Up, 7, 0, 0, 44).count, "Up after cancellation");
+}
+
 void TestKeyCodes() {
+    Require(winand::runtime::AndroidMetaState(0x1e000000u) == 0x11003 &&
+        winand::runtime::AndroidMetaState(0xe1ffffffu) == 0,
+        "Key repeat, scan code or transition flags leaked into Android modifiers");
     using winand::runtime::AndroidKeyCode;
     using winand::runtime::IsTextProducingKey;
     Require(AndroidKeyCode('A') == 29 && AndroidKeyCode('Z') == 54,
@@ -77,6 +98,15 @@ void TestUtf16Input() {
 
 void TestMousePointerState() {
     winand::runtime::MousePointerState pointer;
+    const auto right = pointer.Button(2, 10);
+    const auto middle = pointer.Button(3, 11);
+    const auto right_up = pointer.Button(-2, 12);
+    const auto middle_up = pointer.Button(-3, 13);
+    Require(right.generic && right.action == 11 && right.action_button == 2 &&
+        middle.action_button == 4 && middle.button_state == 6 &&
+        right_up.action == 12 && right_up.button_state == 4 &&
+        middle_up.button_state == 0 && middle_up.down_time == 10 &&
+        !pointer.Button(-3, 14).dispatch, "Mouse button chord lost its action or state");
     const auto hover = pointer.Move(100);
     Require(hover.dispatch && hover.generic && hover.action == 9 &&
         hover.down_time == 0 && hover.button_state == 0 && pointer.hovering(),
@@ -130,6 +160,7 @@ void TestWheelAxes() {
 
 int main() {
     try {
+        TestTouch();
         TestKeyCodes();
         TestKeyDownTimes();
         TestUtf16Input();

@@ -182,7 +182,7 @@ bool FailOnJavaException(void* env, std::wstring_view operation,
     if (!HasException(env)) return false;
     error.assign(L"Android ");
     error.append(operation);
-    error.append(L" raised a Java exception during software rendering.");
+    error.append(L" raised a Java exception during rendering.");
     const auto detail = TakeJavaException(env);
     if (!detail.empty()) {
         error.append(L" ");
@@ -223,7 +223,27 @@ bool CallBoolean(void* env, void* instance, void* method, const JValue* argument
 
 } // namespace
 
+void ArtSoftwareRenderer::ReleaseSurface(JavaVmSession& vm) noexcept {
+    if (!surface_ && !surface_texture_) return;
+    auto* env = vm.env();
+    LocalFrame locals(env);
+    const auto release = [&](void* instance, const char* type, const char* name) {
+        if (!instance || !locals) return;
+        auto* cls = FindClass(env, type);
+        auto* method = cls ? GetMethod(env, cls, name, "()V") : nullptr;
+        if (method) CallVoid(env, instance, method, nullptr);
+        if (HasException(env)) ClearException(env);
+    };
+    release(surface_, "android/view/Surface", "hwuiDestroy");
+    release(surface_, "android/view/Surface", "release");
+    release(surface_texture_, "android/graphics/SurfaceTexture", "release");
+    vm.DeleteGlobalReference(surface_);
+    vm.DeleteGlobalReference(surface_texture_);
+    surface_ = surface_texture_ = nullptr;
+}
+
 void ArtSoftwareRenderer::Reset(JavaVmSession& vm) noexcept {
+    ReleaseSurface(vm);
     if (attached_ && decor_view_ && vm.env()) {
         const auto* table = *static_cast<void***>(vm.env());
         using Find = void* (BIONIC_CALL *)(void*, const char*);
@@ -467,6 +487,17 @@ bool ArtSoftwareRenderer::Resize(JavaVmSession& vm, std::uint32_t width,
 bool ArtSoftwareRenderer::Render(JavaVmSession& vm, std::uint32_t width,
                                  std::uint32_t height, SoftwareFrame& frame,
                                  std::wstring& error) {
+    return Draw(vm, width, height, frame, error, false);
+}
+
+bool ArtSoftwareRenderer::DrawHardware(JavaVmSession& vm, std::uint32_t width,
+                                       std::uint32_t height, std::wstring& error) {
+    SoftwareFrame unused;
+    return Draw(vm, width, height, unused, error, true);
+}
+
+bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint32_t height,
+                               SoftwareFrame& frame, std::wstring& error, bool hardware) {
     frame = {};
     if (!vm.env() || !vm.launcher_activity()) {
         error = L"The ART session has no resumed launcher Activity to render.";
@@ -504,7 +535,7 @@ bool ArtSoftwareRenderer::Render(JavaVmSession& vm, std::uint32_t width,
     if (FailOnJavaException(env, L"View.isAttachedToWindow", error)) return false;
     if (!attached) return true; // Do not draw until Android marks the decor tree attached.
 
-    if (!Resize(vm, width, height, error)) return false;
+    if (!hardware && !Resize(vm, width, height, error)) return false;
 
     const auto* table = *static_cast<void***>(env);
     using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
@@ -519,7 +550,7 @@ bool ArtSoftwareRenderer::Render(JavaVmSession& vm, std::uint32_t width,
     auto* layout = view_class ? GetMethod(env, view_class, "layout", "(IIII)V") : nullptr;
     auto* draw = view_class
         ? GetMethod(env, view_class, "draw", "(Landroid/graphics/Canvas;)V") : nullptr;
-    auto* bitmap_class = FindClass(env, "android/graphics/Bitmap");
+    auto* bitmap_class = hardware ? nullptr : FindClass(env, "android/graphics/Bitmap");
     auto* get_pixels = bitmap_class ? GetMethod(env, bitmap_class, "getPixels",
         "([IIIIIII)V") : nullptr;
     const int exact_mode = 0x40000000;
@@ -547,6 +578,43 @@ bool ArtSoftwareRenderer::Render(JavaVmSession& vm, std::uint32_t width,
     layout_call[3].value.i = static_cast<int>(height);
     if (layout) CallVoid(env, decor_view_, layout, layout_call);
     if (FailOnJavaException(env, L"View.layout", error)) return false;
+    if (hardware) {
+        // Surface's HWUI context owns the RenderNode and HardwareRenderer.
+        // EGL consumes the host back buffer instead of dequeuing Bitmap pixels.
+        auto* surface_class = FindClass(env, "android/view/Surface");
+        if (!surface_class || !draw) return false;
+        if (!surface_) {
+            using New = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
+            const auto create = reinterpret_cast<New>(table[30]);
+            auto* texture_class = FindClass(env, "android/graphics/SurfaceTexture");
+            auto* init = texture_class ? GetMethod(env, texture_class, "<init>", "(Z)V") : nullptr;
+            JValue args[2]{};
+            auto* texture = init ? create(env, texture_class, init, args) : nullptr;
+            if (FailOnJavaException(env, L"SurfaceTexture", error) || !texture) return false;
+            surface_texture_ = vm.NewGlobalReference(texture);
+            auto* resize = GetMethod(env, texture_class, "setDefaultBufferSize", "(II)V");
+            args[0].value.i = width;
+            args[1].value.i = height;
+            if (resize) CallVoid(env, texture, resize, args);
+            if (FailOnJavaException(env, L"setDefaultBufferSize", error) || !resize) return false;
+            init = GetMethod(env, surface_class, "<init>", "(Landroid/graphics/SurfaceTexture;)V");
+            args[0].value.l = texture;
+            auto* surface = init ? create(env, surface_class, init, args) : nullptr;
+            if (FailOnJavaException(env, L"Surface", error) || !surface) return false;
+            surface_ = vm.NewGlobalReference(surface);
+            if (!surface_ || !surface_texture_) return false;
+        }
+        auto* lock = GetMethod(env, surface_class, "lockHardwareCanvas", "()Landroid/graphics/Canvas;");
+        auto* canvas = lock ? CallObject(env, surface_, lock, nullptr) : nullptr;
+        if (FailOnJavaException(env, L"lockHardwareCanvas", error) || !canvas) return false;
+        JValue args[1]{};
+        args[0].value.l = canvas;
+        CallVoid(env, decor_view_, draw, args);
+        if (FailOnJavaException(env, L"View.draw(HardwareCanvas)", error)) return false;
+        auto* post = GetMethod(env, surface_class, "unlockCanvasAndPost", "(Landroid/graphics/Canvas;)V");
+        if (post) CallVoid(env, surface_, post, args);
+        return !FailOnJavaException(env, L"unlockCanvasAndPost", error) && post;
+    }
     JValue draw_call[1]{};
     draw_call[0].value.l = canvas_;
     if (draw) CallVoid(env, decor_view_, draw, draw_call);

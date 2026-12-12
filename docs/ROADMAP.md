@@ -23,10 +23,12 @@ plans include mode-specific integrity hashes. APK-to-EXE builds embed prepared
 application-native artifacts, and packaged startup loads supported x86-64 APK
 libraries through the ELF loader. An opt-in WinAndSys first-launch path runs
 Android-target `dex2oat64`, publishes a content-keyed ODEX/VDEX cache, and
-defers cache verification and generation until after the first Activity frame.
-App ODEX mapping is deferred while ART remains in `-Xint`, so compiled app
-methods are not yet executed;
-the staged boot VDEX aliases are restored when filesystem extraction omits
+defers generation until after the first Activity frame. With patched ART,
+a cache hit verifies the ODEX before startup. The Breezy test observed a
+compiled constructor and the first Activity frame with FS slot 88 translated.
+JIT startup is reported when configured, while
+compiled JIT method execution remains unverified. The staged boot VDEX aliases
+are restored when filesystem extraction omits
 Android's symlinks. ART still rejects the image OAT because its read-barrier
 state differs from the Windows runtime, and its compiled boot code lacks
 WinAnd translation. See the [native translation design](design/1-AOT-Translation.md)
@@ -93,13 +95,7 @@ Windows host took 19.99 seconds to first frame: ART and framework ELF loading
 took 1.36 and 4.63 seconds, VM creation 2.64 seconds, main-thread setup 1.63
 seconds, and app class/lifecycle startup 4.78 seconds. A cached OAT took about
 0.8 seconds in the ELF loader even though ART was in `-Xint`; its translation
-covered 1.13 million GS/TLS sites in 344 ms. Cache hits are now validated but
-not mapped until compiled
-execution is enabled. Cache verification is now also deferred until after the
-first Activity frame because interpreter mode cannot consume the artifact.
-These timings vary with host load and do not demonstrate compiled app execution:
-ART still runs with `-Xint`, so native boot-image and generated-code
-translation remain the main requirements for materially faster cold starts.
+covered 1.13 million GS/TLS sites in 344 ms. These historical interpreter timings vary with host load.
 An exploratory 32-worker profile mapped the framework in 2.70–2.75 seconds,
 within the earlier 16-worker range, so the default remains 16.
 The ART ELF profile now reports plan validation time from worker start and
@@ -149,8 +145,8 @@ for that GC mode.
    normal attached ViewRootImpl input and rendering.
 2. **Present Android HWUI through ANGLE and D3D11.** Validate the guest EGL/GLES
    ABI bridge, pin and stage Windows ANGLE, implement host-backed native-window
-   buffers, and present D3D resources without CPU readback. ANGLE is not staged
-   in the current build, so GPU requests still select software. SurfaceComposer
+   buffers, and present D3D resources without CPU readback. The guest EGL fixture draws directly
+   into a composition swap chain. Activity rendering still uses software. SurfaceComposer
    returns client and limited layer Binder identities, but WindowSession still
    supplies no SurfaceControl or GraphicBufferProducer. Preserve the software
    fallback while completing the Android window/input contracts.
@@ -167,10 +163,8 @@ for that GC mode.
    two-launch sequence. Ordered code-bearing split APKs and matching
    class-loader context are implemented
    and unit-tested; the end-to-end gate still uses a single APK. The compiler
-   and cache path is opt-in. ART still runs in `-Xint`, so app ODEX files remain
-   cached but are not mapped. Remaining work is translating the
-   Android boot image and generated code before compiled app execution can be
-   enabled. See the [AOT design](design/1-AOT-Translation.md).
+   and cache path is opt-in. Patched ART can execute cached app ODEX while
+   keeping the platform interpreted. See the [AOT design](design/1-AOT-Translation.md).
 5. **Reduce cold startup time.** With APK/native source staging overlapped with
    ART/framework loading, three interpreter DAP runs reached their first frame
    in 11.09–11.62 seconds; the opt-in AOT gate measured 10.05 seconds cold and
@@ -183,13 +177,13 @@ for that GC mode.
    and reducing framework/lifecycle work. Enabling JIT alone is not a
    cold-start fix and remains blocked on boot-image and generated-code
    translation.
-6. **Build and enable patched ART JIT safely.** A pinned WSL build script and
-   manual GitHub Actions workflow are in place to produce the patched x86-64
-   `libart.so` and Linux-host `dex2oat`; CMake can validate and stage those
-   artifacts. The Soong build and runtime selection are not verified yet. WinAnd still
-   starts ART in interpreter mode; generated code needs verified FS/GS/syscall
-   behavior and publication-time integrity checks before JIT is enabled. See
-   the [AOT design](design/1-AOT-Translation.md) for provenance and limits.
+6. **Make patched ART AOT and JIT execution safe.** A pinned WSL build script
+   and manual GitHub Actions workflow produce the patched x86-64 `libart.so`
+   and Linux-host `dex2oat`; CMake validates and stages those artifacts. The
+   cache-hit test executes a compiled Breezy constructor and renders a frame.
+   Verify compiled JIT method dispatch and measure repeated launches. See the
+   [AOT design](design/1-AOT-Translation.md) for artifact retrieval and current
+   limitations.
 7. **Expand compatibility from observed app needs.** Add Binder services,
    framework behavior, input, storage, and rendering APIs as compatibility
    tests expose requirements. Current service handlers and framework behavior
@@ -258,6 +252,10 @@ The intended mouse behavior includes:
 - Smooth scrolling.
 - Drag-and-drop where supported.
 - Appropriate mouse-button semantics.
+
+The host routes up to 16 simultaneous touch contacts into Android
+MotionEvents. Mapping tests cover pointer ID reuse, action indices and
+cancellation. Physical touchscreen testing remains outstanding.
 
 Touchscreen input should retain Android touch behavior, including taps, swipes, pinch gestures, and multitouch interactions.
 
@@ -715,11 +713,8 @@ normal window/taskbar icon slots. DirectComposition initialization overlaps ART
 startup, and the worker waits for a surface before requesting a frame. During package startup,
 all syscall plans from the same APK share one source hash calculation and
 still check their individual expected hashes. ART
-still runs with `-Xint`: the AOSP x86-64 JIT emits GS-based
-thread accesses, but generated code does not pass through the staged ELF
-FS/GS/syscall translator. Runtime JIT code publication and verified
-translation are required before enabling JIT. JIT would improve hot-method
-execution after warm-up. Startup diagnostics split app preparation into
+uses the interpreter by default. Patched ART can enable app JIT and execute
+verified app ODEX on a cache hit. Startup diagnostics split app preparation into
 typefaces, class-loader setup, Application binding and callbacks, AndroidX
 initialization, and Activity lifecycle calls. In a recent Debug DevTools
 launch, `LoadLauncherClass` took 2.55 seconds: Activity.onCreate took 1.28
@@ -762,7 +757,8 @@ selected when GPU rendering is unavailable or disabled by setting
 `graphics.renderer` to `"software"` in the app's JSONC config. The repository
 pins ANGLE chromium_7258#3 and can optionally stage its x64 runtime DLLs; a
 typed EGL/GLES subset is connected to the ART relocation resolver and passes
-guest-ELF probes. The runtime does not initialize ANGLE for app rendering. It
+guest-ELF probes. The runtime can bind ANGLE to the host device. The direct frame contract
+is exercised by a test engine. It
 still has no Android `ANativeWindow`, gralloc allocator/mapper, BufferQueue, or
 complete EGL/GLES implementation that renders Android HWUI into a D3D texture. The legacy
 Bitmap fallback now skips `ViewRootImpl`'s eager hardware allocator

@@ -34,6 +34,23 @@ struct MsgTraits {
     template<class Impl> static constexpr bool CanHandle = false;
 };
 
+template<UINT Message>
+struct PointerMessage {
+    template<class Impl>
+    static constexpr bool CanHandle = requires(Impl& impl, CWnd window, UINT id) {
+        impl.OnPointer(window, Message, id);
+    };
+
+    static std::optional<LRESULT> Dispatch(auto& impl, CWnd window, WPARAM word, LPARAM) noexcept {
+        return impl.OnPointer(window, Message, GET_POINTERID_WPARAM(word));
+    }
+};
+
+template<> struct MsgTraits<WM_POINTERDOWN> : PointerMessage<WM_POINTERDOWN> {};
+template<> struct MsgTraits<WM_POINTERUPDATE> : PointerMessage<WM_POINTERUPDATE> {};
+template<> struct MsgTraits<WM_POINTERUP> : PointerMessage<WM_POINTERUP> {};
+template<> struct MsgTraits<WM_POINTERCAPTURECHANGED> : PointerMessage<WM_POINTERCAPTURECHANGED> {};
+
 // --- Lifecycle & Creation ---
 
 template<>
@@ -933,7 +950,8 @@ using DefaultMessages = MessageList<
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEHWHEEL,
     WM_SETCURSOR, WM_CAPTURECHANGED,
-    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_CHAR,
+    WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP, WM_POINTERCAPTURECHANGED,
+    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_CHAR, WM_IME_COMPOSITION,
     WM_SETFOCUS, WM_KILLFOCUS, WM_ACTIVATE, WM_ENABLE, WM_GETDLGCODE,
     WM_COMMAND, WM_SYSCOMMAND, WM_NOTIFY, WM_DRAWITEM, WM_MEASUREITEM,
     WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_CTLCOLORBTN,

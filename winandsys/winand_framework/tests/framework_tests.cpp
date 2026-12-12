@@ -101,6 +101,16 @@ bool TestEngineWake(const std::filesystem::path& folder) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if ((argc == 3 || argc == 5) && std::wstring_view(argv[1]) == L"--direct") {
+        const WinAndPackageV1 package{L"direct-test.apk", "test", 4};
+        const WinAndGuestV1 guest{argv[0], argv[2], 1, &package, argc - 3, argv + 3, nullptr};
+        winand::framework::Session session;
+        std::wstring error;
+        const int status = session.RunWindow(guest, error);
+        if (status == 43) return 0;
+        std::wcerr << error << L" (" << status << L")\n";
+        return 1;
+    }
     if (argc == 3 && std::wstring_view(argv[1]) == L"--wake")
         return TestEngineWake(argv[2]) ? 0 : 1;
     if (argc != 2)

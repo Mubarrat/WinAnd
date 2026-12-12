@@ -137,21 +137,21 @@ AppOatCompilerInputs BuildAppOatCompilerInputs(
     if (apk_inputs.front().guest_path.empty())
         throw std::runtime_error("The base APK guest path is empty");
     AppOatCompilerInputs result;
-    result.class_loader_context = L"PCL[";
-    bool first = true;
+    // DexClassLoader opens its elements one at a time. On the first base APK,
+    // ART's OpenDexFilesFromOat context therefore contains an empty app
+    // PathClassLoader followed by the empty system PathClassLoader. The input
+    // APKs below are supplied separately as dex2oat inputs and must not be
+    // repeated in the loader context.
+    result.class_loader_context = L"PCL[];PCL[]";
     for (const auto& input : apk_inputs) {
         if (input.guest_path.empty())
             throw std::runtime_error("An APK guest path is empty");
         if (!input.contains_dex) continue;
-        if (!first) result.class_loader_context.push_back(L':');
-        first = false;
-        result.class_loader_context += input.guest_path;
         result.arguments.push_back(L"--dex-file=" + input.guest_path);
         result.arguments.push_back(L"--dex-location=" + input.guest_path);
     }
-    if (first)
+    if (result.arguments.empty())
         throw std::runtime_error("The package APK set does not contain any DEX code");
-    result.class_loader_context.push_back(L']');
     return result;
 }
 

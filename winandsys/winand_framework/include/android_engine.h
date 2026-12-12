@@ -15,11 +15,13 @@ struct WinAndSurfaceV1 {
     std::uint32_t height;
 };
 
-enum class WinAndPixelFormatV1 : std::uint32_t { Bgra8 = 1 };
+enum class WinAndPixelFormatV1 : std::uint32_t { Bgra8 = 1, CompositionBackBuffer = 2 };
 
 // Pixels are owned by the Android engine and remain valid until the next frame
 // callback. The host consumes each returned frame before requesting another.
 struct WinAndFrameV1 {
+    // CompositionBackBuffer means the engine has finished drawing directly
+    // to buffer 0 and released its references. All CPU pixel fields must be zero.
     const void* pixels = nullptr;
     std::uint64_t byte_count = 0;
     std::uint32_t width = 0;
@@ -29,7 +31,8 @@ struct WinAndFrameV1 {
 };
 
 enum class WinAndInputKindV1 : std::uint32_t {
-    PointerMove, PointerButton, Wheel, Key, Text, PointerLeave
+    PointerMove, PointerButton, Wheel, Key, Text, PointerLeave,
+    TouchDown, TouchMove, TouchUp, TouchCancel // value carries the Windows pointer ID.
 };
 enum class WinAndActivityV1 : std::uint32_t { Resume, Pause };
 
@@ -38,6 +41,8 @@ struct WinAndInputV1 {
     std::int32_t x;
     std::int32_t y;
     std::int32_t value;
+    // Bits 25..28 snapshot Shift, Alt, Ctrl and Windows on the UI thread.
+    // These bits are reserved in a Win32 keyboard message's lParam.
     std::uint32_t modifiers;
 };
 

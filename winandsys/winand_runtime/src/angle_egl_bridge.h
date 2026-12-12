@@ -10,6 +10,7 @@
 #include <string_view>
 
 struct ID3D11Device;
+struct IDXGISwapChain1;
 
 namespace winand::runtime {
 
@@ -31,6 +32,9 @@ public:
 
     bool Initialize(std::wstring& error) noexcept;
     bool Initialize(ID3D11Device* host_device, std::wstring& error) noexcept;
+    void BindComposition(IDXGISwapChain1* chain) noexcept { chain_ = chain; }
+    std::uint64_t swaps() const noexcept { return swaps_.load(); }
+    std::uint64_t readbacks() const noexcept { return readbacks_.load(); }
     void* ResolveGuestSymbol(std::string_view symbol) noexcept;
 
 private:
@@ -200,6 +204,15 @@ private:
     static void WINAND_GUEST_EGL_ABI GuestGlFinishEntry() noexcept;
     static void WINAND_GUEST_EGL_ABI GuestGlFlushEntry() noexcept;
 
+    static void* WINAND_GUEST_EGL_ABI GuestWindowSurface(void*, void*, void*, const int*) noexcept;
+    static void WINAND_GUEST_EGL_ABI BeginFrame(void*, void*) noexcept;
+    static int WINAND_GUEST_EGL_ABI DupFence(void*, void*) noexcept;
+    static void* WINAND_GUEST_EGL_ABI NativeBuffer(void*) noexcept;
+    template<class Signature, class Name> struct GlCall;
+    IDXGISwapChain1* chain_ = nullptr;
+    std::atomic<void*> window_surface_{nullptr};
+    std::atomic<std::uint64_t> swaps_{0}, readbacks_{0};
+    std::string window_extensions_;
     std::filesystem::path runtime_directory_;
     HMODULE egl_module_ = nullptr;
     HMODULE gles_module_ = nullptr;

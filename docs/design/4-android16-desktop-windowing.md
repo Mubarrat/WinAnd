@@ -60,10 +60,9 @@ and tested at that boundary.
   shell. The HWND remains hidden during ART startup, and the host shows it only
   after presenting the first Activity frame. The centered app-icon splash and
   first-frame fade have been removed. Idle Win32 pointer motion is mapped to
-  Android hover enter/move/exit events; this has state-mapping regression
-  coverage but no live application hover integration test.
-- The current full Windows Debug suite passes 61/61, including Breezy's first
-  frame and interaction gates. The click test confirms a changed software
+  Android hover enter/move/exit events; the Breezy DAP test checks all three
+  dispatches. App-specific hover styling remains unverified.
+- Breezy has first-frame and interaction gates. The click test confirms a changed software
   frame and a newer `Choreographer.doFrame` after opening location search.
   Retain these gates at each implementation boundary; the normal attached
   input and surface path remains incomplete.
