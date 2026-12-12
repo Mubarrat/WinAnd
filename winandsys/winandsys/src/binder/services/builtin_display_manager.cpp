@@ -3,11 +3,11 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstdint>
 
 namespace winand::ipc::binder {
 
-std::optional<DisplayInfo> BuiltinDisplayManager::Handle(
-    GetDisplayInfo, int32_t display_id) {
+std::optional<DisplayInfo> BuiltinDisplayManager::GetDisplayInfo(int32_t display_id) {
     if (display_id != 0) return std::nullopt;
 
     const uint32_t width = static_cast<uint32_t>(std::max(1, GetSystemMetrics(SM_CXSCREEN)));
@@ -25,58 +25,68 @@ std::optional<DisplayInfo> BuiltinDisplayManager::Handle(
     return info;
 }
 
-std::vector<int32_t> BuiltinDisplayManager::Handle(
-    GetDisplayIds, bool include_disabled) {
+std::vector<int32_t> BuiltinDisplayManager::GetDisplayIds(bool include_disabled) {
     static_cast<void>(include_disabled);
     return {0};
 }
 
-bool BuiltinDisplayManager::Handle(IsUidPresentOnDisplay, int32_t uid, int32_t display_id) {
+bool BuiltinDisplayManager::IsUidPresentOnDisplay(int32_t uid, int32_t display_id) {
     static_cast<void>(uid);
     static_cast<void>(display_id);
-    return false;
+    return true;
 }
 
-int32_t BuiltinDisplayManager::Handle(GetPreferredWideGamutColorSpaceId) {
-    return 0; // ColorSpace.Named.SRGB.
+int32_t BuiltinDisplayManager::GetPreferredWideGamutColorSpaceId() {
+    return 0;
 }
 
-std::optional<uint32_t> BuiltinDisplayManager::Handle(
-    GetUserPreferredDisplayMode, int32_t display_id) {
+std::optional<uint32_t> BuiltinDisplayManager::GetUserPreferredDisplayMode(
+        int32_t display_id) {
     static_cast<void>(display_id);
     return std::nullopt;
 }
 
-std::optional<uint32_t> BuiltinDisplayManager::Handle(
-    GetSystemPreferredDisplayMode, int32_t display_id) {
+std::optional<uint32_t> BuiltinDisplayManager::GetSystemPreferredDisplayMode(
+        int32_t display_id) {
     static_cast<void>(display_id);
     return std::nullopt;
 }
 
-std::vector<int32_t> BuiltinDisplayManager::Handle(GetSupportedHdrOutputTypes) {
+std::vector<int32_t> BuiltinDisplayManager::GetSupportedHdrOutputTypes() {
     return {};
 }
 
-std::optional<OverlayProperties> BuiltinDisplayManager::Handle(GetOverlaySupport) {
+std::optional<OverlayProperties> BuiltinDisplayManager::GetOverlaySupport() {
     return OverlayProperties{};
 }
 
-bool BuiltinDisplayManager::HandleRaw(uint32_t code, ParcelReader& reader,
-                                      ParcelWriter& writer) {
+bool BuiltinDisplayManager::RegisterCallback(ParcelReader& reader,
+                                             ParcelWriter& writer,
+                                             std::vector<uint64_t>& binder_offsets) {
     static_cast<void>(reader);
-    switch (code) {
-    case 4: // registerCallback: the virtual display is static for the app session.
-    case 5: // registerCallbackWithEventMask: no changes can occur without a display backend.
-    case 7: // Staged framework uses transaction 7 for callback registration with an event mask.
-        writer.WriteU32(0); // AIDL no-exception reply; listener callbacks are not retained.
-        return true;
-    case 53: // setDisplayIdToMirror: mirroring is owned by the desktop host.
-    case 62: // requestDisplayModes: no guest display mode policy yet.
-        writer.WriteU32(0);
-        return true;
-    default:
-        return false;
-    }
+    static_cast<void>(binder_offsets);
+    // The virtual display is static for the app session; the framework also
+    // uses transaction 7 for callback registration with an event mask.
+    writer.WriteU32(0); // AIDL no-exception reply; listener callbacks are not retained.
+    return true;
+}
+
+bool BuiltinDisplayManager::SetDisplayIdToMirror(ParcelReader& reader,
+                                                 ParcelWriter& writer,
+                                                 std::vector<uint64_t>& binder_offsets) {
+    static_cast<void>(reader);
+    static_cast<void>(binder_offsets);
+    writer.WriteU32(0); // Mirroring is owned by the desktop host.
+    return true;
+}
+
+bool BuiltinDisplayManager::RequestDisplayModes(ParcelReader& reader,
+                                                ParcelWriter& writer,
+                                                std::vector<uint64_t>& binder_offsets) {
+    static_cast<void>(reader);
+    static_cast<void>(binder_offsets);
+    writer.WriteU32(0); // No guest display mode policy yet.
+    return true;
 }
 
 } // namespace winand::ipc::binder

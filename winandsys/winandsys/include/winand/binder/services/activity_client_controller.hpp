@@ -7,7 +7,11 @@ namespace winand::ipc::binder {
 class BuiltinActivityClientController final : public AidlService<
     BuiltinActivityClientController, "android.app.IActivityClientController"> {
 public:
-    static bool HandleRaw(uint32_t code, ParcelReader& reader, ParcelWriter& writer);
+    static bool SetTaskDescription(ParcelReader& reader, ParcelWriter& writer,
+        std::vector<uint64_t>& binder_offsets);
+
+    static constexpr auto raw_methods = std::tuple<
+        raw_method<48, &BuiltinActivityClientController::SetTaskDescription>>{};
 };
 
 } // namespace winand::ipc::binder

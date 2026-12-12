@@ -2,15 +2,15 @@
 
 namespace winand::ipc::binder {
 
-void BuiltinContentService::Handle(UnregisterContentObserver,
-                                   ContentObserverBinder observer) {
+void BuiltinContentService::UnregisterContentObserver(ContentObserverBinder observer) {
     static_cast<void>(observer);
 }
 
-void BuiltinContentService::Handle(RegisterContentObserver, ContentUri uri,
-                                   bool notify_for_descendants,
-                                   ContentObserverBinder observer,
-                                   int32_t user_handle, int32_t target_sdk_version) {
+void BuiltinContentService::RegisterContentObserver(ContentUri uri,
+                                                     bool notify_for_descendants,
+                                                     ContentObserverBinder observer,
+                                                     int32_t user_handle,
+                                                     int32_t target_sdk_version) {
     static_cast<void>(uri);
     static_cast<void>(notify_for_descendants);
     static_cast<void>(observer);

@@ -18,23 +18,16 @@ struct LocaleListValue final {
     }
 };
 
-struct GetApplicationLocales : AidlMethod<
-    "android.app.ILocaleManager", 2, LocaleListValue,
-    std::u16string_view, int32_t> {};
-
-struct GetSystemLocales : AidlMethod<
-    "android.app.ILocaleManager", 3, LocaleListValue> {};
-
-class BuiltinLocaleManager final : public AidlService<
-    BuiltinLocaleManager,
-    "android.app.ILocaleManager",
-    GetApplicationLocales,
-    GetSystemLocales> {
+class BuiltinLocaleManager final
+    : public AidlService<BuiltinLocaleManager, "android.app.ILocaleManager"> {
 public:
-    static LocaleListValue Handle(GetApplicationLocales,
-                                  std::u16string_view package_name,
-                                  int32_t user_id);
-    static LocaleListValue Handle(GetSystemLocales);
+    static LocaleListValue GetApplicationLocales(
+        std::u16string_view package_name, int32_t user_id);
+    static LocaleListValue GetSystemLocales();
+
+    static constexpr auto methods = std::tuple<
+        method<2, &BuiltinLocaleManager::GetApplicationLocales>,
+        method<3, &BuiltinLocaleManager::GetSystemLocales>>{};
 };
 
 } // namespace winand::ipc::binder

@@ -23,83 +23,60 @@ struct EmptyParceledListSlice {
     }
 };
 
-struct CancelJob : AidlMethod<
-    "android.app.job.IJobScheduler", 4, void, std::u16string_view, int32_t> {};
-struct CancelAllJobs : AidlMethod<
-    "android.app.job.IJobScheduler", 5, void> {};
-struct CancelAllJobsInNamespace : AidlMethod<
-    "android.app.job.IJobScheduler", 6, void, std::u16string_view> {};
-struct GetAllPendingJobs : AidlMethod<
-    "android.app.job.IJobScheduler", 7, EmptyBinderMap> {};
-struct GetAllPendingJobsInNamespace : AidlMethod<
-    "android.app.job.IJobScheduler", 8, EmptyParceledListSlice,
-    std::u16string_view> {};
-struct GetPendingJob : AidlMethod<
-    "android.app.job.IJobScheduler", 9, NullObj, std::u16string_view, int32_t> {};
-struct GetPendingJobReason : AidlMethod<
-    "android.app.job.IJobScheduler", 10, int32_t, std::u16string_view, int32_t> {};
-struct GetPendingJobReasons : AidlMethod<
-    "android.app.job.IJobScheduler", 11, std::vector<int32_t>, std::u16string_view, int32_t> {};
-struct GetPendingJobReasonsHistory : AidlMethod<
-    "android.app.job.IJobScheduler", 12, EmptyBinderList,
-    std::u16string_view, int32_t> {};
-struct GetPendingJobReasonStats : AidlMethod<
-    "android.app.job.IJobScheduler", 13, EmptyBinderMap,
-    std::u16string_view, int32_t> {};
-struct CanRunUserInitiatedJobs : AidlMethod<
-    "android.app.job.IJobScheduler", 14, bool, std::u16string_view> {};
-struct HasRunUserInitiatedJobsPermission : AidlMethod<
-    "android.app.job.IJobScheduler", 15, bool, std::u16string_view, int32_t> {};
-struct GetStartedJobs : AidlMethod<
-    "android.app.job.IJobScheduler", 16, EmptyBinderList> {};
-struct GetAllJobSnapshots : AidlMethod<
-    "android.app.job.IJobScheduler", 17, EmptyParceledListSlice> {};
-struct NotePendingUserRequestedAppStop : AidlMethod<
-    "android.app.job.IJobScheduler", 20, void,
-    std::u16string_view, int32_t, std::u16string_view> {};
-
-class BuiltinJobScheduler final : public AidlService<
-    BuiltinJobScheduler,
-    "android.app.job.IJobScheduler",
-    CancelJob,
-    CancelAllJobs,
-    CancelAllJobsInNamespace,
-    GetAllPendingJobs,
-    GetAllPendingJobsInNamespace,
-    GetPendingJob,
-    GetPendingJobReason,
-    GetPendingJobReasons,
-    GetPendingJobReasonsHistory,
-    GetPendingJobReasonStats,
-    CanRunUserInitiatedJobs,
-    HasRunUserInitiatedJobsPermission,
-    GetStartedJobs,
-    GetAllJobSnapshots,
-    NotePendingUserRequestedAppStop> {
+class BuiltinJobScheduler final
+    : public AidlService<BuiltinJobScheduler, "android.app.job.IJobScheduler"> {
 public:
-    static void Handle(CancelJob, std::u16string_view name_space, int32_t job_id);
-    static void Handle(CancelAllJobs);
-    static void Handle(CancelAllJobsInNamespace, std::u16string_view name_space);
-    static EmptyBinderMap Handle(GetAllPendingJobs);
-    static EmptyParceledListSlice Handle(GetAllPendingJobsInNamespace,
-                                         std::u16string_view name_space);
-    static NullObj Handle(GetPendingJob, std::u16string_view name_space, int32_t job_id);
-    static int32_t Handle(GetPendingJobReason, std::u16string_view name_space,
-                          int32_t job_id);
-    static std::vector<int32_t> Handle(GetPendingJobReasons,
-                                       std::u16string_view name_space, int32_t job_id);
-    static EmptyBinderList Handle(GetPendingJobReasonsHistory,
-                                  std::u16string_view name_space, int32_t job_id);
-    static EmptyBinderMap Handle(GetPendingJobReasonStats,
-                                 std::u16string_view name_space, int32_t job_id);
-    static bool Handle(CanRunUserInitiatedJobs, std::u16string_view package_name);
-    static bool Handle(HasRunUserInitiatedJobsPermission,
-                       std::u16string_view package_name, int32_t user_id);
-    static EmptyBinderList Handle(GetStartedJobs);
-    static EmptyParceledListSlice Handle(GetAllJobSnapshots);
-    static void Handle(NotePendingUserRequestedAppStop, std::u16string_view package_name,
-                       int32_t user_id, std::u16string_view debug_reason);
-    static bool HandleRaw(uint32_t code, ParcelReader& reader, ParcelWriter& writer);
+    static void CancelJob(std::u16string_view name_space, int32_t job_id);
+    static void CancelAllJobs();
+    static void CancelAllJobsInNamespace(std::u16string_view name_space);
+    static EmptyBinderMap GetAllPendingJobs();
+    static EmptyParceledListSlice GetAllPendingJobsInNamespace(
+        std::u16string_view name_space);
+    static NullObj GetPendingJob(std::u16string_view name_space, int32_t job_id);
+    static int32_t GetPendingJobReason(std::u16string_view name_space, int32_t job_id);
+    static std::vector<int32_t> GetPendingJobReasons(
+        std::u16string_view name_space, int32_t job_id);
+    static EmptyBinderList GetPendingJobReasonsHistory(
+        std::u16string_view name_space, int32_t job_id);
+    static EmptyBinderMap GetPendingJobReasonStats(
+        std::u16string_view name_space, int32_t job_id);
+    static bool CanRunUserInitiatedJobs(std::u16string_view package_name);
+    static bool HasRunUserInitiatedJobsPermission(
+        std::u16string_view package_name, int32_t user_id);
+    static EmptyBinderList GetStartedJobs();
+    static EmptyParceledListSlice GetAllJobSnapshots();
+    static void NotePendingUserRequestedAppStop(
+        std::u16string_view package_name, int32_t user_id,
+        std::u16string_view debug_reason);
+
+    static constexpr auto methods = std::tuple<
+        method<4, &BuiltinJobScheduler::CancelJob>,
+        method<5, &BuiltinJobScheduler::CancelAllJobs>,
+        method<6, &BuiltinJobScheduler::CancelAllJobsInNamespace>,
+        method<7, &BuiltinJobScheduler::GetAllPendingJobs>,
+        method<8, &BuiltinJobScheduler::GetAllPendingJobsInNamespace>,
+        method<9, &BuiltinJobScheduler::GetPendingJob>,
+        method<10, &BuiltinJobScheduler::GetPendingJobReason>,
+        method<11, &BuiltinJobScheduler::GetPendingJobReasons>,
+        method<12, &BuiltinJobScheduler::GetPendingJobReasonsHistory>,
+        method<13, &BuiltinJobScheduler::GetPendingJobReasonStats>,
+        method<14, &BuiltinJobScheduler::CanRunUserInitiatedJobs>,
+        method<15, &BuiltinJobScheduler::HasRunUserInitiatedJobsPermission>,
+        method<16, &BuiltinJobScheduler::GetStartedJobs>,
+        method<17, &BuiltinJobScheduler::GetAllJobSnapshots>,
+        method<20, &BuiltinJobScheduler::NotePendingUserRequestedAppStop>>{};
+
+    static bool ScheduleJob(ParcelReader& reader, ParcelWriter& writer,
+        std::vector<uint64_t>& binder_offsets);
+    static bool SetUserVisibleJobObserver(ParcelReader& reader, ParcelWriter& writer,
+        std::vector<uint64_t>& binder_offsets);
+
+    static constexpr auto raw_methods = std::tuple<
+        raw_method<1, &BuiltinJobScheduler::ScheduleJob>,
+        raw_method<2, &BuiltinJobScheduler::ScheduleJob>,
+        raw_method<3, &BuiltinJobScheduler::ScheduleJob>,
+        raw_method<18, &BuiltinJobScheduler::SetUserVisibleJobObserver>,
+        raw_method<19, &BuiltinJobScheduler::SetUserVisibleJobObserver>>{};
 };
 
 } // namespace winand::ipc::binder

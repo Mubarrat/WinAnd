@@ -2,10 +2,11 @@
 
 namespace winand::ipc::binder {
 
-bool BuiltinActivityClientController::HandleRaw(uint32_t code, ParcelReader& reader,
-                                                ParcelWriter& writer) {
+bool BuiltinActivityClientController::SetTaskDescription(
+    ParcelReader& reader, ParcelWriter& writer,
+    std::vector<uint64_t>& binder_offsets) {
     static_cast<void>(reader);
-    if (code != 48) return false; // setTaskDescription
+    static_cast<void>(binder_offsets);
     writer.WriteU32(0); // AIDL no-exception marker.
     return true;
 }

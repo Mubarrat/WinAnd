@@ -1,16 +1,22 @@
 #pragma once
 
-#include <cstddef>
+#include "winand/binder/aidl_service.hpp"
+
 #include <cstdint>
-#include <span>
-#include <vector>
 
 namespace winand::ipc::binder {
 
-class BuiltinInputMethodManager final {
+class BuiltinInputMethodManager final : public AidlService<
+    BuiltinInputMethodManager, "com.android.internal.view.IInputMethodManager"> {
 public:
-    static bool Reply(uint32_t code, std::span<const std::byte> parcel,
-                      std::vector<std::byte>& result);
+    static bool AddClient(ParcelReader& reader, ParcelWriter& writer,
+        std::vector<uint64_t>& binder_offsets);
+    static bool StartInputOrWindowGainedFocus(ParcelReader& reader,
+        ParcelWriter& writer, std::vector<uint64_t>& binder_offsets);
+
+    static constexpr auto raw_methods = std::tuple<
+        raw_method<1, &BuiltinInputMethodManager::AddClient>,
+        raw_method<8, &BuiltinInputMethodManager::StartInputOrWindowGainedFocus>>{};
 };
 
 } // namespace winand::ipc::binder

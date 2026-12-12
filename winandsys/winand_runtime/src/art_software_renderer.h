@@ -41,11 +41,21 @@ private:
               SoftwareFrame& frame, std::wstring& error, bool hardware);
     void* surface_ = nullptr;
     void* surface_texture_ = nullptr;
+    std::uint32_t surface_width_ = 0;
+    std::uint32_t surface_height_ = 0;
     void* view_root_ = nullptr;
     void* decor_view_ = nullptr;
     void* bitmap_ = nullptr;
     void* canvas_ = nullptr;
     void* pixels_array_ = nullptr;
+    // DirectByteBuffer global reference plus its validated native address.
+    // When set, Bitmap.copyPixelsToBuffer writes straight into this reused
+    // native storage; otherwise the legacy int[] path is used.
+    void* pixel_buffer_ = nullptr;
+    std::uint32_t* direct_pixels_ = nullptr;
+    // Frames remaining for direct-path pixel validation against the legacy
+    // path; -1 once validated, 0 once rejected (fast path disabled).
+    int direct_validation_frames_ = -1;
     std::vector<std::uint32_t> pixels_;
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;

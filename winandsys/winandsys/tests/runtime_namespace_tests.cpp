@@ -840,7 +840,7 @@ bool typed_service_replies_match_aidl_wire_layout() {
     }
 
     const auto display_request = request_for(u"android.hardware.display.IDisplayManager");
-    const auto display_info = BuiltinDisplayManager::Handle(GetDisplayInfo{}, 0);
+    const auto display_info = BuiltinDisplayManager::GetDisplayInfo(0);
     if (!display_info || display_info->flags != (1u << 10)) {
         std::cerr << "Virtual display did not suppress unsupported touch feedback\n";
         return false;

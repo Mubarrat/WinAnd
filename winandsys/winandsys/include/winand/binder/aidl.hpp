@@ -21,17 +21,67 @@ inline constexpr uint32_t ping_transaction = kernel::FourCC<'_', 'P', 'N', 'G'>(
 static_assert(interface_transaction == UINT32_C(0x5f4e5446));
 static_assert(ping_transaction == UINT32_C(0x5f504e47));
 
-template <FixedString Descriptor, uint32_t Code, typename Reply, typename... Args>
-struct AidlMethod {
-    static constexpr auto descriptor = Descriptor;
-    static constexpr uint32_t code = Code;
-    using return_type = Reply;
+namespace detail {
+
+template <typename T>
+struct FunctionTraits;
+
+template <typename Return, typename... Args>
+struct FunctionTraits<Return (*)(Args...)> {
+    using return_type = Return;
     using args_type = std::tuple<Args...>;
 };
 
-template <FixedString Descriptor, uint32_t Code, typename... Args>
-struct AidlOnewayMethod : AidlMethod<Descriptor, Code, void, Args...> {
+template <typename Return, typename Class, typename... Args>
+struct FunctionTraits<Return (Class::*)(Args...)> {
+    using return_type = Return;
+    using args_type = std::tuple<Args...>;
+};
+
+} // namespace detail
+
+// One AIDL transaction registration: a transaction code bound to a named
+// handler function. Argument and return types come from the handler
+// signature. Use `oneway` for one-way methods, whose handlers return void
+// and produce no reply bytes.
+template <uint32_t Code, auto Handler>
+struct method {
+    static constexpr uint32_t code = Code;
+    static constexpr auto handler = Handler;
+    static constexpr bool one_way = false;
+    using return_type = typename detail::FunctionTraits<decltype(Handler)>::return_type;
+    using args_type = typename detail::FunctionTraits<decltype(Handler)>::args_type;
+};
+
+template <uint32_t Code, auto Handler>
+struct oneway : method<Code, Handler> {
     static constexpr bool one_way = true;
+};
+
+// One raw transaction registration: a transaction code bound to a named
+// handler that receives the ParcelReader positioned after the verified
+// interface token and a ParcelWriter at the reply start. The handler owns
+// the whole reply, including the no-exception word.
+template <uint32_t Code, auto Handler>
+struct raw_method {
+    static constexpr uint32_t code = Code;
+    static constexpr auto handler = Handler;
+    static constexpr bool one_way = false;
+    using return_type = typename detail::FunctionTraits<decltype(Handler)>::return_type;
+    using args_type = typename detail::FunctionTraits<decltype(Handler)>::args_type;
+};
+
+// One context transaction registration: a transaction code bound to a named
+// handler with the long broker signature, receiving the ParcelReader after
+// the verified interface token, the reply writer, the related Binder
+// handle, the caller PID, the broker context, and the reply metadata.
+template <uint32_t Code, auto Handler>
+struct context_method {
+    static constexpr uint32_t code = Code;
+    static constexpr auto handler = Handler;
+    static constexpr bool one_way = false;
+    using return_type = typename detail::FunctionTraits<decltype(Handler)>::return_type;
+    using args_type = typename detail::FunctionTraits<decltype(Handler)>::args_type;
 };
 
 template <typename... Methods>
@@ -44,20 +94,6 @@ consteval bool UniqueCodes() {
     }
     return true;
 }
-
-template <FixedString Descriptor, typename... Methods>
-struct AidlInterface {
-    static_assert(UniqueCodes<Methods...>(), "AIDL transaction codes must be unique");
-    static_assert(((Methods::descriptor.view() == Descriptor.view()) && ...),
-                  "AIDL method descriptor does not match its interface");
-
-    static constexpr auto descriptor = Descriptor;
-    using methods = std::tuple<Methods...>;
-
-    static constexpr bool Contains(uint32_t code) noexcept {
-        return ((Methods::code == code) || ...);
-    }
-};
 
 template <FixedString Name, auto Value>
 struct ServiceEntry {

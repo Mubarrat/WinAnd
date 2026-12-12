@@ -303,7 +303,19 @@ service-name map and transaction dispatch table, bounds-checked Parcel
 reading, reply writing, and CRTP `AidlService` dispatch. The dispatcher verifies
 the interface token, reads
 declared argument tuples, emits the AIDL no-exception word, invokes typed
-handlers, and serializes the declared result type.
+handlers, and serializes the declared result type. A service states each
+transaction handler once as a named function, for example
+`std::optional<DisplayInfo> GetDisplayInfo(int32_t display_id)`, and registers
+it in a `methods` tuple with its transaction code:
+`method<1, &BuiltinDisplayManager::GetDisplayInfo>`. Argument and return types
+come from the handler signature, so no descriptor list is repeated; oneway
+methods use `oneway` registration and must return `void`. Transactions without
+a registered handler fall through to an optional `HandleRaw` escape hatch for
+hand-written parcel handling. Services that need binder-handle translation,
+recorded object offsets, or broker context keep their explicit long reply
+signatures instead of the typed pattern. The `methods` tuple must be resolved
+at first dispatch, not at class scope, because instantiating the detection
+while the derived class is incomplete would cache an empty method set.
 
 The broker has one compile-time `BuiltinServiceRegistry` mapping service names
 to reply function pointers. A service lookup installs that handler in the

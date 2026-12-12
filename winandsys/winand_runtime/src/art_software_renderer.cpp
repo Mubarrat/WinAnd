@@ -5,6 +5,7 @@
 #include "encoding.h"
 
 #include <bit>
+#include <cstdio>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -240,6 +241,7 @@ void ArtSoftwareRenderer::ReleaseSurface(JavaVmSession& vm) noexcept {
     vm.DeleteGlobalReference(surface_);
     vm.DeleteGlobalReference(surface_texture_);
     surface_ = surface_texture_ = nullptr;
+    surface_width_ = surface_height_ = 0;
 }
 
 void ArtSoftwareRenderer::Reset(JavaVmSession& vm) noexcept {
@@ -264,11 +266,15 @@ void ArtSoftwareRenderer::Reset(JavaVmSession& vm) noexcept {
     vm.DeleteGlobalReference(bitmap_);
     vm.DeleteGlobalReference(canvas_);
     vm.DeleteGlobalReference(pixels_array_);
+    vm.DeleteGlobalReference(pixel_buffer_);
     view_root_ = nullptr;
     decor_view_ = nullptr;
     bitmap_ = nullptr;
     canvas_ = nullptr;
     pixels_array_ = nullptr;
+    pixel_buffer_ = nullptr;
+    direct_pixels_ = nullptr;
+    direct_validation_frames_ = -1;
     pixels_.clear();
     width_ = 0;
     height_ = 0;
@@ -475,12 +481,83 @@ bool ArtSoftwareRenderer::Resize(JavaVmSession& vm, std::uint32_t width,
     vm.DeleteGlobalReference(bitmap_);
     vm.DeleteGlobalReference(canvas_);
     vm.DeleteGlobalReference(pixels_array_);
+    vm.DeleteGlobalReference(pixel_buffer_);
     bitmap_ = retained_bitmap;
     canvas_ = retained_canvas;
     pixels_array_ = retained_array;
+    pixel_buffer_ = nullptr;
+    direct_pixels_ = nullptr;
+    direct_validation_frames_ = -1;
     pixels_.resize(static_cast<std::size_t>(width) * height);
     width_ = width;
     height_ = height;
+
+    // Optional fast path: a direct ByteBuffer over reused native storage so
+    // Bitmap.copyPixelsToBuffer can write pixels without the Java int[]
+    // round-trip. Creation uses only JNI slots verified elsewhere in this
+    // file (FindClass=6, GetStaticMethodID=113, CallStaticObjectMethodA=116);
+    // the address slot (230) is probed and strictly validated, and any
+    // mismatch silently keeps the legacy int[] path.
+    {
+        using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+        using CallStaticObject = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
+        const auto byte_count = static_cast<int>(static_cast<std::uint64_t>(width) * height *
+                                                 sizeof(std::uint32_t));
+        auto* buffer_class = FindClass(env, "java/nio/ByteBuffer");
+        auto* allocate_direct = buffer_class
+            ? reinterpret_cast<GetStaticMethod>(table[113])(
+                  env, buffer_class, "allocateDirect", "(I)Ljava/nio/ByteBuffer;")
+            : nullptr;
+        JValue buffer_argument{};
+        buffer_argument.value.i = byte_count;
+        auto* buffer = allocate_direct
+            ? reinterpret_cast<CallStaticObject>(table[116])(
+                  env, buffer_class, allocate_direct, &buffer_argument)
+            : nullptr;
+        bool order_set = false;
+        if (buffer && !HasException(env)) {
+            // copyPixelsToBuffer writes in the buffer's byte order; the
+            // default is BIG_ENDIAN, which would swap R/B relative to the
+            // int[] path. Force native order so bytes stay B,G,R,A. The
+            // buffer is only accepted if this succeeds.
+            auto* order_class = FindClass(env, "java/nio/ByteOrder");
+            auto* native_order = order_class
+                ? reinterpret_cast<GetStaticMethod>(table[113])(
+                      env, order_class, "nativeOrder", "()Ljava/nio/ByteOrder;")
+                : nullptr;
+            auto* set_order = GetMethod(env, buffer_class, "order",
+                                        "(Ljava/nio/ByteOrder;)Ljava/nio/ByteBuffer;");
+            JValue order_argument{};
+            if (native_order && set_order) {
+                order_argument.value.l = reinterpret_cast<CallStaticObject>(table[116])(
+                    env, order_class, native_order, nullptr);
+                if (order_argument.value.l && !HasException(env)) {
+                    CallObject(env, buffer, set_order, &order_argument);
+                    order_set = !HasException(env);
+                }
+            }
+            if (HasException(env)) ClearException(env);
+        }
+        if (buffer && order_set && !HasException(env)) {
+            using GetDirectBufferAddress = void* (BIONIC_CALL *)(void*, void*);
+            const auto get_address = reinterpret_cast<GetDirectBufferAddress>(table[230]);
+            void* first = get_address(env, buffer);
+            void* second = get_address(env, buffer);
+            const auto address = reinterpret_cast<std::uintptr_t>(first);
+            const bool plausible =
+                first == second && first != nullptr && first != buffer &&
+                address != static_cast<std::uintptr_t>(byte_count) &&
+                (address & 0xfu) == 0 && address > 0x10000u &&
+                !HasException(env);
+            if (plausible) {
+                pixel_buffer_ = vm.NewGlobalReference(buffer);
+                direct_pixels_ = static_cast<std::uint32_t*>(first);
+                if (!pixel_buffer_) direct_pixels_ = nullptr;
+                else direct_validation_frames_ = 60;
+            }
+        }
+        if (HasException(env)) ClearException(env);
+    }
     return true;
 }
 
@@ -535,6 +612,17 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
     if (FailOnJavaException(env, L"View.isAttachedToWindow", error)) return false;
     if (!attached) return true; // Do not draw until Android marks the decor tree attached.
 
+    // This host has no vsync source, so Choreographer traversals never run;
+    // the manual measure/layout/draw below substitutes for them. Force the
+    // root (and its RenderNodes) invalid before drawing so HWUI re-records
+    // display lists with current state (pressed/hover from input dispatch)
+    // instead of replaying the stale recording.
+    {
+        auto* invalidate = GetMethod(env, view_class, "invalidate", "()V");
+        if (invalidate) CallVoid(env, decor_view_, invalidate, nullptr);
+        if (FailOnJavaException(env, L"View.invalidate", error)) return false;
+    }
+
     if (!hardware && !Resize(vm, width, height, error)) return false;
 
     const auto* table = *static_cast<void***>(env);
@@ -583,6 +671,11 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
         // EGL consumes the host back buffer instead of dequeuing Bitmap pixels.
         auto* surface_class = FindClass(env, "android/view/Surface");
         if (!surface_class || !draw) return false;
+        if (surface_ && (surface_width_ != width || surface_height_ != height)) {
+            // Size changed without a detach: recreate so HWUI drops its
+            // EGL surface and rebinds to the resized host back buffer.
+            ReleaseSurface(vm);
+        }
         if (!surface_) {
             using New = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
             const auto create = reinterpret_cast<New>(table[30]);
@@ -603,6 +696,8 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
             if (FailOnJavaException(env, L"Surface", error) || !surface) return false;
             surface_ = vm.NewGlobalReference(surface);
             if (!surface_ || !surface_texture_) return false;
+            surface_width_ = width;
+            surface_height_ = height;
         }
         auto* lock = GetMethod(env, surface_class, "lockHardwareCanvas", "()Landroid/graphics/Canvas;");
         auto* canvas = lock ? CallObject(env, surface_, lock, nullptr) : nullptr;
@@ -619,26 +714,106 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
     draw_call[0].value.l = canvas_;
     if (draw) CallVoid(env, decor_view_, draw, draw_call);
     if (FailOnJavaException(env, L"View.draw", error)) return false;
-    JValue pixel_arguments[7]{};
-    pixel_arguments[0].value.l = pixels_array_;
-    pixel_arguments[2].value.i = static_cast<int>(width);
-    pixel_arguments[5].value.i = static_cast<int>(width);
-    pixel_arguments[6].value.i = static_cast<int>(height);
-    if (get_pixels) CallVoid(env, bitmap_, get_pixels, pixel_arguments);
-    if (FailOnJavaException(env, L"Bitmap.getPixels", error)) return false;
-    if (!make_spec || !measure || !layout || !draw || !get_pixels) {
+    if (!make_spec || !measure || !layout || !draw) {
         error = L"Android View rendering is missing a required framework method.";
         return false;
     }
-    reinterpret_cast<GetIntArrayRegion>(table[203])(env, pixels_array_, 0,
-        static_cast<int>(count), reinterpret_cast<int*>(pixels_.data()));
-    if (HasException(env)) {
-        ClearException(env);
-        error = L"ART could not copy the Android bitmap pixels into the Windows frame buffer.";
-        return false;
+
+    const std::uint32_t* frame_pixels = pixels_.data();
+    bool direct_copied = false;
+    if (pixel_buffer_ && direct_pixels_) {
+        // Fast path: copyPixelsToBuffer writes straight into the reused
+        // native storage behind the direct ByteBuffer.
+        auto* copy_pixels = GetMethod(env, bitmap_class, "copyPixelsToBuffer",
+                                      "(Ljava/nio/Buffer;)V");
+        auto* buffer_class = copy_pixels ? FindClass(env, "java/nio/ByteBuffer") : nullptr;
+        auto* clear = buffer_class
+            ? GetMethod(env, buffer_class, "clear", "()Ljava/nio/Buffer;")
+            : nullptr;
+        if (copy_pixels && clear) {
+            CallObject(env, pixel_buffer_, clear, nullptr);
+            if (!HasException(env)) {
+                JValue copy_argument{};
+                copy_argument.value.l = pixel_buffer_;
+                CallVoid(env, bitmap_, copy_pixels, &copy_argument);
+                direct_copied = !HasException(env);
+                if (HasException(env)) ClearException(env);
+            } else {
+                ClearException(env);
+            }
+        }
+        if (direct_copied) {
+            frame_pixels = direct_pixels_;
+        } else {
+            direct_pixels_ = nullptr;
+            vm.DeleteGlobalReference(pixel_buffer_);
+            pixel_buffer_ = nullptr;
+            direct_validation_frames_ = 0;
+        }
+    }
+    // While validation is pending, also produce the legacy copy for this
+    // frame and compare discriminating samples (R != B). A mismatch means
+    // copyPixelsToBuffer's byte order differs on this ART build; the fast
+    // path is then disabled permanently and the legacy result is used.
+    const bool validating = direct_copied && direct_validation_frames_ > 0;
+    if (frame_pixels == pixels_.data() || validating) {
+        JValue pixel_arguments[7]{};
+        pixel_arguments[0].value.l = pixels_array_;
+        pixel_arguments[2].value.i = static_cast<int>(width);
+        pixel_arguments[5].value.i = static_cast<int>(width);
+        pixel_arguments[6].value.i = static_cast<int>(height);
+        if (!get_pixels) {
+            error = L"Android View rendering is missing a required framework method.";
+            return false;
+        }
+        CallVoid(env, bitmap_, get_pixels, pixel_arguments);
+        if (FailOnJavaException(env, L"Bitmap.getPixels", error)) return false;
+        reinterpret_cast<GetIntArrayRegion>(table[203])(env, pixels_array_, 0,
+            static_cast<int>(count), reinterpret_cast<int*>(pixels_.data()));
+        if (HasException(env)) {
+            ClearException(env);
+            error = L"ART could not copy the Android bitmap pixels into the Windows frame buffer.";
+            return false;
+        }
+    }
+    if (validating) {
+        // Both buffers hold this frame's pixels. uint32 values must match
+        // exactly; any sampled mismatch (only counting pixels where a
+        // swap would be visible) rejects the fast path.
+        bool discriminating = false;
+        bool mismatch = false;
+        const std::uint32_t step = count > 65536 ? count / 65536 : 1;
+        for (std::uint64_t index = 0; index < count; index += step) {
+            const std::uint32_t legacy = pixels_[static_cast<std::size_t>(index)];
+            const std::uint32_t direct = direct_pixels_[index];
+            const std::uint32_t red = (legacy >> 16) & 0xffu;
+            const std::uint32_t blue = legacy & 0xffu;
+            if (red == blue) continue;
+            discriminating = true;
+            if (direct != legacy) { mismatch = true; break; }
+        }
+        if (mismatch) {
+            std::fprintf(stderr,
+                "[WinAnd software] copyPixelsToBuffer byte order mismatch; "
+                "disabling direct-buffer fast path\n");
+            std::fflush(stderr);
+            direct_pixels_ = nullptr;
+            vm.DeleteGlobalReference(pixel_buffer_);
+            pixel_buffer_ = nullptr;
+            direct_validation_frames_ = 0;
+            frame_pixels = pixels_.data();
+        } else if (discriminating) {
+            direct_validation_frames_ = -1;
+            std::fprintf(stderr,
+                "[WinAnd software] copyPixelsToBuffer direct-buffer path validated\n");
+            std::fflush(stderr);
+        } else if (--direct_validation_frames_ <= 0) {
+            // No discriminating pixel seen; accept rather than loop forever.
+            direct_validation_frames_ = -1;
+        }
     }
     static_assert(std::endian::native == std::endian::little);
-    frame.pixels = pixels_.data();
+    frame.pixels = frame_pixels;
     frame.byte_count = count * sizeof(std::uint32_t);
     frame.width = width;
     frame.height = height;

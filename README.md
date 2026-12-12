@@ -75,10 +75,12 @@ unchanged. Apps can set the per-app value to tune the tradeoff.
 ANGLE is optional and is not fetched by normal CMake configure. Its x64 vcpkg
 manifest and exact revision are in [winandsys/angle](winandsys/angle/README.md).
 After installing that manifest, set `WINAND_ANGLE_PACKAGE_ROOT` to its
-installed root to stage ANGLE DLLs and the license notice. Select
-`graphics.renderer: "gpu"` in the app config and set `WINAND_HWUI=1` in the
-WinAnd process environment to enable the verified Breezy HWUI path.
-`WINAND_HWUI_EGL_DIAGNOSTICS=1` enables bounded EGL diagnostics.
+installed root to stage ANGLE DLLs and the license notice. GPU rendering is
+the default whenever the build includes ANGLE: apps without a
+`graphics.renderer` setting (or with `"gpu"`) use the HWUI path, falling back
+to software rendering if ANGLE initialization or rendering fails. Set
+`graphics.renderer: "software"` in the app config to force the software
+renderer. `WINAND_HWUI_EGL_DIAGNOSTICS=1` enables bounded EGL diagnostics.
 
 The Windows CMake build downloads the x86-64 AOSP Cuttlefish image from
 `aosp-android-latest-release` and stages it under

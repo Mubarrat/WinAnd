@@ -295,6 +295,8 @@ struct BinderBrokerState : binder::BuiltinReplyContext {
     std::map<std::pair<uint32_t, uint32_t>, uint64_t> handles;
     std::map<std::pair<uint32_t, uint32_t>, BinderDeathRegistration> death_notifications;
     std::map<uint32_t, uint64_t> surface_composer_clients;
+    std::map<uint32_t, int32_t> desktop_task_resizeable_modes;
+    int32_t desktop_windowing_mode = 5;
     uint32_t next_surface_layer_id{1};
     std::map<std::u16string, std::vector<BinderServiceNotification>, std::less<>> notifications;
     std::map<uint32_t, uint32_t> next_handle;
@@ -315,6 +317,21 @@ struct BinderBrokerState : binder::BuiltinReplyContext {
     bool CreateSurfaceComposerLayer(uint32_t caller_pid, uint32_t client_handle,
         std::string_view name, std::vector<std::byte>& parcel,
         BuiltinReplyMetadata& metadata) override;
+
+    std::optional<DesktopTaskSnapshot> CreateDesktopTask(uint32_t caller_pid,
+        const std::string& package_name,
+        const std::string& activity_component) override;
+    bool FocusDesktopTask(uint32_t task_id) override;
+    bool CloseDesktopTask(uint32_t task_id) override;
+    bool ResizeDesktopTask(uint32_t task_id, DesktopBounds bounds,
+        DesktopWindowingMode mode, int32_t resize_mode) override;
+    bool SetDesktopTaskResizable(uint32_t task_id, int32_t resizeable_mode) override;
+    std::vector<DesktopTaskSnapshot> ListDesktopTasks(uint32_t display_id) override;
+    std::pair<uint32_t, uint32_t> DesktopDisplaySize(uint32_t display_id) override;
+    int32_t GetDesktopWindowingMode(uint32_t display_id) override;
+    bool SetDesktopWindowingMode(uint32_t display_id, int32_t windowing_mode) override;
+    std::optional<DesktopTaskSnapshot> FindDesktopTaskForClient(
+        uint32_t caller_pid) override;
 
     const BinderServiceNode* local_node(uint32_t pid, uint64_t binder, uint64_t cookie,
                                         uint32_t flags,
@@ -865,6 +882,106 @@ bool BinderBrokerState::CreateSurfaceComposerLayer(uint32_t caller_pid,
     metadata.offsets_offset = parcel.size();
     append_u64(parcel, object_position);
     return true;
+}
+
+std::optional<DesktopTaskSnapshot> BinderBrokerState::CreateDesktopTask(
+    uint32_t caller_pid, const std::string& package_name,
+    const std::string& activity_component) {
+    if (!caller_pid) return std::nullopt;
+    DesktopTaskSpec spec{};
+    spec.client_id = caller_pid;
+    spec.display_id = 0;
+    spec.user_id = 0;
+    spec.package_name = package_name;
+    spec.task_affinity = package_name;
+    spec.activity_component = activity_component;
+    // Manifest launchMode/taskAffinity/supportsMultipleInstances are not
+    // available to the broker parcel yet; defaults keep one task per launch
+    // (Standard) with multiple instances allowed until Task 7 reads package
+    // metadata authoritatively.
+    spec.launch_mode = DesktopLaunchMode::Standard;
+    spec.supports_multiple_instances = true;
+    spec.windowing_mode = DesktopWindowingMode::Fullscreen;
+    const auto [width, height] = DesktopDisplaySize(0);
+    spec.bounds = {0, 0, static_cast<int32_t>(width),
+                   static_cast<int32_t>(height)};
+    return desktop_state.CreateTask(spec);
+}
+
+bool BinderBrokerState::FocusDesktopTask(uint32_t task_id) {
+    const auto task = desktop_state.FindTask(task_id);
+    if (!task) return false;
+    return desktop_state.SetFocusedTask(task_id, task->generation);
+}
+
+bool BinderBrokerState::CloseDesktopTask(uint32_t task_id) {
+    const auto task = desktop_state.FindTask(task_id);
+    if (!task) return false;
+    return desktop_state.RemoveTask(task_id, task->generation);
+}
+
+bool BinderBrokerState::ResizeDesktopTask(uint32_t task_id, DesktopBounds bounds,
+                                          DesktopWindowingMode mode,
+                                          int32_t resize_mode) {
+    static_cast<void>(resize_mode); // All modes apply the requested bounds.
+    const auto task = desktop_state.FindTask(task_id);
+    if (!task) return false;
+    return desktop_state.UpdateWindow(task_id, task->generation, mode, bounds);
+}
+
+bool BinderBrokerState::SetDesktopTaskResizable(uint32_t task_id,
+                                                int32_t resizeable_mode) {
+    static_cast<void>(resizeable_mode);
+    const auto task = desktop_state.FindTask(task_id);
+    if (!task) return false;
+    desktop_task_resizeable_modes[task_id] = resizeable_mode;
+    return desktop_state.UpdateWindow(
+        task_id, task->generation,
+        resizeable_mode == 0 ? DesktopWindowingMode::Fullscreen
+                             : DesktopWindowingMode::Freeform,
+        task->bounds);
+}
+
+std::vector<DesktopTaskSnapshot> BinderBrokerState::ListDesktopTasks(
+    uint32_t display_id) {
+    // Display.INVALID_DISPLAY (-1) means every display is in scope.
+    if (display_id == UINT32_MAX) return desktop_state.Snapshot(std::nullopt);
+    return desktop_state.Snapshot(display_id);
+}
+
+std::pair<uint32_t, uint32_t> BinderBrokerState::DesktopDisplaySize(
+    uint32_t display_id) {
+    static_cast<void>(display_id);
+    return {static_cast<uint32_t>(std::max(1, GetSystemMetrics(SM_CXSCREEN))),
+            static_cast<uint32_t>(std::max(1, GetSystemMetrics(SM_CYSCREEN)))};
+}
+
+int32_t BinderBrokerState::GetDesktopWindowingMode(uint32_t display_id) {
+    static_cast<void>(display_id);
+    return desktop_windowing_mode;
+}
+
+bool BinderBrokerState::SetDesktopWindowingMode(uint32_t display_id,
+                                                int32_t windowing_mode) {
+    static_cast<void>(display_id);
+    // WindowConfiguration: UNDEFINED=0, FULLSCREEN=1, PINNED=2,
+    // FREEFORM=5, MULTI_WINDOW=6.
+    if (windowing_mode != 1 && windowing_mode != 2 && windowing_mode != 5 &&
+        windowing_mode != 6) {
+        return false;
+    }
+    desktop_windowing_mode = windowing_mode;
+    return true;
+}
+
+std::optional<DesktopTaskSnapshot> BinderBrokerState::FindDesktopTaskForClient(
+    uint32_t caller_pid) {
+    if (!caller_pid) return std::nullopt;
+    const auto tasks = desktop_state.Snapshot(0);
+    for (auto iterator = tasks.rbegin(); iterator != tasks.rend(); ++iterator) {
+        if (iterator->client_id == caller_pid) return *iterator;
+    }
+    return std::nullopt;
 }
 
 bool read_string16(std::span<const std::byte> parcel, size_t& cursor,

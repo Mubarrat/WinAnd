@@ -243,6 +243,9 @@ class ParcelWriter final {
 public:
     explicit ParcelWriter(std::vector<std::byte>& bytes) noexcept : bytes_(bytes) {}
 
+    std::vector<std::byte>& bytes() noexcept { return bytes_; }
+    size_t size() const noexcept { return bytes_.size(); }
+
     void WriteU32(uint32_t value) { Append(value); }
     void WriteU64(uint64_t value) { Append(value); }
     uint64_t WriteBinderHandle(uint32_t handle,

@@ -265,10 +265,12 @@ The repository pins ANGLE chromium_7258#3 for x64 in
 `libGLESv2.dll`, `libz.dll`, and ANGLE's copyright notice under `angle/` beside
 `winand_art_bridge.dll`. Ordinary CMake configuration does not download ANGLE.
 The bridge maps a limited typed EGL/GLES subset as an ART unresolved-symbol
-fallback and passes guest-ELF probes. With `graphics.renderer` set to `gpu`
-and `WINAND_HWUI=1` in the WinAnd process environment, the runtime initializes
-ANGLE after the host surface callback and routes HWUI
-to a client-buffer EGL surface wrapping swap-chain buffer zero. DevTools
+fallback and passes guest-ELF probes. GPU rendering is the default when the
+build includes ANGLE (`graphics.renderer` unset or `gpu`); the runtime
+initializes ANGLE after the host surface callback and routes HWUI
+to a client-buffer EGL surface wrapping swap-chain buffer zero, falling back
+to software rendering on failure. Set `graphics.renderer: "software"` to
+force the software renderer. DevTools
 verifies Breezy's first GPU frame and a resize at the updated client dimensions;
 both report zero pixel readbacks. Detach destroys that EGL surface before DXGI
 resizes the chain. This is not Android's normal native-window,

@@ -25,6 +25,8 @@ namespace {
 
 struct DirectSession {
     WinAndSurfaceV1 surface{};
+    WinAndTaskSurfaceV3 task_surface{};
+    bool has_task_surface = false;
     unsigned presented = 0;
 #ifdef WINAND_TEST_ANGLE
     std::unique_ptr<winand::runtime::AngleEglBridge> bridge;
@@ -119,9 +121,30 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t*, std::uint
         std::string_view(static_cast<const char*>(package.data), 4) == "base" ? 42 : 92;
 }
 
+void WINAPI TaskSurface(void* session, const WinAndTaskSurfaceV3* surface) {
+    if (session != &direct) return;
+    direct.has_task_surface = surface && surface->d3d11_texture;
+    direct.task_surface = surface ? *surface : WinAndTaskSurfaceV3{};
+}
+
+int WINAPI TaskFrame(void* session, WinAndTaskFrameV3* frame) {
+    if (!frame) return 87;
+    *frame = {};
+    if (session != &direct || !direct.has_task_surface) return 87;
+    *frame = {WinAndTaskFrameFormatV3::SharedD3d11Texture,
+              direct.task_surface.task_id,
+              direct.task_surface.generation,
+              direct.task_surface.width,
+              direct.task_surface.height,
+              winand_dxgi_format_bgra8,
+              static_cast<std::uint64_t>(++direct.presented)};
+    return 0;
+}
+
 void WINAPI Surface(void* session, const WinAndSurfaceV1* surface) {
     if (session == &direct) {
         direct.surface = surface ? *surface : WinAndSurfaceV1{};
+        if (!surface) direct.has_task_surface = false;
         return;
     }
     if (session == &wake_test_session) return;
@@ -207,6 +230,7 @@ void WINAPI Wake(void*) { wake_count.fetch_add(1, std::memory_order_relaxed); }
 
 const WinAndAndroidEngineV1 engine{sizeof(engine), Start, Surface, Activity, Input, Frame, Stop};
 const WinAndAndroidEngineV2 engine_v2{sizeof(engine_v2), &engine, Wake};
+const WinAndAndroidEngineV3 engine_v3{sizeof(engine_v3), &engine_v2, TaskSurface, TaskFrame};
 
 } // namespace
 
@@ -216,6 +240,10 @@ extern "C" __declspec(dllexport) const WinAndAndroidEngineV1* WINAPI WinAndGetAn
 
 extern "C" __declspec(dllexport) const WinAndAndroidEngineV2* WINAPI WinAndGetAndroidEngineV2() {
     return &engine_v2;
+}
+
+extern "C" __declspec(dllexport) const WinAndAndroidEngineV3* WINAPI WinAndGetAndroidEngineV3() {
+    return &engine_v3;
 }
 
 extern "C" __declspec(dllexport) LONG WINAPI WinAndTestGetWakeCountV1() {

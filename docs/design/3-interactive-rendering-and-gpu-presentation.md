@@ -54,7 +54,9 @@ are processed after the prior Present. The Activity renderer still returns
 `Bgra8` frames in software mode. GPU mode uses a separate direct HWUI frame
 contract.
 
-When GPU mode is selected and `WINAND_HWUI=1` is set, the DevTools
+GPU mode is the default when the build includes ANGLE (no environment
+opt-in required; `graphics.renderer: "software"` forces the software path).
+The DevTools
 `art_hwui_resize` gate initializes HWUI on ANGLE/D3D11 and presents Breezy
 directly into the host composition swap-chain buffer; it verifies the first
 frame reports `readbacks=0`. The same gate resizes the actual window, releases
@@ -78,8 +80,7 @@ the phase timings with the direct-frame and resize checks.
 Set `WINAND_HWUI_EGL_DIAGNOSTICS=1` to log ANGLE context
 creation, `eglMakeCurrent`, its EGL error, and the current GL version/vendor.
 This identifies whether Skia context creation begins with an invalid EGL
-context or with GL interface validation. It is diagnostic only and does not
-select GPU mode by itself.
+context or with GL interface validation. It is diagnostic only.
 
 The mission refers to four phases,
 but detailed requirements for Phases 3 and 4 have not been supplied; this
@@ -132,8 +133,8 @@ CPU memory. The software path remains available as a fallback.
   WindowManager/Surface and gralloc path is incomplete.
 - Android 17 x86-64 EGL, GLES, `libhwui`, `libgui`, and `libnativewindow` ELF
   files are staged. The optional `WINAND_ANGLE_PACKAGE_ROOT` CMake path stages
-  the pinned ANGLE runtime DLLs and license notice beside the ART bridge. With
-  GPU renderer config and `WINAND_HWUI=1`, the bridge initializes ANGLE and
+  the pinned ANGLE runtime DLLs and license notice beside the ART bridge. GPU
+  is the default renderer in such builds; the bridge initializes ANGLE and
   renders HWUI into an EGL client-buffer surface over DirectComposition
   swap-chain buffer zero. The DevTools first-frame and resize gates verify the
   updated dimensions and `readbacks=0`. This is a single-window host-backed

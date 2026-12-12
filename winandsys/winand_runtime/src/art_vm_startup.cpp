@@ -367,7 +367,9 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     const auto find_class = reinterpret_cast<FindClass>(table[6]);
     const auto get_instance_method = reinterpret_cast<GetMethod>(table[33]);
     auto* activity_thread = find_class(env, "android/app/ActivityThread");
+    trace_phase("ActivityThread class lookup");
     auto* constructor = activity_thread ? get_instance_method(env, activity_thread, "<init>", "()V") : nullptr;
+    trace_phase("ActivityThread constructor lookup");
     auto* instance = constructor
         ? reinterpret_cast<NewObject>(table[30])(env, activity_thread, constructor, nullptr) : nullptr;
     trace_phase("ActivityThread constructed");
@@ -381,17 +383,20 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     using SetStaticObject = void (BIONIC_CALL *)(void*, void*, void*, void*);
     auto* current_thread_field = reinterpret_cast<GetStaticField>(table[144])(
         env, activity_thread, "sCurrentActivityThread", "Landroid/app/ActivityThread;");
+    trace_phase("ActivityThread current-thread field lookup");
     if (!current_thread_field || has_exception(env)) {
         if (has_exception(env)) reinterpret_cast<ExceptionAction>(table[17])(env);
         return result + L" ActivityThread current-thread field is unavailable.";
     }
     reinterpret_cast<SetStaticObject>(table[154])(env, activity_thread, current_thread_field, instance);
+    trace_phase("ActivityThread current-thread registration");
     if (has_exception(env)) {
         reinterpret_cast<ExceptionAction>(table[17])(env);
         return result + L" ActivityThread current-thread registration failed.";
     }
     result += L" ActivityThread constructed.";
     auto* get_context = get_instance_method(env, activity_thread, "getSystemContext", "()Landroid/app/ContextImpl;");
+    trace_phase("system ContextImpl method lookup");
     auto* context = get_context
         ? reinterpret_cast<CallObject>(table[36])(env, instance, get_context, nullptr) : nullptr;
     trace_phase("system ContextImpl lookup");
@@ -1770,7 +1775,66 @@ bool JavaVmSession::PumpMainLooper(std::wstring& error) const {
         error = detail.empty() ? L"Android main-Looper dispatch raised a Java exception." : detail;
         return false;
     }
-    if (!keep_running) error = L"Android's main Looper has quit.";
+    if (!keep_running) {
+        error = L"Android's main Looper has quit.";
+        return keep_running;
+    }
+
+    // This host has no vsync source of its own, so Choreographer frame
+    // callbacks (input, animation, commit) never fire on their own:
+    // input state changes but ripple/hover animations stay frozen. Tick
+    // those stages synchronously once per pump via doCallbacks(int) so
+    // due callbacks run before the caller draws. The TRAVERSAL stage is
+    // deliberately skipped: ViewRootImpl.doTraversal ends in
+    // notifyRendererOfNoFrame(), whose HWUI frame-complete wait never
+    // completes in this environment (verified by live debugging), and
+    // our manual measure/layout/draw already substitutes for traversal.
+    {
+        using FindClass = void* (BIONIC_CALL *)(void*, const char*);
+        using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+        using CallStaticObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
+        using GetObjectClass = void* (BIONIC_CALL *)(void*, void*);
+        using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+        using CallVoid = void (BIONIC_CALL *)(void*, void*, void*, const void*);
+        using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
+        const auto find_class = reinterpret_cast<FindClass>(table[6]);
+        const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
+        const auto call_static_object = reinterpret_cast<CallStaticObject>(table[116]);
+        const auto get_object_class = reinterpret_cast<GetObjectClass>(table[31]);
+        const auto get_method = reinterpret_cast<GetMethod>(table[33]);
+        const auto call_void = reinterpret_cast<CallVoid>(table[63]);
+        const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
+        const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+        const auto clear_exception = reinterpret_cast<void (*)(void*)>(table[17]);
+        auto* choreographer_class = find_class(env_, "android/view/Choreographer");
+        auto* get_instance = choreographer_class
+            ? get_static_method(env_, choreographer_class, "getInstance",
+                                "()Landroid/view/Choreographer;")
+            : nullptr;
+        auto* choreographer = get_instance
+            ? call_static_object(env_, choreographer_class, get_instance, nullptr)
+            : nullptr;
+        auto* instance_class = choreographer ? get_object_class(env_, choreographer) : nullptr;
+        auto* do_callbacks = instance_class
+            ? get_method(env_, instance_class, "doCallbacks", "(I)V")
+            : nullptr;
+        if (instance_class) delete_local(env_, instance_class);
+        if (choreographer_class) delete_local(env_, choreographer_class);
+        if (choreographer && do_callbacks && !exception_check(env_)) {
+            // Choreographer stages: 0=INPUT, 1=ANIMATION,
+            // 2=INSETS_ANIMATION, 3=TRAVERSAL (skipped, see above),
+            // 4=COMMIT.
+            for (const int stage : {0, 1, 2, 4}) {
+                JValue stage_argument{};
+                stage_argument.value.i = stage;
+                call_void(env_, choreographer, do_callbacks, &stage_argument);
+                if (exception_check(env_)) clear_exception(env_);
+            }
+        } else if (exception_check(env_)) {
+            clear_exception(env_);
+        }
+        if (choreographer) delete_local(env_, choreographer);
+    }
     return keep_running;
 }
 

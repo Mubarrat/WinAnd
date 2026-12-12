@@ -2019,6 +2019,7 @@ struct ArtSession {
     std::optional<WinAndSurfaceV1> surface;
     bool graphics_requested = false;
     bool direct = false;
+    unsigned direct_failures = 0;
     unsigned hover_actions = 0;
     std::unique_ptr<winand::runtime::ArtSoftwareRenderer> software_renderer;
     std::unique_ptr<winand::runtime::ArtInputDispatcher> input_dispatcher;
@@ -2074,10 +2075,9 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
         }
         const auto graphics_mode = winand::runtime::GraphicsModeFromAppConfig(*app_config);
         runtime->graphics_requested = graphics_mode == winand::runtime::AppGraphicsMode::gpu;
-#ifdef WINAND_ANGLE_HWUI
-        runtime->graphics_requested = runtime->graphics_requested &&
-            ::GetEnvironmentVariableW(L"WINAND_HWUI", nullptr, 0) != 0;
-#else
+#ifndef WINAND_ANGLE_HWUI
+        // This build has no ANGLE package compiled in; software rendering
+        // is the only option regardless of config.
         runtime->graphics_requested = false;
 #endif
         RecordDiagnostic(L"graphics.mode.selected", L"graphics.initialization", L"information",
@@ -2358,6 +2358,7 @@ void WINAPI Surface(void* opaque, const WinAndSurfaceV1* surface) {
             if (fs.active()) runtime.software_renderer->ReleaseSurface(*runtime.vm);
             runtime.graphics_bridge->BindComposition(nullptr);
             runtime.direct = false;
+            runtime.direct_failures = 0;
         }
         runtime.surface.reset();
         return;
@@ -2372,6 +2373,7 @@ void WINAPI Surface(void* opaque, const WinAndSurfaceV1* surface) {
             static_cast<ID3D11Device*>(surface->d3d11_device), error)) {
         runtime.graphics_bridge->BindComposition(static_cast<IDXGISwapChain1*>(surface->dxgi_swap_chain));
         runtime.direct = true;
+        runtime.direct_failures = 0;
         RecordDiagnostic(L"graphics.angle.bridge.initialized", L"graphics.initialization",
             L"information", L"ANGLE EGL is bound to the host D3D11 device. Starting HWUI.");
     } else {
@@ -2458,20 +2460,20 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
     winand::runtime::SoftwareFrame software_frame;
     std::wstring render_error;
     try {
-        const bool render_invalidated = runtime.render_invalidated.exchange(
-            false, std::memory_order_acq_rel);
+        runtime.render_invalidated.exchange(false, std::memory_order_acq_rel);
         // The first software render skips the blocking Looper pump so it can
         // attach and present a bitmap before waiting for Android's next message.
         const bool skip_initial_looper_pump = !runtime.initial_looper_pump_skipped;
         runtime.initial_looper_pump_skipped = true;
-        if (!render_invalidated && !skip_initial_looper_pump &&
-            !runtime.main_looper_pump_started_logged) {
+        if (!skip_initial_looper_pump && !runtime.main_looper_pump_started_logged) {
             RecordDiagnostic(L"app.main_looper.pump.started", L"activity.lifecycle", L"information",
                 L"The Android main Looper pump is entering its first loopOnce call.");
             runtime.main_looper_pump_started_logged = true;
         }
-        if (!render_invalidated && !skip_initial_looper_pump &&
-            !runtime.vm->PumpMainLooper(render_error)) {
+        // Pump even when invalidated: input dispatch and resize only take
+        // visual effect when Choreographer traverses during the pump.
+        // Skipping it on invalidated frames left the view tree stale.
+        if (!skip_initial_looper_pump && !runtime.vm->PumpMainLooper(render_error)) {
             if (!runtime.looper_error_logged) {
                 RecordDiagnostic(L"app.main_looper.dispatch.failed", L"activity.lifecycle", L"error",
                     render_error.empty()
@@ -2517,12 +2519,11 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
                 L"warning", render_error);
             runtime.choreographer_error_logged = true;
         }
-        // A host wake only interrupts Android's blocking main-Looper pump so
-        // the framework can drain its queued Win32 input on this thread. The
-        // next frame request follows the actual Android input dispatch.
-        if (!render_invalidated &&
-            runtime.host_wake_pending.exchange(false, std::memory_order_acq_rel))
-            return 0;
+        // The pump above already drained queued input and ran traversal for
+        // this call, so a pending host wake needs no separate empty frame:
+        // fall through and redraw whenever a surface is attached. (The
+        // wake flag is still consumed here for bookkeeping.)
+        runtime.host_wake_pending.exchange(false, std::memory_order_acq_rel);
         render_error.clear();
         if (runtime.direct) {
             const auto before = runtime.graphics_bridge->swaps();
@@ -2531,6 +2532,7 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
             for (int i = 0; drawn && i < 500 && runtime.graphics_bridge->swaps() == before; ++i)
                 Sleep(1);
             if (drawn && runtime.graphics_bridge->swaps() != before) {
+                runtime.direct_failures = 0;
                 *frame = {nullptr, 0, runtime.surface->width, runtime.surface->height, 0,
                           WinAndPixelFormatV1::CompositionBackBuffer};
                 RecordDiagnostic(L"app.frame.rendered", L"activity.render", L"information",
@@ -2540,10 +2542,20 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
                     L" readbacks=" + std::to_wstring(runtime.graphics_bridge->readbacks()));
                 return 0;
             }
+            // A single missed swap (common right after a resize, while HWUI
+            // recreates its EGL surface) must not permanently downgrade to
+            // software. Release the surface so the next attempt recreates
+            // it, and only give up after consecutive failures.
             RecordDiagnostic(L"graphics.hwui.failed", L"activity.render", L"warning",
                 L"No HWUI swap. " + render_error);
             runtime.software_renderer->ReleaseSurface(*runtime.vm);
-            runtime.direct = false;
+            if (++runtime.direct_failures >= 3) {
+                RecordDiagnostic(L"graphics.hwui.disabled", L"activity.render", L"warning",
+                    L"HWUI direct rendering disabled after consecutive swap failures; "
+                    L"software rendering remains selected.");
+                runtime.direct = false;
+                runtime.direct_failures = 0;
+            }
         }
         if (!runtime.software_renderer_started_logged) {
             RecordDiagnostic(L"app.software_renderer.started", L"activity.render", L"information",

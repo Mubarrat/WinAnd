@@ -58,10 +58,22 @@ int Session::Start(const WinAndGuestV1& guest, std::wstring& error) {
         GetProcAddress(module_, "WinAndGetAndroidEngineV1"));
     const auto get_engine_v2 = reinterpret_cast<WinAndGetAndroidEngineV2Fn>(
         GetProcAddress(module_, "WinAndGetAndroidEngineV2"));
-    engine_v2_ = get_engine_v2 ? get_engine_v2() : nullptr;
-    if (engine_v2_ && engine_v2_->size >= sizeof(WinAndAndroidEngineV2))
+    const auto get_engine_v3 = reinterpret_cast<WinAndGetAndroidEngineV3Fn>(
+        GetProcAddress(module_, "WinAndGetAndroidEngineV3"));
+    engine_v3_ = get_engine_v3 ? get_engine_v3() : nullptr;
+    if (engine_v3_ && engine_v3_->size >= sizeof(WinAndAndroidEngineV3) &&
+        engine_v3_->engine_v2 &&
+        engine_v3_->engine_v2->size >= sizeof(WinAndAndroidEngineV2) &&
+        engine_v3_->engine_v2->engine_v1) {
+        engine_v2_ = engine_v3_->engine_v2;
         engine_ = engine_v2_->engine_v1;
-    if (!engine_) engine_ = get_engine ? get_engine() : nullptr;
+    } else {
+        engine_v3_ = nullptr;
+        engine_v2_ = get_engine_v2 ? get_engine_v2() : nullptr;
+        if (engine_v2_ && engine_v2_->size >= sizeof(WinAndAndroidEngineV2))
+            engine_ = engine_v2_->engine_v1;
+        if (!engine_) engine_ = get_engine ? get_engine() : nullptr;
+    }
     if (!engine_ || engine_->size < sizeof(WinAndAndroidEngineV1) || !engine_->start ||
         !engine_->surface || !engine_->activity || !engine_->input || !engine_->frame || !engine_->stop) {
         error = L"The ART framework bridge does not implement the WinAnd Android engine V1 interface.";
@@ -80,6 +92,11 @@ int Session::Start(const WinAndGuestV1& guest, std::wstring& error) {
 
 void Session::Surface(const WinAndSurfaceV1* surface) const {
     engine_->surface(session_, surface);
+}
+
+void Session::TaskSurface(const WinAndTaskSurfaceV3* surface) const {
+    if (engine_v3_ && engine_v3_->task_surface)
+        engine_v3_->task_surface(session_, surface);
 }
 
 void Session::Activity(WinAndActivityV1 state) const {
@@ -103,6 +120,17 @@ bool Session::SupportsWake() const noexcept {
 int Session::Frame(WinAndFrameV1& frame) const {
     frame = {};
     return engine_->frame(session_, &frame);
+}
+
+bool Session::SupportsTaskSurfaces() const noexcept {
+    return engine_v3_ && engine_v3_->size >= sizeof(WinAndAndroidEngineV3) &&
+        engine_v3_->task_surface && engine_v3_->task_frame;
+}
+
+int Session::TaskFrame(WinAndTaskFrameV3& frame) const {
+    frame = {};
+    if (!SupportsTaskSurfaces()) return ERROR_NOT_SUPPORTED;
+    return engine_v3_->task_frame(session_, &frame);
 }
 
 } // namespace winand::framework

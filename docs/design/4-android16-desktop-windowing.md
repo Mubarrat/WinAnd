@@ -57,9 +57,10 @@ and tested at that boundary.
   but no `SurfaceControl`, buffer producer, or `InputChannel`.
 - `winand_framework.dll` creates one native host window and DirectComposition
   swap chain. Software mode draws a DecorView Bitmap and uploads its pixels.
-  With `graphics.renderer: "gpu"`, `WINAND_HWUI=1`, and the staged ANGLE
-  package, HWUI renders to an EGL client-buffer surface wrapping swap-chain
-  buffer zero; DevTools verifies a first frame and window resize with
+  With the staged ANGLE package (GPU is the default renderer;
+  `graphics.renderer: "software"` opts out), HWUI renders to an EGL
+  client-buffer surface wrapping swap-chain buffer zero; DevTools verifies a
+  first frame and window resize with
   `readbacks=0`. This does not expose an Android task/surface tree to a desktop
   shell and does not implement `ANativeWindow`, gralloc, BufferQueue, or BLAST.
   The HWND remains hidden during ART startup, and the host shows it only
@@ -181,6 +182,16 @@ imports the buffer and composes it into the task's visual. It must not use
 `Bitmap.getPixels`, map the frame to CPU memory, or copy pixels through the
 broker. Software mode uses bounded shared frame sections and retains the
 existing Bitmap fallback.
+
+The framework engine contract now defines a V3 task-surface boundary beside
+the existing V1/V2 tables: `WinAndTaskSurfaceV3` carries one borrowed
+D3D11 texture, task ID, generation, and dimensions, while
+`WinAndTaskFrameV3` identifies a completed shared-texture frame by task,
+generation, dimensions, DXGI format, and sequence. This is a contract and
+test-fixture boundary only at this stage; the production ART engine still
+publishes GPU frames through the existing single-window
+`CompositionBackBuffer` path until the desktop host consumes V3 surfaces.
+The V3 format is not a BufferQueue, gralloc replacement, or fence protocol.
 
 Win32 input first identifies the Android display and task, then reaches that
 task's Android input channel and ViewRoot input stages. Each input event carries

@@ -2,24 +2,23 @@
 
 namespace winand::ipc::binder {
 
-void BuiltinNotificationManager::Handle(DeleteNotificationChannel,
-                                        std::u16string_view package_name,
-                                        std::u16string_view channel_id) {
+void BuiltinNotificationManager::DeleteNotificationChannel(
+    std::u16string_view package_name, std::u16string_view channel_id) {
     static_cast<void>(package_name);
     static_cast<void>(channel_id);
 }
 
-void BuiltinNotificationManager::Handle(DeleteNotificationChannelGroup,
-                                         std::u16string_view package_name,
-                                         std::u16string_view group_id) {
+void BuiltinNotificationManager::DeleteNotificationChannelGroup(
+    std::u16string_view package_name, std::u16string_view group_id) {
     static_cast<void>(package_name);
     static_cast<void>(group_id);
 }
 
-bool BuiltinNotificationManager::HandleRaw(uint32_t code, ParcelReader& reader,
-                                           ParcelWriter& writer) {
+bool BuiltinNotificationManager::SetNotificationChannelConfig(
+    ParcelReader& reader, ParcelWriter& writer,
+    std::vector<uint64_t>& binder_offsets) {
     static_cast<void>(reader);
-    if (code != 32 && code != 33) return false;
+    static_cast<void>(binder_offsets);
     writer.WriteU32(0); // AIDL no-exception marker; channel config is not persisted yet.
     return true;
 }

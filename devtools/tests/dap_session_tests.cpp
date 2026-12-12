@@ -1014,7 +1014,7 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                 std::string detail = jit_execution
                     ? "Timed out waiting for a JIT-compiled app method and the first Activity frame."
                     : "Timed out waiting for runtime event 'app.frame.rendered'.";
-                if (attach_debugger) {
+                if (attach_debugger || jit_execution) {
                     try {
                         session.Call(L"pause");
                         Value stop_event;

@@ -48,22 +48,18 @@ struct ContentObserverBinder {
     }
 };
 
-struct UnregisterContentObserver : AidlMethod<
-    "android.content.IContentService", 1, void, ContentObserverBinder> {};
-struct RegisterContentObserver : AidlMethod<
-    "android.content.IContentService", 2, void, ContentUri, bool,
-    ContentObserverBinder, int32_t, int32_t> {};
-
-class BuiltinContentService final : public AidlService<
-    BuiltinContentService,
-    "android.content.IContentService",
-    UnregisterContentObserver,
-    RegisterContentObserver> {
+class BuiltinContentService final
+    : public AidlService<BuiltinContentService, "android.content.IContentService"> {
 public:
-    static void Handle(UnregisterContentObserver, ContentObserverBinder observer);
-    static void Handle(RegisterContentObserver, ContentUri uri,
-                       bool notify_for_descendants, ContentObserverBinder observer,
-                       int32_t user_handle, int32_t target_sdk_version);
+    static void UnregisterContentObserver(ContentObserverBinder observer);
+    static void RegisterContentObserver(ContentUri uri,
+                                        bool notify_for_descendants,
+                                        ContentObserverBinder observer,
+                                        int32_t user_handle, int32_t target_sdk_version);
+
+    static constexpr auto methods = std::tuple<
+        method<1, &BuiltinContentService::UnregisterContentObserver>,
+        method<2, &BuiltinContentService::RegisterContentObserver>>{};
 };
 
 } // namespace winand::ipc::binder

@@ -5,16 +5,15 @@
 
 namespace winand::ipc::binder {
 
-LocaleListValue BuiltinLocaleManager::Handle(GetApplicationLocales,
-                                             std::u16string_view package_name,
-                                             int32_t user_id) {
+LocaleListValue BuiltinLocaleManager::GetApplicationLocales(
+    std::u16string_view package_name, int32_t user_id) {
     static_cast<void>(package_name);
     static_cast<void>(user_id);
     // App-specific locales are empty until WinAnd has a persisted locale store.
     return {std::string_view{}};
 }
 
-LocaleListValue BuiltinLocaleManager::Handle(GetSystemLocales) {
+LocaleListValue BuiltinLocaleManager::GetSystemLocales() {
     wchar_t locale_name[LOCALE_NAME_MAX_LENGTH]{};
     if (!GetUserDefaultLocaleName(locale_name, LOCALE_NAME_MAX_LENGTH))
         return {"en-US"};

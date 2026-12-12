@@ -250,6 +250,13 @@ void* BIONIC_CALL GetPendingJavaException(void*) {
 void* BIONIC_CALL NewJavaLocalReference(void*, void* reference) { return reference; }
 void BIONIC_CALL DeleteJavaReference(void*, void*) {}
 void* BIONIC_CALL FindJavaClass(void*, const char* name) {
+    // PumpMainLooper's best-effort Choreographer tick also resolves these.
+    if (std::strcmp(name, "java/lang/System") == 0 ||
+        std::strcmp(name, "android/view/Choreographer") == 0 ||
+        std::strcmp(name, "android/view/DisplayEventReceiver$VsyncEventData") == 0 ||
+        std::strcmp(name,
+            "android/view/DisplayEventReceiver$VsyncEventData$FrameTimeline") == 0)
+        return reinterpret_cast<void*>(0x60);
     Require(std::strcmp(name, "android/util/Log") == 0);
     return reinterpret_cast<void*>(0x20);
 }
@@ -257,12 +264,25 @@ void* BIONIC_CALL GetJavaClass(void*, void*) { return reinterpret_cast<void*>(0x
 void* BIONIC_CALL GetJavaMethod(void*, void*, const char* name, const char*) {
     if (std::strcmp(name, "toString") == 0) return reinterpret_cast<void*>(0x40);
     if (std::strcmp(name, "getCause") == 0) return reinterpret_cast<void*>(0x41);
+    if (std::strcmp(name, "doFrame") == 0) return reinterpret_cast<void*>(0x63);
+    if (std::strcmp(name, "<init>") == 0) return reinterpret_cast<void*>(0x64);
     return nullptr;
 }
 void* BIONIC_CALL GetJavaStaticMethod(void*, void*, const char* name, const char*) {
+    if (std::strcmp(name, "nanoTime") == 0) return reinterpret_cast<void*>(0x61);
+    if (std::strcmp(name, "getInstance") == 0) return reinterpret_cast<void*>(0x62);
     Require(std::strcmp(name, "getStackTraceString") == 0);
     return reinterpret_cast<void*>(0x42);
 }
+std::int64_t BIONIC_CALL CallJavaStaticLong(void*, void*, void*, const void*) { return 0x1234; }
+void* BIONIC_CALL NewJavaObject(void*, void*, void*, const void*) {
+    return reinterpret_cast<void*>(0x71);
+}
+void* BIONIC_CALL NewJavaObjectArray(void*, int, void*, void*) {
+    return reinterpret_cast<void*>(0x70);
+}
+void BIONIC_CALL SetJavaObjectArrayElement(void*, void*, int, void*) {}
+void BIONIC_CALL CallJavaVoid(void*, void*, void*, const void*) {}
 void* BIONIC_CALL CallJavaObject(void*, void*, void* method, const void*) {
     return method == reinterpret_cast<void*>(0x40) ? reinterpret_cast<void*>(0x50) : nullptr;
 }
@@ -553,6 +573,11 @@ int main() {
         table[119] = reinterpret_cast<void*>(LoopOnce);
         table[228] = reinterpret_cast<void*>(HasJavaException);
         table[17] = reinterpret_cast<void*>(ClearJavaException);
+        table[63] = reinterpret_cast<void*>(CallJavaVoid);
+        table[134] = reinterpret_cast<void*>(CallJavaStaticLong);
+        table[30] = reinterpret_cast<void*>(NewJavaObject);
+        table[172] = reinterpret_cast<void*>(NewJavaObjectArray);
+        table[174] = reinterpret_cast<void*>(SetJavaObjectArrayElement);
         void** table_pointer = table;
         auto* env = &table_pointer;
         void* vm_table[8]{};

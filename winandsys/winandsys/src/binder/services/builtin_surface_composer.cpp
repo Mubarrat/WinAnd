@@ -10,22 +10,7 @@
 namespace winand::ipc::binder {
 namespace {
 
-bool verify_token(std::span<const std::byte> parcel, uint32_t code,
-                  std::u16string_view descriptor) {
-    ParcelReader reader(parcel);
-    if (descriptor == u"android.gui.ISurfaceComposer")
-        return reader.VerifyInterfaceToken<"android.gui.ISurfaceComposer">();
-    if (descriptor == u"android.gui.IDisplayEventConnection")
-        return reader.VerifyInterfaceToken<"android.gui.IDisplayEventConnection">();
-    static_cast<void>(code);
-    return false;
-}
-
-bool read_surface_request(std::span<const std::byte> parcel,
-                          std::string& name) {
-    ParcelReader reader(parcel);
-    if (!reader.VerifyInterfaceToken<"android.gui.ISurfaceComposerClient">())
-        return false;
+bool read_surface_request(ParcelReader& reader, std::string& name) {
     const auto requested_name = reader.ReadString16();
     const auto flags = reader.ReadI32();
     if (!requested_name || requested_name.value->empty() ||
@@ -76,30 +61,22 @@ bool read_surface_request(std::span<const std::byte> parcel,
 
 } // namespace
 
-bool BuiltinSurfaceComposer::ReplyWithContext(uint32_t code,
-    std::span<const std::byte> parcel, std::vector<std::byte>& result,
-    uint32_t connection_handle, uint32_t caller_pid, BuiltinReplyContext& context,
-    BuiltinReplyMetadata& metadata) {
-    result.clear();
-    ParcelWriter writer(result);
-    if (code == UINT32_C(0x5f4e5446)) {
-        writer.WriteString16("android.gui.ISurfaceComposer");
-        metadata.data_size = result.size();
-        return true;
-    }
-    if (code == UINT32_C(0x5f504e47)) return true;
-    if (code == 3) {
-        if (!verify_token(parcel, code, u"android.gui.ISurfaceComposer")) return false;
-        ParcelReader reader(parcel);
-        if (!reader.VerifyInterfaceToken<"android.gui.ISurfaceComposer">() ||
-            reader.Remaining() != 0) return false;
-        return context.CreateSurfaceComposerClient(caller_pid, result, metadata);
-    }
-    if (code != 2 || !connection_handle ||
-        !verify_token(parcel, code, u"android.gui.ISurfaceComposer")) return false;
+bool SurfaceComposerCreateClient(ParcelReader& reader, ParcelWriter& writer,
+                                 std::vector<std::byte>& result,
+                                 uint32_t connection_handle, uint32_t caller_pid,
+                                 BuiltinReplyContext& context,
+                                 BuiltinReplyMetadata& metadata) {
+    static_cast<void>(writer);
+    static_cast<void>(connection_handle);
+    if (reader.Remaining() != 0) return false;
+    return context.CreateSurfaceComposerClient(caller_pid, result, metadata);
+}
 
-    ParcelReader reader(parcel);
-    if (!reader.VerifyInterfaceToken<"android.gui.ISurfaceComposer">()) return false;
+bool SurfaceComposerCreateDisplayEventConnection(
+    ParcelReader& reader, ParcelWriter& writer, std::vector<std::byte>& result,
+    uint32_t connection_handle, uint32_t caller_pid,
+    BuiltinReplyContext& context, BuiltinReplyMetadata& metadata) {
+    if (!connection_handle) return false;
     const auto event_registration = reader.ReadI32();
     if (!event_registration || reader.Remaining() < sizeof(kernel::FlatBinderObject64))
         return false;
@@ -116,103 +93,109 @@ bool BuiltinSurfaceComposer::ReplyWithContext(uint32_t code,
     return true;
 }
 
-bool BuiltinDisplayEventConnection::ReplyWithContext(uint32_t code,
-    std::span<const std::byte> parcel, std::vector<std::byte>& result,
-    uint32_t related_handle, uint32_t caller_pid, BuiltinReplyContext& context,
-    BuiltinReplyMetadata& metadata) {
-    static_cast<void>(related_handle);
-    result.clear();
-    ParcelReader reader(parcel);
-
-    if (code == UINT32_C(0x5f4e5446)) {
-        ParcelWriter writer(result);
-        writer.WriteString16("android.gui.IDisplayEventConnection");
-        metadata.data_size = result.size();
-        return true;
-    }
-    if (code == UINT32_C(0x5f504e47)) return true;
-    if (!reader.VerifyInterfaceToken<"android.gui.IDisplayEventConnection">()) return false;
-
-    ParcelWriter writer(result);
-    if (code == 1) {
-        if (!related_handle) return false;
-        writer.WriteU32(0); // AIDL no-exception marker.
-        // The generated AIDL reply writes the nullable BitTube parcelable marker
-        // before its two file descriptors and Binder object metadata.
-        writer.WriteU32(1);
-        if (!context.CreateDisplayEventChannel(
-                caller_pid, related_handle, result, metadata)) return false;
-        return true;
-    }
-    if (code == 2) {
-        const auto rate = reader.ReadI32();
-        if (!rate || *rate.value < 0) return false;
-        writer.WriteU32(0);
-        metadata.data_size = result.size();
-        return true;
-    }
-    if (code == 3) {
-        if (reader.Remaining() != 0) return false;
-        return context.RequestNextVsync(caller_pid, related_handle);
-    }
-    if (code == 4) {
-        constexpr int64_t frame_interval = 16'666'667;
-        const int64_t now = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-        writer.WriteU32(0);
-        writer.WriteI64(frame_interval);
-        writer.WriteU32(0); // preferred timeline index
-        writer.WriteU32(1); // timeline count
-        writer.WriteI64(1); // vsync id
-        writer.WriteI64(now + frame_interval);
-        writer.WriteI64(now + frame_interval);
-        metadata.data_size = result.size();
-        return true;
-    }
-    if (code == 5) {
-        writer.WriteU32(0);
-        writer.WriteU32(0); // SchedulingPolicy.policy
-        writer.WriteU32(0); // SchedulingPolicy.priority
-        metadata.data_size = result.size();
-        return true;
-    }
-    return false;
+bool DisplayEventConnectionRequestVsyncChannel(
+    ParcelReader& reader, ParcelWriter& writer, std::vector<std::byte>& result,
+    uint32_t related_handle, uint32_t caller_pid,
+    BuiltinReplyContext& context, BuiltinReplyMetadata& metadata) {
+    static_cast<void>(reader);
+    if (!related_handle) return false;
+    writer.WriteU32(0); // AIDL no-exception marker.
+    // The generated AIDL reply writes the nullable BitTube parcelable marker
+    // before its two file descriptors and Binder object metadata.
+    writer.WriteU32(1);
+    return context.CreateDisplayEventChannel(caller_pid, related_handle, result,
+                                             metadata);
 }
 
-bool BuiltinSurfaceComposerClient::ReplyWithContext(uint32_t code,
-    std::span<const std::byte> parcel, std::vector<std::byte>& result,
-    uint32_t related_handle, uint32_t caller_pid, BuiltinReplyContext& context,
-    BuiltinReplyMetadata& metadata) {
-    result.clear();
-    if (code == UINT32_C(0x5f504e47)) return true;
-    if (code == UINT32_C(0x5f4e5446)) {
-        if (!parcel.empty()) return false;
-        ParcelWriter writer(result);
-        writer.WriteString16("android.gui.ISurfaceComposerClient");
-        metadata.data_size = result.size();
-        return true;
-    }
-    if (code != 1 || !related_handle) return false;
-    std::string name;
-    if (!read_surface_request(parcel, name)) return false;
-    return context.CreateSurfaceComposerLayer(caller_pid, related_handle, name,
-        result, metadata);
-}
-
-bool BuiltinSurfaceLayer::ReplyWithContext(uint32_t code,
-    std::span<const std::byte> parcel, std::vector<std::byte>& result,
-    uint32_t related_handle, uint32_t caller_pid, BuiltinReplyContext& context,
-    BuiltinReplyMetadata& metadata) {
+bool DisplayEventConnectionSetEventRegistration(
+    ParcelReader& reader, ParcelWriter& writer, std::vector<std::byte>& result,
+    uint32_t related_handle, uint32_t caller_pid,
+    BuiltinReplyContext& context, BuiltinReplyMetadata& metadata) {
+    static_cast<void>(result);
     static_cast<void>(related_handle);
     static_cast<void>(caller_pid);
     static_cast<void>(context);
-    result.clear();
-    if (code == UINT32_C(0x5f504e47)) return true;
-    if (code != UINT32_C(0x5f4e5446) || !parcel.empty()) return false;
-    ParcelWriter writer(result);
-    writer.WriteString16("android.Layer.LayerHandle");
+    const auto rate = reader.ReadI32();
+    if (!rate || *rate.value < 0) return false;
+    writer.WriteU32(0);
     metadata.data_size = result.size();
     return true;
+}
+
+bool DisplayEventConnectionRequestNextVsync(
+    ParcelReader& reader, ParcelWriter& writer, std::vector<std::byte>& result,
+    uint32_t related_handle, uint32_t caller_pid,
+    BuiltinReplyContext& context, BuiltinReplyMetadata& metadata) {
+    static_cast<void>(writer);
+    static_cast<void>(result);
+    static_cast<void>(metadata);
+    if (reader.Remaining() != 0) return false;
+    return context.RequestNextVsync(caller_pid, related_handle);
+}
+
+bool DisplayEventConnectionGetVsyncTimeline(
+    ParcelReader& reader, ParcelWriter& writer, std::vector<std::byte>& result,
+    uint32_t related_handle, uint32_t caller_pid,
+    BuiltinReplyContext& context, BuiltinReplyMetadata& metadata) {
+    static_cast<void>(reader);
+    static_cast<void>(related_handle);
+    static_cast<void>(caller_pid);
+    static_cast<void>(context);
+    constexpr int64_t frame_interval = 16'666'667;
+    const int64_t now = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    writer.WriteU32(0);
+    writer.WriteI64(frame_interval);
+    writer.WriteU32(0); // preferred timeline index
+    writer.WriteU32(1); // timeline count
+    writer.WriteI64(1); // vsync id
+    writer.WriteI64(now + frame_interval);
+    writer.WriteI64(now + frame_interval);
+    metadata.data_size = result.size();
+    return true;
+}
+
+bool DisplayEventConnectionGetSchedulingPolicy(
+    ParcelReader& reader, ParcelWriter& writer, std::vector<std::byte>& result,
+    uint32_t related_handle, uint32_t caller_pid,
+    BuiltinReplyContext& context, BuiltinReplyMetadata& metadata) {
+    static_cast<void>(reader);
+    static_cast<void>(related_handle);
+    static_cast<void>(caller_pid);
+    static_cast<void>(context);
+    writer.WriteU32(0);
+    writer.WriteU32(0); // SchedulingPolicy.policy
+    writer.WriteU32(0); // SchedulingPolicy.priority
+    metadata.data_size = result.size();
+    return true;
+}
+
+bool SurfaceComposerClientCreateLayer(
+    ParcelReader& reader, ParcelWriter& writer, std::vector<std::byte>& result,
+    uint32_t related_handle, uint32_t caller_pid,
+    BuiltinReplyContext& context, BuiltinReplyMetadata& metadata) {
+    static_cast<void>(writer);
+    if (!related_handle) return false;
+    std::string name;
+    if (!read_surface_request(reader, name)) return false;
+    return context.CreateSurfaceComposerLayer(caller_pid, related_handle, name,
+                                              result, metadata);
+}
+
+bool SurfaceLayerInterfaceTokenOnly(
+    ParcelReader& reader, ParcelWriter& writer, std::vector<std::byte>& result,
+    uint32_t related_handle, uint32_t caller_pid,
+    BuiltinReplyContext& context, BuiltinReplyMetadata& metadata) {
+    // The dispatcher answers interface/ping transactions above this table,
+    // so any code reaching the layer handler is rejected.
+    static_cast<void>(reader);
+    static_cast<void>(writer);
+    static_cast<void>(result);
+    static_cast<void>(related_handle);
+    static_cast<void>(caller_pid);
+    static_cast<void>(context);
+    static_cast<void>(metadata);
+    return false;
 }
 
 } // namespace winand::ipc::binder

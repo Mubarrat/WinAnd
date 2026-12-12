@@ -24,36 +24,33 @@ struct ComponentName {
     }
 };
 
-struct GetPackageInfo : AidlMethod<
-    "android.content.pm.IPackageManager", 3, NullObj,
-    std::u16string_view, int64_t, int32_t> {};
-struct GetActivityInfo : AidlMethod<
-    "android.content.pm.IPackageManager", 11, NullObj,
-    ComponentName, int64_t, int32_t> {};
-struct GetServiceInfo : AidlMethod<
-    "android.content.pm.IPackageManager", 14, NullObj,
-    ComponentName, int64_t, int32_t> {};
-struct GetComponentEnabledSetting : AidlMethod<
-    "android.content.pm.IPackageManager", 92, int32_t,
-    ComponentName, int32_t> {};
-
-class BuiltinPackageManager final : public AidlService<
-    BuiltinPackageManager,
-    "android.content.pm.IPackageManager",
-    GetPackageInfo,
-    GetActivityInfo,
-    GetServiceInfo,
-    GetComponentEnabledSetting> {
+class BuiltinPackageManager final
+    : public AidlService<BuiltinPackageManager,
+                         "android.content.pm.IPackageManager"> {
 public:
-    static NullObj Handle(GetPackageInfo, std::u16string_view package_name,
-                          int64_t flags, int32_t user_id);
-    static NullObj Handle(GetActivityInfo, ComponentName component, int64_t flags,
-                          int32_t user_id);
-    static NullObj Handle(GetServiceInfo, ComponentName component, int64_t flags,
-                          int32_t user_id);
-    static int32_t Handle(GetComponentEnabledSetting, ComponentName component,
-                          int32_t user_id);
-    static bool HandleRaw(uint32_t code, ParcelReader& reader, ParcelWriter& writer);
+    static NullObj GetPackageInfo(std::u16string_view package_name,
+                                  int64_t flags, int32_t user_id);
+    static NullObj GetActivityInfo(ComponentName component,
+                                   int64_t flags, int32_t user_id);
+    static NullObj GetServiceInfo(ComponentName component,
+                                  int64_t flags, int32_t user_id);
+    static int32_t GetComponentEnabledSetting(ComponentName component,
+                                              int32_t user_id);
+
+    static constexpr auto methods = std::tuple<
+        method<3, &BuiltinPackageManager::GetPackageInfo>,
+        method<11, &BuiltinPackageManager::GetActivityInfo>,
+        method<14, &BuiltinPackageManager::GetServiceInfo>,
+        method<92, &BuiltinPackageManager::GetComponentEnabledSetting>>{};
+
+    static bool QueryProperty(ParcelReader& reader, ParcelWriter& writer,
+        std::vector<uint64_t>& binder_offsets);
+    static bool SetComponentEnabledSettings(ParcelReader& reader, ParcelWriter& writer,
+        std::vector<uint64_t>& binder_offsets);
+
+    static constexpr auto raw_methods = std::tuple<
+        raw_method<211, &BuiltinPackageManager::QueryProperty>,
+        raw_method<90, &BuiltinPackageManager::SetComponentEnabledSettings>>{};
 };
 
 } // namespace winand::ipc::binder
