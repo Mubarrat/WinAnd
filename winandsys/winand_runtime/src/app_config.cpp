@@ -52,9 +52,9 @@ const winand::Value* LoadingConfig(const winand::Value& config) {
 
 AppOptimizationMode OptimizationModeFromAppConfig(const winand::Value& config) {
     const auto* optimization = OptimizationConfig(config);
-    if (!optimization) return AppOptimizationMode::interpreted;
+    if (!optimization) return AppOptimizationMode::aot;
     const auto* mode_value = optimization->lookup({L"mode"});
-    if (!mode_value) return AppOptimizationMode::interpreted;
+    if (!mode_value) return AppOptimizationMode::aot;
     const auto* mode = std::get_if<std::wstring>(&mode_value->data);
     if (!mode)
         throw std::runtime_error(
@@ -68,16 +68,22 @@ AppOptimizationMode OptimizationModeFromAppConfig(const winand::Value& config) {
 AppOptimization OptimizationFromAppConfig(const winand::Value& config) {
     AppOptimization result;
     switch (OptimizationModeFromAppConfig(config)) {
-        case AppOptimizationMode::interpreted: break;
+        // Explicit interpreted mode keeps its legacy meaning (no compiled
+        // execution at all) unless jit/aot are set explicitly below. AOT
+        // mode enables the verified app OAT path; JIT stays opt-in (above).
+        case AppOptimizationMode::interpreted: result.aot = false; result.jit = false; break;
         case AppOptimizationMode::aot: result.aot = true; break;
     }
     const auto* optimization = OptimizationConfig(config);
     if (!optimization) return result;
+    result.aot_explicit = optimization->lookup({L"aot"}) != nullptr ||
+        optimization->lookup({L"mode"}) != nullptr;
     for (const auto& [key, destination] : {
              std::pair{std::wstring_view(L"aot"), &result.aot},
              std::pair{std::wstring_view(L"jit"), &result.jit}}) {
         const auto* value = optimization->lookup({key});
         if (!value) continue;
+        if (key == L"jit") result.jit_explicit = true;
         const auto* enabled = std::get_if<bool>(&value->data);
         if (!enabled)
             throw std::runtime_error(

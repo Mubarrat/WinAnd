@@ -37,11 +37,21 @@ void RendererModeUsesPerAppConfigAndDefaultsToGpu() {
     Require(invalid_rejected, "Unsupported graphics.renderer value was accepted");
 }
 
-void AppOptimizationDefaultsToInterpreterAndAcceptsExplicitAot() {
+void AppOptimizationDefaultsToAotWithJitOptIn() {
     const auto empty = winand::Value{winand::Value::Object{}};
     Require(winand::runtime::OptimizationModeFromAppConfig(empty) ==
-            winand::runtime::AppOptimizationMode::interpreted,
-        "Missing runtime.optimization.mode did not default to interpreted");
+            winand::runtime::AppOptimizationMode::aot,
+        "Missing runtime.optimization.mode did not default to AOT");
+    const auto defaults = winand::runtime::OptimizationFromAppConfig(empty);
+    Require(defaults.aot && !defaults.jit && !defaults.jit_threshold &&
+            !defaults.aot_explicit && !defaults.jit_explicit,
+        "Missing runtime.optimization did not default to AOT-only with JIT opt-in");
+
+    const auto explicit_flags = winand::runtime::OptimizationFromAppConfig(
+        winand::Value::deserializeJsonc(
+            LR"({"runtime":{"optimization":{"mode":"interpreted","jit":true}}})"));
+    Require(explicit_flags.jit_explicit && explicit_flags.aot_explicit,
+        "Explicit mode/jit keys were not recorded for debugger downgrade checks");
 
     const auto aot = winand::Value::deserializeJsonc(
         LR"({"runtime":{"optimization":{"mode":"aot"}}})");
@@ -62,9 +72,13 @@ void AppOptimizationDefaultsToInterpreterAndAcceptsExplicitAot() {
         "Independently enabled AOT and JIT were not both selected");
 
     const auto jit_only = winand::Value::deserializeJsonc(
-        LR"({"runtime":{"optimization":{"jit":true}}})");
+        LR"({"runtime":{"optimization":{"mode":"interpreted","jit":true}}})");
     const auto jit = winand::runtime::OptimizationFromAppConfig(jit_only);
     Require(!jit.aot && jit.jit, "JIT-only configuration unexpectedly enabled AOT");
+
+    const auto interpreted_defaults = winand::runtime::OptimizationFromAppConfig(interpreted);
+    Require(!interpreted_defaults.aot && !interpreted_defaults.jit,
+        "Explicit interpreted mode did not disable compiled execution by default");
 
     const auto tuned_jit = winand::Value::deserializeJsonc(
         LR"({"runtime":{"optimization":{"jit":true,"jit_threshold":32768}}})");
@@ -77,8 +91,8 @@ void AppOptimizationDefaultsToInterpreterAndAcceptsExplicitAot() {
         "Zero JIT threshold was not retained for first-use compilation");
 
     const auto legacy_aot = winand::runtime::OptimizationFromAppConfig(aot);
-    Require(legacy_aot.aot && !legacy_aot.jit,
-        "Legacy mode=aot compatibility changed");
+    Require(legacy_aot.aot && !legacy_aot.jit && !legacy_aot.jit_threshold,
+        "Legacy mode=aot changed the AOT-on/JIT-opt-in defaults");
 }
 
 void AppOatCacheDirectoryIsOptionalAndMustBeAbsolute() {
@@ -124,7 +138,7 @@ void AppOptimizationConfigRejectsMalformedValues() {
              LR"({"runtime":{"optimization":true}})",
              LR"({"runtime":{"optimization":{"mode":"jit"}}})",
              LR"({"runtime":{"optimization":{"jit":"yes"}}})",
-             LR"({"runtime":{"optimization":{"jit_threshold":1}}})",
+             LR"({"runtime":{"optimization":{"jit":false,"jit_threshold":1}}})",
              LR"({"runtime":{"optimization":{"jit":true,"jit_threshold":65536}}})",
              LR"({"runtime":{"optimization":{"jit":true,"jit_threshold":1.5}}})",
              LR"({"runtime":{"optimization":{"cache_directory":3}}})"}) {
@@ -236,7 +250,7 @@ void GcCollectorCanBeSelectedIndependently() {
 int main() {
     try {
         RendererModeUsesPerAppConfigAndDefaultsToGpu();
-        AppOptimizationDefaultsToInterpreterAndAcceptsExplicitAot();
+        AppOptimizationDefaultsToAotWithJitOptIn();
         AppOatCacheDirectoryIsOptionalAndMustBeAbsolute();
         AppOptimizationConfigRejectsMalformedValues();
         ElfWorkerLimitIsIndependentAndBounded();

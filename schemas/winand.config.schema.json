@@ -39,6 +39,42 @@
           ],
           "default": "mf",
           "description": "Hardware media codec backend: Windows Media Foundation or software AOSP."
+        },
+        "optimization": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "ART compilation controls. Default: AOT on (verified app OAT cache; generated in the background after the first frame on a miss, compiled app methods on later launches). JIT is opt-in because default-on JIT measurably slows cold startup under emulation. Set mode to \"interpreted\" or aot to false to opt out of AOT; set jit=true (optionally jit_threshold) to enable JIT.",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "interpreted",
+                "aot"
+              ],
+              "default": "aot",
+              "description": "Legacy mode selector: \"aot\" enables the verified app OAT path; \"interpreted\" disables all compiled execution unless aot/jit are set explicitly."
+            },
+            "aot": {
+              "type": "boolean",
+              "default": true,
+              "description": "Use/generate a verified app OAT cache entry (compiled app methods on a cache hit with patched ART)."
+            },
+            "jit": {
+              "type": "boolean",
+              "default": false,
+              "description": "Enable ART JIT compilation for app methods (-Xwinand-app-jit). Opt-in: default-on JIT slows cold startup under emulation."
+            },
+            "jit_threshold": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535,
+              "description": "JIT compilation threshold; omit for the ART default (compile after warmup), 0 compiles at first use. Requires jit=true."
+            },
+            "cache_directory": {
+              "type": "string",
+              "description": "Absolute path to the app OAT cache directory (default: <data root>/dalvik-cache)."
+            }
+          }
         }
       }
     },

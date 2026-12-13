@@ -2835,6 +2835,12 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             auto& libraries = *runtime->libraries;
             libraries.SetHostExe(guest->host_exe);
             const auto optimization = winand::runtime::OptimizationFromAppConfig(*app_config);
+            // Background AOT generation interferes with debugger-attached
+            // sessions (and their teardown); downgrade the AOT default
+            // under a debugger unless explicitly configured. The JIT
+            // equivalent is applied at AppStartup construction below.
+            const bool effective_aot = optimization.aot &&
+                (optimization.aot_explicit || !::IsDebuggerPresent());
             std::optional<std::future<std::optional<PreparedAppOat>>> app_oat_preflight;
             std::exception_ptr app_library_extraction_failure;
             const auto app_library_extraction_started = std::chrono::steady_clock::now();
@@ -2856,7 +2862,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 // is still mapping the framework. Join before consuming the future.
                 if (!succeeded) return;
                 try {
-                    if (optimization.aot &&
+                    if (effective_aot &&
                         !app_identity.package_id.empty() && !runtime->app_libraries.apk_paths.empty()) {
                         const auto cache_root = winand::runtime::ResolveAppOatCacheDirectory(
                             *app_config, WinAndDataRoot());
@@ -2958,7 +2964,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             std::optional<winand::runtime::AppStartup> app_startup;
             std::optional<PreparedAppOat> startup_app_oat;
 
-            if (optimization.aot &&
+            if (effective_aot &&
                 !app_identity.package_id.empty() && !runtime->app_libraries.apk_paths.empty()) {
                 try {
                     libraries.RequireVerifiedAppOat();
@@ -2995,6 +3001,13 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                         winand::decode_text(failure.what()));
                 }
             }
+            // JIT compilation storms make debugger-attached launches
+            // unusably slow (framework init compiles at first use under
+            // LLDB), and background AOT generation interferes with debug
+            // sessions. Downgrade both defaults when a debugger is
+            // attached, unless the config explicitly requested them.
+            const bool effective_jit = optimization.jit &&
+                (optimization.jit_explicit || !::IsDebuggerPresent());
             if (!app_identity.package_id.empty() && !app_identity.launcher_activity.empty() &&
                 !runtime->app_libraries.apk_paths.empty()) {
                 const auto optimized = runtime->app_libraries.directory / L"dexopt";
@@ -3008,7 +3021,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     winand::runtime::ParallelGcThreadCountFromAppConfig(*app_config),
                     gc_collector,
                     startup_app_oat.has_value() && kPatchedArtSupportsCompiledAppOat,
-                    optimization.jit, optimization.jit_threshold});
+                    effective_jit, optimization.jit_threshold});
             }
             bool context_created = false;
             bool activity_resumed = false;
@@ -3018,7 +3031,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 runtime->vm, context_created, activity_resumed);
             RecordDiagnostic(runtime->vm ? L"art.vm.created" : L"art.vm.failed", stage,
                              runtime->vm ? L"information" : L"error", result);
-            if (runtime->vm && optimization.jit)
+            if (runtime->vm && effective_jit)
                 RecordDiagnostic(L"art.jit.enabled", L"art.vm.startup", L"information",
                     L"ART started with app JIT enabled and WinAnd guest TLS emission configured.");
             RecordDiagnostic(activity_resumed ? L"app.activity.resumed" : L"app.activity.unavailable",
