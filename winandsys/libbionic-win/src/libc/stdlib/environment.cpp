@@ -1,4 +1,5 @@
 #define _CRT_SECURE_NO_WARNINGS
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <list>
@@ -20,9 +21,26 @@ std::mutex environment_mutex;
 std::list<std::string> environment_values;
 std::vector<char*> environment_entries;
 
-bool matches(const char* entry, std::string_view name) {
+bool matches_exact(const char* entry, std::string_view name) {
     const std::string_view text(entry);
     return text.size() > name.size() && text[name.size()] == '=' && text.starts_with(name);
+}
+
+bool matches_host(const char* entry, std::string_view name) {
+    // Initial host entries use Windows case-insensitive names (SYSTEMROOT);
+    // entries added via setenv keep guest-visible case-sensitive names.
+    const std::string_view text(entry);
+    if (text.size() <= name.size() || text[name.size()] != '=') return false;
+    for (size_t i = 0; i < name.size(); ++i) {
+        const auto left = static_cast<unsigned char>(text[i]);
+        const auto right = static_cast<unsigned char>(name[i]);
+        if (std::tolower(left) != std::tolower(right)) return false;
+    }
+    return true;
+}
+
+bool matches(const char* entry, std::string_view name, bool allow_host_case) {
+    return matches_exact(entry, name) || (allow_host_case && matches_host(entry, name));
 }
 }
 
@@ -34,8 +52,20 @@ char* bionic_getenv(const char* name) {
     if (!name || !*name || std::strchr(name, '=')) return nullptr;
     const std::lock_guard lock(environment_mutex);
     const std::string_view key(name);
+    // Guest-set entries (environment_entries) match exactly first; the
+    // initial host block falls back to Windows-insensitive matching so
+    // SystemRoot resolves SYSTEMROOT before any setenv has run.
     for (auto** entry = bionic_environ; entry && *entry; ++entry) {
-        if (matches(*entry, key)) return *entry + key.size() + 1;
+        if (matches_exact(*entry, key)) {
+            const std::string_view text(*entry);
+            return const_cast<char*>(text.data() + key.size() + 1);
+        }
+    }
+    const bool has_guest_entries = !environment_entries.empty();
+    if (!has_guest_entries) {
+        for (auto** entry = bionic_environ; entry && *entry; ++entry) {
+            if (matches_host(*entry, key)) return *entry + key.size() + 1;
+        }
     }
     return nullptr;
 }
@@ -52,7 +82,7 @@ int setenv(const char* name, const char* value, int overwrite) {
         size_t position = 0;
         bool found = false;
         for (auto** entry = bionic_environ; entry && *entry; ++entry) {
-            if (matches(*entry, key)) {
+            if (matches(*entry, key, environment_entries.empty())) {
                 if (!overwrite) return 0;
                 if (!found) position = next.size();
                 found = true;
@@ -87,7 +117,7 @@ int bionic_unsetenv(const char* name) {
         const std::string_view key(name);
         std::vector<char*> next;
         for (auto** entry = bionic_environ; entry && *entry; ++entry) {
-            if (!matches(*entry, key)) next.push_back(*entry);
+            if (!matches(*entry, key, environment_entries.empty())) next.push_back(*entry);
         }
         next.push_back(nullptr);
         environment_entries.swap(next);

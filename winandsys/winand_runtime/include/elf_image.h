@@ -48,6 +48,59 @@ public:
         std::uint64_t address;
         std::uint32_t number;
     };
+    // Post-load snapshot of a mapped image, captured after relocations and
+    // prepared patches but before initializers run. Guest-relative pointers
+    // are correct at the canonical base; process-local values are recorded
+    // as fixups and rebound by Restore().
+    enum class SnapshotFixupKind : std::uint32_t {
+        kHostFunction = 1,  // 8-byte host import address (via resolver name in aux index)
+        kTlsIndex = 2,      // 4-byte Windows TLS index displacement field
+        kTlsSlot = 3,       // 4-byte Windows TLS slot displacement field
+        kDispatcher = 4,    // 8-byte fused-syscall dispatcher address
+        kGuestPointer = 5,  // 8-byte absolute pointer into own image; delta-applied
+        kTlsModule = 6,     // 8-byte DTPMOD module ID; delta-applied (aux = recorded ID)
+    };
+    struct SnapshotFixup {
+        std::uint64_t offset = 0;       // guest offset of the field
+        SnapshotFixupKind kind = SnapshotFixupKind::kHostFunction;
+        std::uint32_t aux = 0;          // symbol-table index for kHostFunction
+        std::uint64_t extra = 0;        // addend recorded for kTlsSlot
+    };
+    struct SnapshotSegment {
+        std::uint64_t address = 0;      // guest vaddr offset within the image
+        std::uint64_t memory_size = 0;
+        std::uint64_t file_size = 0;
+        std::uint64_t file_offset = 0;
+        std::uint32_t protection = 0;   // PAGE_* value
+    };
+    struct SnapshotCapture {
+        std::uint64_t capture_base = 0;  // absolute base the snapshot was taken at
+        std::uint64_t allocation_size = 0;
+        std::vector<SnapshotSegment> segments;
+        std::vector<char> segment_bytes;  // concatenated mem_size bytes per segment
+        std::vector<SnapshotFixup> fixups;
+        std::vector<std::uint64_t> trap_sites;  // guest offsets to register as VEH traps
+        std::vector<std::uint64_t> initializers;  // guest offsets
+        struct SymbolInfo {
+            std::string name;
+            std::uint64_t offset = 0;
+            std::uint64_t size = 0;
+        };
+        std::vector<SymbolInfo> functions;
+        std::vector<SymbolInfo> objects;
+        std::vector<std::pair<std::string, std::uint64_t>> tls_symbols;
+        std::uint64_t entry_point_offset = UINT64_MAX;
+        std::uint64_t program_headers_offset = UINT64_MAX;
+        std::uint16_t program_header_entry_size = 0;
+        std::uint16_t program_header_count = 0;
+        std::uint64_t tls_size = 0;
+        std::uint64_t tls_initialized_size = 0;
+        std::uint64_t tls_alignment = 0;
+        std::uint64_t tls_segment_address = 0;
+        std::uint64_t tls_module_id = 0;  // builder-process ID, frozen in manifest
+        // Import names by symbol-table index, for kHostFunction fixups.
+        std::vector<std::string> import_names;
+    };
     static std::vector<std::string> NeededLibraries(std::span<const char> bytes);
     explicit Image(std::span<const char> file, ResolveFunction resolve = {},
                    LoadDependency load_dependency = {}, std::string_view guest_path = {},
@@ -60,7 +113,23 @@ public:
                    SyscallEncoding syscall_encoding = SyscallEncoding::original,
                    std::span<const PreparedTlsPatch> prepared_tls = {},
                    std::span<const FusedSyscallSite> fused_syscalls = {},
-                   bool fs_hardware = false, bool syscall_direct = true);
+                   bool fs_hardware = false, bool syscall_direct = true,
+                   std::optional<std::uint64_t> preferred_base = std::nullopt,
+                   SnapshotCapture* capture = nullptr);
+    // Restore an image from a SnapshotCapture taken by a prior load. The
+    // allocation must land exactly at restore_base; intra-image absolute
+    // pointers are delta-adjusted by (restore_base - capture_base), and
+    // DTPMOD slots use tls_delta (live TLS ID minus recorded ID, uniform
+    // within one bundle). Host imports, TLS displacements, dispatcher,
+    // traps, and TLS module registration are rebound for this process.
+    // tls_delta is in/out: on entry the caller's known delta for this
+    // bundle (INT64_MIN = unknown; derived from this image's own
+    // registration when the image has TLS); on exit the effective delta.
+    Image(std::string_view guest_path, const SnapshotCapture& snapshot,
+          std::uint64_t restore_base, ResolveFunction resolve,
+          ResolveTls resolve_tls, Initialization initialization,
+          bool fs_hardware, bool syscall_direct, std::uint64_t recorded_tls_module,
+          std::int64_t& tls_delta, ReportMissingImport report_missing = {});
     ~Image();
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;

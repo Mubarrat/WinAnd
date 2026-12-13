@@ -898,6 +898,7 @@ void guest_signal_sets_cover_the_android_signal_number_range() {
 } // namespace
 
 void run_string_tests();
+extern "C" void run_bionic_full_tests();
 void run_vfs_path_tests();
 void run_vfs_io_tests();
 void run_fcntl_lock_tests();
@@ -1243,6 +1244,7 @@ int main(int argc, char** argv) {
     nanosleep_waits_through_requested_monotonic_interval();
     clock_nanosleep_returns_status_without_changing_errno();
     run_string_tests();
+    run_bionic_full_tests();
     run_vfs_path_tests();
     run_fcntl_lock_tests();
     run_vfs_io_tests();

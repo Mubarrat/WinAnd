@@ -1,9 +1,11 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include "export.h"
 #include "libc/locale.h"
+#include "libc/wchar.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +37,29 @@ BIONIC_API int bionic_strcoll_l(const char* left, const char* right, bionic_loca
 BIONIC_API size_t bionic_strxfrm(char* destination, const char* source, size_t capacity);
 BIONIC_API size_t bionic_strxfrm_l(char* destination, const char* source, size_t capacity,
                                   bionic_locale_t locale);
+
+BIONIC_API char* bionic_strncat(char* destination, const char* source, size_t count);
+BIONIC_API void* bionic_mempcpy(void* destination, const void* source, size_t size);
+BIONIC_API void bionic_bcopy(const void* source, void* destination, size_t size);
+BIONIC_API void bionic_bzero_void(void* destination, size_t size);
+BIONIC_API int bionic_strcasecmp_l(const char* left, const char* right, bionic_locale_t locale);
+BIONIC_API int bionic_strncasecmp_l(const char* left, const char* right, size_t count, bionic_locale_t locale);
+BIONIC_API char* bionic_index(const char* text, int value);
+BIONIC_API char* bionic_rindex(const char* text, int value);
+BIONIC_API int bionic_str2sig(const char* name, int* signal);
+BIONIC_API int sig2str(int signal, char* name);
+BIONIC_API char* bionic_basename_r(const char* path, char* buffer);
+BIONIC_API char* bionic_dirname_r(const char* path, char* buffer);
+BIONIC_API int bionic_mblen(const char* text, size_t size);
+BIONIC_API int bionic_wctomb(char* output, uint32_t value);
+BIONIC_API int64_t bionic_mbstowcs(bionic_wchar_t* output, const char* input, size_t count);
+BIONIC_API int64_t bionic_wcstombs(char* output, const bionic_wchar_t* input, size_t count);
+BIONIC_API int bionic_wcwidth(uint32_t value);
+BIONIC_API int bionic_wcswidth(const bionic_wchar_t* text, size_t count);
+BIONIC_API size_t bionic_mbrtoc16(uint16_t* output, const char* input, size_t size, void* state);
+BIONIC_API size_t bionic_mbrtoc32(uint32_t* output, const char* input, size_t size, void* state);
+BIONIC_API size_t bionic_c16rtomb(char* output, uint16_t value, void* state);
+BIONIC_API size_t bionic_c32rtomb(char* output, uint32_t value, void* state);
 
 #ifdef __cplusplus
 }

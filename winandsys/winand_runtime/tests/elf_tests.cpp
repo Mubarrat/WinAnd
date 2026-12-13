@@ -1,4 +1,6 @@
+#include "elf_bundle.h"
 #include "elf_image.h"
+#include "encoding.h"
 #include "package_file.h"
 #include "libc/fcntl.h"
 #include "libc/unistd.h"
@@ -14,7 +16,9 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <set>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
@@ -565,6 +569,184 @@ static void check_stack_guard_after_kernel_transition(const winand::elf::Image& 
         throw std::runtime_error("Guest stack guard recovery failed after FS was cleared");
 }
 
+static void check_imported_dynamic_tls(const winand::elf::Image& module);
+
+// Captures both fixtures at the framework canonical base, round-trips them
+// through a bundle file, restores at the (different) app canonical base,
+// and verifies byte/symbol/behavior equivalence plus corruption rejection.
+static void check_bundle_round_trip(const winand::PackageFile& main_file,
+                                    const winand::PackageFile& dependency_file) {
+    using Image = winand::elf::Image;
+    constexpr std::uint64_t capture_base = winand::elf::kBundleCanonicalBase;
+    constexpr std::uint64_t restore_base = winand::elf::kAppBundleCanonicalBase;
+    constexpr std::uint64_t slot = winand::elf::kBundleSlotQuantum;
+
+    Image::SnapshotCapture dependency_capture, main_capture;
+    std::unique_ptr<Image> dependency;
+    {
+        dependency.reset(new Image(dependency_file.bytes(), Image::ResolveFunction{},
+            Image::LoadDependency{}, "/apex/fixture/lib64/elf_dependency.so", {},
+            Image::Initialization::deferred, {}, {}, {}, {}, {}, {}, {}, {}, false, true,
+            capture_base, &dependency_capture));
+    }
+    const Image module(main_file.bytes(),
+        [&](std::string_view name) { return dependency->FindSymbol(name); },
+        [&](std::string_view name) {
+            if (name != "elf_dependency.so")
+                throw std::runtime_error("Unexpected bundle fixture dependency");
+        }, "/apex/fixture/lib64/elf_fixture.so", {},
+        Image::Initialization::deferred,
+        [&](std::string_view name) { return dependency->FindTlsSymbol(name); },
+        {}, {}, {}, {}, {}, {}, {}, false, true,
+        capture_base + slot, &main_capture);
+
+    winand::elf::BundleData data;
+    data.canonical_base = capture_base;
+    data.arena_size = slot * 2;
+    const auto add_image = [&](const char* name, const char* guest_path,
+                               const winand::PackageFile& source,
+                               const Image::SnapshotCapture& capture,
+                               std::uint64_t offset,
+                               std::vector<std::string> dependencies) {
+        winand::elf::BundleImage image;
+        image.name = name;
+        image.guest_path = guest_path;
+        image.original_sha256 = winand::elf::BundleSha256(source.bytes());
+        image.snapshot_sha256 = winand::elf::BundleSha256(
+            std::span<const char>(capture.segment_bytes));
+        image.canonical_offset = offset;
+        image.tls_module_id = capture.tls_module_id;
+        image.dependencies = std::move(dependencies);
+        image.capture = capture;
+        data.images.push_back(std::move(image));
+    };
+    add_image("elf_dependency.so", "/apex/fixture/lib64/elf_dependency.so",
+              dependency_file, dependency_capture, 0, {});
+    add_image("elf_fixture.so", "/apex/fixture/lib64/elf_fixture.so",
+              main_file, main_capture, slot, {"elf_dependency.so"});
+
+    const auto bundle_path = std::filesystem::temp_directory_path() /
+        (L"winand-bundle-test-" + std::to_wstring(::GetCurrentProcessId()) + L".bin");
+    struct BundleCleanup {
+        const std::filesystem::path& path;
+        ~BundleCleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+    } cleanup{bundle_path};
+    std::wstring error;
+    if (!winand::elf::WriteFrameworkBundle(data, bundle_path, error))
+        throw std::runtime_error("Cannot write the test bundle: " +
+                                 winand::encode_text(error, winand::Encoding::Utf8));
+
+    winand::elf::FrameworkBundle bundle;
+    if (!bundle.Open(bundle_path, error))
+        throw std::runtime_error("Cannot open the test bundle: " +
+                                 winand::encode_text(error, winand::Encoding::Utf8));
+    if (bundle.data().images.size() != 2)
+        throw std::runtime_error("Test bundle image count mismatch");
+
+    std::int64_t tls_delta = INT64_MIN;
+    std::unique_ptr<Image> restored_dependency;
+    const auto restore_one = [&](const char* name, std::uint64_t base,
+                                 std::span<const char> source,
+                                 Image::ResolveFunction resolve,
+                                 Image::ResolveTls resolve_tls) {
+        auto* entry = bundle.Find(name);
+        if (!entry || !bundle.Materialize(*entry, error))
+            throw std::runtime_error("Cannot materialize test bundle image");
+        if (winand::elf::BundleSha256(source) != entry->original_sha256)
+            throw std::runtime_error("Test bundle original hash mismatch");
+        return std::make_unique<Image>(entry->guest_path, entry->capture, base,
+            std::move(resolve), std::move(resolve_tls),
+            Image::Initialization::deferred, false, true,
+            entry->capture.tls_module_id, tls_delta);
+    };
+    restored_dependency = restore_one("elf_dependency.so", restore_base,
+        dependency_file.bytes(),
+        [](std::string_view) { return nullptr; },
+        [](std::string_view) { return std::nullopt; });
+    auto restored_main = restore_one("elf_fixture.so", restore_base + slot,
+        main_file.bytes(),
+        [&](std::string_view name) { return restored_dependency->FindSymbol(name); },
+        [&](std::string_view name) { return restored_dependency->FindTlsSymbol(name); });
+    // Byte equivalence is a pre-initializer property: verify before ctors run.
+    const auto verify_bytes = [&](const Image& restored,
+                                  const Image::SnapshotCapture& capture) {
+        std::set<std::uint64_t> fixup_bytes;
+        for (const auto& fixup : capture.fixups)
+            for (std::uint64_t i = 0; i < 8; ++i) fixup_bytes.insert(fixup.offset + i);
+        const auto* base = static_cast<const unsigned char*>(restored.MappingBase());
+        size_t cursor = 0;
+        for (const auto& segment : capture.segments) {
+            for (std::uint64_t i = 0; i < segment.memory_size; ++i) {
+                if (fixup_bytes.contains(segment.address + i)) continue;
+                if (base[segment.address + i] !=
+                    static_cast<unsigned char>(capture.segment_bytes[cursor + i]))
+                    throw std::runtime_error(std::format(
+                        "Restored bundle bytes diverged outside fixups at {:#x} "
+                        "(restored {:#x}, captured {:#x})",
+                        segment.address + i, base[segment.address + i],
+                        static_cast<unsigned char>(capture.segment_bytes[cursor + i])));
+            }
+            cursor += static_cast<size_t>(segment.memory_size);
+        }
+    };
+    verify_bytes(*restored_dependency, dependency_capture);
+    verify_bytes(*restored_main, main_capture);
+    restored_dependency->Initialize();
+    restored_main->Initialize();
+
+    // Behavior and symbol offsets must match the cold-loaded images.
+    using Answer = int (__attribute__((sysv_abi)) *)(int, int);
+    const auto restored_answer =
+        reinterpret_cast<Answer>(restored_main->FindFunction("fixture_answer"));
+    const auto offset_of = [](const Image& image, const char* symbol) {
+        const auto* address = image.FindSymbol(symbol);
+        return address ? reinterpret_cast<std::uintptr_t>(address) -
+                             reinterpret_cast<std::uintptr_t>(image.MappingBase())
+                       : UINT64_MAX;
+    };
+    if (!restored_answer || restored_answer(3, 5) != 42 ||
+        offset_of(*restored_main, "fixture_answer") != offset_of(module, "fixture_answer") ||
+        offset_of(*restored_dependency, "fixture_dependency_value") !=
+            offset_of(*dependency, "fixture_dependency_value") ||
+        offset_of(*restored_main, "fixture_tls_step") != offset_of(module, "fixture_tls_step"))
+        throw std::runtime_error("Restored bundle behavior or symbol layout diverged");
+    check_dynamic_tls(*restored_main);
+    check_imported_dynamic_tls(*restored_main);
+
+    // Corruption: a flipped payload byte must fail materialization; a
+    // flipped manifest byte must fail Open.
+    {
+        const auto dependency_payload = bundle.data().images.front().payload_offset;
+        bundle.Close();
+        std::vector<char> corrupted;
+        {
+            const winand::PackageFile source(bundle_path);
+            corrupted.assign(source.bytes().begin(), source.bytes().end());
+        }
+        const auto payload_at = static_cast<size_t>(dependency_payload) + 100;
+        corrupted[payload_at] = static_cast<char>(corrupted[payload_at] ^ 0x5a);
+        std::ofstream out(bundle_path, std::ios::binary | std::ios::trunc);
+        out.write(corrupted.data(), static_cast<std::streamsize>(corrupted.size()));
+        out.close();
+        winand::elf::FrameworkBundle corrupted_bundle;
+        std::wstring corrupted_error;
+        if (corrupted_bundle.Open(bundle_path, corrupted_error)) {
+            auto* entry = corrupted_bundle.Find("elf_dependency.so");
+            if (!entry || corrupted_bundle.Materialize(*entry, corrupted_error))
+                throw std::runtime_error("Corrupted bundle payload was accepted");
+        }
+        corrupted_bundle.Close();
+        corrupted[200] = static_cast<char>(corrupted[200] ^ 0x5a); // manifest region
+        std::ofstream out2(bundle_path, std::ios::binary | std::ios::trunc);
+        out2.write(corrupted.data(), static_cast<std::streamsize>(corrupted.size()));
+        out2.close();
+        if (!out2)
+            throw std::runtime_error("Cannot write corrupted test bundle");
+        if (corrupted_bundle.Open(bundle_path, corrupted_error))
+            throw std::runtime_error("Corrupted bundle manifest was accepted");
+    }
+}
+
 static void check_imported_dynamic_tls(const winand::elf::Image& module) {
     using Step = int (BIONIC_CALL *)();
     const auto step = reinterpret_cast<Step>(module.FindFunction("fixture_imported_tls_step"));
@@ -1021,6 +1203,7 @@ int wmain(int argc, wchar_t** argv) {
         check_guest_exception_bridge(module);
         check_initializers(module);
         check_stack_guard_after_kernel_transition(module);
+        check_bundle_round_trip(file, dependency_file);
         if (argc == 7) check_guest_cpp_unwind(argv[4], argv[5], argv[6]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

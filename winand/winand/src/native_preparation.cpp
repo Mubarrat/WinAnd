@@ -525,4 +525,104 @@ PreparedSyscalls PrepareApkSyscalls(Bytes image, Bytes package) {
     }
     return result;
 }
+
+namespace {
+
+class TemporaryDirectory {
+public:
+    TemporaryDirectory() {
+        wchar_t base[MAX_PATH]{};
+        if (!GetTempPathW(MAX_PATH, base))
+            throw std::runtime_error("Cannot locate the temporary directory");
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            uint64_t nonce{};
+            if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&nonce), sizeof(nonce),
+                                BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+                throw std::runtime_error("Cannot generate a temporary directory name");
+            candidate_ = fs::path(base) /
+                (L"winand-app-bundle-" + std::to_wstring(nonce));
+            std::error_code ec;
+            if (fs::create_directory(candidate_, ec)) return;
+        }
+        throw std::runtime_error("Cannot create a temporary directory");
+    }
+    ~TemporaryDirectory() {
+        std::error_code ignored;
+        fs::remove_all(candidate_, ignored);
+    }
+    TemporaryDirectory(const TemporaryDirectory&) = delete;
+    TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
+    const fs::path& path() const { return candidate_; }
+private:
+    fs::path candidate_;
+};
+
+void WriteBytes(const fs::path& path, std::span<const char> bytes) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.exceptions(std::ios::failbit | std::ios::badbit);
+    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    output.close();
+}
+
+// Locates the staged AOSP system tree used for bundle capture: explicit
+// WINAND_SYSTEM_ROOT override, then layouts relative to this executable
+// (build tree and flat install layouts).
+std::optional<fs::path> ResolveCaptureSystemRoot(const fs::path& exe_dir) {
+    const auto usable = [](const fs::path& root) {
+        std::error_code ec;
+        return !root.empty() && fs::is_regular_file(
+            root / L"apex/com.android.art/lib64/libart.so", ec);
+    };
+    wchar_t override_path[32768]{};
+    const auto length = GetEnvironmentVariableW(L"WINAND_SYSTEM_ROOT", override_path,
+                                                static_cast<DWORD>(std::size(override_path)));
+    if (length && length < std::size(override_path)) {
+        const fs::path root(std::wstring_view(override_path, length));
+        if (usable(root)) return root;
+    }
+    for (const auto& candidate : {
+             exe_dir / L"system",
+             exe_dir / L"winandsys/system",
+             exe_dir / L"../winandsys/system",
+             exe_dir / L"../../winandsys/system",
+             exe_dir / L"../../../winandsys/system"}) {
+        const auto normalized = candidate.lexically_normal();
+        if (usable(normalized)) return normalized;
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+std::vector<char> CaptureAppBundle(std::span<const AppBundleLibrary> libraries) {
+    if (libraries.empty()) return {};
+    const auto planner = ExecutableDirectory() / L"winand_native_prep.exe";
+    std::error_code ec;
+    if (!fs::is_regular_file(planner, ec)) return {};
+    const auto system_root = ResolveCaptureSystemRoot(ExecutableDirectory());
+    if (!system_root) return {};
+    const TemporaryDirectory directory;
+    std::vector<std::wstring> lib_paths;
+    lib_paths.reserve(libraries.size());
+    for (const auto& library : libraries) {
+        const auto path = directory.path() / utf16(library.name);
+        WriteBytes(path, library.image);
+        WriteBytes(path.wstring() + L".winand-tls.bin", library.tls_plan);
+        if (!library.syscall_plan.empty()) {
+            WriteBytes(path.wstring() + L".winand-syscalls.bin", library.syscall_plan);
+            WriteBytes(path.wstring() + L".winand-syscalls.elf", library.syscall_image);
+        }
+        lib_paths.push_back(path.wstring());
+    }
+    const auto framework_out = directory.path() / L"framework-bundle.bin";
+    const auto app_out = directory.path() / L"app-bundle.bin";
+    std::vector<std::wstring> args{
+        L"capture-bundle", system_root->wstring(), framework_out.wstring(),
+        app_out.wstring(), std::to_wstring(lib_paths.size())};
+    args.insert(args.end(), lib_paths.begin(), lib_paths.end());
+    Decode(planner, args);
+    const PackageFile bundle(app_out);
+    return {bundle.bytes().begin(), bundle.bytes().end()};
+}
+
 } // namespace winand::cli

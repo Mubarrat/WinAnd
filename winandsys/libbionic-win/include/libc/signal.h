@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "export.h"
+#include "libc/time.h"
 
 typedef uint64_t bionic_sigset_t;
 typedef bionic_sigset_t bionic_sigset64_t;
@@ -84,6 +85,30 @@ BIONIC_API int sigwaitinfo(const bionic_sigset_t* mask, bionic_siginfo_t* info);
 BIONIC_API int sigwaitinfo64(const bionic_sigset64_t* mask, bionic_siginfo_t* info);
 BIONIC_API int tgkill(int process, int tid, int signal);
 BIONIC_API int kill(int process, int signal);
+
+BIONIC_API int bionic_sigpending(bionic_sigset_t* set);
+BIONIC_API int bionic_sigpending64(bionic_sigset64_t* set);
+BIONIC_API int bionic_sigsuspend(const bionic_sigset_t* mask);
+BIONIC_API int bionic_sigsuspend64(const bionic_sigset64_t* mask);
+BIONIC_API int bionic_sigwait(const bionic_sigset_t* mask, int* signal);
+BIONIC_API int bionic_sigwait64(const bionic_sigset64_t* mask, int* signal);
+BIONIC_API int bionic_sigtimedwait(const bionic_sigset_t* mask, bionic_siginfo_t* info, const struct bionic_timespec* timeout);
+BIONIC_API int bionic_sigtimedwait64(const bionic_sigset64_t* mask, bionic_siginfo_t* info, const struct bionic_timespec* timeout);
+BIONIC_API int bionic_sigblock(int mask);
+BIONIC_API int bionic_sigsetmask(int mask);
+BIONIC_API int bionic_sighold(int signal);
+BIONIC_API int bionic_sigrelse(int signal);
+BIONIC_API int bionic_sigpause(int mask);
+BIONIC_API int bionic_siginterrupt(int signal, int flag);
+BIONIC_API int bionic_sigignore(int signal);
+BIONIC_API void bionic_psignal(int signal, const char* message);
+BIONIC_API int bionic_psiginfo(const bionic_siginfo_t* info, const char* message);
+BIONIC_API int bionic_tkill(int tid, int signal);
+BIONIC_API int bionic_signalfd(int fd, const bionic_sigset_t* mask, int flags);
+BIONIC_API int bionic_signalfd64(int fd, const bionic_sigset64_t* mask, int flags);
+BIONIC_API bionic_signal_handler bionic_bsd_signal(int signal, bionic_signal_handler handler);
+BIONIC_API bionic_signal_handler bionic_sysv_signal(int signal, bionic_signal_handler handler);
+BIONIC_API bionic_signal_handler bionic_sigset_fn(int signal, bionic_signal_handler handler);
 
 #ifdef __cplusplus
 }

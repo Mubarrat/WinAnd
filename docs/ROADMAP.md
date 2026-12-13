@@ -19,9 +19,14 @@ Debug and Release; `WINAND_AOSP_CACHE_DIR` changes its location. Runtime `%fs`
 uses WRFSBASE only when CPU and Windows thread-switch checks pass, with AOT
 thunks as fallback. `%gs` uses AOT thunks and VEH recovery. Fused syscalls use
 direct-call bridges, while standalone sites retain VEH dispatch. BoringCrypto
-plans include mode-specific integrity hashes. APK-to-EXE builds embed prepared
-application-native artifacts, and packaged startup loads supported x86-64 APK
-libraries through the ELF loader. An opt-in WinAndSys first-launch path runs
+plans include mode-specific integrity hashes. Staging captures the framework
+library graph into a canonical `framework-bundle.bin` snapshot restored at a
+fixed guest arena with recorded fixups (253-image closure at time of
+writing); APK-to-EXE builds embed prepared application-native artifacts and,
+when the package has native libraries, a conditional `WINANDAB` app bundle
+in a disjoint arena. Packaged startup loads supported x86-64 APK libraries
+through the ELF loader, from the app bundle when present. See
+[docs/design/5-framework-app-bundles.md](design/5-framework-app-bundles.md). An opt-in WinAndSys first-launch path runs
 Android-target `dex2oat64`, publishes a content-keyed ODEX/VDEX cache, and
 defers generation until after the first Activity frame. With patched ART,
 a cache hit verifies the ODEX before startup. The Breezy test observed a

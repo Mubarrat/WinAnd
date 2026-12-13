@@ -45,6 +45,15 @@ BIONIC_API size_t bionic_strftime(char* output, size_t size, const char* format,
 BIONIC_API size_t bionic_strftime_l(char* output, size_t size, const char* format,
                                    const struct bionic_tm* calendar, bionic_locale_t locale);
 
+BIONIC_API char* bionic_asctime_r(const struct bionic_tm* tm, char* buffer);
+BIONIC_API char* bionic_ctime_r(const int64_t* seconds, char* buffer);
+BIONIC_API char* bionic_asctime(const struct bionic_tm* tm);
+BIONIC_API char* bionic_ctime(const int64_t* seconds);
+BIONIC_API int64_t bionic_timegm(struct bionic_tm* tm);
+BIONIC_API int64_t bionic_timelocal(struct bionic_tm* tm);
+BIONIC_API int64_t bionic_clock(void);
+BIONIC_API int bionic_clock_settime(int clock, const struct bionic_timespec* time);
+
 #ifdef __cplusplus
 }
 #endif

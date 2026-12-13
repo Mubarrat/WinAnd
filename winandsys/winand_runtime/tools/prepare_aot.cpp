@@ -1388,6 +1388,16 @@ static void WriteAtomic(const fs::path &destination, std::span<const char> bytes
     }
 }
 
+static bool ParseCount(const wchar_t* value, std::uint32_t maximum, std::uint32_t& result) {
+    if (!value || !*value) return false;
+    wchar_t* end = nullptr;
+    errno = 0;
+    const auto parsed = std::wcstoul(value, &end, 10);
+    if (errno || !end || *end || parsed > maximum) return false;
+    result = static_cast<std::uint32_t>(parsed);
+    return true;
+}
+
 int wmain(int argc, wchar_t **argv) {
     try {
         if (argc >= 3 && std::wstring_view(argv[1]) == L"aot-plan") {
@@ -1423,7 +1433,49 @@ int wmain(int argc, wchar_t **argv) {
             PrepareFips(argv[2],layout,symbols_elf,symbols_zip_url,symbols_library_path);
             return 0;
         }
-        throw std::runtime_error("usage: winand_native_prep.exe <aot-plan|fips-plan> ...");
+        if (argc >= 5 && std::wstring_view(argv[1]) == L"capture-bundle") {
+            // capture-bundle <system-root> <framework-out> <app-out> <lib-count> <libs...>
+            std::uint32_t count = 0;
+            Need(ParseCount(argv[5], 4096, count) &&
+                     static_cast<std::uint64_t>(6) + count == static_cast<std::uint64_t>(argc),
+                 "invalid app library count for capture-bundle");
+            std::vector<const wchar_t*> libs;
+            libs.reserve(count);
+            for (std::uint32_t i = 0; i < count; ++i) libs.push_back(argv[6 + i]);
+            // Load the bridge dynamically: linking it would cycle with the
+            // guest-unwinder prepared-plan target that also uses this tool.
+            using CaptureFn = int (WINAPI*)(const wchar_t*, const wchar_t*, const wchar_t*,
+                std::uint32_t, const wchar_t* const*, wchar_t*, std::uint32_t);
+            wchar_t bridge_path[32768]{};
+            Need(::GetModuleFileNameW(nullptr, bridge_path,
+                     static_cast<DWORD>(std::size(bridge_path))) > 0,
+                 "cannot locate the ART bridge DLL");
+            const fs::path module_dir = fs::path(bridge_path).parent_path();
+            HMODULE handle = ::LoadLibraryW((module_dir / L"winand_art_bridge.dll").c_str());
+            Need(handle != nullptr, "cannot load winand_art_bridge.dll for bundle capture");
+            const auto capture = reinterpret_cast<CaptureFn>(
+                ::GetProcAddress(handle, "WinAndCaptureBundleV1"));
+            Need(capture != nullptr, "winand_art_bridge.dll lacks WinAndCaptureBundleV1");
+            wchar_t error[4096]{};
+            const int result = capture(argv[2], argv[3], argv[4], count,
+                libs.data(), error, static_cast<std::uint32_t>(std::size(error)));
+            ::FreeLibrary(handle);
+            if (result != ERROR_SUCCESS) {
+                std::string message = "bundle capture failed";
+                if (error[0]) {
+                    const int needed = ::WideCharToMultiByte(CP_UTF8, 0, error, -1,
+                        nullptr, 0, nullptr, nullptr);
+                    if (needed > 1) {
+                        message.resize(static_cast<size_t>(needed - 1));
+                        ::WideCharToMultiByte(CP_UTF8, 0, error, -1,
+                            message.data(), needed, nullptr, nullptr);
+                    }
+                }
+                throw std::runtime_error(message);
+            }
+            return 0;
+        }
+        throw std::runtime_error("usage: winand_native_prep.exe <aot-plan|fips-plan|capture-bundle> ...");
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;

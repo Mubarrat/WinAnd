@@ -359,7 +359,8 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
              std::span<const uint64_t> gs_sites, std::span<const uint64_t> syscall_sites,
              std::span<const uint64_t> fs_sites, SyscallEncoding syscall_encoding,
              std::span<const PreparedTlsPatch> prepared_tls,
-             std::span<const FusedSyscallSite> fused_syscalls, bool fs_hardware, bool syscall_direct) :
+             std::span<const FusedSyscallSite> fused_syscalls, bool fs_hardware, bool syscall_direct,
+             std::optional<std::uint64_t> preferred_base, SnapshotCapture* capture) :
     path_(guest_path) {
     const bool profile = !report_missing && ProfileElf();
     const bool cache_imports = !profile || !DisableProfiledImportCache();
@@ -401,8 +402,25 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
     if (syscall_thunk_bytes > limit - end - tls_thunk_count * thunk_stride)
         throw std::runtime_error("Too many fused guest syscall sites");
     const auto allocation_size = end + RoundUp(tls_thunk_count * thunk_stride + syscall_thunk_bytes, page);
-    memory_ = VirtualAlloc(nullptr, static_cast<size_t>(allocation_size),
-                           MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    // A preferred base is used by snapshot capture/restore: the caller has
+    // reserved the canonical arena, so commit exactly there. Any other
+    // result would bake wrong absolute pointers into the snapshot.
+    memory_ = preferred_base
+        ? VirtualAlloc(reinterpret_cast<void*>(static_cast<std::uintptr_t>(*preferred_base)),
+                       static_cast<size_t>(allocation_size), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        : VirtualAlloc(nullptr, static_cast<size_t>(allocation_size),
+                       MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (preferred_base && memory_ !=
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(*preferred_base))) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        const auto state = ::VirtualQuery(
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(*preferred_base)),
+            &mbi, sizeof(mbi)) ? mbi.State : 0;
+        throw std::runtime_error(std::format(
+            "Canonical guest image base is unavailable: base={:#x} size={:#x} "
+            "got={:#x} state={:#x} error={}", *preferred_base, allocation_size,
+            reinterpret_cast<std::uintptr_t>(memory_), state, ::GetLastError()));
+    }
     if (!memory_)
         throw std::runtime_error("Cannot allocate ELF module memory");
     memory_size_ = allocation_size;
@@ -496,14 +514,31 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             if (!segment_at(address, 8, 2))
                 throw std::runtime_error("ELF relocation target is not writable");
             std::uintptr_t relocated;
+            bool external_import = false;
+            bool internal_symbol = false;
+            std::uint64_t import_index = 0;
             if (info == 8 && segment_at(addend, 0, 0)) {
                 relocated = reinterpret_cast<std::uintptr_t>(base + addend);
             } else if (kind == 1 || (kind == 6 && !addend)) {
-                relocated = symbol_address(info >> 32) + addend;
+                import_index = info >> 32;
+                if (import_index && import_index < count) {
+                    const auto symbol = symbols.subspan(
+                        static_cast<size_t>(import_index) * 24, 24);
+                    external_import = Number(symbol, 6, 2) == 0;
+                    const auto section = Number(symbol, 6, 2);
+                    internal_symbol = section != 0 && section != 0xfff1;
+                }
+                relocated = symbol_address(import_index) + addend;
             } else {
                 throw std::runtime_error("Unsupported ELF relocation type " + std::to_string(kind));
             }
             std::memcpy(base + address, &relocated, sizeof(relocated));
+            if (capture && external_import)
+                capture->fixups.push_back({address, SnapshotFixupKind::kHostFunction,
+                                           static_cast<std::uint32_t>(import_index), addend});
+            else if (capture && (info == 8 || internal_symbol))
+                // Absolute pointer into own image, delta-applied at restore.
+                capture->fixups.push_back({address, SnapshotFixupKind::kGuestPointer, 0, 0});
         }
 
         const auto relr_address = file.Tag(36);
@@ -524,6 +559,8 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     throw std::runtime_error("Invalid ELF RELR addend");
                 const auto value = reinterpret_cast<std::uintptr_t>(base + addend);
                 std::memcpy(base + address, &value, sizeof(value));
+                if (capture)
+                    capture->fixups.push_back({address, SnapshotFixupKind::kGuestPointer, 0, 0});
             };
             for (size_t offset = 0; offset < entries.size(); offset += 8) {
                 const auto entry = Number(entries, offset, 8);
@@ -584,6 +621,9 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     throw std::runtime_error("Invalid ELF TLS relocation addend");
             }
             std::memcpy(base + address, &value, sizeof(value));
+            if (capture && kind == dtpmod && definition)
+                capture->fixups.push_back({address, SnapshotFixupKind::kTlsModule,
+                                           static_cast<std::uint32_t>(definition->module), 0});
         }
         const auto plt_size = file.Tag(2);
         if (plt_size) {
@@ -599,6 +639,20 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     throw std::runtime_error("Unsupported ELF PLT relocation");
                 const auto target = symbol_address(index);
                 std::memcpy(base + address, &target, sizeof(target));
+                if (capture) {
+                    // PLT entries may target defined (internal) symbols too;
+                    // those are guest pointers, not host imports. SHN_ABS
+                    // values are base-independent and need no fixup.
+                    const auto symbol = symbols.subspan(
+                        static_cast<size_t>(index) * 24, 24);
+                    const auto section = Number(symbol, 6, 2);
+                    if (section == 0)
+                        capture->fixups.push_back({address, SnapshotFixupKind::kHostFunction,
+                                                   static_cast<std::uint32_t>(index), 0});
+                    else if (section != 0xfff1)
+                        capture->fixups.push_back({address, SnapshotFixupKind::kGuestPointer,
+                                                   0, 0});
+                }
             }
         }
         if (report_missing) {
@@ -725,6 +779,14 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 std::memcpy(destination + patch.index_offset, &index_displacement, 4);
                 std::memcpy(destination + patch.slot_offset, &slot_displacement, 4);
                 std::memcpy(base + address, patch.replacement.data(), length);
+                if (capture) {
+                    capture->fixups.push_back({target + patch.index_offset,
+                                               SnapshotFixupKind::kTlsIndex,
+                                               fs ? 1u : 0u, 0});
+                    capture->fixups.push_back({target + patch.slot_offset,
+                                               SnapshotFixupKind::kTlsSlot,
+                                               fs ? 1u : 0u, extra});
+                }
             }
             // GS and FS plan records are each ordered by address. Merge the two
             // sequences to catch cross-plan overlaps without allocating or sorting.
@@ -946,6 +1008,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             // Prepared images already contain UD2. Register the trap without
             // modifying their instruction bytes.
             if (!prepared) site[1] = 0x0b;
+            if (capture) capture->trap_sites.push_back(address);
             register_trap(reinterpret_cast<uintptr_t>(site));
             previous_site_end = address + sizeof(instruction);
         }
@@ -972,6 +1035,9 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 }
                 code.insert(code.end(), {0x4c, 0x89, 0xe1, // rcx = saved frame
                                          0x48, 0xb8}); // mov rax, dispatcher
+                if (capture)
+                    capture->fixups.push_back({bridge_address + code.size(),
+                                               SnapshotFixupKind::kDispatcher, 0, 0});
                 const auto dispatcher = reinterpret_cast<uint64_t>(&DispatchDirectGuestSyscall);
                 const auto* dispatcher_bytes = reinterpret_cast<const unsigned char*>(&dispatcher);
                 code.insert(code.end(), dispatcher_bytes, dispatcher_bytes + sizeof(dispatcher));
@@ -1036,6 +1102,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                         original[6] != expected_syscall || std::memcmp(base + fused.address, original, 7))
                         throw std::runtime_error("Fused guest syscall does not match the verified ELF");
                     if (!prepared) base[fused.address + 6] = 0x0b;
+                    if (capture) capture->trap_sites.push_back(fused.address + 5);
                     register_trap(reinterpret_cast<uintptr_t>(base + fused.address + 5));
                     previous_fused_end = fused.address + 7;
                 }
@@ -1095,6 +1162,300 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             std::fflush(stderr);
         }
         initializers_ = std::move(initializers);
+        if (capture) {
+            capture->capture_base = reinterpret_cast<std::uintptr_t>(base);
+            capture->allocation_size = allocation_size;
+            for (const auto& segment : file.segments) {
+                if (!segment.memory_size) continue;
+                const DWORD protection = (segment.flags & 1) ? PAGE_EXECUTE_READ :
+                                     (segment.flags & 2) ? PAGE_READWRITE : PAGE_READONLY;
+                capture->segments.push_back({segment.address, segment.memory_size,
+                                             segment.file_size, segment.offset, protection});
+                const size_t bytes_begin = capture->segment_bytes.size();
+                capture->segment_bytes.resize(bytes_begin +
+                    static_cast<size_t>(segment.memory_size));
+                std::memcpy(capture->segment_bytes.data() + bytes_begin,
+                            base + segment.address,
+                            static_cast<size_t>(segment.memory_size));
+            }
+            // Thunk/bridge area beyond the ELF segments is also executable
+            // state created by patching; snapshot it as a trailing segment.
+            if (allocation_size > end) {
+                capture->segments.push_back({end, allocation_size - end, 0, 0,
+                                             PAGE_EXECUTE_READ});
+                const size_t bytes_begin = capture->segment_bytes.size();
+                capture->segment_bytes.resize(bytes_begin +
+                    static_cast<size_t>(allocation_size - end));
+                std::memcpy(capture->segment_bytes.data() + bytes_begin,
+                            base + end, static_cast<size_t>(allocation_size - end));
+            }
+            for (const auto& symbol : functions_)
+                capture->functions.push_back({symbol.name,
+                    reinterpret_cast<std::uintptr_t>(symbol.address) -
+                        reinterpret_cast<std::uintptr_t>(base), symbol.size});
+            for (const auto& symbol : objects_)
+                capture->objects.push_back({symbol.name,
+                    reinterpret_cast<std::uintptr_t>(symbol.address) -
+                        reinterpret_cast<std::uintptr_t>(base), symbol.size});
+            capture->tls_symbols = tls_symbols_;
+            for (const auto entry : initializers_)
+                capture->initializers.push_back(entry -
+                    reinterpret_cast<std::uintptr_t>(base));
+            capture->entry_point_offset = entry_point_
+                ? static_cast<std::uint64_t>(
+                      reinterpret_cast<std::uintptr_t>(entry_point_) -
+                      reinterpret_cast<std::uintptr_t>(base))
+                : UINT64_MAX;
+            // Record the phdr table independently of the entry-point
+            // condition: restore must register phdrs for CFI owner lookup
+            // exactly as pristine loading does (unconditionally).
+            capture->program_headers_offset =
+                file.program_headers_address != UINT64_MAX &&
+                    segment_at(file.program_headers_address, file.headers.size(), 0)
+                ? file.program_headers_address
+                : UINT64_MAX;
+            capture->program_header_entry_size = file.program_header_entry_size;
+            capture->program_header_count = file.program_header_count;
+            capture->tls_size = tls_size_;
+            capture->tls_module_id = tls_module_;
+            if (file.tls) {
+                capture->tls_initialized_size = file.tls->initialized;
+                capture->tls_alignment = file.tls->alignment;
+                capture->tls_segment_address = file.tls->address;
+            }
+            capture->import_names.assign(count, {});
+            for (std::uint64_t index = 1; index < count; ++index) {
+                const auto symbol = symbols.subspan(
+                    static_cast<size_t>(index) * 24, 24);
+                if (Number(symbol, 6, 2) == 0)
+                    capture->import_names[static_cast<size_t>(index)] =
+                        std::string(Text(strings, Number(symbol, 0, 4)));
+            }
+        }
+        if (initialization == Initialization::immediate) Initialize();
+    } catch (...) {
+        Release();
+        throw;
+    }
+}
+
+Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
+             std::uint64_t restore_base, ResolveFunction resolve,
+             ResolveTls resolve_tls, Initialization initialization,
+             bool fs_hardware, bool syscall_direct,
+             std::uint64_t recorded_tls_module, std::int64_t& tls_delta,
+             ReportMissingImport report_missing) :
+    path_(guest_path) {
+    (void)resolve_tls;
+    (void)report_missing;
+    (void)fs_hardware;
+    (void)syscall_direct;
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const std::uint64_t page = system.dwPageSize;
+    // The arena is normally pre-reserved by the caller (commit only); when
+    // restoring without a reservation, reserve+commit the exact range.
+    memory_ = VirtualAlloc(
+        reinterpret_cast<void*>(static_cast<std::uintptr_t>(restore_base)),
+        static_cast<size_t>(snapshot.allocation_size), MEM_COMMIT, PAGE_READWRITE);
+    if (!memory_)
+        memory_ = VirtualAlloc(
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(restore_base)),
+            static_cast<size_t>(snapshot.allocation_size),
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!memory_ ||
+        memory_ != reinterpret_cast<void*>(static_cast<std::uintptr_t>(restore_base)))
+        throw std::runtime_error("Canonical guest arena base is unavailable");
+    memory_size_ = snapshot.allocation_size;
+    try {
+        auto* base = static_cast<char*>(memory_);
+        size_t cursor = 0;
+        std::uint64_t segments_end = 0;
+        std::vector<winand_image_segment> regions;
+        for (const auto& segment : snapshot.segments) {
+            if (segment.memory_size > snapshot.segment_bytes.size() - cursor)
+                throw std::runtime_error("Snapshot segment exceeds payload");
+            std::memcpy(base + segment.address,
+                        snapshot.segment_bytes.data() + cursor,
+                        static_cast<size_t>(segment.memory_size));
+            cursor += static_cast<size_t>(segment.memory_size);
+            const auto start = segment.address / page * page;
+            const auto length = RoundUp(segment.address + segment.memory_size, page) - start;
+            load_ranges_.emplace_back(start, length);
+            segments_end = (std::max)(segments_end, start + length);
+            if (segment.file_size) {
+                const auto mapped_start =
+                    reinterpret_cast<std::uintptr_t>(base + start);
+                const auto backed_length =
+                    RoundUp(segment.address + segment.file_size, page) - start;
+                regions.push_back({mapped_start, mapped_start + backed_length,
+                    segment.file_offset / page * page});
+            }
+        }
+        if (cursor != snapshot.segment_bytes.size())
+            throw std::runtime_error("Snapshot payload size mismatch");
+
+        // Register TLS before applying fixups so the bundle-uniform TLS
+        // delta is known: the first TLS-bearing image restored from a
+        // bundle derives it (live - recorded); later images reuse it.
+        if (snapshot.tls_size) {
+            tls_module_ = winand_tls_register(
+                snapshot.tls_initialized_size
+                    ? base + snapshot.tls_segment_address : nullptr,
+                snapshot.tls_initialized_size, snapshot.tls_size,
+                snapshot.tls_alignment);
+            if (!tls_module_)
+                throw std::runtime_error("Cannot register ELF TLS module");
+            const auto recorded = recorded_tls_module
+                ? recorded_tls_module : snapshot.tls_module_id;
+            if (!recorded)
+                throw std::runtime_error("Snapshot TLS module expectation mismatch");
+            const auto live = static_cast<std::int64_t>(tls_module_);
+            if (tls_delta == INT64_MIN)
+                tls_delta = live - static_cast<std::int64_t>(recorded);
+            if (live != static_cast<std::int64_t>(recorded) + tls_delta)
+                throw std::runtime_error("Restored TLS module ID mismatch");
+            tls_size_ = snapshot.tls_size;
+        } else if (recorded_tls_module && !snapshot.tls_module_id) {
+            throw std::runtime_error("Snapshot TLS module expectation mismatch");
+        }
+        tls_symbols_ = snapshot.tls_symbols;
+
+        const auto base_delta = static_cast<std::int64_t>(
+            reinterpret_cast<std::uintptr_t>(base)) -
+            static_cast<std::int64_t>(snapshot.capture_base);
+        const auto gs_layout = winand_guest_gs_static_tls_layout();
+        const auto fs_layout = winand_guest_fs_static_tls_layout();
+        for (const auto& fixup : snapshot.fixups) {
+            switch (fixup.kind) {
+            case SnapshotFixupKind::kHostFunction: {
+                std::uintptr_t target = 0;
+                const std::string_view name =
+                    (fixup.aux < snapshot.import_names.size())
+                        ? std::string_view{snapshot.import_names[fixup.aux]}
+                        : std::string_view{};
+                if (name == "__tls_get_addr")
+                    target = reinterpret_cast<std::uintptr_t>(&__tls_get_addr);
+                else if (!name.empty())
+                    target = reinterpret_cast<std::uintptr_t>(resolve ? resolve(name) : nullptr);
+                target += static_cast<std::uintptr_t>(fixup.extra);
+                std::memcpy(base + fixup.offset, &target, sizeof(target));
+                break;
+            }
+            case SnapshotFixupKind::kTlsIndex: {
+                const auto layout = fixup.aux ? fs_layout : gs_layout;
+                const uint32_t value = static_cast<uint32_t>(layout >> 32) * 8;
+                std::memcpy(base + fixup.offset, &value, sizeof(value));
+                break;
+            }
+            case SnapshotFixupKind::kTlsSlot: {
+                auto layout = fixup.aux ? fs_layout : gs_layout;
+                uint32_t value = static_cast<uint32_t>(layout) +
+                    static_cast<uint32_t>(fixup.extra);
+                std::memcpy(base + fixup.offset, &value, sizeof(value));
+                break;
+            }
+            case SnapshotFixupKind::kDispatcher: {
+                const auto dispatcher =
+                    reinterpret_cast<std::uintptr_t>(&DispatchDirectGuestSyscall);
+                std::memcpy(base + fixup.offset, &dispatcher, sizeof(dispatcher));
+                break;
+            }
+            case SnapshotFixupKind::kGuestPointer: {
+                std::uintptr_t value = 0;
+                std::memcpy(&value, base + fixup.offset, sizeof(value));
+                value = static_cast<std::uintptr_t>(
+                    static_cast<std::int64_t>(value) + base_delta);
+                std::memcpy(base + fixup.offset, &value, sizeof(value));
+                break;
+            }
+            case SnapshotFixupKind::kTlsModule: {
+                if (tls_delta == INT64_MIN)
+                    throw std::runtime_error("TLS module delta is unknown at restore");
+                const auto value = static_cast<std::uint64_t>(
+                    static_cast<std::int64_t>(fixup.aux) + tls_delta);
+                std::memcpy(base + fixup.offset, &value, sizeof(value));
+                break;
+            }
+            }
+        }
+
+        if (!snapshot.trap_sites.empty()) {
+            static const GuestSyscallHandler handler;
+            if (!handler.registration)
+                throw std::runtime_error("Cannot install guest syscall handler");
+        }
+
+        for (const auto& symbol : snapshot.functions)
+            functions_.push_back({symbol.name,
+                base + symbol.offset, symbol.size});
+        for (const auto& symbol : snapshot.objects)
+            objects_.push_back({symbol.name,
+                base + symbol.offset, symbol.size});
+        function_index_.Build(functions_, [](const Symbol& symbol) -> const std::string& { return symbol.name; });
+        object_index_.Build(objects_, [](const Symbol& symbol) -> const std::string& { return symbol.name; });
+        tls_index_.Build(tls_symbols_, [](const auto& symbol) -> const std::string& { return symbol.first; });
+
+        if (snapshot.entry_point_offset != UINT64_MAX)
+            entry_point_ = base + snapshot.entry_point_offset;
+        if (snapshot.program_headers_offset != UINT64_MAX)
+            program_headers_ = base + snapshot.program_headers_offset;
+        program_header_entry_size_ = snapshot.program_header_entry_size;
+        program_header_count_ = snapshot.program_header_count;
+
+        DWORD previous = 0;
+        // Thunk/bridge area beyond the ELF segments is executable.
+        std::uint64_t elf_end = 0;
+        for (const auto& segment : snapshot.segments) {
+            if (segment.file_size)
+                elf_end = (std::max)(elf_end,
+                    RoundUp(segment.address + segment.memory_size, page));
+        }
+        if (snapshot.allocation_size > elf_end &&
+            !VirtualProtect(base + elf_end,
+                static_cast<size_t>(snapshot.allocation_size - elf_end),
+                PAGE_EXECUTE_READ, &previous))
+            throw std::runtime_error("Cannot protect guest TLS thunks");
+        if (!VirtualProtect(base, static_cast<size_t>(segments_end), PAGE_NOACCESS,
+                            &previous) && segments_end)
+            throw std::runtime_error("Cannot restrict ELF image memory");
+        for (const auto& segment : snapshot.segments) {
+            if (!segment.memory_size) continue;
+            const auto start = segment.address / page * page;
+            const auto length = RoundUp(segment.address + segment.memory_size, page) - start;
+            if (!VirtualProtect(base + start, static_cast<size_t>(length),
+                                segment.protection, &previous))
+                throw std::runtime_error("Cannot protect ELF load segment");
+        }
+        if (!FlushInstructionCache(GetCurrentProcess(), memory_,
+                                   static_cast<size_t>(snapshot.allocation_size)))
+            throw std::runtime_error("Cannot flush ELF instruction cache");
+        if (!regions.empty()) {
+            const std::string path(guest_path);
+            if (winand_register_image(memory_, path.c_str(), regions.data(),
+                                      regions.size()) != 0)
+                throw std::runtime_error("Cannot register ELF load segments");
+            registered_ = true;
+        }
+        if (snapshot.program_headers_offset != UINT64_MAX) {
+            if (winand_register_phdrs(memory_, path_.c_str(),
+                    base + snapshot.program_headers_offset,
+                    snapshot.program_header_count, tls_module_,
+                    FindFunction("__cfi_check")) != 0)
+                throw std::runtime_error("Cannot register ELF program headers");
+            phdrs_registered_ = true;
+        }
+        // Register trap PCs only once the code is executable and flushed, so
+        // a faulting trap site can never dispatch into unbound fixups.
+        for (const auto site : snapshot.trap_sites) {
+            const auto pc = reinterpret_cast<std::uintptr_t>(base + site);
+            const std::lock_guard lock(syscall_traps_mutex);
+            if (!syscall_traps.insert(pc).second)
+                throw std::runtime_error("Duplicate guest syscall trap address");
+            syscall_traps_.push_back(pc);
+        }
+        for (const auto offset : snapshot.initializers)
+            initializers_.push_back(reinterpret_cast<std::uintptr_t>(base + offset));
         if (initialization == Initialization::immediate) Initialize();
     } catch (...) {
         Release();

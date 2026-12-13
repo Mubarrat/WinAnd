@@ -151,10 +151,32 @@ std::vector<ExpandedPackageView> expanded_packages(std::span<const char> executa
         throw std::runtime_error("Invalid WinAnd package index");
     constexpr size_t expanded_footer_size = 20;
     if (offset < expanded_footer_size) return {};
-    const auto end = static_cast<size_t>(offset) - expanded_footer_size;
-    auto expanded_footer = executable.subspan(end, expanded_footer_size);
-    if (std::string_view(expanded_footer.data(), 8) != "WINANDEX") return {};
-    expanded_footer = expanded_footer.subspan(8);
+    // The WINANDEX footer immediately precedes the optional WINANDAB app
+    // bundle section, which ends where the WINANDPK records begin. Scan
+    // backwards for the footer, requiring the WINANDAB magic (or legacy
+    // adjacency to the records) right after it.
+    const auto records_start = static_cast<size_t>(offset);
+    std::optional<size_t> footer_at;
+    for (size_t pos = records_start - expanded_footer_size;;) {
+        auto candidate = executable.subspan(pos, expanded_footer_size);
+        if (std::string_view(candidate.data(), 8) == "WINANDEX") {
+            auto fields = candidate.subspan(8);
+            const auto version = read_integer(fields, 4);
+            const auto candidate_start = read_integer(fields, 8);
+            const bool followed = pos + expanded_footer_size == records_start ||
+                (pos + expanded_footer_size + 8 <= records_start &&
+                 std::string_view(executable.data() + pos + expanded_footer_size, 8) == "WINANDAB");
+            if (version == 1 && candidate_start <= pos && followed) {
+                footer_at = pos;
+                break;
+            }
+        }
+        if (pos == 0) break;
+        --pos;
+    }
+    if (!footer_at) return {};
+    const auto end = *footer_at;
+    auto expanded_footer = executable.subspan(end, expanded_footer_size).subspan(8);
     if (read_integer(expanded_footer, 4) != 1)
         throw std::runtime_error("Unsupported WinAnd expanded package version");
     const auto start = read_integer(expanded_footer, 8);

@@ -263,6 +263,18 @@ add_custom_command(OUTPUT "${aosp_notice_marker}"
     DEPENDS "${aosp_stamp}" "${aosp_notice_script}"
     VERBATIM)
 list(APPEND aosp_bin_files "${aosp_notice_marker}")
+# Canonical framework bundle: post-relocation, pre-initializer snapshots of
+# the ART + framework library graph at fixed arena bases. Regenerated
+# whenever the staged system refreshes (depends on the staging stamp), so
+# the bundle can never go stale against the staged .so files it hashes.
+set(aosp_framework_bundle "${aosp_stage}/framework-bundle.bin")
+add_custom_command(OUTPUT "${aosp_framework_bundle}"
+    COMMAND "$<TARGET_FILE:winand_aot_worker>" --capture-bundle
+        "${aosp_stage}" "${aosp_framework_bundle}"
+    DEPENDS "${aosp_stamp}" winand_aot_worker
+    COMMENT "Capturing canonical framework bundle from staged AOSP libraries"
+    VERBATIM)
+list(APPEND aosp_bin_files "${aosp_framework_bundle}")
 add_custom_target(aosp_prebuilts ALL DEPENDS "${aosp_stamp}" ${aosp_bin_files})
 add_test(NAME winandsys.aosp_extraction_cache_key
     COMMAND "${CMAKE_COMMAND}"

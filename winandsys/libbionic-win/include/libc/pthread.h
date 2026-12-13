@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "export.h"
 #include "libc/time.h"
+#include "libc/signal.h"
 
 /* Android x86_64 uses LP64. Windows x64 uses LLP64. */
 #if !defined(_M_X64)
@@ -59,6 +60,13 @@ enum {
 #define PTHREAD_CREATE_JOINABLE 0
 #define PTHREAD_CREATE_DETACHED 1
 #define PTHREAD_STACK_MIN 16384
+#define PTHREAD_EXPLICIT_SCHED 0
+#define PTHREAD_INHERIT_SCHED 1
+#define PTHREAD_SCOPE_SYSTEM 0
+#define PTHREAD_SCOPE_PROCESS 1
+#define PTHREAD_PRIO_NONE 0
+#define PTHREAD_PRIO_INHERIT 1
+#define PTHREAD_PRIO_PROTECT 2
 #define PTHREAD_KEYS_MAX 128
 #define PTHREAD_DESTRUCTOR_ITERATIONS 4
 #define PTHREAD_RWLOCK_PREFER_READER_NP 0
@@ -178,6 +186,27 @@ BIONIC_API int pthread_spin_destroy(pthread_spinlock_t* lock);
 BIONIC_API int pthread_spin_lock(pthread_spinlock_t* lock);
 BIONIC_API int pthread_spin_trylock(pthread_spinlock_t* lock);
 BIONIC_API int pthread_spin_unlock(pthread_spinlock_t* lock);
+
+BIONIC_API int pthread_atfork(void (BIONIC_CALL *prepare)(void), void (BIONIC_CALL *parent)(void), void (BIONIC_CALL *child)(void));
+BIONIC_API int pthread_attr_getinheritsched(const pthread_attr_t* attr, int* inheritsched);
+BIONIC_API int pthread_attr_setinheritsched(pthread_attr_t* attr, int inheritsched);
+BIONIC_API int pthread_attr_getscope(const pthread_attr_t* attr, int* scope);
+BIONIC_API int pthread_attr_setscope(pthread_attr_t* attr, int scope);
+BIONIC_API int pthread_attr_getschedpolicy(const pthread_attr_t* attr, int* policy);
+BIONIC_API int pthread_attr_setschedpolicy(pthread_attr_t* attr, int policy);
+BIONIC_API int pthread_attr_setschedparam(pthread_attr_t* attr, const struct sched_param* param);
+BIONIC_API int pthread_attr_getstackaddr(const pthread_attr_t* attr, void** stackaddr);
+BIONIC_API int pthread_attr_setstackaddr(pthread_attr_t* attr, void* stackaddr);
+BIONIC_API int pthread_attr_setstack(pthread_attr_t* attr, void* stackaddr, size_t stacksize);
+BIONIC_API int pthread_cond_timedwait_monotonic(pthread_cond_t* cond, pthread_mutex_t* mutex, const struct bionic_timespec* deadline);
+BIONIC_API int pthread_cond_timedwait_relative_np(pthread_cond_t* cond, pthread_mutex_t* mutex, const struct bionic_timespec* relative);
+BIONIC_API int pthread_cond_timeout_np(pthread_cond_t* cond, pthread_mutex_t* mutex, uint64_t* timeout_ns);
+BIONIC_API int pthread_getaffinity_np(pthread_t thread, size_t size, void* mask);
+BIONIC_API int pthread_setaffinity_np(pthread_t thread, size_t size, const void* mask);
+BIONIC_API int pthread_mutex_lock_timeout_np(pthread_mutex_t* mutex, uint64_t nanoseconds);
+BIONIC_API int pthread_mutexattr_getprotocol(const pthread_mutexattr_t* attr, int* protocol);
+BIONIC_API int pthread_mutexattr_setprotocol(pthread_mutexattr_t* attr, int protocol);
+BIONIC_API int pthread_sigqueue(pthread_t thread, int signal, union bionic_sigval value);
 
 #ifdef __cplusplus
 }

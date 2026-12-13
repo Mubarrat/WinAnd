@@ -70,6 +70,32 @@ LONG CALLBACK ReportFirstChanceAccessViolation(EXCEPTION_POINTERS* exception) {
 
 int wmain(int argc, wchar_t** argv) {
     ::SetUnhandledExceptionFilter(ReportUnhandledException);
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--capture-bundle") {
+        // --capture-bundle <system-root> <framework-out> [app-out <lib-count> <libs...>]
+        if (argc < 4) {
+            std::wcerr << L"Usage: winand_aot_worker.exe --capture-bundle <system-root> "
+                          L"<framework-out> [app-out <lib-count> <libs...>]\n";
+            return ERROR_INVALID_PARAMETER;
+        }
+        std::vector<const wchar_t*> app_libs;
+        const wchar_t* app_output = nullptr;
+        if (argc > 4) {
+            std::uint32_t count = 0;
+            if (!ParseCount(argv[5], 4096, count) ||
+                static_cast<std::uint64_t>(6) + count != static_cast<std::uint64_t>(argc)) {
+                std::wcerr << L"Invalid app library list for --capture-bundle\n";
+                return ERROR_INVALID_PARAMETER;
+            }
+            app_output = argv[4];
+            for (std::uint32_t i = 0; i < count; ++i) app_libs.push_back(argv[6 + i]);
+        }
+        wchar_t error[4096]{};
+        const int result = WinAndCaptureBundleV1(argv[2], argv[3], app_output,
+            static_cast<std::uint32_t>(app_libs.size()), app_libs.data(), error,
+            static_cast<std::uint32_t>(std::size(error)));
+        if (error[0]) std::wcerr << error << L'\n';
+        return result;
+    }
     char trace_exceptions[2]{};
     if (::GetEnvironmentVariableA("WINAND_AOT_TRACE_EXCEPTIONS", trace_exceptions,
                                   sizeof(trace_exceptions)) == 1 && trace_exceptions[0] == '1')

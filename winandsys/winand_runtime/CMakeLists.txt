@@ -33,11 +33,11 @@ add_dependencies(winand_runtime_tests winand_runtime_test_dependencies)
 add_test(NAME winand_runtime.framework_handoff
     COMMAND winand_runtime_tests "$<TARGET_FILE_DIR:winand_engine_fixture>")
 
-add_library(winand_elf STATIC src/elf_image.cpp)
+add_library(winand_elf STATIC src/elf_image.cpp src/elf_bundle.cpp)
 winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
-target_link_libraries(winand_elf PRIVATE libbionic-win)
+target_link_libraries(winand_elf PRIVATE libbionic-win bcrypt)
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
 
 add_executable(winand_elf_export_index_tests tests/elf_export_index_tests.cpp)
@@ -258,6 +258,22 @@ if(WINAND_ANDROID_UNWIND_ARCHIVE)
         VERBATIM)
     add_custom_target(winand_guest_unwinder_aot DEPENDS "${guest_unwinder_tls}")
     add_dependencies(winand_art_bridge winand_guest_unwinder_aot)
+    # winand_native_prep's capture-bundle mode loads the ART bridge from its
+    # own directory and finds the guest unwinder under android/ there.
+    add_custom_command(TARGET winand_package_tools POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:winand>/android"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:winand_art_bridge>" "$<TARGET_FILE_DIR:winand>/winand_art_bridge.dll"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:libbionic-win>" "$<TARGET_FILE_DIR:winand>/libbionic-win.dll"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:winand_framework>" "$<TARGET_FILE_DIR:winand>/winand_framework.dll"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${guest_unwinder}" "$<TARGET_FILE_DIR:winand>/android/libwinand-unwind.so"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${guest_unwinder_tls}" "$<TARGET_FILE_DIR:winand>/android/libwinand-unwind.so.winand-tls.bin"
+        DEPENDS "${guest_unwinder}" "${guest_unwinder_tls}"
+        VERBATIM)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND

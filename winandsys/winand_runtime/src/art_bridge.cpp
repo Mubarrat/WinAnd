@@ -13,6 +13,7 @@
 #include "app_oat_cache.h"
 #include "guest_process_start.h"
 
+#include "elf_bundle.h"
 #include "elf_image.h"
 #include "guest_fips.h"
 #include "encoding.h"
@@ -648,18 +649,37 @@ class ArtLibraries {
 public:
     using MissingImports = std::map<std::string, std::set<std::string>>;
 
+    // Builder-side sink collecting post-load image snapshots at canonical
+    // bases. When set, loading is serial (deterministic TLS registration
+    // order) and each image is captured before initializers run.
+    struct SnapshotSink {
+        std::uint64_t canonical_base = winand::elf::kBundleCanonicalBase;
+        std::uint64_t cursor = 0;
+        std::map<std::filesystem::path, std::uint64_t> canonical_offsets;
+        std::map<std::filesystem::path, winand::elf::Image::SnapshotCapture> captures;
+        std::map<std::filesystem::path, std::array<unsigned char, 32>> original_hashes;
+        std::map<std::filesystem::path, std::string> guest_paths;
+        std::map<std::filesystem::path, std::vector<std::string>> dependencies;
+        std::map<std::filesystem::path, bool> uses_bionic;
+        std::vector<std::filesystem::path> construction_order;
+    };
+
     ArtLibraries(const std::filesystem::path& system, const std::vector<std::filesystem::path>& dirs,
                  const std::filesystem::path& app_root, MissingImports* missing = nullptr,
                  winand::runtime::AngleEglBridge* graphics_bridge = nullptr,
                  bool angle_gpu_provider = false, bool capture_android_logs = false,
-                 size_t elf_worker_limit = 16)
+                 size_t elf_worker_limit = 16, SnapshotSink* snapshot_sink = nullptr)
         : system_(system), dirs_(dirs), app_roots_(app_root.empty()
               ? std::vector<std::filesystem::path>{}
               : std::vector<std::filesystem::path>{app_root}),
           data_root_(WinAndDataRoot()), missing_(missing), graphics_bridge_(graphics_bridge),
           angle_gpu_provider_(angle_gpu_provider), capture_android_logs_(capture_android_logs),
-          elf_worker_limit_((std::clamp)(elf_worker_limit, size_t{1}, size_t{32})),
-          previous_backend_(winand_set_dl_backend(&backend_)) {}
+          elf_worker_limit_(snapshot_sink ? size_t{1}
+              : (std::clamp)(elf_worker_limit, size_t{1}, size_t{32})),
+          snapshot_sink_(snapshot_sink),
+          previous_backend_(winand_set_dl_backend(&backend_)) {
+        OpenBundleIfPresent();
+    }
 
     ~ArtLibraries() { winand_set_dl_backend(previous_backend_); }
 
@@ -668,7 +688,346 @@ public:
         if (!path.empty()) unwinder_ = &Load(path, true);
     }
 
+    // Shared import resolution used by both pristine loading and bundle
+    // restore, with the same precedence in both paths.
+    void* ResolveGuestSymbol(std::string_view symbol,
+                             std::span<const winand::elf::Image* const> dependencies,
+                             bool uses_bionic, const std::string& importer_name) {
+        if (capture_android_logs_ && symbol == "__android_log_write_log_message")
+            return reinterpret_cast<void*>(AndroidLogToStderr);
+        if (unwinder_ && symbol.starts_with("_Unwind_")) {
+            if (auto* address = unwinder_->FindSymbol(symbol)) return address;
+        }
+        const bool angle_graphics_importer =
+            winand::runtime::ShouldUseAngleProviderForImporter(
+                importer_name, angle_gpu_provider_);
+        return winand::runtime::ResolveArtGuestSymbol(symbol, dependencies,
+            uses_bionic, bionic_, graphics_bridge_, angle_graphics_importer);
+    }
+
+    // Opens framework-bundle.bin next to the staged system libraries when
+    // present and reserves the canonical guest arena. Any failure leaves
+    // bundle_usable_ false and pristine loading proceeds unchanged.
+    void OpenBundleIfPresent() {
+        if (snapshot_sink_ || missing_) return;
+        const auto candidate = system_ / L"framework-bundle.bin";
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(candidate, ec)) return;
+        std::wstring error;
+        if (!bundle_.Open(candidate, error)) {
+            std::fprintf(stderr, "[WinAnd bundle] %s; using pristine ELF loading\n",
+                winand::encode_text(error, winand::Encoding::Utf8).c_str());
+            return;
+        }
+        const auto& data = bundle_.data();
+        if (!data.arena_size ||
+            data.canonical_base + data.arena_size < data.canonical_base) {
+            std::fprintf(stderr, "[WinAnd bundle] Invalid arena size; using pristine ELF loading\n");
+            bundle_.Close();
+            return;
+        }
+        bundle_arena_ = VirtualAlloc(
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(data.canonical_base)),
+            static_cast<size_t>(data.arena_size), MEM_RESERVE, PAGE_NOACCESS);
+        if (!bundle_arena_ ||
+            bundle_arena_ != reinterpret_cast<void*>(
+                static_cast<std::uintptr_t>(data.canonical_base))) {
+            std::fprintf(stderr, "[WinAnd bundle] Canonical arena unavailable; using pristine ELF loading\n");
+            bundle_.Close();
+            bundle_arena_ = nullptr;
+            return;
+        }
+        bundle_usable_ = true;
+        std::fprintf(stderr, "[WinAnd bundle] framework-bundle.bin opened: %zu images, arena %llu bytes\n",
+            data.images.size(),
+            static_cast<unsigned long long>(data.arena_size));
+        std::fflush(stderr);
+    }
+
+    // Locates the WINANDAB app-bundle section in the host executable overlay
+    // (written by `winand app build` only when the APK has native libraries)
+    // and opens it. Lazy: app roots/host exe are known only after extraction.
+    void OpenAppBundleIfPresent() {
+        if (app_bundle_tried_ || snapshot_sink_ || missing_ || host_exe_.empty())
+            return;
+        app_bundle_tried_ = true;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(host_exe_, ec)) return;
+        winand::PackageFile exe(host_exe_);
+        const auto bytes = exe.bytes();
+        // Locate the WINANDAB section: magic, u64 payload size, then payload.
+        // Magic bytes can occur inside package payloads, so try candidates
+        // from the last occurrence backwards; the bundle parser's manifest
+        // hash check in OpenRange is the authoritative validation.
+        constexpr std::string_view magic = "WINANDAB";
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> candidates;
+        for (size_t pos = 0; pos + 16 <= bytes.size(); ++pos) {
+            if (std::memcmp(bytes.data() + pos, magic.data(), magic.size()) != 0)
+                continue;
+            std::uint64_t payload_size = 0;
+            std::memcpy(&payload_size, bytes.data() + pos + 8, sizeof(payload_size));
+            if (!payload_size || pos + 16 + payload_size > bytes.size())
+                continue;
+            candidates.emplace_back(pos + 16, payload_size);
+        }
+        bool opened = false;
+        for (auto it = candidates.rbegin(); it != candidates.rend() && !opened; ++it) {
+            std::wstring error;
+            opened = app_bundle_.OpenRange(host_exe_, it->first, it->second, error);
+            if (!opened)
+                app_bundle_.Close();
+        }
+        if (!opened) return;
+        const auto& data = app_bundle_.data();
+        if (!data.arena_size ||
+            data.canonical_base + data.arena_size < data.canonical_base) {
+            app_bundle_.Close();
+            return;
+        }
+        app_bundle_arena_ = VirtualAlloc(
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(data.canonical_base)),
+            static_cast<size_t>(data.arena_size), MEM_RESERVE, PAGE_NOACCESS);
+        if (!app_bundle_arena_ ||
+            app_bundle_arena_ != reinterpret_cast<void*>(
+                static_cast<std::uintptr_t>(data.canonical_base))) {
+            std::fprintf(stderr, "[WinAnd bundle] App arena unavailable; using pristine ELF loading\n");
+            app_bundle_.Close();
+            app_bundle_arena_ = nullptr;
+            return;
+        }
+        app_bundle_usable_ = true;
+        std::fprintf(stderr, "[WinAnd bundle] app bundle opened: %zu images\n",
+            data.images.size());
+        std::fflush(stderr);
+    }
+
+    // Verifies one bundle image against its staged file (original hash) and
+    // materializes its payload. Used serially by RestoreFromBundle and in
+    // parallel by the eager restore's prepare phase.
+    bool VerifyAndMaterialize(winand::elf::FrameworkBundle& bundle,
+                              winand::elf::BundleImage& entry_image,
+                              const std::filesystem::path& path) {
+        std::wstring bundle_error;
+        if (!bundle.Materialize(entry_image, bundle_error)) {
+            std::fprintf(stderr, "[WinAnd bundle] %s for %s; using pristine ELF loading\n",
+                winand::encode_text(bundle_error, winand::Encoding::Utf8).c_str(),
+                path.filename().string().c_str());
+            std::fflush(stderr);
+            return false;
+        }
+        winand::PackageFile original(path);
+        if (winand::elf::BundleSha256(original.bytes()) !=
+            entry_image.original_sha256) {
+            RecordDiagnostic(L"bundle.original_hash.mismatch", L"elf.loading", L"warning",
+                L"Staged ELF does not match bundle; using pristine ELF loading",
+                path.filename().wstring());
+            return false;
+        }
+        return true;
+    }
+
+    // Restores one image from a bundle at its canonical offset. Returns
+    // false so the caller falls back to pristine loading on any mismatch;
+    // a partially restored image is never published.
+    bool RestoreFromBundle(winand::elf::FrameworkBundle& bundle, bool& usable,
+                           std::int64_t& tls_delta, const std::filesystem::path& path,
+                           bool uses_bionic, bool already_verified = false) {
+        if (!usable) return false;
+        const auto& data = bundle.data();
+        const std::string filename = path.filename().string();
+        auto* entry_image = bundle.Find(filename);
+        if (!entry_image) return false;
+        try {
+            if (!already_verified &&
+                !VerifyAndMaterialize(bundle, *entry_image, path)) {
+                usable = false;
+                return false;
+            }
+            for (const auto& dep_name : entry_image->dependencies) {
+                if (ProvidedByBionic(dep_name)) {
+                    if (!bionic_) return false;
+                    continue;
+                }
+                const auto dep_path = Find(dep_name);
+                if (dep_path.empty()) return false;
+                if (!images_.contains(dep_path)) {
+                    const auto& dep = Load(dep_path, false);
+                    static_cast<void>(dep);
+                }
+            }
+            std::vector<const winand::elf::Image*> dependencies;
+            dependencies.reserve(entry_image->dependencies.size());
+            uses_bionic = uses_bionic || entry_image->uses_bionic;
+            for (const auto& dep_name : entry_image->dependencies) {
+                if (ProvidedByBionic(dep_name)) { uses_bionic = true; continue; }
+                const auto dep_path = Find(dep_name);
+                const auto loaded = images_.find(dep_path);
+                if (loaded == images_.end() || !loaded->second) return false;
+                dependencies.push_back(loaded->second.get());
+            }
+            const std::uint64_t canonical = data.canonical_base +
+                entry_image->canonical_offset;
+            auto resolve = [&](std::string_view symbol) -> void* {
+                return ResolveGuestSymbol(symbol, dependencies, uses_bionic, filename);
+            };
+            auto resolve_tls = [&](std::string_view name)
+                -> std::optional<winand::elf::Image::TlsSymbol> {
+                for (const auto* dependency : dependencies) {
+                    if (auto symbol = dependency->FindTlsSymbol(name)) return symbol;
+                }
+                return std::nullopt;
+            };
+            auto image = std::make_unique<winand::elf::Image>(entry_image->guest_path,
+                entry_image->capture, canonical, resolve, resolve_tls,
+                winand::elf::Image::Initialization::deferred, false, true,
+                entry_image->capture.tls_module_id, tls_delta);
+            if (!missing_ && ::IsDebuggerPresent()) {
+                try {
+                    const auto host = std::filesystem::absolute(path).u8string();
+                    image->PublishDebugMapping(std::string_view(
+                        reinterpret_cast<const char*>(host.data()), host.size()));
+                } catch (...) {}
+            }
+            const auto* raw_image = image.get();
+            images_.emplace(path, std::move(image));
+            // The unwinder must be visible to import resolution as soon as it
+            // is restored (it is first in manifest order); LoadGuestUnwinder
+            // would otherwise set unwinder_ only after the eager loop.
+            if (filename == "libwinand-unwind.so") unwinder_ = raw_image;
+            return true;
+        } catch (const std::exception& failure) {
+            std::fprintf(stderr, "[WinAnd bundle] Restore of %s failed (%s); using pristine ELF loading\n",
+                filename.c_str(), failure.what());
+            std::fflush(stderr);
+            return false;
+        }
+    }
+
+    // Restores every not-yet-restored image of a bundle in manifest order.
+    // Manifest order is capture construction order, so TLS module
+    // registration order (and therefore frozen module IDs) matches capture
+    // exactly instead of depending on lazy load order.
+    bool RestoreBundleInOrder(winand::elf::FrameworkBundle& bundle, bool& usable,
+                              std::int64_t& tls_delta, bool& in_progress) {
+        if (!usable || in_progress) return true;
+        in_progress = true;
+        bundle_init_deferred_ = true;
+        bool ok = true;
+        // Phase 1 (parallel): resolve paths and verify/materialize every
+        // image. Hashing dominates restore cost; TLS registration order is
+        // unaffected because construction stays serial in manifest order.
+        struct Prepared { std::filesystem::path path; bool ready = false; };
+        std::vector<Prepared> prepared(bundle.data().images.size());
+        {
+            const auto& entries = bundle.data().images;
+            const size_t worker_count = missing_ ? 1
+                : (std::min)(entries.size(),
+                    static_cast<size_t>((std::max)(1u, std::thread::hardware_concurrency())));
+            const auto prepare_one = [&](size_t index) {
+                auto& slot = prepared[index];
+                auto& entry = const_cast<winand::elf::BundleImage&>(entries[index]);
+                slot.path = Find(entry.name);
+                if (slot.path.empty() || images_.contains(slot.path)) return;
+                try {
+                    slot.ready = VerifyAndMaterialize(bundle, entry, slot.path);
+                } catch (...) {
+                    slot.ready = false;
+                }
+            };
+            if (worker_count < 2) {
+                for (size_t i = 0; i < entries.size(); ++i) prepare_one(i);
+            } else {
+                std::atomic_size_t next{};
+                std::vector<std::jthread> workers;
+                workers.reserve(worker_count);
+                for (size_t worker = 0; worker < worker_count; ++worker) {
+                    workers.emplace_back([&] {
+                        for (size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                             index < entries.size();
+                             index = next.fetch_add(1, std::memory_order_relaxed))
+                            prepare_one(index);
+                    });
+                }
+                workers.clear(); // join before phase 2 reads results
+            }
+        }
+        // Phase 2 (serial, manifest order): construct images so TLS module
+        // registration order matches capture exactly. Initialization is
+        // deferred until the whole bundle is mapped, mirroring pristine
+        // graph loading.
+        std::vector<std::filesystem::path> restored;
+        for (size_t index = 0; index < bundle.data().images.size(); ++index) {
+            const auto& slot = prepared[index];
+            if (slot.path.empty() || images_.contains(slot.path)) continue;
+            if (!slot.ready ||
+                !RestoreFromBundle(bundle, usable, tls_delta, slot.path, false, true)) {
+                usable = false;
+                ok = false;
+                break;
+            }
+            restored.push_back(slot.path);
+        }
+        bundle_init_deferred_ = false;
+        if (ok) {
+            // Initialize in pristine DFS post-order over the bundle's
+            // dependency graph (roots in manifest order), matching the
+            // order pristine Load() would use.
+            std::map<std::string, const winand::elf::BundleImage*> by_name;
+            for (const auto& entry : bundle.data().images) by_name[entry.name] = &entry;
+            std::set<std::string> visited;
+            std::vector<std::filesystem::path> init_order;
+            const std::function<void(const winand::elf::BundleImage*)> visit =
+                [&](const winand::elf::BundleImage* entry) {
+                    if (!visited.insert(entry->name).second) return;
+                    for (const auto& dep_name : entry->dependencies) {
+                        if (ProvidedByBionic(dep_name)) continue;
+                        if (const auto it = by_name.find(dep_name); it != by_name.end())
+                            visit(it->second);
+                    }
+                    if (const auto path = Find(entry->name); !path.empty() &&
+                        images_.contains(path))
+                        init_order.push_back(path);
+                };
+            for (const auto& entry : bundle.data().images) visit(&entry);
+            for (const auto& dep_path : init_order) {
+                try {
+                    images_.at(dep_path)->Initialize();
+                } catch (...) {
+                    usable = false;
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        in_progress = false;
+        return ok;
+    }
+
+    bool LoadFromBundle(const std::filesystem::path& path, bool uses_bionic) {
+        if (bundle_usable_ && !bundle_restoring_) {
+            if (!RestoreBundleInOrder(bundle_, bundle_usable_, bundle_tls_delta_,
+                                      bundle_restoring_))
+                return false;
+            if (images_.contains(path)) return true;
+            // Not a framework image: fall through to the app bundle.
+        } else if (RestoreFromBundle(bundle_, bundle_usable_, bundle_tls_delta_,
+                                     path, uses_bionic)) {
+            return true;
+        }
+        OpenAppBundleIfPresent();
+        if (app_bundle_usable_ && !app_bundle_restoring_) {
+            if (!RestoreBundleInOrder(app_bundle_, app_bundle_usable_,
+                                      app_bundle_tls_delta_, app_bundle_restoring_))
+                return false;
+            if (images_.contains(path)) return true;
+        }
+        return RestoreFromBundle(app_bundle_, app_bundle_usable_,
+                                 app_bundle_tls_delta_, path, uses_bionic);
+    }
+
     void RequireVerifiedAppOat() { restrict_unverified_data_oat_ = true; }
+
+    void SetHostExe(const std::filesystem::path& host_exe) { host_exe_ = host_exe; }
 
     void AddAppRoot(const std::filesystem::path& path) {
         if (!path.empty()) app_roots_.push_back(path);
@@ -719,6 +1078,12 @@ public:
             return *loaded->second;
         }
 
+        if (LoadFromBundle(path, uses_bionic)) {
+            auto& restored = *images_.at(path);
+            if (!bundle_init_deferred_) restored.Initialize();
+            return restored;
+        }
+
         std::map<std::filesystem::path, LoadNode> graph;
         std::map<std::filesystem::path, unsigned char> state;
         std::vector<std::filesystem::path> initialization_order;
@@ -751,6 +1116,21 @@ public:
                 node.file_start = profile ? ::GetTickCount64() : 0;
                 node.source = std::make_shared<winand::PackageFile>(current);
                 node.file_done = profile ? ::GetTickCount64() : 0;
+                if (snapshot_sink_) {
+                    // Deterministic canonical slot: file size plus generous
+                    // slack for BSS, thunks, and the syscall bridge. The
+                    // arena is virtual-address space only; pages commit on
+                    // use during loading.
+                    constexpr std::uint64_t slot_align = 64 * 1024;
+                    constexpr std::uint64_t slot_slack = 64ULL * 1024 * 1024;
+                    const std::uint64_t estimate =
+                        node.source->bytes().size() + slot_slack;
+                    const std::uint64_t slot =
+                        (estimate + slot_align - 1) / slot_align * slot_align;
+                    snapshot_sink_->canonical_offsets[current] =
+                        snapshot_sink_->cursor;
+                    snapshot_sink_->cursor += slot;
+                }
 
                 for (auto& name : winand::elf::Image::NeededLibraries(node.source->bytes())) {
                     Dependency dependency;
@@ -902,7 +1282,10 @@ public:
         }
 
         const auto initialization_started = std::chrono::steady_clock::now();
-        for (size_t index = 0; index < initialization_order.size(); ++index) {
+        // Capture mode snapshots pre-initializer state by design; running
+        // guest ctors is unnecessary and can abort (e.g. FIPS self-tests
+        // outside their normal init order).
+        for (size_t index = 0; !snapshot_sink_ && index < initialization_order.size(); ++index) {
             const auto entry = images_.find(initialization_order[index]);
             if (entry == images_.end() || !entry->second)
                 throw std::runtime_error("ELF image disappeared before initialization");
@@ -934,7 +1317,9 @@ private:
     std::unique_ptr<winand::elf::Image> LoadOne(const LoadNode& node) {
             const auto& path = node.path;
             bool uses_bionic = node.uses_bionic;
-            bool fs_hardware = winand_guest_fs_hardware_available();
+            // Snapshots must be portable to hosts without FS hardware.
+            bool fs_hardware = snapshot_sink_
+                ? false : winand_guest_fs_hardware_available();
             wchar_t profile_value[2]{};
             const bool profile = !missing_ && ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", profile_value, 2) == 1 && profile_value[0] == L'1';
             const auto file_start = node.file_start;
@@ -1009,18 +1394,25 @@ private:
             }
             const auto image_map_started = profile ? std::chrono::steady_clock::now()
                                                    : std::chrono::steady_clock::time_point{};
+            winand::elf::Image::SnapshotCapture* capture_ptr = nullptr;
+            std::optional<std::uint64_t> preferred_base;
+            if (snapshot_sink_) {
+                snapshot_sink_->construction_order.push_back(path);
+                snapshot_sink_->guest_paths[path] = guest_path;
+                snapshot_sink_->original_hashes[path] =
+                    winand::elf::BundleSha256(file.bytes());
+                auto& deps = snapshot_sink_->dependencies[path];
+                for (const auto& dependency : node.dependencies)
+                    deps.push_back(dependency.name);
+                snapshot_sink_->uses_bionic[path] = uses_bionic || node.uses_bionic;
+                capture_ptr = &snapshot_sink_->captures[path];
+                preferred_base = snapshot_sink_->canonical_base +
+                    snapshot_sink_->canonical_offsets.at(path);
+            }
             auto image = std::make_unique<winand::elf::Image>(executable,
                 [&](std::string_view symbol) -> void* {
-                    if (capture_android_logs_ && symbol == "__android_log_write_log_message")
-                        return reinterpret_cast<void*>(AndroidLogToStderr);
-                    if (unwinder_ && symbol.starts_with("_Unwind_")) {
-                        if (auto* address = unwinder_->FindSymbol(symbol)) return address;
-                    }
-                    const bool angle_graphics_importer =
-                        winand::runtime::ShouldUseAngleProviderForImporter(
-                            path.filename().string(), angle_gpu_provider_);
-                    return winand::runtime::ResolveArtGuestSymbol(symbol, dependencies,
-                        uses_bionic, bionic_, graphics_bridge_, angle_graphics_importer);
+                    return ResolveGuestSymbol(symbol, dependencies, uses_bionic,
+                        path.filename().string());
                 },
                 [&](std::string_view name) {
                     if (dependency_index >= node.dependencies.size() ||
@@ -1045,7 +1437,8 @@ private:
                     }
                     return std::nullopt;
                 }, std::span<const winand::elf::Image::CodePatch>{}, sites.gs, sites.syscalls, sites.fs,
-                syscall_encoding, tls, fused_syscalls, fs_hardware, syscall_direct);
+                syscall_encoding, tls, fused_syscalls, fs_hardware, syscall_direct,
+                preferred_base, capture_ptr);
             if (dependency_index != node.dependencies.size())
                 throw std::runtime_error("ELF dependency graph did not cover every DT_NEEDED entry");
             if (profile) {
@@ -1446,6 +1839,20 @@ private:
     bool angle_gpu_provider_;
     bool capture_android_logs_;
     size_t elf_worker_limit_ = 16;
+    SnapshotSink* snapshot_sink_ = nullptr;
+    winand::elf::FrameworkBundle bundle_;
+    void* bundle_arena_ = nullptr;
+    bool bundle_usable_ = false;
+    std::int64_t bundle_tls_delta_ = INT64_MIN;
+    winand::elf::FrameworkBundle app_bundle_;
+    void* app_bundle_arena_ = nullptr;
+    bool app_bundle_usable_ = false;
+    bool app_bundle_tried_ = false;
+    bool bundle_restoring_ = false;
+    bool app_bundle_restoring_ = false;
+    bool bundle_init_deferred_ = false;
+    std::int64_t app_bundle_tls_delta_ = INT64_MIN;
+    std::filesystem::path host_exe_;
     mutable std::recursive_mutex load_mutex_;
     mutable std::mutex paths_mutex_;
     mutable std::map<std::filesystem::path,std::filesystem::path> paths_;
@@ -2137,6 +2544,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 runtime->graphics_requested, runtime->graphics_requested,
                 winand::runtime::ElfWorkerLimitFromAppConfig(*app_config).value_or(16));
             auto& libraries = *runtime->libraries;
+            libraries.SetHostExe(guest->host_exe);
             const auto optimization = winand::runtime::OptimizationFromAppConfig(*app_config);
             std::optional<std::future<std::optional<PreparedAppOat>>> app_oat_preflight;
             std::exception_ptr app_library_extraction_failure;
@@ -2784,6 +3192,115 @@ extern "C" __declspec(dllexport) int WINAPI WinAndRunGuestElfProcessV1(
         if (!libraries.RunGuestExecutable(executable, guest_arguments, guest_environment, start_error))
             return Fail(error, error_capacity, start_error, ERROR_INVALID_DATA);
         return ERROR_PROCESS_ABORTED;
+    } catch (const std::exception& exception) {
+        return Fail(error, error_capacity,
+            winand::decode_text(exception.what()), ERROR_INVALID_DATA);
+    }
+}
+
+// Captures post-relocation, pre-initializer snapshots of the framework graph
+// (and optionally APK native libraries) at canonical arena bases and writes
+// them as bundle file(s). When app_lib_count > 0, the first output receives
+// the framework bundle and the second output the app bundle (app arena base
+// 0x2100000000, TLS IDs continuing the framework sequence); when
+// app_lib_count == 0 only the framework bundle is written.
+extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
+    const wchar_t* system_root,
+    const wchar_t* framework_output,
+    const wchar_t* app_output,
+    std::uint32_t app_lib_count, const wchar_t* const* app_lib_paths,
+    wchar_t* error, std::uint32_t error_capacity) {
+    try {
+        if (!system_root || !*system_root || !framework_output || !*framework_output ||
+            (app_lib_count && (!app_output || !*app_output || !app_lib_paths)) ||
+            app_lib_count > 4096)
+            return Fail(error, error_capacity, L"Invalid bundle capture request.",
+                        ERROR_INVALID_PARAMETER);
+        const std::filesystem::path system(system_root);
+        const auto android = BridgeDirectory() / L"android";
+        const auto staged_art = system / L"apex/com.android.art/lib64/libart.so";
+        const auto bundled_art = android / L"libart.so";
+        const auto& art = std::filesystem::is_regular_file(bundled_art)
+            ? bundled_art : staged_art;
+        if (!std::filesystem::is_regular_file(art))
+            return Fail(error, error_capacity,
+                L"ART is missing for bundle capture.", ERROR_FILE_NOT_FOUND);
+        std::vector<std::filesystem::path> dirs{android, staged_art.parent_path(),
+            system / L"lib64"};
+        if (std::filesystem::is_directory(system / L"apex")) {
+            for (const auto& apex : std::filesystem::directory_iterator(system / L"apex"))
+                if (apex.is_directory()) dirs.push_back(apex.path() / L"lib64");
+        }
+        std::sort(dirs.begin() + 3, dirs.end());
+
+        ArtLibraries::SnapshotSink sink;
+        ArtLibraries libraries(system, dirs, {}, nullptr, nullptr, false, true, 1, &sink);
+        const auto align_up = [](std::uint64_t value) {
+            return (value + 64 * 1024 - 1) / (64 * 1024) * (64 * 1024);
+        };
+        const auto build_bundle = [&](std::uint64_t canonical_base,
+                                      std::uint64_t arena_size,
+                                      const std::vector<std::filesystem::path>& order) {
+            winand::elf::BundleData data;
+            data.canonical_base = canonical_base;
+            data.arena_size = arena_size;
+            for (const auto& path : order) {
+                winand::elf::BundleImage image;
+                image.name = path.filename().string();
+                image.guest_path = sink.guest_paths.at(path);
+                image.original_sha256 = sink.original_hashes.at(path);
+                image.canonical_offset = sink.canonical_offsets.at(path);
+                image.dependencies = sink.dependencies.at(path);
+                image.uses_bionic = sink.uses_bionic.at(path);
+                image.capture = sink.captures.at(path);
+                image.tls_module_id = image.capture.tls_module_id;
+                image.snapshot_sha256 = winand::elf::BundleSha256(
+                    std::span<const char>(image.capture.segment_bytes));
+                data.images.push_back(std::move(image));
+            }
+            return data;
+        };
+
+        libraries.LoadGuestUnwinder();
+        libraries.Load(art, false);
+        const auto framework_runtime = system / L"lib64/libandroid_runtime.so";
+        if (!std::filesystem::is_regular_file(framework_runtime))
+            return Fail(error, error_capacity,
+                L"libandroid_runtime.so is missing for bundle capture.",
+                ERROR_FILE_NOT_FOUND);
+        libraries.Load(framework_runtime);
+        const std::vector<std::filesystem::path> framework_order =
+            sink.construction_order;
+        const std::uint64_t framework_arena = align_up(sink.cursor);
+        {
+            std::wstring bundle_error;
+            const auto data = build_bundle(winand::elf::kBundleCanonicalBase,
+                                           framework_arena, framework_order);
+            if (!winand::elf::WriteFrameworkBundle(data, framework_output, bundle_error))
+                return Fail(error, error_capacity, bundle_error, ERROR_WRITE_FAULT);
+        }
+        if (!app_lib_count) return ERROR_SUCCESS;
+
+        // App libraries continue the TLS sequence in the disjoint app arena.
+        sink.canonical_base = winand::elf::kAppBundleCanonicalBase;
+        sink.cursor = 0;
+        const size_t framework_count = sink.construction_order.size();
+        for (std::uint32_t i = 0; i < app_lib_count; ++i) {
+            if (!app_lib_paths[i] || !*app_lib_paths[i])
+                return Fail(error, error_capacity, L"Invalid app library path.",
+                            ERROR_INVALID_PARAMETER);
+            libraries.Load(std::filesystem::path(app_lib_paths[i]));
+        }
+        const std::vector<std::filesystem::path> app_order(
+            sink.construction_order.begin() +
+                static_cast<std::ptrdiff_t>(framework_count),
+            sink.construction_order.end());
+        std::wstring bundle_error;
+        const auto data = build_bundle(winand::elf::kAppBundleCanonicalBase,
+                                       align_up(sink.cursor), app_order);
+        if (!winand::elf::WriteFrameworkBundle(data, app_output, bundle_error))
+            return Fail(error, error_capacity, bundle_error, ERROR_WRITE_FAULT);
+        return ERROR_SUCCESS;
     } catch (const std::exception& exception) {
         return Fail(error, error_capacity,
             winand::decode_text(exception.what()), ERROR_INVALID_DATA);

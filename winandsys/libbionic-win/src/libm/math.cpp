@@ -1,4 +1,5 @@
 #include "export.h"
+#include "libc/math.h"
 
 #include <cmath>
 #include <cstdint>
@@ -104,6 +105,6 @@ extern "C" BIONIC_CALL int bionic_ilogbf(float x) { return std::ilogb(x); }
 extern "C" BIONIC_CALL int bionic_isnanf(float x) { return std::isnan(x); }
 extern "C" BIONIC_CALL double bionic_ldexp(double x, int n) { return std::ldexp(x, n); }
 extern "C" BIONIC_CALL float bionic_ldexpf(float x, int n) { return std::ldexp(x, n); }
-extern "C" BIONIC_CALL float bionic_scalbnf(float x, int n) { return std::scalbn(x, n); }
+extern "C" BIONIC_CALL float bionic_scalbnf(float x, int n) { return std::ldexp(x, n); }
 extern "C" BIONIC_CALL double bionic_nan(const char* tag) { return std::nan(tag); }
 extern "C" BIONIC_CALL float bionic_nanf(const char* tag) { return std::nanf(tag); }

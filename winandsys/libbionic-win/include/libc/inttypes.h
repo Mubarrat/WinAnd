@@ -1,0 +1,25 @@
+#pragma once
+/* WinAnd inttypes: forwards to host stdint plus format macros. */
+#include <stdint.h>
+#include <stddef.h>
+#define PRId64 "lld"
+#define PRIu64 "llu"
+#define PRIx64 "llx"
+#define PRIX64 "llX"
+#define PRIo64 "llo"
+#define PRId32 "d"
+#define PRIu32 "u"
+#define PRIx32 "x"
+#define PRIX32 "X"
+#define PRIo32 "o"
+#define PRId16 "hd"
+#define PRIu16 "hu"
+#define PRIx16 "hx"
+#define PRIX16 "HX"
+#define PRIo16 "ho"
+#define PRId8 "hhd"
+#define PRIu8 "hhu"
+#define PRIx8 "hhx"
+#define PRIX8 "HHX"
+#define PRIo8 "hho"
+#define PRIuMAX "llu"

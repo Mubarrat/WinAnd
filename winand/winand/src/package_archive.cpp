@@ -6,6 +6,7 @@
 #include "zip_inflate.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <fstream>
 #include <limits>
@@ -229,6 +230,7 @@ void AppendExpandedPackages(const std::filesystem::path& executable, std::span<c
         output.write(name.data(), name.size());
         if (!data.empty()) output.write(data.data(), data.size());
     };
+    std::vector<AppBundleLibrary> bundle_libraries;
     for (size_t index = 0; index < archives.size(); ++index) {
         archives[index].VisitExpanded([&](std::string_view container, std::string_view name,
                                           std::span<const char> data) {
@@ -250,11 +252,15 @@ void AppendExpandedPackages(const std::filesystem::path& executable, std::span<c
                 budget.RequireDisk(bytes.size());
                 write_entry(index, container, derived, bytes);
             };
-            add(".winand-tls.bin", PrepareApkTls(data));
+            auto tls_plan = PrepareApkTls(data);
+            add(".winand-tls.bin", tls_plan);
             if (!artifacts.plan.empty()) {
                 add(".winand-syscalls.elf", artifacts.executable);
                 add(".winand-syscalls.bin", artifacts.plan);
             }
+            bundle_libraries.push_back({std::string(library),
+                std::vector<char>(data.begin(), data.end()), std::move(tls_plan),
+                artifacts.plan, artifacts.executable});
         });
     }
     // V1 readers begin at the original package offset and ignore the preceding
@@ -262,6 +268,25 @@ void AppendExpandedPackages(const std::filesystem::path& executable, std::span<c
     output.write("WINANDEX", 8);
     write_integer(1, 4);
     write_integer(start, 8);
+    // Conditional app bundle: only when the package has native libraries.
+    // Written between the WINANDEX footer and the WINANDPK records appended
+    // by the caller; the runtime maps it directly from the overlay.
+    if (!bundle_libraries.empty()) {
+        std::vector<char> app_bundle;
+        try {
+            app_bundle = CaptureAppBundle(bundle_libraries);
+        } catch (const std::exception& failure) {
+            std::fprintf(stderr, "winand: app bundle capture failed (%s); "
+                "the package will use pristine native loading\n", failure.what());
+            std::fflush(stderr);
+        }
+        if (!app_bundle.empty()) {
+            budget.RequireDisk(16 + app_bundle.size());
+            output.write("WINANDAB", 8);
+            write_integer(app_bundle.size(), 8);
+            output.write(app_bundle.data(), static_cast<std::streamsize>(app_bundle.size()));
+        }
+    }
     output.close();
 }
 
