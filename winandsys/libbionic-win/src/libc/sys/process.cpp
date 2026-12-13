@@ -1,3 +1,4 @@
+#include "libc/bionic_config.h"
 #include "libc/sched.h"
 #include "libc/unistd.h"
 #include "libc/stdlib.h"
@@ -22,7 +23,12 @@ int unsupported() {
 } // namespace
 
 // Windows cannot clone the calling guest thread or replace its Linux process image.
-int fork() { return unsupported(); }
+// Honest default is full exposure; allowFork only records intent for a future
+// guest fork backend and does not change the ENOSYS result today.
+int fork() {
+    (void)bionic::exposure_config().allow_fork;
+    return unsupported();
+}
 int vfork() { return fork(); }
 
 int clone(int (BIONIC_CALL *entry)(void*), void* child_stack, int, void*, ...) {
@@ -66,7 +72,10 @@ int bionic_mkfifo(const char* path, uint32_t) {
     return unsupported();
 }
 
-int execve(const char*, char* const[], char* const[]) { return unsupported(); }
+int execve(const char*, char* const[], char* const[]) {
+    (void)bionic::exposure_config().allow_exec;
+    return unsupported();
+}
 
 int execv(const char* path, char* const argv[]) { return execve(path, argv, nullptr); }
 

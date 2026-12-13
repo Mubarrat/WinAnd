@@ -8,6 +8,7 @@
 #include "art_guest_paths.h"
 #include "app_config.h"
 #include <app_config.h>
+#include "bionic_config.h"
 #include "app_dex_file.h"
 #include "app_oat_inputs.h"
 #include "app_oat_cache.h"
@@ -87,6 +88,63 @@ void RecordDiagnostic(std::wstring event, std::wstring stage, std::wstring sever
         // Diagnostics must not interrupt Android startup.
     }
 }
+
+// Publishes the per-app bionic exposure controls (honest-by-default; each
+// key selectively hides part of the host) as WINAND_BIONIC_* variables for
+// libbionic-win. Restores previous values on destruction.
+struct ScopedBionicEnvironment {
+    std::vector<std::pair<std::wstring, std::optional<std::wstring>>> previous;
+
+    void Publish(const winand::Value& app_config) {
+        std::wstring parse_error;
+        auto config = winand::parse_bionic_config(app_config, &parse_error);
+        if (!config) return;
+        // Legacy fs.mounts entries join fileMapping (bionic wins on overlap).
+        if (const auto* mounts = app_config.lookup({L"fs", L"mounts"})) {
+            if (const auto* object = std::get_if<winand::Value::Object>(&mounts->data)) {
+                for (const auto& [guest, host] : *object)
+                    if (const auto* text = std::get_if<std::wstring>(&host.data))
+                        config->file_mapping.emplace(guest, *text);
+            }
+        }
+        if (config->file_mapping.empty() && !config->mount_mnt_drives && !config->process_visibility &&
+            !config->uid && !config->gid && !config->hostname && !config->uname_release &&
+            !config->allow_exec && !config->allow_fork && !config->network_allow_loopback &&
+            !config->network_allow_lan && config->environment.empty())
+            return;
+        Save(L"WINAND_BIONIC_MOUNT_MNT"); Save(L"WINAND_BIONIC_PROC_VISIBILITY");
+        Save(L"WINAND_BIONIC_UID"); Save(L"WINAND_BIONIC_GID");
+        Save(L"WINAND_BIONIC_HOSTNAME"); Save(L"WINAND_BIONIC_UNAME_RELEASE");
+        Save(L"WINAND_BIONIC_ALLOW_EXEC"); Save(L"WINAND_BIONIC_ALLOW_FORK");
+        Save(L"WINAND_BIONIC_NET_LOOPBACK"); Save(L"WINAND_BIONIC_NET_LAN");
+        Save(L"WINAND_BIONIC_MAP_COUNT"); Save(L"WINAND_BIONIC_ENV_COUNT");
+        for (const auto& [name, value] : winand::bionic_config_environment(*config)) {
+            Save(name);
+            ::SetEnvironmentVariableW(name.c_str(), value.c_str());
+        }
+    }
+
+    void Save(const std::wstring& name) {
+        for (const auto& [saved, _] : previous)
+            if (saved == name) return;
+        const DWORD required = ::GetEnvironmentVariableW(name.c_str(), nullptr, 0);
+        std::optional<std::wstring> value;
+        if (required) {
+            std::wstring buffer(required, L'\0');
+            const DWORD copied = ::GetEnvironmentVariableW(name.c_str(), buffer.data(), required);
+            if (copied && copied < required) {
+                buffer.resize(copied);
+                value = std::move(buffer);
+            }
+        }
+        previous.emplace_back(name, std::move(value));
+    }
+
+    ~ScopedBionicEnvironment() {
+        for (const auto& [name, value] : previous)
+            ::SetEnvironmentVariableW(name.c_str(), value ? value->c_str() : nullptr);
+    }
+};
 
 std::filesystem::path ExplicitAppConfig() {
     const DWORD required = ::GetEnvironmentVariableW(L"WINAND_APP_CONFIG", nullptr, 0);
@@ -2470,6 +2528,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
         if (!app_config)
             return Fail(error, capacity, L"Cannot load app config:\n" + app_config_error,
                         ERROR_INVALID_DATA);
+        static ScopedBionicEnvironment bionic_environment;
+        bionic_environment.Publish(*app_config);
         const auto gc_collector = winand::runtime::GcCollectorFromAppConfig(*app_config);
         const char* gc_mode = !gc_collector ? nullptr :
             (*gc_collector == winand::runtime::AppGcCollector::cmc ? "CMC" : "CC");

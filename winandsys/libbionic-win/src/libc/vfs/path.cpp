@@ -1,4 +1,5 @@
 #include "libc/vfs/path.h"
+#include "libc/bionic_config.h"
 #include "config.h"
 
 #include <Windows.h>
@@ -201,6 +202,24 @@ std::optional<RoutedPath> route_path(const Mounts& mounts, std::string_view dire
         {"/data", mounts.data},
     };
     std::optional<std::wstring> host;
+    const auto exposure = bionic::exposure_config();
+    // Per-app fileMapping overrides win over built-in mounts (longest prefix).
+    {
+        const auto extras = bionic::file_mappings();
+        const bionic::FileMapping* best = nullptr;
+        for (const auto& mapping : extras) {
+            if (!is_at_or_below(guest, mapping.guest)) continue;
+            if (!best || mapping.guest.size() > best->guest.size()) best = &mapping;
+        }
+        if (best) {
+            auto expanded = expand_root(best->host);
+            if (!expanded.empty())
+                host = extended_host_path(expanded, std::string_view(guest).substr(best->guest.size()));
+        }
+    }
+    if (host) {
+        return RoutedPath{PathKind::disk, std::move(guest), std::move(*host)};
+    }
     // Android init normally publishes these copies from /system/etc/aconfig.
     if (guest == "/metadata/aconfig/maps/system.package.map") {
         host = extended_host_path(mounts.system, "/etc/aconfig/package.map");
@@ -208,6 +227,8 @@ std::optional<RoutedPath> route_path(const Mounts& mounts, std::string_view dire
         host = extended_host_path(mounts.system, "/etc/aconfig/flag.map");
     } else if (guest == "/metadata/aconfig/boot/system.val") {
         host = extended_host_path(mounts.system, "/etc/aconfig/flag.val");
+    } else if (!exposure.mount_mnt_drives && is_at_or_below(guest, "/mnt")) {
+        return std::nullopt;
     } else if (guest.starts_with("/mnt/") && guest.size() >= 6 && drive_letter(guest[5]) &&
         (guest.size() == 6 || guest[6] == '/')) {
         const char drive = guest[5] >= 'a' ? guest[5] - 'a' + 'A' : guest[5];

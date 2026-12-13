@@ -1,5 +1,6 @@
 #include "encoding.h"
 #include "app_config.h"
+#include "bionic_config.h"
 #include "json.h"
 #include "jsonc_edit.h"
 #include "package_file.h"
@@ -207,6 +208,52 @@ void LocateOverlayBeforeCertificateTable() {
     Require(std::string_view(payload.data(), payload.size()) == "hello", "Certificate alignment changed payload bytes");
 }
 
+void BionicConfigParsesExposureControls() {
+    // Arrange: honest-by-default; only selectively-hidden keys are present.
+    const auto document = winand::Value::deserializeJsonc(LR"({
+        // keep the host visible by default; hide only these pieces
+        "bionic": {
+            "fileMapping": {"/sdcard/Download": "D:/Downloads"},
+            "mountMntDrives": false,
+            "processVisibility": "guest",
+            "uid": 10123,
+            "hostname": "pixel-host",
+            "network": {"allowLan": false},
+            "environment": {"MY_FLAG": "on"}
+        }
+    })");
+    std::wstring error;
+
+    // Act
+    const auto parsed = winand::parse_bionic_config(document, &error);
+
+    // Assert
+    Require(parsed.has_value(), "Bionic config section failed to parse");
+    Require(parsed->mount_mnt_drives == false, "mountMntDrives=false was lost");
+    Require(parsed->process_visibility == L"guest", "processVisibility=guest was lost");
+    Require(parsed->uid == 10123, "uid override was lost");
+    Require(parsed->hostname == L"pixel-host", "hostname override was lost");
+    Require(parsed->network_allow_lan == false && !parsed->network_allow_loopback,
+        "Network toggles did not round-trip");
+    Require(parsed->file_mapping.at(L"/sdcard/Download") == L"D:/Downloads",
+        "fileMapping entry was lost");
+    const auto assignments = winand::bionic_config_environment(*parsed);
+    bool saw_mount = false, saw_visibility = false, saw_map = false;
+    for (const auto& [name, value] : assignments) {
+        if (name == L"WINAND_BIONIC_MOUNT_MNT" && value == L"0") saw_mount = true;
+        if (name == L"WINAND_BIONIC_PROC_VISIBILITY" && value == L"guest") saw_visibility = true;
+        if (name == L"WINAND_BIONIC_MAP_GUEST_0" && value == L"/sdcard/Download") saw_map = true;
+    }
+    Require(saw_mount && saw_visibility && saw_map, "Flattened BIONIC_* assignments are incomplete");
+
+    // Invalid values are rejected, absent section stays honest-default.
+    const auto invalid = winand::Value::deserializeJsonc(LR"({"bionic":{"processVisibility":"nope"}})");
+    Require(!winand::parse_bionic_config(invalid, &error), "Invalid processVisibility was accepted");
+    const auto absent = winand::parse_bionic_config(winand::Value::deserializeJsonc(L"{}"), &error);
+    Require(absent && !absent->mount_mnt_drives && !absent->process_visibility,
+        "Absent bionic section must keep honest defaults");
+}
+
 } // namespace
 
 int main() {
@@ -215,6 +262,7 @@ int main() {
         RejectTruncatedOverlay();
         JsonIndentationControlsWhitespace();
         AppConfigSavePreservesJsoncCommentsAndStyle();
+        BionicConfigParsesExposureControls();
         LocateOverlayBeforeCertificateTable();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

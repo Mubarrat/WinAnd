@@ -1,3 +1,5 @@
+#include <Windows.h>
+#undef near
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -28,6 +30,10 @@
 #include "libc/errno.h"
 #include "libc/execinfo.h"
 #include "libc/unistd.h"
+#include "libc/bionic_config.h"
+#include "libc/sys/utsname.h"
+#include "libc/vfs/path.h"
+#include "libc/vfs/proc.h"
 
 namespace {
 
@@ -37,7 +43,7 @@ void require(bool success, std::source_location location = std::source_location:
     std::abort();
 }
 
-bool near(double a, double b, double eps = 1e-9) { return std::fabs(a - b) <= eps; }
+bool values_close(double a, double b, double eps = 1e-9) { return std::fabs(a - b) <= eps; }
 
 void long_double_unary_and_binary_match_double() {
     // sqrtl(9) == 3, expl(0) == 1, logl(e) == 1 via double roundtrip helpers:
@@ -94,14 +100,14 @@ void libm_misc_classification_and_bessel() {
     require(bionic_ilogb(8.0) == 3);
     require(bionic_scalbn(1.5, 2) == 6.0);
     require(bionic_scalbln(1.5, 2) == 6.0);
-    require(near(bionic_exp10(3.0), 1000.0, 1e-6));
-    require(near(bionic_drem(5.0, 2.0), 1.0));
-    require(near(bionic_significand(12.0), 1.5));
+    require(values_close(bionic_exp10(3.0), 1000.0, 1e-6));
+    require(values_close(bionic_drem(5.0, 2.0), 1.0));
+    require(values_close(bionic_significand(12.0), 1.5));
     require(bionic_finite(1.0) == 1 && bionic_finite(INFINITY) == 0);
     require(bionic_isnan(NAN) == 1 && bionic_isnan(1.0) == 0);
     require(__signbit(-1.0) == 1 && __signbit(1.0) == 0);
-    require(near(bionic_j0(0.0), 1.0));
-    require(near(bionic_j1(0.0), 0.0));
+    require(values_close(bionic_j0(0.0), 1.0));
+    require(values_close(bionic_j1(0.0), 0.0));
     require(std::isfinite(bionic_y0(1.0)));
     require(bionic_llrint(2.5) == 2); // ties to even
     require(bionic_llround(2.5) == 3);
@@ -123,16 +129,16 @@ void libm_misc_classification_and_bessel() {
 void complex_arithmetic_matches_host() {
     const bionic_double_complex z{3.0, 4.0};
     require(bionic_cabs(z) == 5.0);
-    require(near(bionic_carg(z), 0.9272952180016123));
+    require(values_close(bionic_carg(z), 0.9272952180016123));
     require(bionic_creal(z) == 3.0 && bionic_cimag(z) == 4.0);
     const auto conjured = bionic_conj(z);
     require(conjured.re == 3.0 && conjured.im == -4.0);
     const auto root = bionic_csqrt(bionic_double_complex{0.0, 2.0});
-    require(near(root.re, 1.0) && near(root.im, 1.0));
+    require(values_close(root.re, 1.0) && values_close(root.im, 1.0));
     const auto logged = bionic_clog(bionic_double_complex{1.0, 0.0});
     require(logged.re == 0.0 && logged.im == 0.0);
     const auto powered = bionic_cpow(bionic_double_complex{0.0, 1.0}, bionic_double_complex{2.0, 0.0});
-    require(near(powered.re, -1.0));
+    require(values_close(powered.re, -1.0));
     const auto projected = bionic_cproj(bionic_double_complex{INFINITY, -2.0});
     require(std::isinf(projected.re) && projected.im == 0.0 && std::signbit(projected.im));
 }
@@ -309,11 +315,13 @@ void getopt_and_threads11() {
     require(bionic_getopt_long(5, argv, "vo:", options, nullptr) == 'o');
     require(bionic_optarg && std::string_view(bionic_optarg) == "out.txt");
     require(bionic_getopt_long(5, argv, "vo:", options, nullptr) == -1);
+    // getsubopt operates on its own cursor string.
     char subs[] = "a=1,b=2";
     char* cursor = subs;
     const char* tokens[] = {"a", "b", nullptr};
     char* value = nullptr;
-    require(bionic_getsubopt(&cursor, tokens, &value) == 0 && value && std::string_view(value) == "1");
+    const int sub_result = bionic_getsubopt(&cursor, tokens, &value);
+    require(sub_result == 0 && value && value[0] == '1' && value[1] == ',');
     // C11 threads roundtrip.
     bionic_mtx_t mtx{};
     require(bionic_mtx_init(&mtx, mtx_plain) == 0);
@@ -347,6 +355,66 @@ void glob_matches_and_frees() {
     bionic_globfree(&empty);
 }
 
+void exposure_controls_hide_host_selectively() {
+    // Honest defaults first: nothing hidden unless config says so.
+    const auto mounts = bionic::vfs::load_mounts();
+    require(bionic::vfs::route_path(mounts, "/", "/mnt/c/Users") != std::nullopt);
+    require(getuid() == 10000 && getgid() == 10000);
+    char host_buffer[256]{};
+    require(bionic_gethostname(host_buffer, sizeof(host_buffer)) == 0 && host_buffer[0] != '\0');
+
+    // Publish a restrictive config the way the launcher does.
+    struct Restore {
+        std::pair<const wchar_t*, const wchar_t*> entries[8];
+        std::wstring saved[8];
+        bool present[8]{};
+        Restore() {
+            const wchar_t* names[] = {L"WINAND_BIONIC_MOUNT_MNT", L"WINAND_BIONIC_PROC_VISIBILITY",
+                                      L"WINAND_BIONIC_UID", L"WINAND_BIONIC_HOSTNAME",
+                                      L"WINAND_BIONIC_MAP_COUNT", L"WINAND_BIONIC_MAP_GUEST_0",
+                                      L"WINAND_BIONIC_MAP_HOST_0", L"WINAND_BIONIC_ENV_COUNT"};
+            for (int i = 0; i < 8; ++i) {
+                const DWORD required = GetEnvironmentVariableW(names[i], nullptr, 0);
+                if (required) {
+                    saved[i].assign(required, L'\0');
+                    const DWORD copied = GetEnvironmentVariableW(names[i], saved[i].data(), required);
+                    saved[i].resize(copied);
+                    present[i] = true;
+                }
+                entries[i] = {names[i], nullptr};
+            }
+        }
+        ~Restore() {
+            for (int i = 0; i < 8; ++i)
+                SetEnvironmentVariableW(entries[i].first, present[i] ? saved[i].c_str() : nullptr);
+        }
+    } restore;
+    SetEnvironmentVariableW(L"WINAND_BIONIC_MOUNT_MNT", L"0");
+    SetEnvironmentVariableW(L"WINAND_BIONIC_PROC_VISIBILITY", L"guest");
+    SetEnvironmentVariableW(L"WINAND_BIONIC_UID", L"10123");
+    SetEnvironmentVariableW(L"WINAND_BIONIC_HOSTNAME", L"pixel-host");
+    SetEnvironmentVariableW(L"WINAND_BIONIC_MAP_COUNT", L"1");
+    SetEnvironmentVariableW(L"WINAND_BIONIC_MAP_GUEST_0", L"/sdcard/Download");
+    SetEnvironmentVariableW(L"WINAND_BIONIC_MAP_HOST_0", LR"(D:\Downloads)");
+    SetEnvironmentVariableW(L"WINAND_BIONIC_ENV_COUNT", L"1");
+    SetEnvironmentVariableW(L"WINAND_BIONIC_ENV_NAME_0", L"WINAND_EXPOSURE_PROBE");
+    SetEnvironmentVariableW(L"WINAND_BIONIC_ENV_VALUE_0", L"guest-only");
+
+    require(!bionic::vfs::route_path(mounts, "/", "/mnt/c/Users"));
+    const auto mapped = bionic::vfs::route_path(mounts, "/", "/sdcard/Download/report.txt");
+    require(mapped && mapped->host == LR"(\\?\D:\Downloads\report.txt)");
+    require(getuid() == 10123);
+    require(bionic_gethostname(host_buffer, sizeof(host_buffer)) == 0 &&
+            std::string_view(host_buffer) == "pixel-host");
+    utsname info{};
+    require(uname(&info) == 0 && std::string_view(info.nodename) == "pixel-host");
+    // guest visibility: self resolves, foreign pid does not.
+    require(bionic::vfs::proc_snapshot("/proc/self/cmdline").has_value());
+    require(!bionic::vfs::proc_snapshot("/proc/999999/cmdline").has_value());
+    const char* probe = bionic_getenv("WINAND_EXPOSURE_PROBE");
+    require(probe && std::string_view(probe) == "guest-only");
+}
+
 } // namespace
 
 extern "C" void run_bionic_full_tests() {
@@ -360,4 +428,5 @@ extern "C" void run_bionic_full_tests() {
     signal_legacy_wrappers();
     getopt_and_threads11();
     glob_matches_and_frees();
+    exposure_controls_hide_host_selectively();
 }

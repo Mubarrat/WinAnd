@@ -1,4 +1,5 @@
 #include "libc/vfs/proc.h"
+#include "libc/bionic_config.h"
 #include "libc/vfs/mapping.h"
 
 #include <Windows.h>
@@ -16,6 +17,8 @@ namespace bionic::vfs {
 namespace {
 
 std::string_view process_entry(std::string_view path) {
+    const auto exposure = bionic::exposure_config();
+    if (exposure.process_visibility == 2) return {}; // hidden
     path.remove_prefix(6); // "/proc/"
     const auto slash = path.find('/');
     if (slash == path.npos) return {};
@@ -23,8 +26,11 @@ std::string_view process_entry(std::string_view path) {
     if (process != "self") {
         DWORD pid = 0;
         const auto result = std::from_chars(process.data(), process.data() + process.size(), pid);
-        if (result.ec != std::errc{} || result.ptr != process.data() + process.size() ||
-            pid != GetCurrentProcessId()) return {};
+        if (result.ec != std::errc{} || result.ptr != process.data() + process.size()) return {};
+        // Honest default ("host", 0): any pid the host can name is visible;
+        // the snapshot itself only ever describes this process. "guest" (1)
+        // additionally requires pid == current (guest runtime) process.
+        if (exposure.process_visibility == 1 && pid != GetCurrentProcessId()) return {};
     }
     return path.substr(slash + 1);
 }

@@ -50,6 +50,8 @@ if(BIONIC_TEST_SOURCES)
     add_executable(libbionic-win_tests
         ${BIONIC_TEST_SOURCES}
         src/libc/vfs/path.cpp
+        src/libc/vfs/proc.cpp
+        src/libc/bionic_config.cpp
     )
 
     winand_apply_defaults(libbionic-win_tests)
@@ -64,6 +66,8 @@ if(BIONIC_TEST_SOURCES)
         winand_common
         synchronization
         ws2_32
+        bcrypt
+        shell32
     )
 
     add_test(NAME libbionic-win.all COMMAND libbionic-win_tests)

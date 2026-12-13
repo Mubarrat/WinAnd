@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "libc/bionic_config.h"
 #include "libc/stdlib.h"
 #include "libc/errno.h"
 
@@ -52,6 +53,17 @@ char* bionic_getenv(const char* name) {
     if (!name || !*name || std::strchr(name, '=')) return nullptr;
     const std::lock_guard lock(environment_mutex);
     const std::string_view key(name);
+    // Config-published guest extras (bionic.environment) win over inherited
+    // host variables of the same name. Storage lives in environment_values
+    // so pointers stay valid across calls.
+    for (const auto& [extra_name, extra_value] : bionic::guest_environment_extras()) {
+        if (extra_name == name) {
+            std::string assignment = extra_name + "=" + extra_value;
+            environment_values.push_back(std::move(assignment));
+            const std::string& stored = environment_values.back();
+            return const_cast<char*>(stored.data() + key.size() + 1);
+        }
+    }
     // Guest-set entries (environment_entries) match exactly first; the
     // initial host block falls back to Windows-insensitive matching so
     // SystemRoot resolves SYSTEMROOT before any setenv has run.

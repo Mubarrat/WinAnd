@@ -24,13 +24,19 @@
         },
         "webview": {
           "type": "string",
-          "enum": ["webview2", "aosp"],
+          "enum": [
+            "webview2",
+            "aosp"
+          ],
           "default": "webview2",
           "description": "WebView backend: native Edge WebView2 or upstream AOSP WebView."
         },
         "codecs": {
           "type": "string",
-          "enum": ["mf", "aosp"],
+          "enum": [
+            "mf",
+            "aosp"
+          ],
           "default": "mf",
           "description": "Hardware media codec backend: Windows Media Foundation or software AOSP."
         }
@@ -40,9 +46,20 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "width": { "type": "integer", "minimum": 320, "default": 1280 },
-        "height": { "type": "integer", "minimum": 240, "default": 720 },
-        "custom_caption": { "type": "boolean", "default": true }
+        "width": {
+          "type": "integer",
+          "minimum": 320,
+          "default": 1280
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 240,
+          "default": 720
+        },
+        "custom_caption": {
+          "type": "boolean",
+          "default": true
+        }
       }
     },
     "fs": {
@@ -52,7 +69,93 @@
         "mounts": {
           "type": "object",
           "description": "Map of POSIX virtual paths (e.g., '/sdcard/Download') to Windows host directories.",
-          "additionalProperties": { "type": "string" }
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "bionic": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Per-app Bionic (Android libc) exposure controls. WinAnd is honest by default: the guest sees the real Windows host (all drives under /mnt, real /proc entries, real hostname/identity, full network). Each key below selectively hides or overrides part of that exposure. Omitting a key keeps the honest default.",
+      "properties": {
+        "fileMapping": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Guest-path to host-directory mapping overrides on top of the built-in mounts. Omitted: built-in mounts only (/sdcard, /data/user/0, /system, /tmp, plus /mnt/<drive> for every host drive). Keys are absolute guest paths; values are Windows host directories (absolute, or relative to the config file)."
+        },
+        "mountMntDrives": {
+          "type": "boolean",
+          "default": true,
+          "description": "Default true: every host drive is exposed as /mnt/<drive>. Set false to selectively hide the /mnt drive tree from this app."
+        },
+        "processVisibility": {
+          "type": "string",
+          "enum": [
+            "host",
+            "guest",
+            "hidden"
+          ],
+          "default": "host",
+          "description": "Default 'host' (honest): /proc/<pid> answers for the real host process. 'guest' restricts /proc/<pid> to this guest (WinAnd runtime) process only, i.e. /proc/self. 'hidden' hides /proc/<pid> entries entirely.",
+          "title": "Process visibility"
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 10000,
+          "description": "Default: the synthetic guest app id (10000). Set to override the uid reported by getuid() family."
+        },
+        "gid": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 10000,
+          "description": "Default: the synthetic guest app id (10000). Set to override the gid reported by getgid() family."
+        },
+        "hostname": {
+          "type": "string",
+          "description": "Default: the real Windows computer name. Set to spoof the guest hostname."
+        },
+        "unameRelease": {
+          "type": "string",
+          "description": "Default: the WinAnd baseline release string. Set to spoof uname()."
+        },
+        "allowExec": {
+          "type": "boolean",
+          "default": false,
+          "description": "Default false. WinAnd has no guest exec backend yet, so exec still returns ENOSYS; the flag records intent for future backends."
+        },
+        "allowFork": {
+          "type": "boolean",
+          "default": false,
+          "description": "Default false. WinAnd has no guest fork backend yet; see allowExec note."
+        },
+        "network": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Network exposure toggles. Defaults are honest (loopback and LAN both allowed); set either to false to selectively block that traffic.",
+          "properties": {
+            "allowLoopback": {
+              "type": "boolean",
+              "default": true,
+              "description": "Default true. Set false to block loopback sockets for this app."
+            },
+            "allowLan": {
+              "type": "boolean",
+              "default": true,
+              "description": "Default true. Set false to block non-loopback sockets for this app."
+            }
+          }
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra guest environment variables published to the Bionic environment block (in addition to inherited host variables, which stay visible by default)."
         }
       }
     }

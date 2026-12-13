@@ -1,3 +1,4 @@
+#include "libc/bionic_config.h"
 #include "libc/pwd.h"
 #include "libc/grp.h"
 #include "libc/signal.h"
@@ -113,9 +114,9 @@ int capset(cap_user_header_t header, const struct __user_cap_data_struct* data) 
     return 0;
 }
 
-uint32_t getuid() { return guest_app_id; }
+uint32_t getuid() { return bionic::exposure_config().uid; }
 uint32_t geteuid() { return getuid(); }
-uint32_t getgid() { return guest_app_id; }
+uint32_t getgid() { return bionic::exposure_config().gid; }
 uint32_t getegid() { return getgid(); }
 int setuid(uint32_t uid) { return uid == getuid() ? 0 : fail(1); }
 int setgid(uint32_t gid) { return gid == getgid() ? 0 : fail(1); }

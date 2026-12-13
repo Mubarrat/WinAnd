@@ -16,6 +16,7 @@
 #define WINAND_BIONIC_NATIVE_INTERFACE_NAMES
 #include "libc/net/if.h"
 #undef WINAND_BIONIC_NATIVE_INTERFACE_NAMES
+#include "libc/bionic_config.h"
 #include "libc/sys/random.h"
 #include "libc/unistd.h"
 #include "libc/malloc.h"
@@ -114,6 +115,37 @@ int address_error(int status) {
     }
 }
 
+bool address_is_loopback(const sockaddr_storage& native) {
+    if (native.ss_family == AF_INET) {
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(&native);
+        const uint32_t host = ntohl(sin->sin_addr.S_un.S_addr);
+        return (host >> 24) == 127;
+    }
+    if (native.ss_family == AF_INET6) {
+        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&native);
+        bool loopback = true;
+        for (int i = 0; i < 15; ++i) loopback = loopback && sin6->sin6_addr.u.Byte[i] == 0;
+        return loopback && sin6->sin6_addr.u.Byte[15] == 1;
+    }
+    return false;
+}
+
+bool network_exposure_denied(const sockaddr_storage& native) {
+    const auto exposure = bionic::exposure_config();
+    const bool loopback = address_is_loopback(native);
+    if (loopback && !exposure.net_loopback) {
+        fail(13); // EACCES
+        return true;
+    }
+    if (!loopback && !exposure.net_lan) {
+        // Wildcard bind addresses (0.0.0.0/::) name all interfaces; treat a
+        // wildcard connect target as LAN traffic for gating purposes.
+        fail(13);
+        return true;
+    }
+    return false;
+}
+
 bool input_address(const bionic_sockaddr* address, bionic_socklen_t length,
                    sockaddr_storage& native, int& native_length) {
     if (!address || length < sizeof(uint16_t)) {
@@ -135,6 +167,12 @@ bool input_address(const bionic_sockaddr* address, bionic_socklen_t length,
     std::memcpy(&native, address, native_length);
     native.ss_family = static_cast<ADDRESS_FAMILY>(domain);
     return true;
+}
+
+bool input_address_checked(const bionic_sockaddr* address, bionic_socklen_t length,
+                           sockaddr_storage& native, int& native_length) {
+    if (!input_address(address, length, native, native_length)) return false;
+    return !network_exposure_denied(native);
 }
 
 void output_address(sockaddr_storage& native, int native_length, bionic_sockaddr* address,
@@ -781,7 +819,7 @@ int bionic_connect(int fd, const bionic_sockaddr* address, bionic_socklen_t leng
     if (!socket) return -1;
     sockaddr_storage native{};
     int size;
-    if (!input_address(address, length, native, size)) return -1;
+    if (!input_address_checked(address, length, native, size)) return -1;
     if (connect(socket->value, reinterpret_cast<const sockaddr*>(&native), size) == 0) return 0;
     const int error = WSAGetLastError();
     return fail(error == WSAEWOULDBLOCK ? 115 : socket_error(error));
@@ -843,7 +881,7 @@ int64_t bionic_sendto(int fd, const void* buffer, size_t length, int flags,
     if (length > INT_MAX) return fail(90);
     sockaddr_storage native{};
     int size;
-    if (!input_address(address, address_length, native, size)) return -1;
+    if (!input_address_checked(address, address_length, native, size)) return -1;
     const char unused = 0;
     return result(sendto(socket->value, buffer ? static_cast<const char*>(buffer) : &unused,
                          static_cast<int>(length), flags & (MSG_OOB | MSG_DONTROUTE),
@@ -888,8 +926,8 @@ int64_t bionic_sendmsg(int fd, const bionic_msghdr* message, int flags) {
         if (message->msg_name) {
             sockaddr_storage address{};
             int length;
-            if (!input_address(static_cast<const bionic_sockaddr*>(message->msg_name),
-                               message->msg_namelen, address, length)) return -1;
+            if (!input_address_checked(static_cast<const bionic_sockaddr*>(message->msg_name),
+                                       message->msg_namelen, address, length)) return -1;
             status = WSASendTo(socket->value, buffers.buffers.data(), buffers.count(), &sent,
                                native_flags, reinterpret_cast<const sockaddr*>(&address),
                                length, nullptr, nullptr);
