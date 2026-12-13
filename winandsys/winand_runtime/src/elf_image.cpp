@@ -1244,7 +1244,8 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
              ResolveTls resolve_tls, Initialization initialization,
              bool fs_hardware, bool syscall_direct,
              std::uint64_t recorded_tls_module, std::int64_t& tls_delta,
-             ReportMissingImport report_missing) :
+             ReportMissingImport report_missing, std::uint64_t preassigned_tls_module,
+             bool flush_immediate) :
     path_(guest_path) {
     (void)resolve_tls;
     (void)report_missing;
@@ -1299,11 +1300,15 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         // delta is known: the first TLS-bearing image restored from a
         // bundle derives it (live - recorded); later images reuse it.
         if (snapshot.tls_size) {
-            tls_module_ = winand_tls_register(
-                snapshot.tls_initialized_size
-                    ? base + snapshot.tls_segment_address : nullptr,
-                snapshot.tls_initialized_size, snapshot.tls_size,
-                snapshot.tls_alignment);
+            // Eager restore pre-registers TLS serially (to preserve capture
+            // order) and constructs images in parallel; the ID is handed in.
+            tls_module_ = preassigned_tls_module
+                ? preassigned_tls_module
+                : winand_tls_register(
+                    snapshot.tls_initialized_size
+                        ? base + snapshot.tls_segment_address : nullptr,
+                    snapshot.tls_initialized_size, snapshot.tls_size,
+                    snapshot.tls_alignment);
             if (!tls_module_)
                 throw std::runtime_error("Cannot register ELF TLS module");
             const auto recorded = recorded_tls_module
@@ -1386,9 +1391,11 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                 throw std::runtime_error("Cannot install guest syscall handler");
         }
 
+        functions_.reserve(snapshot.functions.size());
         for (const auto& symbol : snapshot.functions)
             functions_.push_back({symbol.name,
                 base + symbol.offset, symbol.size});
+        objects_.reserve(snapshot.objects.size());
         for (const auto& symbol : snapshot.objects)
             objects_.push_back({symbol.name,
                 base + symbol.offset, symbol.size});
@@ -1404,30 +1411,49 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         program_header_count_ = snapshot.program_header_count;
 
         DWORD previous = 0;
-        // Thunk/bridge area beyond the ELF segments is executable.
-        std::uint64_t elf_end = 0;
-        for (const auto& segment : snapshot.segments) {
-            if (segment.file_size)
-                elf_end = (std::max)(elf_end,
-                    RoundUp(segment.address + segment.memory_size, page));
+        // Coalesce segment protections into runs: one VirtualProtect per
+        // contiguous same-protection range, NOACCESS for gaps (replacing
+        // the previous whole-range NOACCESS + per-segment pass, ~10 kernel
+        // transitions per image). The snapshot's trailing segment already
+        // carries the thunk/bridge area protection. Overlapping
+        // page-rounded ranges resolve last-wins, matching sequential
+        // per-segment protects.
+        {
+            struct Range { std::uint64_t begin, end; DWORD protection; };
+            std::vector<Range> ranges;
+            ranges.reserve(snapshot.segments.size());
+            for (const auto& segment : snapshot.segments) {
+                if (!segment.memory_size) continue;
+                ranges.push_back({segment.address / page * page,
+                    RoundUp(segment.address + segment.memory_size, page),
+                    segment.protection});
+            }
+            // Resolve final per-page protections (last range wins, matching
+            // sequential per-segment protects), then emit maximal runs.
+            const auto total_end = RoundUp(snapshot.allocation_size, page);
+            const auto page_count = static_cast<size_t>(total_end / page);
+            std::vector<DWORD> page_protection(page_count, PAGE_NOACCESS);
+            for (const auto& range : ranges) {
+                const auto first = static_cast<size_t>(range.begin / page);
+                const auto last = static_cast<size_t>(
+                    (std::min)(range.end, total_end) / page);
+                for (size_t p = first; p < last; ++p)
+                    page_protection[p] = range.protection;
+            }
+            for (size_t p = 0; p < page_count;) {
+                const auto protection = page_protection[p];
+                size_t run_end = p + 1;
+                while (run_end < page_count && page_protection[run_end] == protection)
+                    ++run_end;
+                if (!VirtualProtect(base + p * page,
+                                    (run_end - p) * static_cast<size_t>(page),
+                                    protection, &previous))
+                    throw std::runtime_error("Cannot protect ELF load segment");
+                p = run_end;
+            }
         }
-        if (snapshot.allocation_size > elf_end &&
-            !VirtualProtect(base + elf_end,
-                static_cast<size_t>(snapshot.allocation_size - elf_end),
-                PAGE_EXECUTE_READ, &previous))
-            throw std::runtime_error("Cannot protect guest TLS thunks");
-        if (!VirtualProtect(base, static_cast<size_t>(segments_end), PAGE_NOACCESS,
-                            &previous) && segments_end)
-            throw std::runtime_error("Cannot restrict ELF image memory");
-        for (const auto& segment : snapshot.segments) {
-            if (!segment.memory_size) continue;
-            const auto start = segment.address / page * page;
-            const auto length = RoundUp(segment.address + segment.memory_size, page) - start;
-            if (!VirtualProtect(base + start, static_cast<size_t>(length),
-                                segment.protection, &previous))
-                throw std::runtime_error("Cannot protect ELF load segment");
-        }
-        if (!FlushInstructionCache(GetCurrentProcess(), memory_,
+        if (flush_immediate &&
+            !FlushInstructionCache(GetCurrentProcess(), memory_,
                                    static_cast<size_t>(snapshot.allocation_size)))
             throw std::runtime_error("Cannot flush ELF instruction cache");
         if (!regions.empty()) {

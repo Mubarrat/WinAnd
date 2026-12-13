@@ -90,7 +90,9 @@ int wmain(int argc, wchar_t** argv) {
             for (std::uint32_t i = 0; i < count; ++i) app_libs.push_back(argv[6 + i]);
         }
         wchar_t error[4096]{};
-        const int result = WinAndCaptureBundleV1(argv[2], argv[3], app_output,
+        const wchar_t* framework_out =
+            std::wstring_view(argv[3]) == L"-" ? nullptr : argv[3];
+        const int result = WinAndCaptureBundleV1(argv[2], framework_out, app_output,
             static_cast<std::uint32_t>(app_libs.size()), app_libs.data(), error,
             static_cast<std::uint32_t>(std::size(error)));
         if (error[0]) std::wcerr << error << L'\n';

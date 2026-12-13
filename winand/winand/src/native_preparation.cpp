@@ -614,10 +614,11 @@ std::vector<char> CaptureAppBundle(std::span<const AppBundleLibrary> libraries) 
         }
         lib_paths.push_back(path.wstring());
     }
-    const auto framework_out = directory.path() / L"framework-bundle.bin";
     const auto app_out = directory.path() / L"app-bundle.bin";
+    // "-" selects app-only capture: restore the prebuilt staging
+    // framework-bundle.bin instead of recapturing the framework per app.
     std::vector<std::wstring> args{
-        L"capture-bundle", system_root->wstring(), framework_out.wstring(),
+        L"capture-bundle", system_root->wstring(), L"-",
         app_out.wstring(), std::to_wstring(lib_paths.size())};
     args.insert(args.end(), lib_paths.begin(), lib_paths.end());
     Decode(planner, args);

@@ -129,7 +129,8 @@ public:
           std::uint64_t restore_base, ResolveFunction resolve,
           ResolveTls resolve_tls, Initialization initialization,
           bool fs_hardware, bool syscall_direct, std::uint64_t recorded_tls_module,
-          std::int64_t& tls_delta, ReportMissingImport report_missing = {});
+          std::int64_t& tls_delta, ReportMissingImport report_missing = {},
+          std::uint64_t preassigned_tls_module = 0, bool flush_immediate = true);
     ~Image();
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;

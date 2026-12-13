@@ -1457,7 +1457,9 @@ int wmain(int argc, wchar_t **argv) {
                 ::GetProcAddress(handle, "WinAndCaptureBundleV1"));
             Need(capture != nullptr, "winand_art_bridge.dll lacks WinAndCaptureBundleV1");
             wchar_t error[4096]{};
-            const int result = capture(argv[2], argv[3], argv[4], count,
+            const wchar_t* framework_out =
+                std::wstring_view(argv[3]) == L"-" ? nullptr : argv[3];
+            const int result = capture(argv[2], framework_out, argv[4], count,
                 libs.data(), error, static_cast<std::uint32_t>(std::size(error)));
             ::FreeLibrary(handle);
             if (result != ERROR_SUCCESS) {

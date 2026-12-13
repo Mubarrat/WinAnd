@@ -22,9 +22,9 @@ struct AppBundleLibrary {
 };
 
 // Captures an app bundle (canonical pre-initializer snapshots of the given
-// APK native libraries at the app arena base) by loading the framework
-// graph and the libraries with the staged system. Returns empty when no
-// staged system or capture tool is available (caller falls back to
-// pristine loading); throws on capture failure.
+// APK native libraries at the app arena base) by restoring the prebuilt
+// staging framework bundle and capturing only the APK libraries. Returns
+// empty when no staged system or capture tool is available (caller falls
+// back to pristine loading); throws on capture failure.
 std::vector<char> CaptureAppBundle(std::span<const AppBundleLibrary> libraries);
 }

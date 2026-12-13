@@ -107,7 +107,13 @@ exposed through:
   `system/framework-bundle.bin` whenever the staged system refreshes.
 - `winand_native_prep.exe capture-bundle ...` — used by `winand app build`
   (which loads the bridge DLL dynamically to avoid a build cycle with the
-  unwinder prepared-plan target). The required runtime files
+  unwinder prepared-plan target). App capture runs in app-only mode
+  (`framework-out` = `-`): it **restores** the prebuilt staging
+  `framework-bundle.bin` and captures only the APK libraries, continuing
+  the framework TLS sequence. The framework graph is never recaptured per
+  app. If the prebuilt bundle is missing or stale, capture fails with a
+  clear error and the package is built without `WINANDAB` (pristine
+  loading) instead of silently recapturing. The required runtime files
   (`winand_art_bridge.dll`, `libbionic-win.dll`, `winand_framework.dll`,
   `android/libwinand-unwind.so` + plan) are deployed next to `winand.exe`
   by the `winand_package_tools` target. The staged system root is found via
@@ -120,15 +126,31 @@ Baseline (pristine, this machine, Breezy Weather cold launch, ELF profiler
 `WINAND_PROFILE_ELF=1`): 300 images, map+relocation ≈ 2.19 s, TLS/syscall
 translation ≈ 0.14 s, protect+register ≈ 0.03 s.
 
-With the framework bundle, per-launch ELF work is replaced by
-hash-verify + memcpy restore. Wall-clock time-to-first-frame on the same
-machine is comparable to pristine (pristine already parallelizes mapping
-across workers; restore parallelizes verification): the bundle's win is
-determinism (fixed guest layout, no per-launch plan parsing, no runtime
-translation) and the elimination of loose per-library plan sidecars from the
-launch path, rather than a large constant-factor speedup. The `ctest`
-round-trip test in `winand_elf_tests` proves restored images are
-byte/symbol/behavior-identical to cold loads.
+Bundle restore (293 images including ART's dlopen set captured in observed
+first-load order) breaks down as: parallel prepare (hash + materialize)
+≈ 0.17–0.24 s, serial construct ≈ 0.5 s (Release) / 1.3–2.3 s (Debug;
+parallel construction measured no faster in either — the phdr registry
+mutex and per-image instruction-cache flush serialize it), initializer
+phase ≈ 0.05 s. Eager restore runs once; a done-flag prevents the
+per-`Load` re-scan that previously added ~16 ms to every dlopen during VM
+init. Segment protections are coalesced into maximal same-protection runs
+(one `VirtualProtect` per run, last-range-wins per page) and the eager path
+flushes the instruction cache once for the whole arena instead of per image.
+Hash-identical staged copies of the same library under different host paths
+(bridge copies vs staged system copies) alias a single restored `Image`
+via shared ownership, eliminating duplicate pristine loads.
+
+Remaining launch time is dominated by ART-internal work, not the loader:
+`JNI_CreateJavaVM` ≈ 0.75–2.0 s, `InitializeMainThread` ≈ 0.9–1.1 s
+(including system typeface loading on a parallel worker), and interpreted
+activity creation ≈ 1–2 s. Getting total time-to-first-frame under ~1 s
+would require changes inside ART/framework startup (for example a warm
+AOT cache via `runtime.optimization.mode: "aot"`), not loader work. The
+bundle's wins are determinism (fixed guest layout, no per-launch plan
+parsing, no runtime translation) and elimination of loose per-library plan
+sidecars from the launch path. The `ctest` round-trip test in
+`winand_elf_tests` proves restored images are byte/symbol/behavior-identical
+to cold loads.
 
 ## Limitations (partial / not supported)
 
