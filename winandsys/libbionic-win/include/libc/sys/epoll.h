@@ -2,6 +2,8 @@
 
 #include <stdint.h>
 #include "export.h"
+#include "libc/time.h"
+#include "libc/signal.h"
 
 #define EPOLLIN 0x001U
 #define EPOLLPRI 0x002U
@@ -47,6 +49,14 @@ BIONIC_API int epoll_create1(int flags);
 BIONIC_API int epoll_ctl(int epoll_fd, int operation, int fd, struct epoll_event* event);
 BIONIC_API int epoll_wait(int epoll_fd, struct epoll_event* events, int count, int timeout);
 
+BIONIC_API int bionic_epoll_pwait(int epoll_fd, struct epoll_event* events, int count, int timeout_ms, const bionic_sigset_t* mask);
+BIONIC_API int bionic_epoll_pwait64(int epoll_fd, struct epoll_event* events, int count, int timeout_ms, const bionic_sigset_t* mask);
+BIONIC_API int bionic_epoll_pwait2(int epoll_fd, struct epoll_event* events, int count, const struct bionic_timespec* timeout, const bionic_sigset_t* mask);
+BIONIC_API int bionic_epoll_pwait2_64(int epoll_fd, struct epoll_event* events, int count, const struct bionic_timespec* timeout, const bionic_sigset_t* mask);
 #ifdef __cplusplus
 }
 #endif
+#define epoll_pwait bionic_epoll_pwait
+#define epoll_pwait64 bionic_epoll_pwait64
+#define epoll_pwait2 bionic_epoll_pwait2
+#define epoll_pwait2_64 bionic_epoll_pwait2_64

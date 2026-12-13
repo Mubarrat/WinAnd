@@ -50,5 +50,12 @@ __asm__(R"(
     format_entry bionic_asprintf, bionic_vasprintf, 16, %rdx
     format_entry bionic_dprintf, bionic_vdprintf, 16, %rdx
     format_entry bionic_syslog, vsyslog, 16, %rdx
+    format_entry bionic_sprintf, bionic_vsprintf, 16, %rdx
+    format_entry bionic_scanf, bionic_vscanf_impl, 8, %rsi
+    format_entry bionic_fwprintf, bionic_vfwprintf, 16, %rdx
+    format_entry bionic_wprintf, bionic_vwprintf, 8, %rsi
+    format_entry bionic_fwscanf, bionic_vfwscanf, 16, %rdx
+    format_entry bionic_wscanf, bionic_vwscanf, 8, %rsi
+    format_entry bionic_swscanf, bionic_vswscanf, 16, %rdx
     .intel_syntax noprefix
 )");

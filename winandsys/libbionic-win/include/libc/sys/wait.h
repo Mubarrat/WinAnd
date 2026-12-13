@@ -17,6 +17,17 @@ extern "C" {
 #endif
 BIONIC_API int waitid(int type, unsigned id, bionic_siginfo_t* info, int options);
 BIONIC_API int waitpid(int pid, int* status, int options);
+BIONIC_API int bionic_wait(int* status);
+BIONIC_API int64_t bionic_wait3(int* status, int options, void* usage);
+BIONIC_API int64_t bionic_wait4(int pid, int* status, int options, void* usage);
+BIONIC_API int bionic_killpg(int group, int signal);
+BIONIC_API int bionic_getsid(int pid);
+#define WIFEXITED(status) (((status) & 0x7f) == 0)
+#define WEXITSTATUS(status) (((status) >> 8) & 0xff)
+#define WIFSIGNALED(status) (((status) & 0x7f) != 0 && ((status) & 0x7f) != 0x7f)
+#define WTERMSIG(status) ((status) & 0x7f)
+#define WIFSTOPPED(status) (((status) & 0xff) == 0x7f)
+#define WSTOPSIG(status) (((status) >> 8) & 0xff)
 #ifdef __cplusplus
 }
 #endif

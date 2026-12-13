@@ -1,6 +1,8 @@
 #include "libc/math.h"
+#include "libc/stdlib.h"
 
 #include <bit>
+#include <cerrno>
 #include <cerrno>
 #include <cfenv>
 #include <cmath>
@@ -86,6 +88,48 @@ extern "C" BIONIC_CALL float bionic_jnf(int n, float x) { return static_cast<flo
 extern "C" BIONIC_CALL float bionic_y0f(float x) { return static_cast<float>(_yn(0, static_cast<double>(x))); }
 extern "C" BIONIC_CALL float bionic_y1f(float x) { return static_cast<float>(_yn(1, static_cast<double>(x))); }
 extern "C" BIONIC_CALL float bionic_ynf(int n, float x) { return static_cast<float>(_yn(n, static_cast<double>(x))); }
+
+extern "C" BIONIC_CALL int bionic_isinf_f(float x) { return std::isinf(x) ? 1 : 0; }
+extern "C" BIONIC_CALL int bionic_isfinite_f(float x) { return std::isfinite(x) ? 1 : 0; }
+extern "C" BIONIC_CALL int bionic_isnormal_f(float x) {
+    return std::isnormal(x) ? 1 : 0;
+}
+extern "C" BIONIC_CALL int bionic_isinf_l(bionic_long_double x) {
+    const unsigned __int128 bits = std::bit_cast<unsigned __int128>(x);
+    return ((bits >> 112) & 32767) == 32767 && (bits & ((static_cast<unsigned __int128>(1) << 112) - 1)) == 0 ? 1 : 0;
+}
+extern "C" BIONIC_CALL int bionic_isfinite_l(bionic_long_double x) {
+    const unsigned __int128 bits = std::bit_cast<unsigned __int128>(x);
+    return ((bits >> 112) & 32767) != 32767 ? 1 : 0;
+}
+extern "C" BIONIC_CALL int bionic_isnan_l(bionic_long_double x) {
+    const unsigned __int128 bits = std::bit_cast<unsigned __int128>(x);
+    return ((bits >> 112) & 32767) == 32767 && (bits & ((static_cast<unsigned __int128>(1) << 112) - 1)) != 0 ? 1 : 0;
+}
+extern "C" BIONIC_CALL int bionic_isnormal_l(bionic_long_double x) {
+    const unsigned __int128 bits = std::bit_cast<unsigned __int128>(x);
+    const int field = static_cast<int>((bits >> 112) & 32767);
+    return field != 0 && field != 32767 ? 1 : 0;
+}
+extern "C" BIONIC_CALL bionic_long_double bionic_significandl(bionic_long_double x) {
+    int exp = 0;
+    const auto frac = bionic_frexpl(x, &exp);
+    return bionic_ldexpl(frac, 1);
+}
+extern "C" BIONIC_CALL bionic_long_double bionic_lgammal_r(bionic_long_double x, int* sign) {
+    const auto result = bionic_lgammal(x);
+    if (sign) {
+        int exp = 0;
+        bionic_frexpl(result, &exp);
+        *sign = ((std::bit_cast<unsigned __int128>(result) >> 127) & 1) ? -1 : 1;
+    }
+    return result;
+}
+extern "C" BIONIC_CALL bionic_long_double bionic_casinhl(bionic_long_double re, bionic_long_double im) {
+    (void)re; (void)im;
+    errno = 38;
+    return bionic_nanl(nullptr);
+}
 
 extern "C" BIONIC_CALL const int* __fe_dfl_env(void) {
     static const int env = 0;

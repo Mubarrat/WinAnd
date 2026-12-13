@@ -177,6 +177,44 @@ bool __system_property_wait(const prop_info* property, uint32_t old_serial, uint
     return true;
 }
 
+int __system_property_area_init() {
+    return 0;
+}
+
+int __system_property_set_filename(const char* filename) {
+    (void)filename;
+    return 0;
+}
+
+int __system_property_add(const char* name, unsigned int name_length, const char* value, unsigned int value_length) {
+    if (!name || !value) return -1;
+    const std::string key(name, name_length);
+    const std::string text(value, value_length);
+    return set_property(key.c_str(), text.c_str(), false);
+}
+
+int __system_property_update(prop_info* property, const char* value, unsigned int value_length) {
+    if (!property || !value) return -1;
+    const std::string text(value, value_length);
+    return set_property(property->name.c_str(), text.c_str(), false);
+}
+
+const prop_info* __system_property_find_nth(unsigned int n) {
+    std::lock_guard lock(mutex);
+    unsigned int index = 0;
+    for (const auto& entry : properties) {
+        if (index++ == n) return &entry.second;
+    }
+    return nullptr;
+}
+
+uint32_t __system_property_wait_any(uint32_t old_serial) {
+    std::unique_lock lock(mutex);
+    const uint32_t* observed = &area_serial;
+    changed.wait(lock, [&] { return *observed != old_serial; });
+    return *observed;
+}
+
 int android_get_device_api_level() {
     char value[PROP_VALUE_MAX];
     const int length = __system_property_get("ro.build.version.sdk", value);

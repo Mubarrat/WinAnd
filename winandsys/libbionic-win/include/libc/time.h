@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include "export.h"
 #include "libc/locale.h"
+#include "libc/sys/time.h"
 
 struct bionic_tm {
     int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst;
@@ -53,6 +54,28 @@ BIONIC_API int64_t bionic_timegm(struct bionic_tm* tm);
 BIONIC_API int64_t bionic_timelocal(struct bionic_tm* tm);
 BIONIC_API int64_t bionic_clock(void);
 BIONIC_API int bionic_clock_settime(int clock, const struct bionic_timespec* time);
+
+BIONIC_API int bionic_timer_create(int clock_id, void* sevp, uintptr_t* timer_id);
+BIONIC_API int bionic_timer_delete(uintptr_t timer_id);
+BIONIC_API int bionic_timer_settime(uintptr_t timer_id, int flags, const void* value, void* old_value);
+BIONIC_API int bionic_timer_gettime(uintptr_t timer_id, void* value);
+BIONIC_API int bionic_timer_getoverrun(uintptr_t timer_id);
+BIONIC_API int bionic_timespec_getres(int clock_id, struct bionic_timespec* resolution);
+BIONIC_API int64_t bionic_timegm64(struct bionic_tm* tm);
+BIONIC_API int64_t bionic_timelocal64(struct bionic_tm* tm);
+BIONIC_API int64_t bionic_mktime64(struct bionic_tm* tm);
+BIONIC_API int64_t bionic_mktime_z(const void* timezone, struct bionic_tm* tm);
+BIONIC_API struct bionic_tm* bionic_gmtime64_r(const int64_t* seconds, struct bionic_tm* out);
+BIONIC_API struct bionic_tm* bionic_localtime64_r(const int64_t* seconds, struct bionic_tm* out);
+BIONIC_API struct bionic_tm* bionic_gmtime64(const int64_t* seconds);
+BIONIC_API struct bionic_tm* bionic_localtime64(const int64_t* seconds);
+BIONIC_API struct bionic_tm* bionic_localtime_rz(const void* timezone, const int64_t* seconds, struct bionic_tm* out);
+BIONIC_API char* bionic_asctime64(const struct bionic_tm* tm);
+BIONIC_API char* bionic_asctime64_r(const struct bionic_tm* tm, char* buffer);
+BIONIC_API char* bionic_ctime64(const int64_t* seconds);
+BIONIC_API char* bionic_ctime64_r(const int64_t* seconds, char* buffer);
+BIONIC_API int bionic_getitimer(int which, struct bionic_timeval* value);
+BIONIC_API int bionic_setitimer(int which, const struct bionic_timeval* value, struct bionic_timeval* old_value);
 
 #ifdef __cplusplus
 }

@@ -8,12 +8,12 @@
 #include <cstring>
 #include <new>
 #include <vector>
+#define WINAND_BIONIC_NATIVE_INTERFACE_NAMES
 #include "libc/arpa/inet.h"
 
 #include "libc/sys/socket.h"
 #include "libc/netdb.h"
 #undef getnameinfo
-#define WINAND_BIONIC_NATIVE_INTERFACE_NAMES
 #include "libc/net/if.h"
 #undef WINAND_BIONIC_NATIVE_INTERFACE_NAMES
 #include "libc/bionic_config.h"

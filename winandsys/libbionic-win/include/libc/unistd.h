@@ -111,6 +111,30 @@ BIONIC_API int rmdir(const char* path);
 BIONIC_API int access(const char* path, int mode);
 BIONIC_API int faccessat(int dirfd, const char* path, int mode, int flags);
 
+BIONIC_API unsigned int bionic_alarm(unsigned int seconds);
+BIONIC_API int bionic_nice(int increment);
+BIONIC_API int bionic_pause(void);
+BIONIC_API int bionic_acct(const char* filename);
+BIONIC_API int bionic_chroot(const char* path);
+BIONIC_API int bionic_clone3(void* args, size_t size);
+BIONIC_API int bionic_getdomainname(char* name, size_t length);
+BIONIC_API int bionic_sethostname(const char* name, size_t length);
+BIONIC_API int bionic_setdomainname(const char* name, size_t length);
+BIONIC_API int bionic_close_range(unsigned first, unsigned last, int flags);
+BIONIC_API int bionic_personality(unsigned long personality);
+BIONIC_API int bionic_reboot(int magic);
+BIONIC_API int bionic_setns(int fd, int nstype);
+BIONIC_API int bionic_swapon(const char* path, int flags);
+BIONIC_API int bionic_swapoff(const char* path);
+BIONIC_API int bionic_umount(const char* target);
+BIONIC_API int bionic_umount2(const char* target, int flags);
+BIONIC_API int bionic_delete_module(const char* name, unsigned flags);
+BIONIC_API int bionic_init_module(void* image, size_t length, const char* options);
+BIONIC_API void bionic_sync(void);
+BIONIC_API int bionic_syncfs(int fd);
+BIONIC_API int64_t bionic_sync_file_range(int fd, int64_t offset, int64_t count, unsigned flags);
+BIONIC_API int64_t bionic_copy_file_range(int fd_in, int64_t* offset_in, int fd_out, int64_t* offset_out, size_t length, unsigned flags);
+
 #ifdef __cplusplus
 }
 #endif
