@@ -53,6 +53,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <windows.h>
@@ -877,6 +878,44 @@ public:
     // Registers alias keys for a restored bundle image: other search-dir
     // paths with the same filename and identical content (hash-equal staged
     // copies) resolve to the same Image instead of a second pristine load.
+    // File hashes are cached process-wide (validated by size+mtime):
+    // prepare already hashed each staged original, and alias candidates
+    // repeat those same physical files under different directory
+    // spellings -- rehashing ~140MB of duplicates cost ~1s of startup.
+    struct FileHashKey {
+        std::filesystem::path canonical;
+        std::uint64_t size = 0;
+        std::uint64_t mtime = 0;
+        bool operator==(const FileHashKey&) const = default;
+    };
+    struct FileHashKeyHash {
+        std::size_t operator()(const FileHashKey& key) const noexcept {
+            return std::hash<std::filesystem::path>{}(key.canonical) ^
+                   std::hash<std::uint64_t>{}(key.size * 1099511628211ull ^ key.mtime);
+        }
+    };
+    std::unordered_map<FileHashKey, std::array<unsigned char, 32>, FileHashKeyHash>
+        file_hash_cache_;
+
+    std::optional<std::array<unsigned char, 32>> CachedFileHash(
+            const std::filesystem::path& path) {
+        std::error_code ec;
+        const auto canonical = std::filesystem::weakly_canonical(path, ec);
+        if (ec) return std::nullopt;
+        const auto size = std::filesystem::file_size(canonical, ec);
+        if (ec) return std::nullopt;
+        const auto mtime = std::filesystem::last_write_time(canonical, ec)
+            .time_since_epoch().count();
+        if (ec) return std::nullopt;
+        const FileHashKey key{canonical, size, static_cast<std::uint64_t>(mtime)};
+        if (const auto it = file_hash_cache_.find(key); it != file_hash_cache_.end())
+            return it->second;
+        winand::PackageFile copy(canonical);
+        auto digest = winand::elf::BundleSha256(copy.bytes());
+        file_hash_cache_.emplace(key, digest);
+        return digest;
+    }
+
     void RegisterBundleAliases(const winand::elf::BundleImage& entry_image,
                                const std::filesystem::path& canonical_path) {
         const auto canonical = images_.find(canonical_path);
@@ -887,9 +926,8 @@ public:
             std::error_code ec;
             if (!std::filesystem::is_regular_file(candidate, ec)) continue;
             try {
-                winand::PackageFile copy(candidate);
-                if (winand::elf::BundleSha256(copy.bytes()) ==
-                    entry_image.original_sha256)
+                if (const auto digest = CachedFileHash(candidate);
+                    digest && *digest == entry_image.original_sha256)
                     images_.emplace(candidate, canonical->second);
             } catch (...) {}
         }
@@ -910,8 +948,20 @@ public:
             return false;
         }
         winand::PackageFile original(path);
-        if (winand::elf::BundleSha256(original.bytes()) !=
-            entry_image.original_sha256) {
+        const auto digest = winand::elf::BundleSha256(original.bytes());
+        {
+            // Seed the alias hash cache with the just-computed digest.
+            std::error_code ec;
+            const auto canonical = std::filesystem::weakly_canonical(path, ec);
+            const auto size = std::filesystem::file_size(canonical, ec);
+            const auto mtime = std::filesystem::last_write_time(canonical, ec)
+                .time_since_epoch().count();
+            if (!ec)
+                file_hash_cache_.emplace(
+                    FileHashKey{canonical, size, static_cast<std::uint64_t>(mtime)},
+                    digest);
+        }
+        if (digest != entry_image.original_sha256) {
             RecordDiagnostic(L"bundle.original_hash.mismatch", L"elf.loading", L"warning",
                 L"Staged ELF does not match bundle; using pristine ELF loading",
                 path.filename().wstring());
@@ -934,8 +984,24 @@ public:
         const std::string filename = path.filename().string();
         const std::uint64_t canonical = data.canonical_base +
             entry_image.canonical_offset;
+        // Per-image resolution memo: bundle fixups repeat each imported
+        // symbol many times (92k host fixups, ~36k distinct). Caching by
+        // name within this image's construction is exact (same scope).
+        struct TransparentHash {
+            using is_transparent = void;
+            std::size_t operator()(std::string_view value) const noexcept {
+                return std::hash<std::string_view>{}(value);
+            }
+        };
+        std::unordered_map<std::string, void*, TransparentHash,
+                           std::equal_to<>> resolve_cache;
+        resolve_cache.reserve(entry_image.capture.import_names.size());
         auto resolve = [&](std::string_view symbol) -> void* {
-            return ResolveGuestSymbol(symbol, dependencies, uses_bionic, filename);
+            const auto cached = resolve_cache.find(symbol);
+            if (cached != resolve_cache.end()) return cached->second;
+            void* target = ResolveGuestSymbol(symbol, dependencies, uses_bionic, filename);
+            resolve_cache.emplace(symbol, target);
+            return target;
         };
         auto resolve_tls = [&](std::string_view name)
             -> std::optional<winand::elf::Image::TlsSymbol> {
@@ -1066,6 +1132,20 @@ public:
                 workers.clear(); // join before phase 2 reads results
             }
         }
+        const bool profile_phases = [] {
+            wchar_t v[2]{};
+            return ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF_PHASES", v, 2) == 1 && v[0] == L'1';
+        }();
+        auto segment_ms = [&](const char* label, std::chrono::steady_clock::time_point since) {
+            if (!profile_phases) return since;
+            const auto now = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "[WinAnd bundle segment] %s: %lld ms\n", label,
+                static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count()));
+            std::fflush(stderr);
+            return now;
+        };
+        auto segment_start = std::chrono::steady_clock::now();
         RecordDiagnostic(L"bundle.prepare.completed", L"elf.loading", L"information",
             L"Prepared " + std::to_wstring(prepared.size()) + L" bundle images in " +
             std::to_wstring(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1113,12 +1193,14 @@ public:
                 break;
             }
         }
+        segment_start = segment_ms("tls-prep", segment_start);
         // Phase 2b: construct images using the pre-registered TLS IDs,
         // parallelized by dependency level (a level's dependencies are in
         // lower levels, hence already constructed). Initialization is
         // deferred until the whole bundle is mapped, mirroring pristine
         // graph loading.
         std::vector<std::filesystem::path> restored;
+        std::uint64_t committed_end = 0;
         if (ok) {
             std::map<std::string, size_t> by_name;
             for (size_t i = 0; i < entries.size(); ++i) by_name[entries[i].name] = i;
@@ -1139,9 +1221,9 @@ public:
             size_t max_depth = 0;
             for (size_t i = 0; i < entries.size(); ++i)
                 max_depth = (std::max)(max_depth, depth_of(i));
-            // Serial levels: parallel construction measured no faster in
-            // either build type (phdr registry mutex + per-image ICache
-            // flush serialize the work).
+            // Serial levels: parallel construction measured SLOWER
+            // (2680ms vs 1570ms) -- per-image VirtualAlloc/VirtualProtect
+            // and registry locks serialize on kernel locks.
             const size_t worker_count = 1;
             const auto construct_one = [&](size_t index) {
                 const auto& entry = entries[index];
@@ -1220,24 +1302,42 @@ public:
                 for (const size_t index : indices) {
                     const auto* raw = constructed[index].get();
                     images_.emplace(prepared[index].path, std::move(constructed[index]));
+                    const auto alias_t0 = std::chrono::steady_clock::now();
                     RegisterBundleAliases(entries[index], prepared[index].path);
+                    if (profile_phases)
+                        alias_us_ += std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - alias_t0).count();
                     restored.push_back(prepared[index].path);
+                    committed_end = (std::max)(committed_end,
+                        entries[index].canonical_offset +
+                            entries[index].capture.allocation_size);
                     if (entries[index].name == "libwinand-unwind.so") unwinder_ = raw;
                 }
             }
         }
+        segment_start = segment_ms("construct+aliases", segment_start);
+        winand::elf::PrintPhaseTotalsIfRequested();
+        if (profile_phases) {
+            std::fprintf(stderr, "[WinAnd bundle segment] aliases: %llu ms\n",
+                static_cast<unsigned long long>(alias_us_ / 1000));
+            std::fflush(stderr);
+        }
         bundle_init_deferred_ = false;
-        if (ok && bundle.data().arena_size &&
+        // Flush only the committed extent, not the whole reservation:
+        // the framework arena reserves ~20GB but images occupy the
+        // first portion; flushing the full range costs ~1s of page walks.
+        if (ok && committed_end &&
             !::FlushInstructionCache(GetCurrentProcess(),
                 reinterpret_cast<void*>(static_cast<std::uintptr_t>(
                     bundle.data().canonical_base)),
-                static_cast<size_t>(bundle.data().arena_size))) {
+                static_cast<size_t>(committed_end))) {
             std::fprintf(stderr, "[WinAnd bundle] Arena instruction cache flush failed; "
                 "using pristine ELF loading\n");
             std::fflush(stderr);
             usable = false;
             ok = false;
         }
+        segment_start = segment_ms("arena-flush", segment_start);
         RecordDiagnostic(L"bundle.construct.completed", L"elf.loading", L"information",
             L"Constructed bundle images; elapsed " +
             std::to_wstring(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2137,6 +2237,7 @@ private:
     bool bundle_restoring_ = false;
     bool app_bundle_restoring_ = false;
     bool bundle_init_deferred_ = false;
+    std::uint64_t alias_us_ = 0;
     bool suppress_bundle_initializers_ = false;
     std::int64_t app_bundle_tls_delta_ = INT64_MIN;
     std::filesystem::path host_exe_;

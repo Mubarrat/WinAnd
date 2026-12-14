@@ -31,6 +31,43 @@ bool ProfileElf() noexcept {
     return ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", value, 2) == 1 && value[0] == L'1';
 }
 
+// Aggregate restore-constructor phase timings (microseconds), printed
+// once by the last timed image via an atexit-style flush is overkill;
+// instead each phase accumulates into process statics and the caller
+// (bundle restore) is expected to have enough images for the totals
+// to be readable from the final [WinAnd ELF phases] line per image
+// when WINAND_PROFILE_ELF_PHASES=1.
+bool ProfileElfPhases() noexcept {
+    wchar_t value[2]{};
+    return ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF_PHASES", value, 2) == 1 && value[0] == L'1';
+}
+struct RestorePhaseTotals {
+    std::uint64_t alloc_us = 0, copy_us = 0, fixup_us = 0, symbols_us = 0,
+                  protect_us = 0, register_us = 0;
+    std::uint64_t images = 0;
+};
+RestorePhaseTotals& PhaseTotals() {
+    static RestorePhaseTotals totals;
+    return totals;
+}
+} // namespace
+
+void PrintPhaseTotalsIfRequested() {
+    if (!ProfileElfPhases()) return;
+    auto& t = PhaseTotals();
+    std::fprintf(stderr,
+        "[WinAnd ELF phases] images=%llu alloc=%lluus copy=%lluus fixups=%lluus "
+        "symbols=%lluus protect=%lluus register=%lluus\n",
+        static_cast<unsigned long long>(t.images),
+        static_cast<unsigned long long>(t.alloc_us),
+        static_cast<unsigned long long>(t.copy_us),
+        static_cast<unsigned long long>(t.fixup_us),
+        static_cast<unsigned long long>(t.symbols_us),
+        static_cast<unsigned long long>(t.protect_us),
+        static_cast<unsigned long long>(t.register_us));
+    std::fflush(stderr);
+}
+
 bool DisableProfiledImportCache() noexcept {
     wchar_t value[2]{};
     return ::GetEnvironmentVariableW(L"WINAND_DISABLE_ELF_IMPORT_CACHE", value, 2) == 1 &&
@@ -351,8 +388,6 @@ std::vector<std::string> ReadNeededLibraries(const File& file) {
     }
     return result;
 }
-
-} // namespace
 
 std::vector<std::string> Image::NeededLibraries(Bytes bytes) {
     return ReadNeededLibraries(File(bytes));
@@ -1260,6 +1295,17 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     const std::uint64_t page = system.dwPageSize;
+    const bool phases = ProfileElfPhases();
+    const auto phase_t0 = phases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto phase_stamp = [&]() {
+        return phases ? std::chrono::steady_clock::now() : phase_t0;
+    };
+    const auto phase_us = [&](std::chrono::steady_clock::time_point since) {
+        return phases ? static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - since).count()) : 0;
+    };
+    auto& totals = PhaseTotals();
     // The arena is normally pre-reserved by the caller (commit only); when
     // restoring without a reservation, reserve+commit the exact range.
     memory_ = VirtualAlloc(
@@ -1274,6 +1320,8 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         memory_ != reinterpret_cast<void*>(static_cast<std::uintptr_t>(restore_base)))
         throw std::runtime_error("Canonical guest arena base is unavailable");
     memory_size_ = snapshot.allocation_size;
+    auto phase_mark = phase_t0;
+    if (phases) totals.alloc_us += phase_us(phase_mark);
     try {
         auto* base = static_cast<char*>(memory_);
         size_t cursor = 0;
@@ -1301,6 +1349,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         }
         if (cursor != snapshot.segment_bytes.size())
             throw std::runtime_error("Snapshot payload size mismatch");
+        if (phases) { totals.copy_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
 
         // Register TLS before applying fixups so the bundle-uniform TLS
         // delta is known: the first TLS-bearing image restored from a
@@ -1391,6 +1440,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
             }
         }
 
+        if (phases) { totals.fixup_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
         if (!snapshot.trap_sites.empty()) {
             static const GuestSyscallHandler handler;
             if (!handler.registration)
@@ -1409,6 +1459,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         object_index_.Build(objects_, [](const Symbol& symbol) -> const std::string& { return symbol.name; });
         tls_index_.Build(tls_symbols_, [](const auto& symbol) -> const std::string& { return symbol.first; });
 
+        if (phases) { totals.symbols_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
         if (snapshot.entry_point_offset != UINT64_MAX)
             entry_point_ = base + snapshot.entry_point_offset;
         if (snapshot.program_headers_offset != UINT64_MAX)
@@ -1458,6 +1509,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                 p = run_end;
             }
         }
+        if (phases) { totals.protect_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
         if (flush_immediate &&
             !FlushInstructionCache(GetCurrentProcess(), memory_,
                                    static_cast<size_t>(snapshot.allocation_size)))
@@ -1488,6 +1540,11 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         }
         for (const auto offset : snapshot.initializers)
             initializers_.push_back(reinterpret_cast<std::uintptr_t>(base + offset));
+        if (phases) {
+            totals.register_us += phase_us(phase_mark);
+            ++totals.images;
+            if (totals.images % 64 == 0) PrintPhaseTotalsIfRequested();
+        }
         if (initialization == Initialization::immediate) Initialize();
     } catch (...) {
         Release();

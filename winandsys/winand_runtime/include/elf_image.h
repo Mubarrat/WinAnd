@@ -13,6 +13,10 @@
 
 namespace winand::elf {
 
+// Prints aggregate restore-constructor phase totals when
+// WINAND_PROFILE_ELF_PHASES=1 (diagnostic aid; no-op otherwise).
+void PrintPhaseTotalsIfRequested();
+
 // Loads a trusted x86-64 ELF shared object. The optional resolver supplies
 // System V function addresses and dynamic TLS definitions for named imports.
 class Image {
