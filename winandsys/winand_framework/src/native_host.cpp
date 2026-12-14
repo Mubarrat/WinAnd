@@ -385,7 +385,6 @@ private:
             bool active = true;
             bool has_surface = false;
             bool resize_failed = false;
-            int consecutive_drops = 0;
             UINT surface_width = 0, surface_height = 0;
             ComPtr<IDXGISwapChain1> spare;
             for (;;) {
@@ -429,23 +428,12 @@ private:
                         surface_changed = true;
                         if (surface_width != item.surface.width ||
                             surface_height != item.surface.height) {
-                            // Ordered resize: publish the new size to the
-                            // bridge FIRST. On a size change the bridge
-                            // releases the guest Surface (fencing HWUI's
-                            // render thread) and destroys the EGL surface;
-                            // only then is it safe to ResizeBuffers the
-                            // backing chain. Resizing first (or destroying
-                            // the EGL surface mid-swap) lets an in-flight
-                            // frame at the old size overrun the resized
-                            // buffer and corrupt adjacent guest heap.
                             // Prepare the next size on the spare chain and
                             // publish it only after a complete frame. The
                             // spare is reused across consecutive drag
                             // steps until the UI publishes it.
                             const bool rotate = visible_chain_ == swap_chain_.Get();
                             auto& target = rotate ? spare : swap_chain_;
-                            item.surface.dxgi_swap_chain = target.Get();
-                            session_.Surface(&item.surface);
                             const auto status = target
                                 ? target->ResizeBuffers(0, item.surface.width, item.surface.height,
                                     DXGI_FORMAT_UNKNOWN, 0)
@@ -458,22 +446,9 @@ private:
                             if (rotate) swap_chain_.Swap(spare);
                             surface_width = item.surface.width;
                             surface_height = item.surface.height;
-                            // Bind the published chain (bridge no-ops when
-                            // the chain pointer is unchanged).
-                            item.surface.dxgi_swap_chain = swap_chain_.Get();
-                            session_.Surface(&item.surface);
-                        } else {
-                            item.surface.dxgi_swap_chain = swap_chain_.Get();
-                            session_.Surface(&item.surface);
                         }
-                        // Wake the guest Looper for every resize, not just
-                        // via the pacer flag: if the worker is already inside
-                        // Frame()->loopOnce polling the guest epoll, only a
-                        // queued message + pipe write unblocks it promptly.
-                        // (QueueWork's wake_requested_ path covers this only
-                        // once runtime_ready_; the direct Wake also covers
-                        // the pre-ready first surface.)
-                        if (session_.SupportsWake()) session_.Wake();
+                        item.surface.dxgi_swap_chain = swap_chain_.Get();
+                        session_.Surface(&item.surface);
                         render = true;
                         break;
                     }
@@ -482,18 +457,7 @@ private:
                 if (!render || (!active && !surface_changed) || !has_surface) continue;
 
                 WinAndFrameV1 frame{};
-                const auto frame_started = std::chrono::steady_clock::now();
                 const auto status = session_.Frame(frame);
-                const auto frame_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - frame_started).count();
-                // A Frame() that takes seconds means the guest loopOnce was
-                // parked in nativePollOnce despite host wakes. Log it so a
-                // resize freeze is diagnosable from stderr alone, without
-                // attaching a debugger (which perturbs the timing).
-                if (frame_elapsed > 2000)
-                    std::fprintf(stderr,
-                        "[WinAnd host] Frame() took %lld ms (surface %ux%u)\n",
-                        static_cast<long long>(frame_elapsed), surface_width, surface_height);
                 if (status) {
                     SetWorkerFailure(status, L"The Android frame callback failed (error " +
                         std::to_wstring(static_cast<unsigned long>(status)) + L").");
@@ -501,25 +465,7 @@ private:
                 }
                 const bool direct = frame.format == WinAndPixelFormatV1::CompositionBackBuffer;
                 if ((!direct && !frame.pixels) || !frame.width || !frame.height) {
-                    // Guest produced no frame this tick (view tree not yet
-                    // attached, traversal pending, ...). Yield briefly
-                    // instead of re-requesting immediately: an immediate
-                    // re-request spins RuntimeMain at 100% and starves the
-                    // guest threads completing the attach/relayout, so the
-                    // drop condition never resolves (frame generation
-                    // stalls, window stays responsive, debugger masks it).
-                    if (++consecutive_drops == 30)
-                        std::fprintf(stderr,
-                            "[WinAnd host] 30 consecutive empty guest frames "
-                            "(surface %ux%u); backing off\n",
-                            surface_width, surface_height);
-                    if (session_.SupportsWake()) {
-                        {
-                            std::unique_lock lock(work_mutex_);
-                            work_ready_.wait_for(lock, std::chrono::milliseconds(16));
-                        }
-                        RequestFrame();
-                    }
+                    if (session_.SupportsWake()) RequestFrame();
                     continue;
                 }
                 const auto bytes = static_cast<std::uint64_t>(frame.row_bytes) * frame.height;
@@ -537,39 +483,9 @@ private:
                 // drawn at the current size. This is the offset-then-fix
                 // artifact class.
                 if (frame.width != surface_width || frame.height != surface_height) {
-                    // Same yield discipline as the empty-frame branch: a
-                    // resize that leaves the guest reporting the old size
-                    // (surface not yet recreated / view not re-attached)
-                    // must not spin; give guest relayout threads CPU.
-                    if (++consecutive_drops == 30)
-                        std::fprintf(stderr,
-                            "[WinAnd host] 30 consecutive stale-size guest frames "
-                            "(guest %ux%u, surface %ux%u); backing off\n",
-                            frame.width, frame.height, surface_width, surface_height);
-                    if (session_.SupportsWake()) {
-                        // Every 60th drop, re-issue the surface so the guest
-                        // re-attaches / recreates its HWUI surface at the
-                        // current size instead of redrawing the stale one.
-                        if (consecutive_drops % 60 == 0 && has_surface) {
-                            WinAndSurfaceV1 current{nullptr, nullptr, swap_chain_.Get(),
-                                                    surface_width, surface_height};
-                            session_.Surface(&current);
-                            if (session_.SupportsWake()) session_.Wake();
-                        }
-                        {
-                            std::unique_lock lock(work_mutex_);
-                            work_ready_.wait_for(lock, std::chrono::milliseconds(16));
-                        }
-                        RequestFrame();
-                    }
+                    if (session_.SupportsWake()) RequestFrame();
                     continue;
                 }
-                if (consecutive_drops >= 30)
-                    std::fprintf(stderr,
-                        "[WinAnd host] recovered after %d dropped guest frames "
-                        "(surface %ux%u)\n",
-                        consecutive_drops, surface_width, surface_height);
-                consecutive_drops = 0;
                 {
                     std::lock_guard lock(work_mutex_);
                     pending_frame_ = frame;
@@ -584,22 +500,9 @@ private:
                 bool stop_after_ack = false;
                 {
                     std::unique_lock lock(work_mutex_);
-                    // Bounded waits so a UI-thread stall (or a lost frame_ready
-                    // post) surfaces on stderr instead of looking like a guest
-                    // freeze. Keep waiting after each timeout: the worker must
-                    // not resize the render chain until the UI thread has
-                    // acknowledged this frame, so abandoning the wait here
-                    // would break the completed-frame-owns-buffer invariant.
-                    while (!stop_requested_ && !frame_acknowledged_) {
-                        if (work_ready_.wait_for(lock, std::chrono::seconds(5)) ==
-                            std::cv_status::timeout && !stop_requested_ &&
-                            !frame_acknowledged_) {
-                            std::fprintf(stderr,
-                                "[WinAnd host] UI thread has not acknowledged a frame for 5 s "
-                                "(surface %ux%u); still waiting\n",
-                                surface_width, surface_height);
-                        }
-                    }
+                    work_ready_.wait(lock, [this] {
+                        return stop_requested_ || frame_acknowledged_;
+                    });
                     stop_after_ack = stop_requested_;
                     if (!stop_after_ack) {
                         frame_available_ = false;

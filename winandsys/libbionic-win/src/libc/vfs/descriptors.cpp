@@ -1130,21 +1130,7 @@ int wait_for_poll_change(uint32_t& revision, ULONGLONG started, int timeout, boo
         if (elapsed >= static_cast<uint64_t>(timeout)) return 0;
         remaining = static_cast<DWORD>(timeout - elapsed);
     }
-    // Cap every poll sleep to a 50 ms slice and let the caller re-evaluate
-    // readiness against a fresh revision. A producer can change fd state
-    // without bumping poll_revision (plain pipe/eventfd/socket writes call
-    // notify_poll, but a native-pipe write or a guest write that fails its
-    // notify for any reason would leave an INFINITE waiter parked forever,
-    // freezing the Android main Looper after accumulated wakeup loss).
-    // Slicing makes a missed notify_poll cost at most one slice instead of
-    // a permanent stall; correctness comes from re-scanning, never from
-    // trusting a single wake. Native pipes already poll on a 25 ms cadence.
-    constexpr DWORD poll_slice_ms = 50;
-    if (native_wait) {
-        remaining = (std::min)(remaining, DWORD{25});
-    } else {
-        remaining = (std::min)(remaining, poll_slice_ms);
-    }
+    if (native_wait) remaining = (std::min)(remaining, DWORD{25});
     if (!WaitOnAddress(&poll_revision, &revision, sizeof(revision), remaining) &&
         GetLastError() != ERROR_TIMEOUT) return fail(22);
     return 1;

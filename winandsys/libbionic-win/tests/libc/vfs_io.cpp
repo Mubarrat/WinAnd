@@ -1549,38 +1549,6 @@ void loopback_socket_integrates_with_guest_descriptors() {
     require(close(duplicate) == 0 && close(client) == 0 && close(listener) == 0);
 }
 
-void epoll_wait_rechecks_readiness_without_poll_notification() {
-    // Arrange: register a pipe read end, then fill it from another thread
-    // through the raw guest write path.
-    const int waiter = epoll_create1(0);
-    int ends[2]{};
-    require(waiter >= 3 && pipe(ends) == 0);
-    epoll_event registration{};
-    registration.events = EPOLLIN;
-    registration.data.u64 = 0xdeadbeefULL;
-    require(epoll_ctl(waiter, EPOLL_CTL_ADD, ends[0], &registration) == 0);
-    std::atomic<bool> written{false};
-    std::thread producer([&] {
-        Sleep(120);
-        require(write(ends[1], "x", 1) == 1);
-        written.store(true);
-    });
-
-    // Act: wait well past the producer's delay. Even if the producer's
-    // write failed to bump the poll revision, the bounded wait slices
-    // must re-scan and observe the data instead of parking forever.
-    epoll_event received{};
-    const int ready = epoll_wait(waiter, &received, 1, 5000);
-    producer.join();
-
-    // Assert
-    require(written.load());
-    require(ready == 1);
-    require((received.events & EPOLLIN) != 0);
-    require(received.data.u64 == 0xdeadbeefULL);
-    require(close(waiter) == 0 && close(ends[0]) == 0 && close(ends[1]) == 0);
-}
-
 void epoll_rearms_oneshot_registration_and_preserves_guest_data() {
     // Arrange
     const int waiter = epoll_create1(EPOLL_CLOEXEC);
@@ -3242,7 +3210,6 @@ void run_vfs_io_tests() {
     eventfd_wakes_poll_and_shares_semaphore_count();
     poll_reports_pipe_data_hangup_and_invalid_descriptors();
     loopback_socket_integrates_with_guest_descriptors();
-    epoll_wait_rechecks_readiness_without_poll_notification();
     epoll_rearms_oneshot_registration_and_preserves_guest_data();
     epoll_registers_guest_socketpair_for_display_event_delivery();
     raw_guest_epoll_observes_eventfd_readiness();

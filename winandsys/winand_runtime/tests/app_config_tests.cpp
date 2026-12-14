@@ -43,9 +43,9 @@ void AppOptimizationDefaultsToAotWithJitOptIn() {
             winand::runtime::AppOptimizationMode::aot,
         "Missing runtime.optimization.mode did not default to AOT");
     const auto defaults = winand::runtime::OptimizationFromAppConfig(empty);
-    Require(defaults.aot && !defaults.jit && !defaults.jit_threshold &&
+    Require(defaults.aot && defaults.jit && !defaults.jit_threshold &&
             !defaults.aot_explicit && !defaults.jit_explicit,
-        "Missing runtime.optimization did not default to AOT with JIT opt-in");
+        "Missing runtime.optimization did not default to full JIT+AOT with ART threshold");
 
     const auto explicit_flags = winand::runtime::OptimizationFromAppConfig(
         winand::Value::deserializeJsonc(
@@ -91,8 +91,8 @@ void AppOptimizationDefaultsToAotWithJitOptIn() {
         "Zero JIT threshold was not retained for first-use compilation");
 
     const auto legacy_aot = winand::runtime::OptimizationFromAppConfig(aot);
-    Require(legacy_aot.aot && !legacy_aot.jit && !legacy_aot.jit_threshold,
-        "Legacy mode=aot did not keep AOT default with JIT opt-in");
+    Require(legacy_aot.aot && legacy_aot.jit && !legacy_aot.jit_threshold,
+        "Legacy mode=aot did not keep full JIT+AOT defaults");
 }
 
 void AppOatCacheDirectoryIsOptionalAndMustBeAbsolute() {

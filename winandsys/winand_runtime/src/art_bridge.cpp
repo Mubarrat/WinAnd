@@ -3204,20 +3204,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             // sessions. Downgrade both defaults when a debugger is
             // attached, unless the config explicitly requested them.
             const bool effective_jit = optimization.jit &&
-                (optimization.jit_explicit || !::IsDebuggerPresent()) &&
-                ::GetEnvironmentVariableW(L"WINAND_DISABLE_JIT", nullptr, 0) == 0;
-            // Debug/diagnostic override: raise/lower the JIT compile
-            // thresholds without rebuilding the packaged app config.
-            std::optional<std::uint16_t> effective_jit_threshold = optimization.jit_threshold;
-            {
-                wchar_t value[16]{};
-                if (::GetEnvironmentVariableW(L"WINAND_JIT_THRESHOLD", value,
-                                              static_cast<DWORD>(std::size(value))) > 0) {
-                    const auto parsed = std::wcstoul(value, nullptr, 10);
-                    if (parsed <= 65535)
-                        effective_jit_threshold = static_cast<std::uint16_t>(parsed);
-                }
-            }
+                (optimization.jit_explicit || !::IsDebuggerPresent());
             if (!app_identity.package_id.empty() && !app_identity.launcher_activity.empty() &&
                 !runtime->app_libraries.apk_paths.empty()) {
                 const auto optimized = runtime->app_libraries.directory / L"dexopt";
@@ -3231,7 +3218,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     winand::runtime::ParallelGcThreadCountFromAppConfig(*app_config),
                     gc_collector,
                     startup_app_oat.has_value() && kPatchedArtSupportsCompiledAppOat,
-                    effective_jit, effective_jit_threshold});
+                    effective_jit, optimization.jit_threshold});
             }
             bool context_created = false;
             bool activity_resumed = false;
@@ -3284,27 +3271,11 @@ void WINAPI Surface(void* opaque, const WinAndSurfaceV1* surface) {
         runtime.surface.reset();
         return;
     }
-    const bool size_changed = runtime.surface && runtime.vm &&
-        (runtime.surface->width != surface->width ||
-         runtime.surface->height != surface->height);
     runtime.surface = *surface;
     // A new swap chain size needs a traversal even with an empty Android queue.
     runtime.render_invalidated.store(true, std::memory_order_release);
     if (!runtime.graphics_requested || !runtime.graphics_bridge || !surface->d3d11_device)
         return;
-    if (size_changed && runtime.software_renderer) {
-        // Ordered teardown: release the guest Surface first. Its release
-        // fences HWUI's render thread, so no draw/flush can be in flight
-        // at the old size when the EGL surface is destroyed below
-        // (destroying it mid-swap, or resizing the backing chain under an
-        // in-flight frame, overruns/corrupts adjacent guest heap). The
-        // detach forces destruction even when the chain pointer is
-        // unchanged (in-place resize), where BindComposition would no-op.
-        const winand::GuestFsScope fs;
-        const winand::GuestGsTranslationScope gs;
-        if (fs.active()) runtime.software_renderer->ReleaseSurface(*runtime.vm);
-        if (runtime.graphics_bridge) runtime.graphics_bridge->BindComposition(nullptr);
-    }
     std::wstring error;
     if (runtime.graphics_bridge->Initialize(
             static_cast<ID3D11Device*>(surface->d3d11_device), error)) {
