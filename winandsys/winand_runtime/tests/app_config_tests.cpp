@@ -43,7 +43,7 @@ void AppOptimizationDefaultsToAotWithJitOptIn() {
             winand::runtime::AppOptimizationMode::aot,
         "Missing runtime.optimization.mode did not default to AOT");
     const auto defaults = winand::runtime::OptimizationFromAppConfig(empty);
-    Require(defaults.aot && !defaults.jit && !defaults.jit_threshold &&
+    Require(defaults.aot && defaults.jit && !defaults.jit_threshold &&
             !defaults.aot_explicit && !defaults.jit_explicit,
         "Missing runtime.optimization did not default to full JIT+AOT with ART threshold");
 
@@ -91,8 +91,8 @@ void AppOptimizationDefaultsToAotWithJitOptIn() {
         "Zero JIT threshold was not retained for first-use compilation");
 
     const auto legacy_aot = winand::runtime::OptimizationFromAppConfig(aot);
-    Require(legacy_aot.aot && !legacy_aot.jit && !legacy_aot.jit_threshold,
-        "Legacy mode=aot must default to AOT-only (JIT-on intermittently deadlocks at startup)");
+    Require(legacy_aot.aot && legacy_aot.jit && !legacy_aot.jit_threshold,
+        "Legacy mode=aot did not keep full JIT+AOT defaults");
 }
 
 void AppOatCacheDirectoryIsOptionalAndMustBeAbsolute() {

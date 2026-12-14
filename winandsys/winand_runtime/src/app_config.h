@@ -20,18 +20,17 @@ enum class AppOptimizationMode {
 };
 
 struct AppOptimization {
-    // AOT on by default (verified app OAT, generated in the background
-    // after the first frame on a cache miss). JIT is OFF by default:
-    // repeated live launches show an intermittent startup deadlock
-    // (~15% of launches, window never appears) that occurs only with
-    // the JIT thread pool present -- interpreted and AOT-only modes
-    // never reproduced it across dozens of launches. Captured stalls
-    // show SuspendAll/barrier waits with threads blocked in monitor
-    // and class-linker lock acquisition during startup class loading.
-    // Explicit "jit": true re-enables it. Under a debugger any JIT is
-    // downgraded unless explicitly configured (see art_bridge).
+    // Full compilation by default: AOT (verified app OAT, generated in
+    // the background after the first frame on a cache miss) plus JIT at
+    // ART's default threshold. (JIT was temporarily default-off while
+    // an intermittent startup stall was investigated; the cause was a
+    // lost wakeup in the guest futex core -- MSVC condition-variable
+    // notify delivery -- fixed by event-based futex waiters. 50/50
+    // JIT-on launches then reached the first frame.) Under a debugger
+    // the JIT default is downgraded unless explicitly configured
+    // (see art_bridge).
     bool aot = true;
-    bool jit = false;
+    bool jit = true;
     bool jit_explicit = false;  // config set "jit" explicitly (beats debugger downgrade)
     bool aot_explicit = false;  // config set "aot"/"mode" explicitly
     // Unset = ART default threshold. 0 = compile at first use (explicit opt-in).

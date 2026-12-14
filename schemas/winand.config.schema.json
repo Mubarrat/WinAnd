@@ -43,7 +43,7 @@
         "optimization": {
           "type": "object",
           "additionalProperties": false,
-          "description": "ART compilation controls. Defaults enable AOT (verified app OAT cache; generated in the background after the first frame on a miss, compiled app methods on later launches) with JIT off: JIT-on intermittently deadlocks during startup class loading (window may never appear). Set \"jit\": true to opt in. Set mode to \"interpreted\" to disable all compilation.",
+          "description": "ART compilation controls. Defaults enable full compilation: AOT (verified app OAT cache; generated in the background after the first frame on a miss, compiled app methods on later launches) and JIT at ART's default threshold. Set mode to \"interpreted\" or aot/jit to false to opt out.",
           "properties": {
             "mode": {
               "type": "string",
