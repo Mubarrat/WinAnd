@@ -126,9 +126,12 @@ void report_unrecovered_av(EXCEPTION_POINTERS* pointers) {
     const auto hit = unrecovered_avs.fetch_add(1, std::memory_order_relaxed) + 1;
     if (hit > 8) return;
     unsigned char bytes[16]{};
+    unsigned char pre_bytes[32]{};
     __try {
         const auto* code = reinterpret_cast<const unsigned char*>(cpu.Rip);
         for (unsigned index = 0; index < sizeof(bytes); ++index) bytes[index] = code[index];
+        for (unsigned index = 0; index < sizeof(pre_bytes); ++index)
+            pre_bytes[index] = code[index - sizeof(pre_bytes)];
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     // Return-address chain hint: scan upward from RSP for plausible guest
@@ -155,7 +158,8 @@ void report_unrecovered_av(EXCEPTION_POINTERS* pointers) {
         "  regs: rax=%#llx rcx=%#llx rdx=%#llx rbx=%#llx rsp=%#llx rbp=%#llx rsi=%#llx rdi=%#llx "
         "r8=%#llx r9=%#llx r10=%#llx r11=%#llx\n"
         "  stack guest addrs: %d [%#llx] [%#llx] [%#llx] [%#llx] [%#llx] [%#llx]\n"
-        "  frames: %s | %s | %s\n",
+        "  frames: %s | %s | %s\n"
+        "  pre-bytes[-32..0]: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
         hit, ::GetCurrentThreadId(),
         static_cast<unsigned long long>(cpu.Rip),
         rip_desc[0] ? rip_desc : "?",
@@ -174,7 +178,13 @@ void report_unrecovered_av(EXCEPTION_POINTERS* pointers) {
         static_cast<unsigned long long>(cpu.R10), static_cast<unsigned long long>(cpu.R11),
         static_cast<int>(frame_count), frames[0], frames[1], frames[2], frames[3], frames[4], frames[5],
         frame_desc[0][0] ? frame_desc[0] : "?", frame_desc[1][0] ? frame_desc[1] : "?",
-        frame_desc[2][0] ? frame_desc[2] : "?");
+        frame_desc[2][0] ? frame_desc[2] : "?",
+        pre_bytes[0], pre_bytes[1], pre_bytes[2], pre_bytes[3], pre_bytes[4], pre_bytes[5],
+        pre_bytes[6], pre_bytes[7], pre_bytes[8], pre_bytes[9], pre_bytes[10], pre_bytes[11],
+        pre_bytes[12], pre_bytes[13], pre_bytes[14], pre_bytes[15], pre_bytes[16], pre_bytes[17],
+        pre_bytes[18], pre_bytes[19], pre_bytes[20], pre_bytes[21], pre_bytes[22], pre_bytes[23],
+        pre_bytes[24], pre_bytes[25], pre_bytes[26], pre_bytes[27], pre_bytes[28], pre_bytes[29],
+        pre_bytes[30], pre_bytes[31]);
     std::fflush(stderr);
 }
 

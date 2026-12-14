@@ -167,6 +167,32 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     // Guest SIGSEGV handlers are registered after TLS recovery and run first.
     if (winand_recover_guest_tls_load(exception) == EXCEPTION_CONTINUE_EXECUTION)
         return EXCEPTION_CONTINUE_EXECUTION;
+    // Diagnostic: an FS-prefixed fault that recovery did not claim leaks
+    // into the guest signal path below (ART sigchain), which can corrupt
+    // JIT execution state. Count and sample these pattern misses.
+    {
+        static std::atomic<unsigned long long> fs_misses{0};
+        const auto& record = *exception->ExceptionRecord;
+        auto& context = *exception->ContextRecord;
+        if (record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+            winand_is_guest_code(context.Rip)) {
+            const auto* code = reinterpret_cast<const unsigned char*>(context.Rip);
+            __try {
+                if (code[0] == 0x64) {
+                    const auto hit = fs_misses.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (hit <= 8)
+                        std::fprintf(stderr,
+                            "[WinAnd FS] pattern-miss #%llu: rip=%#llx addr=%#llx "
+                            "bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                            hit, static_cast<unsigned long long>(context.Rip),
+                            record.NumberParameters >= 2
+                                ? static_cast<unsigned long long>(record.ExceptionInformation[1]) : 0ULL,
+                            code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7], code[8]);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
     const auto& record = *exception->ExceptionRecord;
     auto& context = *exception->ContextRecord;
     if (handling || (blocked & bit(BIONIC_SIGSEGV)) || record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
