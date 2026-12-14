@@ -58,6 +58,32 @@ std::shared_ptr<const void> bionic::pin_elf_image(uintptr_t address) {
     return {};
 }
 
+extern "C" BIONIC_API int winand_describe_guest_address(uintptr_t pc, char* buffer, size_t size) {
+    if (!buffer || !size) return -1;
+    std::lock_guard lock(images_mutex);
+    for (const auto& range : guest_jit_ranges) {
+        if (pc >= range.begin && pc - range.begin < range.size) {
+            const int written = std::snprintf(buffer, size, "jit-cache+0x%llx",
+                static_cast<unsigned long long>(pc - range.begin));
+            return written > 0 && static_cast<size_t>(written) < size ? written : -1;
+        }
+    }
+    for (const auto& image : images) {
+        if (pc < image->base) continue;
+        const auto offset = pc - image->base;
+        for (const auto& header : image->headers) {
+            if (header.p_type == 1 && (header.p_flags & 1) &&
+                offset >= header.p_vaddr && offset - header.p_vaddr < header.p_memsz) {
+                const int written = std::snprintf(buffer, size, "%s+0x%llx",
+                    image->path.c_str(),
+                    static_cast<unsigned long long>(offset - header.p_vaddr + header.p_vaddr));
+                return written > 0 && static_cast<size_t>(written) < size ? written : -1;
+            }
+        }
+    }
+    return -1;
+}
+
 extern "C" BIONIC_API bool winand_is_guest_code_range(uintptr_t pc, size_t length) {
     std::lock_guard lock(images_mutex);
     for (const auto& range : guest_jit_ranges) {

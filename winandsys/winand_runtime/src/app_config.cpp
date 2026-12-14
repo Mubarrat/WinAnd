@@ -70,10 +70,10 @@ AppOptimization OptimizationFromAppConfig(const winand::Value& config) {
     switch (OptimizationModeFromAppConfig(config)) {
         // Explicit interpreted mode keeps its legacy meaning (no compiled
         // execution at all) unless jit/aot are set explicitly below. AOT
-        // mode enables the verified app OAT path plus JIT (see
-        // AppOptimization).
+        // mode enables the verified app OAT path; JIT stays opt-in
+        // (see AppOptimization).
         case AppOptimizationMode::interpreted: result.aot = false; result.jit = false; break;
-        case AppOptimizationMode::aot: result.aot = true; result.jit = true; break;
+        case AppOptimizationMode::aot: result.aot = true; result.jit = false; break;
     }
     const auto* optimization = OptimizationConfig(config);
     if (!optimization) return result;

@@ -35,6 +35,9 @@ BIONIC_API int dl_iterate_phdr(winand_phdr_callback callback, void* data);
 BIONIC_API int winand_register_guest_jit_code_range(const void* begin, size_t size);
 BIONIC_API void winand_unregister_guest_jit_code_range(const void* begin, size_t size);
 BIONIC_API bool winand_is_guest_code_range(uintptr_t pc, size_t length);
+// Writes "<path>+0x<offset>" (or "jit-cache+0x<offset>") for a guest address.
+// Returns the number of bytes written (excluding NUL), or -1 if unknown.
+BIONIC_API int winand_describe_guest_address(uintptr_t pc, char* buffer, size_t size);
 
 #ifdef __cplusplus
 }

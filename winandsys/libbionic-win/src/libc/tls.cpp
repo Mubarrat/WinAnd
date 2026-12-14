@@ -115,17 +115,87 @@ thread_local uintptr_t guest_native_fs_base;
 // bug-reporting comment in recover_guest_tls_load).
 std::atomic<unsigned long long> guest_fs_recoveries{0};
 
+// Diagnostic: report guest-code access violations this handler does not
+// recover (first few per process), so a fatal fault is identifiable from
+// stderr alone; attaching a debugger perturbs the timing that triggers it.
+std::atomic<unsigned long long> unrecovered_avs{0};
+
+void report_unrecovered_av(EXCEPTION_POINTERS* pointers) {
+    const auto& fault = *pointers->ExceptionRecord;
+    const auto& cpu = *pointers->ContextRecord;
+    const auto hit = unrecovered_avs.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (hit > 8) return;
+    unsigned char bytes[16]{};
+    __try {
+        const auto* code = reinterpret_cast<const unsigned char*>(cpu.Rip);
+        for (unsigned index = 0; index < sizeof(bytes); ++index) bytes[index] = code[index];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    // Return-address chain hint: scan upward from RSP for plausible guest
+    // return addresses (helps identify the caller without a debugger).
+    unsigned long long frames[6]{};
+    unsigned frame_count = 0;
+    __try {
+        const auto* stack = reinterpret_cast<const unsigned long long*>(cpu.Rsp);
+        for (unsigned index = 0; index < 64 && frame_count < 6; ++index) {
+            const unsigned long long candidate = stack[index];
+            if (candidate && winand_is_guest_code_range(candidate, 1))
+                frames[frame_count++] = candidate;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    char rip_desc[256]{};
+    char frame_desc[3][256]{};
+    winand_describe_guest_address(cpu.Rip, rip_desc, sizeof(rip_desc));
+    for (unsigned index = 0; index < 3 && index < frame_count; ++index)
+        winand_describe_guest_address(frames[index], frame_desc[index], sizeof(frame_desc[index]));
+    std::fprintf(stderr,
+        "[WinAnd FS] unrecovered AV #%llu: tid=%lu rip=%#llx (%s) addr=%#llx access=%s "
+        "fs_depth=%u slots11=%#llx guest_code=%d bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n"
+        "  regs: rax=%#llx rcx=%#llx rdx=%#llx rbx=%#llx rsp=%#llx rbp=%#llx rsi=%#llx rdi=%#llx "
+        "r8=%#llx r9=%#llx r10=%#llx r11=%#llx\n"
+        "  stack guest addrs: %d [%#llx] [%#llx] [%#llx] [%#llx] [%#llx] [%#llx]\n"
+        "  frames: %s | %s | %s\n",
+        hit, ::GetCurrentThreadId(),
+        static_cast<unsigned long long>(cpu.Rip),
+        rip_desc[0] ? rip_desc : "?",
+        fault.NumberParameters >= 2
+            ? static_cast<unsigned long long>(fault.ExceptionInformation[1]) : 0ULL,
+        fault.NumberParameters >= 1 && fault.ExceptionInformation[0] ? "write" : "read",
+        guest_fs_depth,
+        static_cast<unsigned long long>(guest_slots[art_thread_base_slot]),
+        winand_is_guest_code_range(cpu.Rip, 1) ? 1 : 0,
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        static_cast<unsigned long long>(cpu.Rax), static_cast<unsigned long long>(cpu.Rcx),
+        static_cast<unsigned long long>(cpu.Rdx), static_cast<unsigned long long>(cpu.Rbx),
+        static_cast<unsigned long long>(cpu.Rsp), static_cast<unsigned long long>(cpu.Rbp),
+        static_cast<unsigned long long>(cpu.Rsi), static_cast<unsigned long long>(cpu.Rdi),
+        static_cast<unsigned long long>(cpu.R8), static_cast<unsigned long long>(cpu.R9),
+        static_cast<unsigned long long>(cpu.R10), static_cast<unsigned long long>(cpu.R11),
+        static_cast<int>(frame_count), frames[0], frames[1], frames[2], frames[3], frames[4], frames[5],
+        frame_desc[0][0] ? frame_desc[0] : "?", frame_desc[1][0] ? frame_desc[1] : "?",
+        frame_desc[2][0] ? frame_desc[2] : "?");
+    std::fflush(stderr);
+}
+
 LONG CALLBACK recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
     const auto& fault = *pointers->ExceptionRecord;
     auto& cpu = *pointers->ContextRecord;
     if (!guest_fs_depth || fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
-        fault.NumberParameters < 2 || fault.ExceptionInformation[0] != 0)
+        fault.NumberParameters < 2 || fault.ExceptionInformation[0] != 0) {
+        if (fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+            winand_is_guest_code_range(cpu.Rip, 1))
+            report_unrecovered_av(pointers);
         return EXCEPTION_CONTINUE_SEARCH;
+    }
     const auto offset = fault.ExceptionInformation[1];
     if (offset >= sizeof(guest_slots) || offset % sizeof(uintptr_t) ||
         (fault.ExceptionFlags & EXCEPTION_NONCONTINUABLE) ||
-        !winand_is_guest_code_range(cpu.Rip, 9))
+        !winand_is_guest_code_range(cpu.Rip, 9)) {
+        if (winand_is_guest_code_range(cpu.Rip, 1))
+            report_unrecovered_av(pointers);
         return EXCEPTION_CONTINUE_SEARCH;
+    }
 
     // Windows can reset FS on a kernel transition. Recover the canonical
     // Android x86-64 fixed TLS slot load without changing the Windows TEB in GS.
@@ -133,8 +203,10 @@ LONG CALLBACK recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
     if (instruction[0] != 0x64 || (instruction[1] & 0xfb) != 0x48 ||
         instruction[2] != 0x8b || (instruction[3] & 0xc7) != 4 ||
         instruction[4] != 0x25 || instruction[5] != offset ||
-        instruction[6] || instruction[7] || instruction[8])
+        instruction[6] || instruction[7] || instruction[8]) {
+        report_unrecovered_av(pointers);
         return EXCEPTION_CONTINUE_SEARCH;
+    }
     DWORD64* registers[] = {&cpu.Rax, &cpu.Rcx, &cpu.Rdx, &cpu.Rbx, &cpu.Rsp, &cpu.Rbp,
                             &cpu.Rsi, &cpu.Rdi, &cpu.R8, &cpu.R9, &cpu.R10, &cpu.R11,
                             &cpu.R12, &cpu.R13, &cpu.R14, &cpu.R15};

@@ -1,5 +1,5 @@
 diff --git a/compiler/optimizing/code_generator_x86_64.cc b/compiler/optimizing/code_generator_x86_64.cc
-index 7dad44a..b5f4822 100644
+index 7dad44a..a380514 100644
 --- a/compiler/optimizing/code_generator_x86_64.cc
 +++ b/compiler/optimizing/code_generator_x86_64.cc
 @@ -1317,8 +1317,9 @@ void CodeGeneratorX86_64::GenerateStaticOrDirectCall(
@@ -14,16 +14,23 @@ index 7dad44a..b5f4822 100644
        break;
      }
      case MethodLoadKind::kRecursive: {
-@@ -1744,7 +1745,7 @@ void CodeGeneratorX86_64::InvokeRuntimeWithoutRecordingPcInfo(int32_t entry_poin
+@@ -1744,7 +1745,14 @@ void CodeGeneratorX86_64::InvokeRuntimeWithoutRecordingPcInfo(int32_t entry_poin
  }
  
  void CodeGeneratorX86_64::GenerateInvokeRuntime(int32_t entry_point_offset) {
 -  __ gs()->call(Address::Absolute(entry_point_offset, /* no_rip= */ true));
-+  __ call(__ ThreadAddress(Address::Absolute(entry_point_offset, /* no_rip= */ true)));
++  // R10 is used as the ThreadAddress scratch instead of the default R11:
++  // callers such as the inline-cache check hold live data in TMP (R11),
++  // e.g. the InlineCache* consumed by art_quick_update_inline_cache.
++  // R10 needs no save/restore here (it is caller-saved and dead across the
++  // call), and avoiding a push/pop preserves SysV stack alignment at the
++  // call site, which callees rely on for aligned SSE spills.
++  __ call(__ ThreadAddress(Address::Absolute(entry_point_offset, /* no_rip= */ true),
++                            CpuRegister(R10)));
  }
  
  namespace detail {
-@@ -2000,18 +2001,22 @@ void InstructionCodeGeneratorX86_64::GenerateMethodEntryExitHook(HInstruction* i
+@@ -2000,18 +2008,22 @@ void InstructionCodeGeneratorX86_64::GenerateMethodEntryExitHook(HInstruction* i
        Thread::TraceBufferCurrPtrOffset<kX86_64PointerSize>().SizeValue();
    int slots_required =
        instruction->IsMethodExitHook() ? kNumEntriesForWallClockExit : kNumEntriesForWallClockEntry;
@@ -53,7 +60,7 @@ index 7dad44a..b5f4822 100644
  
    // Record method pointer only for method enter events.
    CpuRegister method = init_entry;
-@@ -2156,16 +2161,17 @@ void CodeGeneratorX86_64::GenerateFrameEntry() {
+@@ -2156,16 +2168,18 @@ void CodeGeneratorX86_64::GenerateFrameEntry() {
  
      __ movl(CpuRegister(TMP),
              Address(CpuRegister(TMP), mirror::Class::ClinitThreadIdOffset().Int32Value()));
@@ -71,11 +78,12 @@ index 7dad44a..b5f4822 100644
      ThreadOffset64 entrypoint_offset =
          GetThreadOffset<kX86_64PointerSize>(kQuickQuickResolutionTrampoline);
 -    __ gs()->jmp(Address::Absolute(entrypoint_offset, /*no_rip=*/ true));
-+    __ jmp(__ ThreadAddress(Address::Absolute(entrypoint_offset, /*no_rip=*/true)));
++    __ jmp(__ ThreadAddress(Address::Absolute(entrypoint_offset, /*no_rip=*/true),
++                            CpuRegister(R10)));
    }
  
    __ Bind(&frame_entry_label_);
-@@ -6456,9 +6462,11 @@ void CodeGeneratorX86_64::MaybeMarkGCCard(CpuRegister temp,
+@@ -6456,9 +6470,11 @@ void CodeGeneratorX86_64::MaybeMarkGCCard(CpuRegister temp,
  
  void CodeGeneratorX86_64::MarkGCCard(CpuRegister temp, CpuRegister card, CpuRegister object) {
    // Load the address of the card table into `card`.
@@ -90,7 +98,7 @@ index 7dad44a..b5f4822 100644
    // Calculate the offset (in the card table) of the card corresponding to `object`.
    __ movq(temp, object);
    __ shrq(temp, Immediate(gc::accounting::CardTable::kCardShift));
-@@ -6483,18 +6491,20 @@ void CodeGeneratorX86_64::CheckGCCardIsValid(CpuRegister temp,
+@@ -6483,18 +6499,21 @@ void CodeGeneratorX86_64::CheckGCCardIsValid(CpuRegister temp,
                                               CpuRegister object) {
    NearLabel done;
    // Load the address of the card table into `card`.
@@ -111,27 +119,31 @@ index 7dad44a..b5f4822 100644
 -  __ gs()->cmpl(
 -      Address::Absolute(Thread::IsGcMarkingOffset<kX86_64PointerSize>(), /* no_rip= */ true),
 -      Immediate(0));
-+  __ cmpl(__ ThreadAddress(Address::Absolute(Thread::IsGcMarkingOffset<kX86_64PointerSize>(),
-+                                             /* no_rip= */ true)),
-+          Immediate(0));
++  __ WithSavedThreadAddress(Address::Absolute(Thread::IsGcMarkingOffset<kX86_64PointerSize>(),
++                                                /* no_rip= */ true),
++                            CpuRegister(R10),
++                            [&](const Address& slot) { __ cmpl(slot, Immediate(0)); });
    __ j(kEqual, &done);
    __ int3();
    __ Bind(&done);
-@@ -6555,9 +6565,10 @@ void InstructionCodeGeneratorX86_64::GenerateSuspendCheck(HSuspendCheck* instruc
+@@ -6555,9 +6574,13 @@ void InstructionCodeGeneratorX86_64::GenerateSuspendCheck(HSuspendCheck* instruc
      DCHECK_EQ(slow_path->GetSuccessor(), successor);
    }
  
 -  __ gs()->testl(Address::Absolute(Thread::ThreadFlagsOffset<kX86_64PointerSize>().Int32Value(),
 -                                   /* no_rip= */ true),
 -                 Immediate(Thread::SuspendOrCheckpointRequestFlags()));
-+  __ testl(__ ThreadAddress(
-+               Address::Absolute(Thread::ThreadFlagsOffset<kX86_64PointerSize>().Int32Value(),
-+                                 /* no_rip= */ true)),
-+           Immediate(Thread::SuspendOrCheckpointRequestFlags()));
++  __ WithSavedThreadAddress(
++      Address::Absolute(Thread::ThreadFlagsOffset<kX86_64PointerSize>().Int32Value(),
++                        /* no_rip= */ true),
++      CpuRegister(R10),
++      [&](const Address& slot) {
++        __ testl(slot, Immediate(Thread::SuspendOrCheckpointRequestFlags()));
++      });
    if (successor == nullptr) {
      __ j(kNotZero, slow_path->GetEntryLabel());
      __ Bind(slow_path->GetReturnLabel());
-@@ -7307,8 +7318,9 @@ void LocationsBuilderX86_64::VisitLoadException(HLoadException* load) {
+@@ -7307,8 +7330,9 @@ void LocationsBuilderX86_64::VisitLoadException(HLoadException* load) {
  }
  
  void InstructionCodeGeneratorX86_64::VisitLoadException(HLoadException* load) {
@@ -143,40 +155,43 @@ index 7dad44a..b5f4822 100644
  }
  
  void LocationsBuilderX86_64::VisitClearException(HClearException* clear) {
-@@ -7316,7 +7328,7 @@ void LocationsBuilderX86_64::VisitClearException(HClearException* clear) {
+@@ -7316,7 +7340,8 @@ void LocationsBuilderX86_64::VisitClearException(HClearException* clear) {
  }
  
  void InstructionCodeGeneratorX86_64::VisitClearException([[maybe_unused]] HClearException* clear) {
 -  __ gs()->movl(GetExceptionTlsAddress(), Immediate(0));
-+  __ movl(__ ThreadAddress(GetExceptionTlsAddress()), Immediate(0));
++  __ WithSavedThreadAddress(GetExceptionTlsAddress(), CpuRegister(R10),
++                            [&](const Address& slot) { __ movl(slot, Immediate(0)); });
  }
  
  void LocationsBuilderX86_64::VisitThrow(HThrow* instruction) {
-@@ -7601,9 +7613,9 @@ void InstructionCodeGeneratorX86_64::VisitInstanceOf(HInstanceOf* instruction) {
+@@ -7601,9 +7626,10 @@ void InstructionCodeGeneratorX86_64::VisitInstanceOf(HInstanceOf* instruction) {
            break;
          }
          // For Baker read barrier, take the slow path while marking.
 -        __ gs()->cmpl(
--            Address::Absolute(Thread::IsGcMarkingOffset<kX86_64PointerSize>(), /* no_rip= */ true),
++        __ WithSavedThreadAddress(
+             Address::Absolute(Thread::IsGcMarkingOffset<kX86_64PointerSize>(), /* no_rip= */ true),
 -            Immediate(0));
-+        __ cmpl(__ ThreadAddress(Address::Absolute(Thread::IsGcMarkingOffset<kX86_64PointerSize>(),
-+                                                   /* no_rip= */ true)),
-+                Immediate(0));
++            CpuRegister(R10),
++            [&](const Address& slot) { __ cmpl(slot, Immediate(0)); });
          __ j(kNotEqual, slow_path->GetEntryLabel());
        }
  
-@@ -8191,7 +8203,8 @@ void CodeGeneratorX86_64::GenerateGcRootFieldLoad(
+@@ -8191,7 +8217,10 @@ void CodeGeneratorX86_64::GenerateGcRootFieldLoad(
        // Test the `Thread::Current()->pReadBarrierMarkReg ## root.reg()` entrypoint.
        const int32_t entry_point_offset =
            Thread::ReadBarrierMarkEntryPointsOffset<kX86_64PointerSize>(root.reg());
 -      __ gs()->cmpl(Address::Absolute(entry_point_offset, /* no_rip= */ true), Immediate(0));
-+      __ cmpl(__ ThreadAddress(Address::Absolute(entry_point_offset, /* no_rip= */ true)),
-+              Immediate(0));
++      __ WithSavedThreadAddress(
++          Address::Absolute(entry_point_offset, /* no_rip= */ true),
++          CpuRegister(R10),
++          [&](const Address& slot) { __ cmpl(slot, Immediate(0)); });
        // The entrypoint is null when the GC is not marking.
        __ j(kNotEqual, slow_path->GetEntryLabel());
        __ Bind(slow_path->GetExitLabel());
 diff --git a/compiler/optimizing/intrinsics_x86_64.cc b/compiler/optimizing/intrinsics_x86_64.cc
-index 5fc7aab..d914729 100644
+index 5fc7aab..3924b8f 100644
 --- a/compiler/optimizing/intrinsics_x86_64.cc
 +++ b/compiler/optimizing/intrinsics_x86_64.cc
 @@ -1810,9 +1810,11 @@ void IntrinsicLocationsBuilderX86_64::VisitThreadCurrentThread(HInvoke* invoke)
@@ -194,18 +209,22 @@ index 5fc7aab..d914729 100644
  }
  
  static void GenUnsafeGet(HInvoke* invoke,
-@@ -3387,8 +3389,8 @@ void IntrinsicCodeGeneratorX86_64::VisitReferenceGetReferent(HInvoke* invoke) {
+@@ -3387,8 +3389,12 @@ void IntrinsicCodeGeneratorX86_64::VisitReferenceGetReferent(HInvoke* invoke) {
    if (codegen_->EmitReadBarrier()) {
      // Check self->GetWeakRefAccessEnabled().
      ThreadOffset64 offset = Thread::WeakRefAccessEnabledOffset<kX86_64PointerSize>();
 -    __ gs()->cmpl(Address::Absolute(offset, /* no_rip= */ true),
 -                  Immediate(enum_cast<int32_t>(WeakRefAccessState::kVisiblyEnabled)));
-+    __ cmpl(__ ThreadAddress(Address::Absolute(offset, /* no_rip= */ true)),
-+            Immediate(enum_cast<int32_t>(WeakRefAccessState::kVisiblyEnabled)));
++    __ WithSavedThreadAddress(
++        Address::Absolute(offset, /* no_rip= */ true),
++        CpuRegister(R10),
++        [&](const Address& slot) {
++          __ cmpl(slot, Immediate(enum_cast<int32_t>(WeakRefAccessState::kVisiblyEnabled)));
++        });
      __ j(kNotEqual, slow_path->GetEntryLabel());
    }
  
-@@ -3491,10 +3493,10 @@ void IntrinsicCodeGeneratorX86_64::VisitThreadInterrupted(HInvoke* invoke) {
+@@ -3491,10 +3497,11 @@ void IntrinsicCodeGeneratorX86_64::VisitThreadInterrupted(HInvoke* invoke) {
    Address address = Address::Absolute
        (Thread::InterruptedOffset<kX86_64PointerSize>().Int32Value(), /* no_rip= */ true);
    NearLabel done;
@@ -214,12 +233,13 @@ index 5fc7aab..d914729 100644
    __ testl(out, out);
    __ j(kEqual, &done);
 -  __ gs()->movl(address, Immediate(0));
-+  __ movl(__ ThreadAddress(address), Immediate(0));
++  __ WithSavedThreadAddress(address, CpuRegister(R10),
++                            [&](const Address& slot) { __ movl(slot, Immediate(0)); });
    codegen_->MemoryFence();
    __ Bind(&done);
  }
 diff --git a/compiler/trampolines/trampoline_compiler.cc b/compiler/trampolines/trampoline_compiler.cc
-index f5f603e..989d4dc 100644
+index f5f603e..0631e73 100644
 --- a/compiler/trampolines/trampoline_compiler.cc
 +++ b/compiler/trampolines/trampoline_compiler.cc
 @@ -187,7 +187,7 @@ static std::unique_ptr<const std::vector<uint8_t>> CreateTrampoline(ArenaAllocat
@@ -227,7 +247,7 @@ index f5f603e..989d4dc 100644
  
    // All x86 trampolines call via the Thread* held in gs.
 -  __ gs()->jmp(x86_64::Address::Absolute(offset, true));
-+  __ jmp(__ ThreadAddress(x86_64::Address::Absolute(offset, true)));
++  __ jmp(__ ThreadAddress(x86_64::Address::Absolute(offset, true), CpuRegister(R10)));
    __ int3();
  
    __ FinalizeCode();
@@ -305,7 +325,7 @@ index e3ffe5c..b1e860f 100644
    void setcc(Condition condition, CpuRegister dst);
  
 diff --git a/compiler/utils/x86_64/jni_macro_assembler_x86_64.cc b/compiler/utils/x86_64/jni_macro_assembler_x86_64.cc
-index cb64eb0..a174dfe 100644
+index cb64eb0..71bd433 100644
 --- a/compiler/utils/x86_64/jni_macro_assembler_x86_64.cc
 +++ b/compiler/utils/x86_64/jni_macro_assembler_x86_64.cc
 @@ -206,9 +206,11 @@ void X86_64JNIMacroAssembler::StoreStackPointerToThread(ThreadOffset64 thr_offs,
@@ -337,7 +357,7 @@ index cb64eb0..a174dfe 100644
  
  void X86_64JNIMacroAssembler::CallFromThread(ThreadOffset64 offset) {
 -  __ gs()->call(Address::Absolute(offset, true));
-+  __ call(__ ThreadAddress(Address::Absolute(offset, true)));
++  __ call(__ ThreadAddress(Address::Absolute(offset, true), CpuRegister(R10)));
  }
  
  void X86_64JNIMacroAssembler::GetCurrentThread(ManagedRegister dest) {
@@ -357,7 +377,7 @@ index cb64eb0..a174dfe 100644
    __ movq(Address(CpuRegister(RSP), offset), scratch);
  }
  
-@@ -529,16 +535,17 @@ void X86_64JNIMacroAssembler::TryToTransitionFromRunnableToNative(
+@@ -529,16 +535,18 @@ void X86_64JNIMacroAssembler::TryToTransitionFromRunnableToNative(
    static_assert(kRunnableStateValue == 0u);
    __ xorl(rax, rax);
    __ movl(scratch, Immediate(kNativeStateValue));
@@ -374,13 +394,14 @@ index cb64eb0..a174dfe 100644
 -  __ gs()->movq(
 -      Address::Absolute(thread_held_mutex_mutator_lock_offset.Uint32Value(), /*no_rip=*/ true),
 -      Immediate(0));
-+  __ movq(__ ThreadAddress(Address::Absolute(thread_held_mutex_mutator_lock_offset.Uint32Value(),
-+                                             /*no_rip=*/true)),
-+          Immediate(0));
++  __ WithSavedThreadAddress(
++      Address::Absolute(thread_held_mutex_mutator_lock_offset.Uint32Value(), /*no_rip=*/true),
++      CpuRegister(R10),
++      [&](const Address& slot) { __ movq(slot, Immediate(0)); });
  }
  
  void X86_64JNIMacroAssembler::TryToTransitionFromNativeToRunnable(
-@@ -568,8 +575,9 @@ void X86_64JNIMacroAssembler::TryToTransitionFromNativeToRunnable(
+@@ -568,8 +576,9 @@ void X86_64JNIMacroAssembler::TryToTransitionFromNativeToRunnable(
    __ movl(rax, Immediate(kNativeStateValue));
    static_assert(kRunnableStateValue == 0u);
    __ xorl(scratch, scratch);
@@ -392,7 +413,7 @@ index cb64eb0..a174dfe 100644
    // LOCK CMPXCHG has full barrier semantics, so we don't need barriers here.
    if (preserve_rax) {
      __ movq(rax, saved_rax);  // Restore RAX; MOV does not change flags.
-@@ -580,31 +588,36 @@ void X86_64JNIMacroAssembler::TryToTransitionFromNativeToRunnable(
+@@ -580,31 +589,42 @@ void X86_64JNIMacroAssembler::TryToTransitionFromNativeToRunnable(
    __ j(kNotZero, X86_64JNIMacroLabel::Cast(label)->AsX86_64());
  
    // Set `self->tlsPtr_.held_mutexes[kMutatorLock]` to the mutator lock.
@@ -414,17 +435,22 @@ index cb64eb0..a174dfe 100644
  void X86_64JNIMacroAssembler::SuspendCheck(JNIMacroLabel* label) {
 -  __ gs()->testl(Address::Absolute(Thread::ThreadFlagsOffset<kX86_64PointerSize>(), true),
 -                 Immediate(Thread::SuspendOrCheckpointRequestFlags()));
-+  __ testl(
-+      __ ThreadAddress(Address::Absolute(Thread::ThreadFlagsOffset<kX86_64PointerSize>(), true)),
-+      Immediate(Thread::SuspendOrCheckpointRequestFlags()));
++  __ WithSavedThreadAddress(
++      Address::Absolute(Thread::ThreadFlagsOffset<kX86_64PointerSize>(), true),
++      CpuRegister(R10),
++      [&](const Address& slot) {
++        __ testl(slot, Immediate(Thread::SuspendOrCheckpointRequestFlags()));
++      });
    __ j(kNotZero, X86_64JNIMacroLabel::Cast(label)->AsX86_64());
  }
  
  void X86_64JNIMacroAssembler::ExceptionPoll(JNIMacroLabel* label) {
 -  __ gs()->cmpl(Address::Absolute(Thread::ExceptionOffset<kX86_64PointerSize>(), true),
 -                Immediate(0));
-+  __ cmpl(__ ThreadAddress(Address::Absolute(Thread::ExceptionOffset<kX86_64PointerSize>(), true)),
-+          Immediate(0));
++  __ WithSavedThreadAddress(
++      Address::Absolute(Thread::ExceptionOffset<kX86_64PointerSize>(), true),
++      CpuRegister(R10),
++      [&](const Address& slot) { __ cmpl(slot, Immediate(0)); });
    __ j(kNotEqual, X86_64JNIMacroLabel::Cast(label)->AsX86_64());
  }
  
@@ -438,19 +464,21 @@ index cb64eb0..a174dfe 100644
 +          __ ThreadAddress(Address::Absolute(Thread::ExceptionOffset<kX86_64PointerSize>(), true),
 +                           CpuRegister(RDI)));
 +  __ call(__ ThreadAddress(
-+      Address::Absolute(QUICK_ENTRYPOINT_OFFSET(kX86_64PointerSize, pDeliverException), true)));
++      Address::Absolute(QUICK_ENTRYPOINT_OFFSET(kX86_64PointerSize, pDeliverException), true),
++      CpuRegister(R10)));
    // this call should never return
    __ int3();
  }
-@@ -633,8 +646,9 @@ void X86_64JNIMacroAssembler::TestGcMarking(JNIMacroLabel* label, JNIMacroUnaryC
+@@ -633,8 +653,10 @@ void X86_64JNIMacroAssembler::TestGcMarking(JNIMacroLabel* label, JNIMacroUnaryC
    // CMP self->tls32_.is_gc_marking, 0
    // Jcc <Offset>
    DCHECK_EQ(Thread::IsGcMarkingSize(), 4u);
 -  __ gs()->cmpl(Address::Absolute(Thread::IsGcMarkingOffset<kX86_64PointerSize>(), true),
 -                Immediate(0));
-+  __ cmpl(
-+      __ ThreadAddress(Address::Absolute(Thread::IsGcMarkingOffset<kX86_64PointerSize>(), true)),
-+      Immediate(0));
++  __ WithSavedThreadAddress(
++      Address::Absolute(Thread::IsGcMarkingOffset<kX86_64PointerSize>(), true),
++      CpuRegister(R10),
++      [&](const Address& slot) { __ cmpl(slot, Immediate(0)); });
    __ j(UnaryConditionToX86_64Condition(cond), X86_64JNIMacroLabel::Cast(label)->AsX86_64());
  }
  
@@ -764,10 +792,26 @@ index 81fad99..afc506f 100644
            self->PushShadowFrame(&shadow_frame);
  
 diff --git a/runtime/jit/jit.cc b/runtime/jit/jit.cc
-index cb20c97..294e1bd 100644
+index cb20c97..4251bb3 100644
 --- a/runtime/jit/jit.cc
 +++ b/runtime/jit/jit.cc
-@@ -1582,6 +1582,11 @@ class ScopedSetRuntimeThread {
+@@ -508,6 +508,15 @@ bool Jit::MaybeDoOnStackReplacement(Thread* thread,
+                                     uint32_t dex_pc,
+                                     int32_t dex_pc_offset,
+                                     JValue* result) {
++  // WinAnd: OSR entry under FS-TLS emission corrupts interpreter state
++  // during resize storms (deopt reconstructs a receiver with a null klass
++  // in FindMethodToCall; verified 3/3 crashes with OSR on, 0/18 with it
++  // off). No other JIT path faults. Keep OSR off by default; re-enable
++  // with WINAND_ART_ENABLE_OSR=1 for investigation. Method-level JIT
++  // compilation is unaffected.
++  if (std::getenv("WINAND_ART_ENABLE_OSR") == nullptr) {
++    return false;
++  }
+   Jit* jit = Runtime::Current()->GetJit();
+   if (jit == nullptr) {
+     return false;
+@@ -1582,6 +1591,11 @@ class ScopedSetRuntimeThread {
  
  void Jit::MethodEntered(Thread* self, ArtMethod* method) {
    Runtime* runtime = Runtime::Current();

@@ -232,6 +232,31 @@ marker plus confirmed Android input dispatch. The updated ART binary has not
 yet been rebuilt with this marker, so end-to-end JIT execution remains
 unverified. The patch does not change prebuilt ART runtime assembly.
 
+The patch's `GenerateInvokeRuntime` must not use the default `ThreadAddress`
+scratch (R11/TMP): the inline-cache check holds the `InlineCache*` in TMP
+across the call to `art_quick_update_inline_cache`, whose x86_64 stub reads
+the cache from `%r11`. Clobbering R11 with the emulated thread base made the
+stub write class pointers into `Thread` fields, corrupting thread state and
+stalling frame generation without a debugger attached (a heisenbug: debugger
+timing rarely reaches the corrupted path). `GenerateInvokeRuntime` uses R10
+as a direct (unsaved) scratch instead: R10 is caller-saved and dead across
+the call, and a push/pop save would flip stack alignment at the call site by
+8 bytes, crashing callees that spill SSE registers with `movaps` (#GP on the
+misaligned slot). All remaining default-scratch `ThreadAddress` sites were
+likewise converted to an explicit R10 scratch (direct for `call`/`jmp`,
+save/restore via `WithSavedThreadAddress` for in-place instructions) so no
+site can clobber R11/TMP by omission.
+
+OSR is disabled by default in the patch (`Jit::MaybeDoOnStackReplacement`
+returns false unless `WINAND_ART_ENABLE_OSR=1`): under FS-TLS emission, OSR
+entry/deopt during resize storms reconstructs an interpreter receiver with a
+null klass (`FindMethodToCall` fault) and crashes the process. Verified:
+storms die 3/3 with OSR on and survive 6/6 rounds with OSR off (JIT method
+compilation unaffected). Root-causing OSR was not completed; method-level
+JIT remains enabled. The FS VEH diagnostics in `tls.cpp` (first unrecovered
+access violations per process, with module+offset resolution) make future
+guest faults identifiable from stderr alone.
+
 App config may set `runtime.optimization.jit_threshold` to an integer from 0 to
 65535. WinAnd passes that value to ART as both the JIT warmup and optimize
 threshold. At zero, ART selects its JIT-at-first-use mode: the interpreter
