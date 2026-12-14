@@ -27,7 +27,11 @@ public:
                 SoftwareFrame& frame, std::wstring& error);
     void Reset(JavaVmSession& vm) noexcept;
     void ReleaseSurface(JavaVmSession& vm) noexcept;
+    // On success, drawn_width/drawn_height receive the size actually
+    // rendered (may differ from the requested size while a resize drag
+    // is still settling; see Draw()).
     bool DrawHardware(JavaVmSession& vm, std::uint32_t width, std::uint32_t height,
+                      std::uint32_t& drawn_width, std::uint32_t& drawn_height,
                       std::wstring& error);
 
 private:

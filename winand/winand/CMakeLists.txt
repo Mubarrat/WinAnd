@@ -35,7 +35,6 @@ target_include_directories(winand PRIVATE
 
 target_link_libraries(winand PRIVATE
     winand_common_static
-    winandsys_ipc_static
     advapi32
     bcrypt
     shell32

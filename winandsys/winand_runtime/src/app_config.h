@@ -20,12 +20,16 @@ enum class AppOptimizationMode {
 };
 
 struct AppOptimization {
-    // AOT on by default: a verified app OAT is generated in the background
-    // after the first frame on a cache miss and used compiled on later
-    // launches, at no startup cost. JIT is opt-in ("jit": true): measured
-    // default-on JIT slows cold startup several-fold under emulation
-    // (framework init/method compilation through guest-TLS/VEH paths),
-    // delaying the first window far beyond the interpreted path.
+    // AOT on by default (verified app OAT, generated in the background
+    // after the first frame on a cache miss). JIT is OFF by default:
+    // repeated live launches show an intermittent startup deadlock
+    // (~15% of launches, window never appears) that occurs only with
+    // the JIT thread pool present -- interpreted and AOT-only modes
+    // never reproduced it across dozens of launches. Captured stalls
+    // show SuspendAll/barrier waits with threads blocked in monitor
+    // and class-linker lock acquisition during startup class loading.
+    // Explicit "jit": true re-enables it. Under a debugger any JIT is
+    // downgraded unless explicitly configured (see art_bridge).
     bool aot = true;
     bool jit = false;
     bool jit_explicit = false;  // config set "jit" explicitly (beats debugger downgrade)

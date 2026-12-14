@@ -55,6 +55,8 @@ EXPORTS
     winand_register_guest_jit_code_range
     winand_unregister_guest_jit_code_range
     winand_is_guest_code_range
+    winand_guest_fs_recovery_count
+    winand_reinstall_guest_fs
     dup
     dup2
     dup3

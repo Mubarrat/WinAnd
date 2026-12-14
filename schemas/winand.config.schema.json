@@ -43,7 +43,7 @@
         "optimization": {
           "type": "object",
           "additionalProperties": false,
-          "description": "ART compilation controls. Default: AOT on (verified app OAT cache; generated in the background after the first frame on a miss, compiled app methods on later launches). JIT is opt-in because default-on JIT measurably slows cold startup under emulation. Set mode to \"interpreted\" or aot to false to opt out of AOT; set jit=true (optionally jit_threshold) to enable JIT.",
+          "description": "ART compilation controls. Defaults enable AOT (verified app OAT cache; generated in the background after the first frame on a miss, compiled app methods on later launches) with JIT off: JIT-on intermittently deadlocks during startup class loading (window may never appear). Set \"jit\": true to opt in. Set mode to \"interpreted\" to disable all compilation.",
           "properties": {
             "mode": {
               "type": "string",
@@ -61,8 +61,8 @@
             },
             "jit": {
               "type": "boolean",
-              "default": false,
-              "description": "Enable ART JIT compilation for app methods (-Xwinand-app-jit). Opt-in: default-on JIT slows cold startup under emulation."
+              "default": true,
+              "description": "Enable ART JIT compilation for app methods (-Xwinand-app-jit). Downgraded automatically under a debugger unless set explicitly."
             },
             "jit_threshold": {
               "type": "integer",

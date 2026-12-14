@@ -23,7 +23,11 @@
 #include <imm.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <timeapi.h>
 #include <wrl/client.h>
+
+#include <chrono>
+#include <numeric>
 
 namespace winand::framework {
 namespace {
@@ -51,6 +55,7 @@ public:
 
     explicit NativeHost(Session& session) : session_(session) {}
     ~NativeHost() {
+        StopFramePacer();
         if (handle) ::DestroyWindow(handle);
         if (worker_.joinable()) {
             RequestStop();
@@ -60,12 +65,41 @@ public:
         if (icon_) DestroyIcon(icon_);
     }
 
+    // Android desktop shows the app label as the window title. The
+    // packaged EXE carries it in the version resource (FileDescription,
+    // written from the manifest label at app-build time); fall back to
+    // ProductName, then the file stem.
+    static std::wstring VersionString(const wchar_t* path, const wchar_t* name) {
+        DWORD handle = 0;
+        const DWORD size = GetFileVersionInfoSizeW(path, &handle);
+        if (!size) return {};
+        std::vector<wchar_t> buffer(size);
+        if (!GetFileVersionInfoW(path, handle, size, buffer.data())) return {};
+        struct Trans { WORD language; WORD codepage; };
+        Trans* trans = nullptr;
+        UINT trans_size = 0;
+        if (!VerQueryValueW(buffer.data(), L"\\VarFileInfo\\Translation",
+                            reinterpret_cast<void**>(&trans), &trans_size) ||
+            !trans || trans_size < sizeof(Trans))
+            return {};
+        wchar_t query[128]{};
+        swprintf_s(query, L"\\StringFileInfo\\%04x%04x\\%s", trans->language, trans->codepage, name);
+        wchar_t* value = nullptr;
+        UINT value_size = 0;
+        if (!VerQueryValueW(buffer.data(), query, reinterpret_cast<void**>(&value), &value_size) ||
+            !value || !value_size)
+            return {};
+        return {value, value_size};
+    }
+
     HRESULT InitializeWindow(const wchar_t* executable) {
         UINT icon_resource = 0;
         PrivateExtractIconsW(executable, 0, 256, 256, &icon_, &icon_resource, 1, LR_DEFAULTCOLOR);
         if (!icon_)
             ExtractIconExW(executable, 0, &icon_, nullptr, 1);
-        const auto title = std::filesystem::path(executable).stem().wstring();
+        auto title = VersionString(executable, L"FileDescription");
+        if (title.empty()) title = VersionString(executable, L"ProductName");
+        if (title.empty()) title = std::filesystem::path(executable).stem().wstring();
         if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, window_class, &module_))
             return HRESULT_FROM_WIN32(::GetLastError());
@@ -107,13 +141,14 @@ public:
         height_ = static_cast<UINT>(area.bottom);
         if (FAILED(result = CreateChain(width_, height_, swap_chain_)) ||
             FAILED(result = DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&composition_))) ||
-            FAILED(result = composition_->CreateTargetForHwnd(handle, TRUE, &target_)) ||
-            FAILED(result = composition_->CreateVisual(&visual_)) ||
-            FAILED(result = visual_->SetContent(swap_chain_.Get())) ||
+            FAILED(result = composition_->CreateTargetForHwnd(handle, TRUE, &target_)))
+            return result;
+        if (FAILED(result = composition_->CreateVisual(&visual_)))
+            return result;
+        if (FAILED(result = visual_->SetContent(swap_chain_.Get())) ||
             FAILED(result = target_->SetRoot(visual_.Get())) ||
             FAILED(result = composition_->Commit()))
             return result;
-
         visible_chain_ = swap_chain_.Get();
         AttachSurface();
         return S_OK;
@@ -136,6 +171,7 @@ public:
             error = L"Cannot initialize DirectComposition for the Android application window.";
             return graphics;
         }
+        StartFramePacer();
         MSG message{};
         int message_result = 0;
         while (!closed_) {
@@ -150,6 +186,7 @@ public:
             DispatchMessageW(&message);
         }
         RequestStop();
+        StopFramePacer();
         if (worker_.joinable()) worker_.join();
         {
             std::lock_guard lock(work_mutex_);
@@ -208,6 +245,76 @@ private:
         item.has_surface = surface != nullptr;
         if (surface) item.surface = *surface;
         QueueWork(std::move(item));
+    }
+
+    // Dynamic frame pacing: tick sources feed one deduplicated pending
+    // frame request (PendingFrameRequest), so any number of sources
+    // firing at the same moment collapses to a single frame request:
+    //   * one pacer thread per attached monitor, ticking at that
+    //     monitor's own refresh period;
+    //   * input devices and resizes, via the existing immediate wake
+    //     path (QueueWork -> session_.Wake()).
+    // Pacers run on their own threads, never the UI thread, so frame
+    // generation and guest relayout stay off the window message loop:
+    // Win32 input/resize handling never waits on Android frame work.
+    // All sources stop while the window is minimized or hidden.
+    static std::vector<UINT> MonitorPeriodsMs() {
+        std::vector<UINT> periods;
+        EnumDisplayMonitors(nullptr, nullptr,
+            [](HMONITOR monitor, HDC, LPRECT, LPARAM value) -> BOOL {
+                MONITORINFOEXW info{sizeof(info)};
+                if (!GetMonitorInfoW(monitor, &info)) return TRUE;
+                DEVMODEW mode{};
+                mode.dmSize = sizeof(mode);
+                if (EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+                    mode.dmDisplayFrequency > 1) {
+                    const UINT period = 1000 / static_cast<UINT>(mode.dmDisplayFrequency);
+                    reinterpret_cast<std::vector<UINT>*>(value)->push_back(
+                        (std::clamp)(period, 4u, 50u));
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&periods));
+        if (periods.empty()) periods.push_back(16);
+        return periods;
+    }
+
+    void StartFramePacer() {
+        ::timeBeginPeriod(1);
+        for (const UINT period : MonitorPeriodsMs())
+            pacers_.emplace_back([this, period] { FramePacerLoop(period); });
+    }
+
+    void StopFramePacer() {
+        pacer_stop_.store(true, std::memory_order_release);
+        for (auto& pacer : pacers_)
+            if (pacer.joinable()) pacer.join();
+        pacers_.clear();
+        ::timeEndPeriod(1);
+    }
+
+    void RefreshFramePacers() {
+        // Display topology/refresh changed: rebuild the source set.
+        StopFramePacer();
+        pacer_stop_.store(false, std::memory_order_release);
+        StartFramePacer();
+    }
+
+    void FramePacerLoop(UINT period_ms) {
+        using namespace std::chrono;
+        const auto period = milliseconds(period_ms);
+        auto next_tick = steady_clock::now();
+        while (!pacer_stop_.load(std::memory_order_acquire)) {
+            next_tick += period;
+            const auto now = steady_clock::now();
+            if (next_tick <= now) next_tick = now + period;
+            // Source gating: tick only while the window is revealed and
+            // not minimized. Input/resize wakes travel the existing
+            // wake path and do not depend on the pacers.
+            if (runtime_ready_ && window_visible_ && !minimized_ && !stop_requested_)
+                RequestFrame();
+            std::this_thread::sleep_until(next_tick);
+        }
     }
 
     void RequestFrame() {
@@ -306,22 +413,25 @@ private:
                         if (active) render = true;
                         break;
                     case WorkKind::Surface:
-                        if (has_surface) session_.Surface(nullptr);
-                        has_surface = item.has_surface;
-                        surface_changed = has_surface;
-                        // Never resize the visible chain. Prepare the next size on
-                        // the spare and publish it only after a complete frame.
-                        if (has_surface && !surface_width) {
-                            DXGI_SWAP_CHAIN_DESC1 initial{};
-                            if (SUCCEEDED(swap_chain_->GetDesc1(&initial))) {
-                                surface_width = initial.Width;
-                                surface_height = initial.Height;
-                            }
+                        // Detach only on genuine surface removal. A resize
+                        // keeps the engine surface alive: destroying and
+                        // recreating it per drag step is the main source
+                        // of resize lag/jitter (HWUI EGL recreation per
+                        // step, first frame after each resize missed).
+                        if (!item.has_surface) {
+                            if (has_surface) session_.Surface(nullptr);
+                            has_surface = false;
+                            surface_width = surface_height = 0;
+                            break;
                         }
-                        if (has_surface && (surface_width != item.surface.width ||
-                                            surface_height != item.surface.height)) {
-                            // Several size messages can precede a single frame.
-                            // Reuse an unpublished target until the UI accepts it.
+                        has_surface = true;
+                        surface_changed = true;
+                        if (surface_width != item.surface.width ||
+                            surface_height != item.surface.height) {
+                            // Prepare the next size on the spare chain and
+                            // publish it only after a complete frame. The
+                            // spare is reused across consecutive drag
+                            // steps until the UI publishes it.
                             const bool rotate = visible_chain_ == swap_chain_.Get();
                             auto& target = rotate ? spare : swap_chain_;
                             const auto status = target
@@ -334,14 +444,12 @@ private:
                                 break;
                             }
                             if (rotate) swap_chain_.Swap(spare);
-                        }
-                        if (has_surface) {
-                            item.surface.dxgi_swap_chain = swap_chain_.Get();
                             surface_width = item.surface.width;
                             surface_height = item.surface.height;
                         }
-                        if (has_surface) session_.Surface(&item.surface);
-                        if (has_surface) render = true;
+                        item.surface.dxgi_swap_chain = swap_chain_.Get();
+                        session_.Surface(&item.surface);
+                        render = true;
                         break;
                     }
                 }
@@ -368,6 +476,15 @@ private:
                     SetWorkerFailure(ERROR_INVALID_DATA,
                         L"The Android engine returned an invalid frame buffer.");
                     break;
+                }
+                // Stale-size frame (drawn before the latest resize landed):
+                // presenting it now would show offset/clipped content for
+                // one frame. Drop it and pump again; the next frame is
+                // drawn at the current size. This is the offset-then-fix
+                // artifact class.
+                if (frame.width != surface_width || frame.height != surface_height) {
+                    if (session_.SupportsWake()) RequestFrame();
+                    continue;
                 }
                 {
                     std::lock_guard lock(work_mutex_);
@@ -470,6 +587,7 @@ private:
     void OnDpiChanged(CWnd window, UINT, UINT, const RECT& bounds) {
         SetWindowPos(window.handle, nullptr, bounds.left, bounds.top,
             bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        RefreshFramePacers();
     }
 
     void OnSize(CWnd, UINT type, int width, int height) {
@@ -487,13 +605,26 @@ private:
         if (id == 1 && !minimized_) RequestFrame();
     }
 
+    // Android desktop semantics: the window shows immediately (blank
+    // background) once the runtime is ready; real content replaces it when
+    // the first frame presents. The host applies no reveal animation of
+    // its own: presentation follows exactly what the app draws (its
+    // splash/startup frames included). Show-only (no Present/Commit) to
+    // avoid blocking the UI thread on the composition engine; the swap
+    // chain's default buffer shows as the blank.
+    void RevealWindow() {
+        if (window_visible_ || minimized_ || !handle) return;
+        Window().Show(SW_SHOWNORMAL);
+        UpdateWindow(handle);
+        window_visible_ = true;
+        std::fprintf(stderr, "[WinAnd host] Window shown (awaiting first Android frame)\n");
+        std::fflush(stderr);
+    }
+
     void OnRuntimeEvent(CWnd, UINT event) {
         if (event == runtime_ready_event) {
             runtime_ready_ = true;
-            if (!session_.SupportsWake() && !SetTimer(handle, 1, 16, nullptr)) {
-                SetWorkerFailure(GetLastError() ? static_cast<int>(GetLastError()) : ERROR_INVALID_FUNCTION,
-                    L"Cannot start the software frame timer.");
-            }
+            RevealWindow();
             return;
         }
         if (event == runtime_failed_event) {
@@ -538,12 +669,23 @@ private:
         }
         if (!result_) {
             if (can_present) {
-                auto presented = swap_chain_->Present(resize_pending_ ? 0 : 1, 0);
-                if (SUCCEEDED(presented))
-                    presented = PublishFrame(frame.format == WinAndPixelFormatV1::CompositionBackBuffer,
-                                             frame.height);
                 const bool current_size = frame.width == width_ && frame.height == height_ &&
                     frame.width == requested_width_ && frame.height == requested_height_;
+                HRESULT presented = S_OK;
+                if (current_size) {
+                    // The guest already drew at the requested size: publish
+                    // the resized chain first so this very Present shows
+                    // the new size (no one-frame-stale live resize).
+                    presented = PublishFrame(frame.format == WinAndPixelFormatV1::CompositionBackBuffer,
+                                             frame.height);
+                    if (SUCCEEDED(presented))
+                        presented = swap_chain_->Present(0, 0);
+                } else {
+                    presented = swap_chain_->Present(resize_pending_ ? 0 : 1, 0);
+                    if (SUCCEEDED(presented))
+                        presented = PublishFrame(frame.format == WinAndPixelFormatV1::CompositionBackBuffer,
+                                                 frame.height);
+                }
                 if (FAILED(presented)) result_ = presented;
                 if (SUCCEEDED(presented) && resize_pending_ && !current_size) {
                     std::fprintf(stderr, "[WinAnd host] Presented live resize %ux%u at native scale\n",
@@ -565,6 +707,8 @@ private:
                         Window().Show(SW_SHOWNORMAL);
                         UpdateWindow(handle);
                         window_visible_ = true;
+                        std::fprintf(stderr, "[WinAnd host] Window shown with first Android frame\n");
+                        std::fflush(stderr);
                     }
                 }
             }
@@ -599,7 +743,8 @@ private:
     HRESULT PublishFrame(bool direct_gpu, UINT buffer_height) {
         // The window can grow again while HWUI draws. Flip about the actual
         // buffer edge and let the client clip it, keeping one pixel per pixel.
-        if (visible_chain_ == swap_chain_.Get() && direct_gpu == visual_flipped_ &&
+        if (visible_chain_ == swap_chain_.Get() &&
+            direct_gpu == visual_flipped_ &&
             (!direct_gpu || transform_height_ == buffer_height)) return S_OK;
         D2D_MATRIX_3X2_F transform{};
         transform.m11 = 1.0f;
@@ -758,6 +903,8 @@ private:
     Session& session_;
     std::thread worker_;
     std::thread wake_worker_;
+    std::vector<std::thread> pacers_;
+    std::atomic<bool> pacer_stop_{false};
     std::atomic<HWND> event_window_{nullptr};
     std::mutex work_mutex_;
     std::condition_variable work_ready_;

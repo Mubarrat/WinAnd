@@ -24,6 +24,7 @@ function(winand_add_common target_name)
     target_link_libraries(${target_name}
         PUBLIC
             advapi32
+            bcrypt
     )
 endfunction()
 

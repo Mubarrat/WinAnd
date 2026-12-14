@@ -2184,6 +2184,65 @@ int RunBroker(const std::filesystem::path& runtime_directory) {
                 if (received == DesktopTransportResult::Success) {
                     response.status = ERROR_NOT_FOUND;
                     const auto task = binder_state.desktop_state.FindTask(request.task_id);
+                    if (request.kind == DesktopRequestKind::QueryRunningTask) {
+                        // Single-instance query from a launching process: the
+                        // package name travels in the text field. Focus the
+                        // existing task so the reply (and the user's window)
+                        // reflects it, then report it via TaskState below.
+                        std::string package_name;
+                        bool ascii = request.text_length > 0;
+                        for (uint32_t i = 0; ascii && i < request.text_length; ++i) {
+                            const auto ch = request.text[i];
+                            if (ch == 0 || ch >= 128) ascii = false;
+                            else package_name.push_back(static_cast<char>(ch));
+                        }
+                        if (ascii) {
+                            if (const auto running = binder_state.desktop_state
+                                    .FindTaskForPackage(package_name, 0, request.display_id)) {
+                                binder_state.desktop_state.SetFocusedTask(
+                                    running->task_id, running->generation);
+                                response.task_id = running->task_id;
+                                response.status = ERROR_SUCCESS;
+                            }
+                        }
+                    } else if (request.kind == DesktopRequestKind::RegisterRunningTask) {
+                        // Single-instance announcement: create a task owned
+                        // by this client for the package named in `text`.
+                        // Removed automatically on client disconnect via
+                        // remove_process -> DesktopState::RemoveClient.
+                        std::string package_name;
+                        bool ascii = request.text_length > 0;
+                        for (uint32_t i = 0; ascii && i < request.text_length; ++i) {
+                            const auto ch = request.text[i];
+                            if (ch == 0 || ch >= 128) ascii = false;
+                            else package_name.push_back(static_cast<char>(ch));
+                        }
+                        if (ascii) {
+                            // Race-free check-and-register (broker loop is
+                            // single-threaded): a task owned by another
+                            // client means an instance is already running.
+                            const auto existing = binder_state.desktop_state
+                                .FindTaskForPackage(package_name, 0, request.display_id);
+                            if (existing && existing->client_id != desktop_channel.client_id()) {
+                                binder_state.desktop_state.SetFocusedTask(
+                                    existing->task_id, existing->generation);
+                                response.task_id = existing->task_id;
+                                response.status = ERROR_ALREADY_EXISTS;
+                            } else {
+                                DesktopTaskSpec spec{};
+                                spec.client_id = desktop_channel.client_id();
+                                spec.display_id = request.display_id;
+                                spec.user_id = 0;
+                                spec.package_name = package_name;
+                                spec.task_affinity = package_name;
+                                spec.activity_component = package_name + "/.MainActivity";
+                                if (const auto created = binder_state.desktop_state.CreateTask(spec)) {
+                                    response.task_id = created->task_id;
+                                    response.status = ERROR_SUCCESS;
+                                }
+                            }
+                        }
+                    } else
                     if (request.kind == DesktopRequestKind::Input) {
                         if (task && task->client_id == desktop_channel.client_id() &&
                             task->display_id == request.display_id) {
@@ -2223,7 +2282,7 @@ int RunBroker(const std::filesystem::path& runtime_directory) {
                         response.kind != DesktopEventKind::Input &&
                         response.kind != DesktopEventKind::TaskClosed) {
                         response.kind = DesktopEventKind::TaskState;
-                        if (const auto updated = binder_state.desktop_state.FindTask(request.task_id)) {
+                        if (const auto updated = binder_state.desktop_state.FindTask(response.task_id)) {
                             response.generation = updated->generation;
                             response.bounds = updated->bounds;
                             response.windowing_mode = updated->windowing_mode;

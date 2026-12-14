@@ -82,6 +82,8 @@ bool valid_request_kind(DesktopRequestKind kind) noexcept {
     case DesktopRequestKind::FocusTask:
     case DesktopRequestKind::SetVisibility:
     case DesktopRequestKind::CloseTask:
+    case DesktopRequestKind::QueryRunningTask:
+    case DesktopRequestKind::RegisterRunningTask:
         return true;
     }
     return false;

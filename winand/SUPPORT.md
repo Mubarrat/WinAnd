@@ -220,9 +220,13 @@ Native preparation shows progress per library. It uses up to half the logical
 CPUs, with at least one worker. The build budgets 3 GiB of available physical
 RAM per worker and reserves 2 GiB for the host when possible.
 
-`winand app build` prepares native plans for x86-64 APK libraries.
-CMake stages `winand_native_prep.exe` and `llvm-objdump.exe` beside
-`winand.exe`. Set `WINAND_LLVM_OBJDUMP` to use a specific executable.
+`winand app build` prepares native plans for x86-64 APK libraries with
+the bundled `winand_native_prep.exe` (its plan modes need no winandsys
+runtime); `WINAND_NATIVE_PREP` overrides the bundled tool. No winandsys
+runtime DLLs are staged beside `winand.exe`. Set `WINAND_LLVM_OBJDUMP`
+to use a specific executable. App-bundle capture runs implicitly during
+package build when a staged system root (and its sibling runtime bridge)
+is available; set `WINAND_CAPTURE_APP_BUNDLE=0` to opt out.
 The build embeds the translated image and packed binary plans in the EXE.
 At packaged startup, the runtime verifies these records, stages supported
 application ELF libraries and plans, and loads them through the existing ELF

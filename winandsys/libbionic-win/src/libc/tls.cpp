@@ -8,8 +8,10 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -64,7 +66,8 @@ std::mutex modules_mutex;
 std::map<uint64_t, Module> modules;
 uint64_t next_module = 1;
 std::once_flag guest_fs_probe_once;
-bool guest_fs_hardware = false;
+bool guest_fs_hardware = false;  // wrfsbase faults or is not preserved: never install
+bool guest_fs_writable = false;  // wrfsbase executes + readback works (may not survive switches)
 using Destructor = void (BIONIC_CALL *)(void*);
 struct Registration {
     Destructor callback;
@@ -108,6 +111,9 @@ alignas(16) thread_local uintptr_t guest_slots[art_thread_base_slot + 1]{};
 thread_local unsigned guest_fs_depth;
 thread_local unsigned guest_gs_translation_depth;
 thread_local uintptr_t guest_native_fs_base;
+// Process-wide count of level-2 VEH guest-TLS recoveries (see the
+// bug-reporting comment in recover_guest_tls_load).
+std::atomic<unsigned long long> guest_fs_recoveries{0};
 
 LONG CALLBACK recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
     const auto& fault = *pointers->ExceptionRecord;
@@ -134,6 +140,31 @@ LONG CALLBACK recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
                             &cpu.R12, &cpu.R13, &cpu.R14, &cpu.R15};
     const unsigned destination = ((instruction[3] >> 3) & 7) | ((instruction[1] & 4) << 1);
     if (destination == 4) return EXCEPTION_CONTINUE_SEARCH;
+    // Level-2 recovery is a last resort and must never be silent: report
+    // every hit (throttled). In hardware-FS mode any hit means the OS reset
+    // a preserved FS base, which is a bug worth filing.
+    const auto hit = guest_fs_recoveries.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (hit <= 16 || hit % 1024 == 0) {
+        if (hit <= 16)
+            std::fprintf(stderr,
+                "[WinAnd FS] VEH recovery #%llu: rip=%#llx offset=%#llx hardware_fs=%d writable_fs=%d\n",
+                hit, static_cast<unsigned long long>(cpu.Rip),
+                static_cast<unsigned long long>(offset),
+                guest_fs_hardware ? 1 : 0, guest_fs_writable ? 1 : 0);
+        else
+            std::fprintf(stderr, "[WinAnd FS] VEH recoveries so far: %llu\n", hit);
+        std::fflush(stderr);
+        ::OutputDebugStringA("[WinAnd FS] VEH guest TLS recovery (last-resort handler)\n");
+    }
+    if (guest_fs_writable && guest_slots[0]) {
+        // FS was reset by a kernel transition/thread switch: reinstall the
+        // guest base and retry the faulting instruction against real
+        // memory. Subsequent accesses are free until the next reset, so
+        // this collapses per-access emulation traps to per-reset reinstalls.
+        winand_write_fs(guest_slots[0]);
+        if (winand_read_fs() == guest_slots[0])
+            return EXCEPTION_CONTINUE_EXECUTION;
+    }
     *registers[destination] = guest_slots[offset / sizeof(uintptr_t)];
     cpu.Rip += 9;
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -168,12 +199,19 @@ bool probe_guest_fs_hardware() noexcept {
     volatile LONG have_original = 0;
     volatile LONG changed = 0;
     volatile LONG preserved = 0;
+    volatile LONG writable = 0;
     __try {
         __try {
             original = winand_read_fs();
             have_original = 1;
             winand_write_fs(probe_base);
             changed = 1;
+            // Writable = wrfsbase executes and reads back immediately, even
+            // if Windows zeroes FS on the next context/kernel switch. An
+            // opportunistic install then serves guest FS accesses until
+            // the next reset (reinstalled by the VEH recovery), instead of
+            // faulting on every access.
+            writable = winand_read_fs() == probe_base;
             // A zero return means no other thread was scheduled, so this did
             // not test whether Windows preserves the FS base on a switch.
             const BOOL switched = SwitchToThread();
@@ -184,6 +222,7 @@ bool probe_guest_fs_hardware() noexcept {
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+    guest_fs_writable = writable != 0;
     return preserved != 0;
 }
 
@@ -198,6 +237,20 @@ LONG winand_recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
     return recover_guest_tls_load(pointers);
 }
 
+unsigned long long winand_guest_fs_recovery_count(void) {
+    return guest_fs_recoveries.load(std::memory_order_relaxed);
+}
+
+// Reinstalls the guest FS base if a kernel transition reset it. Called from
+// guest-syscall dispatch paths so compiled guest code resumes with a valid
+// FS instead of faulting on its next TLS access. Cheap when FS is intact
+// (one rdfsbase + compare).
+void winand_reinstall_guest_fs(void) {
+    if (guest_fs_depth && guest_fs_writable && guest_slots[0] &&
+        winand_read_fs() != guest_slots[0])
+        winand_write_fs(guest_slots[0]);
+}
+
 int winand_enter_guest_fs(uintptr_t* previous) {
     if (!previous) return -1;
     if (!guest_slots[0]) {
@@ -210,7 +263,10 @@ int winand_enter_guest_fs(uintptr_t* previous) {
     }
     static const StackGuardRecovery recovery;
     if (!recovery.handler) return -1;
-    if (winand_guest_fs_hardware_available()) {
+    if (winand_guest_fs_hardware_available() || guest_fs_writable) {
+        // Install opportunistically: even when Windows does not preserve
+        // the user FS base across switches, guest FS accesses hit real
+        // memory until the next reset (the VEH recovery reinstalls).
         if (!set_guest_fs(guest_slots[0], previous)) return -1;
         if (!guest_fs_depth) guest_native_fs_base = *previous;
     } else {
@@ -228,11 +284,12 @@ void android_reset_stack_guards() {
 
 void winand_leave_guest_fs(uintptr_t previous) {
     --guest_fs_depth;
-    if (winand_guest_fs_hardware_available()) winand_write_fs(previous);
+    if (winand_guest_fs_hardware_available() || guest_fs_writable)
+        winand_write_fs(previous);
 }
 
 void winand_restore_native_fs_for_exit(void) {
-    if (winand_guest_fs_hardware_available() && guest_fs_depth)
+    if ((winand_guest_fs_hardware_available() || guest_fs_writable) && guest_fs_depth)
         winand_write_fs(guest_native_fs_base);
     guest_fs_depth = 0;
     guest_gs_translation_depth = 0;
@@ -288,7 +345,8 @@ int winand_guest_arch_prctl(int operation, uintptr_t argument) {
             return 0;
         case set_fs:
             if (guest_fs_depth && argument == guest_slots[0]) {
-                if (winand_guest_fs_hardware_available()) winand_write_fs(argument);
+                if (winand_guest_fs_hardware_available() || guest_fs_writable)
+                    winand_write_fs(argument);
                 return 0;
             }
             errno = 95;

@@ -40,6 +40,10 @@ bool DisableProfiledImportCache() noexcept {
 std::mutex syscall_traps_mutex;
 std::set<uintptr_t> syscall_traps;
 
+// Provided by libbionic-win: reinstalls the guest FS base after a kernel
+// transition reset it (no-op when FS is intact or unavailable).
+extern "C" void winand_reinstall_guest_fs(void);
+
 LONG CALLBACK HandleGuestSyscall(EXCEPTION_POINTERS* exception) {
     if (exception->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION)
         return EXCEPTION_CONTINUE_SEARCH;
@@ -50,6 +54,7 @@ LONG CALLBACK HandleGuestSyscall(EXCEPTION_POINTERS* exception) {
     }
     const auto result = winand_guest_raw_syscall(
         cpu.Rax, cpu.Rdi, cpu.Rsi, cpu.Rdx, cpu.R10, cpu.R8, cpu.R9);
+    winand_reinstall_guest_fs();
     cpu.Rax = static_cast<uint64_t>(result);
     cpu.Rip += 2;
     cpu.Rcx = cpu.Rip;
@@ -70,6 +75,7 @@ extern "C" int64_t DispatchDirectGuestSyscall(uint64_t* registers) noexcept {
     const auto result = winand_guest_raw_syscall(
         static_cast<int64_t>(registers[14]), registers[8], registers[9], registers[12],
         registers[5], registers[7], registers[6]);
+    winand_reinstall_guest_fs();
     registers[4] = registers[15]; // SYSCALL clobbers R11 with the original flags.
     registers[13] = registers[16] + 2; // Resume after the two-byte syscall in the 7-byte site.
     return result;

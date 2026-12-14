@@ -258,6 +258,20 @@ void DesktopState::RemoveClient(uint32_t client_id) {
     }
 }
 
+std::optional<DesktopTaskSnapshot> DesktopState::FindTaskForPackage(
+    const std::string& package_name, uint32_t user_id, uint32_t display_id) const {
+    if (!valid_identity(package_name)) return std::nullopt;
+    std::lock_guard lock(mutex_);
+    std::optional<DesktopTaskSnapshot> newest;
+    for (const auto& [id, task] : tasks_) {
+        static_cast<void>(id);
+        if (task.display_id != display_id || task.user_id != user_id ||
+            task.package_name != package_name) continue;
+        if (!newest || task.z_order > newest->z_order) newest = task;
+    }
+    return newest;
+}
+
 std::optional<DesktopTaskSnapshot> DesktopState::FindTask(uint64_t task_id) const {
     std::lock_guard lock(mutex_);
     const auto found = tasks_.find(task_id);

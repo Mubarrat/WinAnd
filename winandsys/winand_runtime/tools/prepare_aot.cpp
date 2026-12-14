@@ -1434,24 +1434,44 @@ int wmain(int argc, wchar_t **argv) {
             return 0;
         }
         if (argc >= 5 && std::wstring_view(argv[1]) == L"capture-bundle") {
-            // capture-bundle <system-root> <framework-out> <app-out> <lib-count> <libs...>
+            // capture-bundle <system-root> <framework-out> <app-out>
+            //   [--bridge <winand_art_bridge.dll>] <lib-count> <libs...>
+            // The bridge is resolved from --bridge when supplied, else from
+            // WINAND_BRIDGE_DLL, else beside this tool (winandsys bin layout).
+            std::uint32_t count_index = 5;
+            fs::path bridge;
+            if (argc >= 8 && std::wstring_view(argv[5]) == L"--bridge") {
+                bridge = argv[6];
+                count_index = 7;
+            }
             std::uint32_t count = 0;
-            Need(ParseCount(argv[5], 4096, count) &&
-                     static_cast<std::uint64_t>(6) + count == static_cast<std::uint64_t>(argc),
+            Need(static_cast<std::uint32_t>(argc) > count_index &&
+                     ParseCount(argv[count_index], 4096, count) &&
+                     static_cast<std::uint64_t>(count_index + 1) + count == static_cast<std::uint64_t>(argc),
                  "invalid app library count for capture-bundle");
             std::vector<const wchar_t*> libs;
             libs.reserve(count);
-            for (std::uint32_t i = 0; i < count; ++i) libs.push_back(argv[6 + i]);
+            for (std::uint32_t i = 0; i < count; ++i) libs.push_back(argv[count_index + 1 + i]);
             // Load the bridge dynamically: linking it would cycle with the
             // guest-unwinder prepared-plan target that also uses this tool.
             using CaptureFn = int (WINAPI*)(const wchar_t*, const wchar_t*, const wchar_t*,
                 std::uint32_t, const wchar_t* const*, wchar_t*, std::uint32_t);
-            wchar_t bridge_path[32768]{};
-            Need(::GetModuleFileNameW(nullptr, bridge_path,
-                     static_cast<DWORD>(std::size(bridge_path))) > 0,
-                 "cannot locate the ART bridge DLL");
-            const fs::path module_dir = fs::path(bridge_path).parent_path();
-            HMODULE handle = ::LoadLibraryW((module_dir / L"winand_art_bridge.dll").c_str());
+            if (bridge.empty()) {
+                wchar_t configured[32768]{};
+                const auto length = ::GetEnvironmentVariableW(L"WINAND_BRIDGE_DLL",
+                                                              configured,
+                                                              static_cast<DWORD>(std::size(configured)));
+                if (length && length < std::size(configured)) bridge = fs::path(std::wstring_view(configured, length));
+            }
+            if (bridge.empty()) {
+                wchar_t bridge_path[32768]{};
+                Need(::GetModuleFileNameW(nullptr, bridge_path,
+                         static_cast<DWORD>(std::size(bridge_path))) > 0,
+                     "cannot locate the ART bridge DLL");
+                bridge = fs::path(bridge_path).parent_path() / L"winand_art_bridge.dll";
+            }
+            HMODULE handle = ::LoadLibraryExW(bridge.c_str(), nullptr,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
             Need(handle != nullptr, "cannot load winand_art_bridge.dll for bundle capture");
             const auto capture = reinterpret_cast<CaptureFn>(
                 ::GetProcAddress(handle, "WinAndCaptureBundleV1"));

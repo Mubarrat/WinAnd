@@ -184,6 +184,9 @@ staged separately under `build/winand/winandsys/aosp-tools/linux-x86/` for use
 from WSL; Windows does not execute this Linux binary. By default, ART starts in interpreter mode.
 
 The patched runtime can opt into app JIT with `runtime.optimization.jit`.
+JIT-on intermittently deadlocks during startup class loading (the window
+may never appear; interpreted and AOT-only launches did not reproduce it),
+so JIT is off by default and AOT remains the default compiled path.
 `runtime.optimization.jit_threshold` optionally sets ART's warmup and optimize
 thresholds together (an integer from 0 to 65535); when omitted, ART keeps its
 own defaults. At zero, ART's JIT-at-first-use mode compiles synchronously from

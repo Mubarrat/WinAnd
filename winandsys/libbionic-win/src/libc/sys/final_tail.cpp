@@ -1,3 +1,4 @@
+#include "futex.h"
 #include "libc/errno.h"
 #include "libc/malloc.h"
 #include "libc/stdio.h"
@@ -23,23 +24,19 @@ extern "C" BIONIC_CALL int bionic__Fork(void) {
     errno = 38;
     return -1;
 }
+// __futex_wait/__futex_wake MUST share the guest_futex queue with raw
+// FUTEX_WAIT/FUTEX_WAKE syscalls: guest code mixes both paths (ART's own
+// futex syscalls vs libstdc++ condition_variable via these wrappers), and
+// separate queues lose wakeups across the boundary (deadlock).
 extern "C" BIONIC_CALL int bionic___futex_wait(void* address, uint32_t expected, const bionic_timespec* timeout) {
-    (void)timeout;
     if (!address) { errno = 14; return -1; }
-    volatile uint32_t current = *static_cast<volatile uint32_t*>(address);
-    if (current != expected) { errno = 11; return -1; }
-    // No futex queue backing; block briefly via WaitOnAddress when possible.
-    uint32_t expected_copy = expected;
-    const BOOL waited = WaitOnAddress(address, &expected_copy, sizeof(expected_copy),
-                                      timeout ? static_cast<DWORD>(timeout->tv_sec * 1000 + timeout->tv_nsec / 1000000) : INFINITE);
-    if (!waited && GetLastError() == ERROR_TIMEOUT) { errno = 110; return -1; }
-    return 0;
+    return guest_futex(static_cast<uint32_t*>(address), 0 /* FUTEX_WAIT */,
+                       expected, reinterpret_cast<uintptr_t>(timeout), nullptr, 0);
 }
 extern "C" BIONIC_CALL int bionic___futex_wake(void* address, int wake_all) {
     if (!address) { errno = 14; return -1; }
-    if (wake_all) WakeByAddressAll(address);
-    else WakeByAddressSingle(address);
-    return 0;
+    return guest_futex(static_cast<uint32_t*>(address), 1 /* FUTEX_WAKE */,
+                       wake_all ? INT32_MAX : 1, 0, nullptr, 0);
 }
 extern "C" BIONIC_CALL int* __h_errno_location(void);
 extern "C" BIONIC_CALL int bionic_res_query(const char* name, int rrclass, int rrtype, unsigned char* answer, int answer_len);

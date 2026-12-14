@@ -21,10 +21,10 @@ struct AppBundleLibrary {
     std::vector<char> syscall_image;  // .winand-syscalls.elf (may be empty)
 };
 
-// Captures an app bundle (canonical pre-initializer snapshots of the given
-// APK native libraries at the app arena base) by restoring the prebuilt
-// staging framework bundle and capturing only the APK libraries. Returns
-// empty when no staged system or capture tool is available (caller falls
-// back to pristine loading); throws on capture failure.
+// Implicitly captures an app bundle during package build using the
+// bundled preparation tool when a staged system root is available.
+// Set WINAND_CAPTURE_APP_BUNDLE=0 to opt out. Returns empty when
+// capture is unavailable (caller falls back to pristine loading);
+// throws on capture failure once attempted.
 std::vector<char> CaptureAppBundle(std::span<const AppBundleLibrary> libraries);
 }

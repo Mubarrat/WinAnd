@@ -569,9 +569,16 @@ bool ArtSoftwareRenderer::Render(JavaVmSession& vm, std::uint32_t width,
 }
 
 bool ArtSoftwareRenderer::DrawHardware(JavaVmSession& vm, std::uint32_t width,
-                                       std::uint32_t height, std::wstring& error) {
+                                       std::uint32_t height,
+                                       std::uint32_t& drawn_width,
+                                       std::uint32_t& drawn_height,
+                                       std::wstring& error) {
+    drawn_width = drawn_height = 0;
     SoftwareFrame unused;
-    return Draw(vm, width, height, unused, error, true);
+    if (!Draw(vm, width, height, unused, error, true)) return false;
+    drawn_width = surface_width_;
+    drawn_height = surface_height_;
+    return true;
 }
 
 bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint32_t height,
@@ -624,7 +631,20 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
         if (FailOnJavaException(env, L"View.invalidate", error)) return false;
     }
 
-    if (!hardware && !Resize(vm, width, height, error)) return false;
+    // Resize tracking (hardware path): recreate the HWUI surface
+    // immediately at the requested size so content relayouts and
+    // redraws at the new size on this very frame -- the guest content
+    // tracks the window continuously during a drag (like Android live
+    // resize). The host drops any frame still reporting the old size
+    // instead of presenting it offset, and the previous presented
+    // frame stretches via composition until the correctly-sized frame
+    // lands (one frame later at most).
+    if (hardware && surface_ && (surface_width_ != width || surface_height_ != height))
+        ReleaseSurface(vm);
+    const std::uint32_t draw_width = width;
+    const std::uint32_t draw_height = height;
+
+    if (!hardware && !Resize(vm, draw_width, draw_height, error)) return false;
 
     const auto* table = *static_cast<void***>(env);
     using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
@@ -644,14 +664,14 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
         "([IIIIIII)V") : nullptr;
     const int exact_mode = 0x40000000;
     JValue measure_arguments[2]{};
-    measure_arguments[0].value.i = static_cast<int>(width);
+    measure_arguments[0].value.i = static_cast<int>(draw_width);
     measure_arguments[1].value.i = exact_mode;
     const auto call_static_int = reinterpret_cast<CallStaticInt>(table[131]);
     const int width_spec = make_spec
         ? call_static_int(env, measure_spec, make_spec, measure_arguments) : 0;
     if (FailOnJavaException(env, L"View.MeasureSpec.makeMeasureSpec(width)", error))
         return false;
-    measure_arguments[0].value.i = static_cast<int>(height);
+    measure_arguments[0].value.i = static_cast<int>(draw_height);
     measure_arguments[1].value.i = exact_mode;
     const int height_spec = make_spec
         ? call_static_int(env, measure_spec, make_spec, measure_arguments) : 0;
@@ -663,20 +683,17 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
     if (measure) CallVoid(env, decor_view_, measure, measure_call);
     if (FailOnJavaException(env, L"View.measure", error)) return false;
     JValue layout_call[4]{};
-    layout_call[2].value.i = static_cast<int>(width);
-    layout_call[3].value.i = static_cast<int>(height);
+    layout_call[2].value.i = static_cast<int>(draw_width);
+    layout_call[3].value.i = static_cast<int>(draw_height);
     if (layout) CallVoid(env, decor_view_, layout, layout_call);
     if (FailOnJavaException(env, L"View.layout", error)) return false;
     if (hardware) {
         // Surface's HWUI context owns the RenderNode and HardwareRenderer.
         // EGL consumes the host back buffer instead of dequeuing Bitmap pixels.
+        // (Surface recreation for settled size changes already happened
+        // above; remaining size mismatch draws into the existing surface.)
         auto* surface_class = FindClass(env, "android/view/Surface");
         if (!surface_class || !draw) return false;
-        if (surface_ && (surface_width_ != width || surface_height_ != height)) {
-            // Size changed without a detach: recreate so HWUI drops its
-            // EGL surface and rebinds to the resized host back buffer.
-            ReleaseSurface(vm);
-        }
         if (!surface_) {
             using New = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
             const auto create = reinterpret_cast<New>(table[30]);
@@ -687,8 +704,8 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
             if (FailOnJavaException(env, L"SurfaceTexture", error) || !texture) return false;
             surface_texture_ = vm.NewGlobalReference(texture);
             auto* resize = GetMethod(env, texture_class, "setDefaultBufferSize", "(II)V");
-            args[0].value.i = width;
-            args[1].value.i = height;
+            args[0].value.i = static_cast<int>(draw_width);
+            args[1].value.i = static_cast<int>(draw_height);
             if (resize) CallVoid(env, texture, resize, args);
             if (FailOnJavaException(env, L"setDefaultBufferSize", error) || !resize) return false;
             init = GetMethod(env, surface_class, "<init>", "(Landroid/graphics/SurfaceTexture;)V");
@@ -697,8 +714,8 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
             if (FailOnJavaException(env, L"Surface", error) || !surface) return false;
             surface_ = vm.NewGlobalReference(surface);
             if (!surface_ || !surface_texture_) return false;
-            surface_width_ = width;
-            surface_height_ = height;
+            surface_width_ = draw_width;
+            surface_height_ = draw_height;
         }
         auto* lock = GetMethod(env, surface_class, "lockHardwareCanvas", "()Landroid/graphics/Canvas;");
         auto* canvas = lock ? CallObject(env, surface_, lock, nullptr) : nullptr;

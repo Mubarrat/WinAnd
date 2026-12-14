@@ -1,10 +1,13 @@
 #include "libc/pthread.h"
 #include "libc/time/clock.h"
+#include "libc/sys/futex.h"
 
 #include <Windows.h>
 #include <atomic>
 #include <bit>
 #include <limits>
+// Must come last: it #undefs errno and redefines it to the guest TLS slot.
+#include "libc/errno.h"
 
 namespace {
 
@@ -47,6 +50,32 @@ static_assert(sizeof(pthread_rwlockattr_t) == 8 && alignof(pthread_rwlockattr_t)
 static_assert(sizeof(pthread_barrierattr_t) == 4 && alignof(pthread_barrierattr_t) == 4);
 static_assert(sizeof(pthread_key_t) == 4 && alignof(pthread_key_t) == 4);
 
+// All guest synchronization MUST use the single guest_futex queue: ART
+// mixes raw FUTEX syscalls with libstdc++ condition variables (which
+// land here), and separate WaitOnAddress queues lose wakeups across the
+// boundary. 64-bit words wait on their low 32 bits; every state change
+// alters the low word, and callers recheck the full word after waking.
+// Returns 0=woken, 1=timeout/value-changed (recheck), -1=error.
+int WaitWord(const void* address, uint32_t expected, DWORD timeout_ms) {
+    bionic_timespec timeout{};
+    const bionic_timespec* pointer = nullptr;
+    if (timeout_ms != INFINITE) {
+        timeout.tv_sec = timeout_ms / 1000;
+        timeout.tv_nsec = static_cast<decltype(timeout.tv_nsec)>((timeout_ms % 1000) * 1000000);
+        pointer = &timeout;
+    }
+    const int result = guest_futex(const_cast<uint32_t*>(static_cast<const uint32_t*>(address)),
+                                   0 /* FUTEX_WAIT */, expected,
+                                   reinterpret_cast<uintptr_t>(pointer), nullptr, 0);
+    if (result == 0) return 0;
+    return (errno == 110 || errno == 11) ? 1 : -1;
+}
+
+void WakeWord(const void* address, bool all) {
+    guest_futex(const_cast<uint32_t*>(static_cast<const uint32_t*>(address)),
+                1 /* FUTEX_WAKE */, all ? INT32_MAX : 1, 0, nullptr, 0);
+}
+
 int mutex_lock(pthread_mutex_t* mutex, bool try_only, int clock = CLOCK_REALTIME,
                 const bionic_timespec* deadline = nullptr) {
     const auto type = mutex->__private[0];
@@ -75,8 +104,7 @@ int mutex_lock(pthread_mutex_t* mutex, bool try_only, int clock = CLOCK_REALTIME
         if (!bionic::valid_deadline(deadline)) return kInvalid;
         const DWORD timeout = bionic::wait_milliseconds(clock, deadline);
         if (timeout == 0) return kTimedOut;
-        if (!WaitOnAddress(&owner_word, &expected, sizeof(expected), timeout) &&
-            GetLastError() != ERROR_TIMEOUT) return kInvalid;
+        if (WaitWord(&owner_word, static_cast<uint32_t>(expected), timeout) < 0) return kInvalid;
     }
 }
 
@@ -174,7 +202,7 @@ int pthread_mutex_unlock(pthread_mutex_t* mutex) {
     }
     if (--mutex->__private[2] == 0) {
         owner.store(0, std::memory_order_release);
-        WakeByAddressSingle(&owner_word);
+        WakeWord(&owner_word, false);
     }
     return 0;
 }
@@ -247,8 +275,9 @@ int pthread_cond_clockwait(pthread_cond_t* cond, pthread_mutex_t* mutex, int clo
                 result = kTimedOut;
                 break;
             }
-            if (WaitOnAddress(&sequence, &expected, sizeof(expected), timeout)) break;
-            if (GetLastError() != ERROR_TIMEOUT) {
+            const int wait = WaitWord(&sequence, static_cast<uint32_t>(expected), timeout);
+            if (wait == 0) break;
+            if (wait < 0) {
                 result = kInvalid;
                 break;
             }
@@ -279,7 +308,7 @@ int pthread_cond_signal(pthread_cond_t* cond) {
     if (cond->__private[0] == kDestroyed) return kInvalid;
     auto& sequence = cond->__private[1];
     std::atomic_ref(sequence).fetch_add(1, std::memory_order_relaxed);
-    WakeByAddressSingle(&sequence);
+    WakeWord(&sequence, false);
     return 0;
 }
 
@@ -287,7 +316,7 @@ int pthread_cond_broadcast(pthread_cond_t* cond) {
     if (cond->__private[0] == kDestroyed) return kInvalid;
     auto& sequence = cond->__private[1];
     std::atomic_ref(sequence).fetch_add(1, std::memory_order_relaxed);
-    WakeByAddressAll(&sequence);
+    WakeWord(&sequence, true);
     return 0;
 }
 
@@ -303,16 +332,16 @@ int pthread_once(pthread_once_t* once, void (BIONIC_CALL *init_routine)(void)) {
                 init_routine();
             } catch (...) {
                 state.store(kPending, std::memory_order_release);
-                WakeByAddressAll(once);
+                WakeWord(once, true);
                 throw;
             }
             state.store(kComplete, std::memory_order_release);
-            WakeByAddressAll(once);
+            WakeWord(once, true);
             return 0;
         }
         if (expected == kComplete) return 0;
         if (expected != kRunning) return kInvalid;
-        WaitOnAddress(once, &expected, sizeof(expected), INFINITE);
+        WaitWord(once, static_cast<uint32_t>(expected), INFINITE);
     }
 }
 
@@ -388,11 +417,11 @@ int pthread_barrier_wait(pthread_barrier_t* barrier) {
     } while (true);
 
     if (last) {
-        WakeByAddressAll(&state_word);
+        WakeWord(&state_word, true);
     } else {
         auto expected = state.load(std::memory_order_acquire);
         while ((static_cast<uint64_t>(expected) >> 32) == generation) {
-            WaitOnAddress(&state_word, &expected, sizeof(expected), INFINITE);
+            WaitWord(&state_word, static_cast<uint32_t>(expected), INFINITE);
             expected = state.load(std::memory_order_acquire);
         }
     }
@@ -428,7 +457,7 @@ int pthread_spin_lock(pthread_spinlock_t* lock) {
             YieldProcessor();
         }
         int64_t locked = 1;
-        WaitOnAddress(&lock->__private, &locked, sizeof(locked), INFINITE);
+        WaitWord(&lock->__private, static_cast<uint32_t>(locked), INFINITE);
     }
 }
 
@@ -438,6 +467,6 @@ int pthread_spin_unlock(pthread_spinlock_t* lock) {
             expected, 0, std::memory_order_release, std::memory_order_relaxed)) {
         return expected == kDestroyed ? kInvalid : kPermissionDenied;
     }
-    WakeByAddressSingle(&lock->__private);
+    WakeWord(&lock->__private, false);
     return 0;
 }

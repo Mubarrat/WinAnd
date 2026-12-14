@@ -26,7 +26,9 @@
 #include "libc/sys/system_properties.h"
 #include "libc/stdlib.h"
 #include "libc/tls.h"
+#include "winand/desktop_transport.hpp"
 #include "winand/dl_backend.h"
+#include "winand/runtime_namespace.h"
 
 #include <algorithm>
 #include <array>
@@ -2719,6 +2721,9 @@ struct ArtSession {
     std::unique_ptr<winand::runtime::ArtSoftwareRenderer> software_renderer;
     std::unique_ptr<winand::runtime::ArtInputDispatcher> input_dispatcher;
     std::optional<PendingAppOat> pending_app_oat;
+    // Kept alive for the process lifetime so the broker keeps this
+    // instance registered as the running app (single-instance query).
+    std::optional<winand::ipc::BrokerLease> single_instance_lease;
     std::shared_ptr<std::atomic_bool> app_oat_cancel;
     std::thread app_oat_worker;
     bool app_oat_worker_started = false;
@@ -2792,6 +2797,97 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
         } else {
             RecordDiagnostic(L"app.launch.metadata.missing", L"app.launch.metadata", L"warning",
                 L"Neither the package launch metadata nor the executable version resource supplies a package ID and launcher Activity.");
+        }
+        // Single-instance query: ask the NT-namespace broker whether this
+        // package is already running under this runtime. A hit focuses the
+        // existing task (broker side) and this process exits without
+        // booting a second VM. Fail-open: broker unavailable proceeds.
+        if (!app_identity.package_id.empty()) {
+            try {
+                const std::filesystem::path runtime_folder(guest->runtime_folder);
+                auto lease = winand::ipc::BrokerLease::Connect(runtime_folder,
+                    runtime_folder / L"winandsys.exe");
+                winand::ipc::DesktopRequestRecord query;
+                query.kind = winand::ipc::DesktopRequestKind::QueryRunningTask;
+                query.display_id = 0;
+                const auto& package = app_identity.package_id;
+                if (package.size() <= winand::ipc::desktop_transport_text_capacity) {
+                    query.text_length = static_cast<uint32_t>(package.size());
+                    std::copy(package.begin(), package.end(), query.text.begin());
+                    auto& transport = lease.desktop_transport();
+                    const auto sent = transport.SendRequest(query, 3000);
+                    RecordDiagnostic(L"app.launch.single_instance_query", L"app.launch",
+                        L"information",
+                        L"Single-instance query for " + package + L" sent status=" +
+                        std::to_wstring(static_cast<int>(sent)));
+                    if (sent == winand::ipc::DesktopTransportResult::Success) {
+                        winand::ipc::DesktopEventRecord reply;
+                        const auto received = transport.ReceiveEvent(reply, 3000);
+                        RecordDiagnostic(L"app.launch.single_instance_reply", L"app.launch",
+                            L"information",
+                            L"Single-instance reply status=" +
+                            std::to_wstring(static_cast<int>(received)) +
+                            L" kind=" + std::to_wstring(static_cast<int>(reply.kind)) +
+                            L" win32=" + std::to_wstring(reply.status) +
+                            L" task=" + std::to_wstring(reply.task_id));
+                        if (received == winand::ipc::DesktopTransportResult::Success &&
+                            reply.kind == winand::ipc::DesktopEventKind::TaskState &&
+                            reply.status == ERROR_SUCCESS && reply.task_id) {
+                            RecordDiagnostic(L"app.launch.already_running", L"app.launch",
+                                L"information",
+                                L"Package " + package +
+                                L" is already running (task " +
+                                std::to_wstring(reply.task_id) +
+                                L"); focusing the existing instance instead of starting another.");
+                            return Fail(error, capacity,
+                                L"This app is already running; the existing window was focused.",
+                                ERROR_ALREADY_EXISTS);
+                        }
+                        // Miss: announce ourselves as the running instance
+                        // so later launches find us. The lease stays alive
+                        // in the session; the broker removes the task when
+                        // this process disconnects.
+                        winand::ipc::DesktopRequestRecord registration;
+                        registration.kind = winand::ipc::DesktopRequestKind::RegisterRunningTask;
+                        registration.display_id = 0;
+                        registration.text_length = query.text_length;
+                        registration.text = query.text;
+                        if (transport.SendRequest(registration, 3000) ==
+                            winand::ipc::DesktopTransportResult::Success) {
+                            winand::ipc::DesktopEventRecord announced;
+                            if (transport.ReceiveEvent(announced, 3000) ==
+                                    winand::ipc::DesktopTransportResult::Success &&
+                                announced.task_id) {
+                                // ERROR_ALREADY_EXISTS replies keep kind=Rejected
+                                // (TaskState fill runs only on SUCCESS).
+                                if (announced.status == ERROR_ALREADY_EXISTS) {
+                                    RecordDiagnostic(L"app.launch.already_running", L"app.launch",
+                                        L"information",
+                                        L"Package " + package +
+                                        L" was registered by another instance (task " +
+                                        std::to_wstring(announced.task_id) +
+                                        L") during launch; exiting.");
+                                    return Fail(error, capacity,
+                                        L"This app is already running; the existing window was focused.",
+                                        ERROR_ALREADY_EXISTS);
+                                }
+                                if (announced.status == ERROR_SUCCESS) {
+                                    RecordDiagnostic(L"app.launch.instance_registered", L"app.launch",
+                                        L"information",
+                                        L"Registered as the running instance of " + package +
+                                        L" (task " + std::to_wstring(announced.task_id) + L").");
+                                    runtime->single_instance_lease = std::move(lease);
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (const std::exception& failure) {
+                RecordDiagnostic(L"app.launch.single_instance_query_failed", L"app.launch",
+                    L"warning",
+                    L"Single-instance broker query failed; continuing launch: " +
+                    winand::decode_text(failure.what()));
+            }
         }
         const auto android = BridgeDirectory() / L"android";
         const auto staged = system / L"apex/com.android.art/lib64/libart.so";
@@ -3246,16 +3342,22 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
         render_error.clear();
         if (runtime.direct) {
             const auto before = runtime.graphics_bridge->swaps();
+            std::uint32_t drawn_width = 0;
+            std::uint32_t drawn_height = 0;
             const bool drawn = runtime.software_renderer->DrawHardware(*runtime.vm,
-                runtime.surface->width, runtime.surface->height, render_error);
+                runtime.surface->width, runtime.surface->height,
+                drawn_width, drawn_height, render_error);
             if (drawn && runtime.graphics_bridge->WaitForSwap(before, std::chrono::milliseconds(500))) {
                 runtime.direct_failures = 0;
-                *frame = {nullptr, 0, runtime.surface->width, runtime.surface->height, 0,
+                // Report the size actually rendered (may lag the requested
+                // size while a resize drag settles; the host drops
+                // stale-size frames instead of presenting them offset).
+                *frame = {nullptr, 0, drawn_width, drawn_height, 0,
                           WinAndPixelFormatV1::CompositionBackBuffer};
                 RecordDiagnostic(L"app.frame.rendered", L"activity.render", L"information",
                     L"HWUI direct frame " + std::to_wstring(runtime.graphics_bridge->swaps()) +
-                    L" at " + std::to_wstring(runtime.surface->width) + L"x" +
-                    std::to_wstring(runtime.surface->height) +
+                    L" at " + std::to_wstring(drawn_width) + L"x" +
+                    std::to_wstring(drawn_height) +
                     L" readbacks=" + std::to_wstring(runtime.graphics_bridge->readbacks()) +
                     L"; Activity generation " + std::to_wstring(runtime.vm->activity_generation()) +
                     L"; doFrameCount=" + std::to_wstring(runtime.choreographer_frame_count) +

@@ -1,10 +1,33 @@
 #include "libc/semaphore.h"
+#include "libc/sys/futex.h"
 #include "libc/time/clock.h"
 
 #include <atomic>
 #include "libc/errno.h"
 
 namespace {
+
+// Single guest_futex queue (see pthread/sync.cpp): returns 0=woken,
+// 1=timeout/value-changed, -1=error.
+int WaitWord(const void* address, uint32_t expected, DWORD timeout_ms) {
+    bionic_timespec timeout{};
+    const bionic_timespec* pointer = nullptr;
+    if (timeout_ms != INFINITE) {
+        timeout.tv_sec = timeout_ms / 1000;
+        timeout.tv_nsec = static_cast<decltype(timeout.tv_nsec)>((timeout_ms % 1000) * 1000000);
+        pointer = &timeout;
+    }
+    const int result = guest_futex(const_cast<uint32_t*>(static_cast<const uint32_t*>(address)),
+                                   0 /* FUTEX_WAIT */, expected,
+                                   reinterpret_cast<uintptr_t>(pointer), nullptr, 0);
+    if (result == 0) return 0;
+    return (errno == 110 || errno == 11) ? 1 : -1;
+}
+
+void WakeWord(const void* address, bool all) {
+    guest_futex(const_cast<uint32_t*>(static_cast<const uint32_t*>(address)),
+                1 /* FUTEX_WAKE */, all ? INT32_MAX : 1, 0, nullptr, 0);
+}
 
 static_assert(sizeof(sem_t) == 16 && alignof(sem_t) == 4);
 constexpr unsigned kDestroyed = 0x80000000;
@@ -28,8 +51,7 @@ int acquire(sem_t* sem, bool try_only, int clock, const bionic_timespec* deadlin
         if (!bionic::valid_deadline(deadline)) return fail(22);
         const DWORD timeout = bionic::wait_milliseconds(clock, deadline);
         if (timeout == 0) return fail(110);
-        if (!WaitOnAddress(&sem->count, &previous, sizeof(previous), timeout) &&
-            GetLastError() != ERROR_TIMEOUT) return fail(22);
+        if (WaitWord(&sem->count, previous, timeout) < 0) return fail(22);
         previous = count.load(std::memory_order_relaxed);
     }
 }
@@ -64,7 +86,7 @@ int sem_post(sem_t* sem) {
         if (previous == SEM_VALUE_MAX) return fail(75);
     } while (!count.compare_exchange_weak(previous, previous + 1, std::memory_order_release,
                                           std::memory_order_relaxed));
-    WakeByAddressSingle(&sem->count);
+    WakeWord(&sem->count, false);
     return 0;
 }
 

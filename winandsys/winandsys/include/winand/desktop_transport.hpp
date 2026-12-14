@@ -24,6 +24,15 @@ enum class DesktopRequestKind : uint16_t {
     FocusTask,
     SetVisibility,
     CloseTask,
+    // Ask the broker whether a task for the package named in `text` is
+    // already running under this runtime. Success reply (TaskState) means
+    // yes (and the existing task has been focused); NOT_FOUND means no.
+    QueryRunningTask,
+    // Register this process as the running instance of the package named
+    // in `text` (single-instance announcement at launch). The broker
+    // creates a task owned by this client; it is removed automatically
+    // when the client disconnects.
+    RegisterRunningTask,
 };
 
 enum class DesktopInputKind : uint16_t {

@@ -210,6 +210,10 @@ add_custom_command(TARGET winand_native_prep POST_BUILD
         "${WINAND_BUNDLED_OBJDUMP}"
         "$<TARGET_FILE_DIR:winand_native_prep>/llvm-objdump.exe"
     VERBATIM)
+# The prep tool is bundled with the CLI: its plan modes need no winandsys
+# runtime. Only capture-bundle loads the ART bridge, resolved explicitly
+# from the runtime layout at capture time. No runtime DLLs are staged
+# beside winand.exe.
 add_custom_target(winand_package_tools
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:winand>"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -258,20 +262,10 @@ if(WINAND_ANDROID_UNWIND_ARCHIVE)
         VERBATIM)
     add_custom_target(winand_guest_unwinder_aot DEPENDS "${guest_unwinder_tls}")
     add_dependencies(winand_art_bridge winand_guest_unwinder_aot)
-    # winand_native_prep's capture-bundle mode loads the ART bridge from its
-    # own directory and finds the guest unwinder under android/ there.
+    # Explicit capture-bundle use loads the ART bridge from
+    # winand_native_prep's own (winandsys bin) directory, where the guest
+    # unwinder is already staged under android/.
     add_custom_command(TARGET winand_package_tools POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:winand>/android"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "$<TARGET_FILE:winand_art_bridge>" "$<TARGET_FILE_DIR:winand>/winand_art_bridge.dll"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "$<TARGET_FILE:libbionic-win>" "$<TARGET_FILE_DIR:winand>/libbionic-win.dll"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "$<TARGET_FILE:winand_framework>" "$<TARGET_FILE_DIR:winand>/winand_framework.dll"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${guest_unwinder}" "$<TARGET_FILE_DIR:winand>/android/libwinand-unwind.so"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${guest_unwinder_tls}" "$<TARGET_FILE_DIR:winand>/android/libwinand-unwind.so.winand-tls.bin"
         DEPENDS "${guest_unwinder}" "${guest_unwinder_tls}"
         VERBATIM)
 endif()

@@ -69,6 +69,9 @@ public:
     bool RemoveTask(uint64_t task_id, uint64_t expected_generation);
     void RemoveClient(uint32_t client_id);
     std::optional<DesktopTaskSnapshot> FindTask(uint64_t task_id) const;
+    // Newest (highest z-order) task for a package, if one is running.
+    std::optional<DesktopTaskSnapshot> FindTaskForPackage(
+        const std::string& package_name, uint32_t user_id, uint32_t display_id) const;
     std::vector<DesktopTaskSnapshot> Snapshot(
         std::optional<uint32_t> display_id = std::nullopt) const;
 

@@ -2254,12 +2254,17 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
     }
     char interpreted[] = "-Xint";
     char app_jit[] = "-Xwinand-app-jit";
+    // Give a contended class initializer time to release its thin lock before
+    // ART suspends the owner for inflation. Each retry checks for suspension
+    // and yields. Windows SwitchToThread can return immediately.
+    char thin_lock_spins[] = "-XX:MaxSpinsBeforeThinLockInflation=8192";
     std::string jit_threshold_option;
     std::string jit_warmup_threshold_option;
     if (app && app->jit_compilation) {
         if (!SetGuestEnvironment("WINAND_ART_EMIT_FS_TLS", "1"))
             return L"ART JIT could not enable WinAnd guest TLS code generation.";
         options.push_back({app_jit, nullptr});
+        options.push_back({thin_lock_spins, nullptr});
         if (app->jit_threshold) {
             jit_threshold_option = "-Xjitthreshold:" + std::to_string(*app->jit_threshold);
             options.push_back({jit_threshold_option.data(), nullptr});

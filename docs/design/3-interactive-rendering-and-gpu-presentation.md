@@ -22,6 +22,33 @@ Activity frame over an icon splash. The HWND is shown after its first software
 frame has been presented; the app icon remains in the normal title-bar and
 taskbar slots.
 
+Window reveal follows Android desktop semantics without any host-invented
+animation: the window is shown blank (swap-chain background) as soon as the
+runtime is ready, and the first presented frame replaces the blank. The
+native host deliberately applies no scale/fade/expand reveal of its own;
+presentation follows exactly what the app draws, splash/startup frames
+included.
+
+Frame pacing is source-driven and asynchronous. Tick sources are: one
+pacer thread per attached monitor ticking at that monitor's own refresh
+period, plus immediate wakes from input devices and resizes. All sources
+feed a single deduplicated pending-frame request, so simultaneous ticks
+collapse to one frame. Pacers run off the UI thread and stop while the
+window is minimized or hidden; guest relayout and drawing happen on the
+runtime worker, so Win32 never waits on Android frame work. Resizes
+publish the new chain before presenting the first correctly-sized frame
+(no one-frame-stale live resize). In AOSP, the activity-open animation is a
+WindowManager/SurfaceFlinger feature: `SurfaceAnimationRunner` (system
+server) evaluates the window animation per vsync and applies
+matrix/alpha/crop to the activity's animation leash via
+`SurfaceControl.Transaction` (`WindowAnimationSpec.apply`). WinAnd runs no
+guest system server and its broker SurfaceComposer service does not yet
+apply leash transactions, so no Android-computed transform exists to apply.
+Driving the host visual from Android leash transactions is the scoped
+follow-up if system animations are required; it belongs to the
+SurfaceControl transaction channel below, not to host-side animation
+inventions.
+
 Android 17 source confirms the missing boundary: attached
 `ViewRootImpl.updateBlastSurfaceIfNeeded()` creates or updates a
 `BLASTBufferQueue` against its `SurfaceControl` during traversal. WinAnd's

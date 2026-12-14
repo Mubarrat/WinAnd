@@ -441,8 +441,24 @@ SyscallSitesResult SyscallSites(Bytes image, std::span<const Segment> segments, 
 
 } // namespace
 
+fs::path NativePrepTool() {
+    wchar_t configured[32768]{};
+    const auto length = GetEnvironmentVariableW(L"WINAND_NATIVE_PREP",
+                                                configured,
+                                                static_cast<DWORD>(std::size(configured)));
+    if (length && length < std::size(configured)) {
+        const fs::path tool(std::wstring_view(configured, length));
+        if (!fs::is_regular_file(tool))
+            throw std::runtime_error("WINAND_NATIVE_PREP does not identify an existing file");
+        return tool;
+    }
+    const auto bundled = ExecutableDirectory() / L"winand_native_prep.exe";
+    if (fs::is_regular_file(bundled)) return bundled;
+    throw std::runtime_error("winand_native_prep.exe is missing beside winand.exe; set WINAND_NATIVE_PREP to an explicit path");
+}
+
 std::vector<char> PrepareApkTls(Bytes image) {
-    const auto planner = ExecutableDirectory() / L"winand_native_prep.exe";
+    const auto planner = NativePrepTool();
     const TemporaryFile snapshot(fs::temp_directory_path());
     struct GeneratedFiles {
         const fs::path& input;
@@ -596,9 +612,14 @@ std::optional<fs::path> ResolveCaptureSystemRoot(const fs::path& exe_dir) {
 
 std::vector<char> CaptureAppBundle(std::span<const AppBundleLibrary> libraries) {
     if (libraries.empty()) return {};
-    const auto planner = ExecutableDirectory() / L"winand_native_prep.exe";
-    std::error_code ec;
-    if (!fs::is_regular_file(planner, ec)) return {};
+    wchar_t enabled[16]{};
+    const auto enabled_length = GetEnvironmentVariableW(L"WINAND_CAPTURE_APP_BUNDLE",
+                                                        enabled,
+                                                        static_cast<DWORD>(std::size(enabled)));
+    if (enabled_length && enabled_length < std::size(enabled) &&
+        std::wstring_view(enabled, enabled_length) == L"0")
+        return {};
+    const auto planner = NativePrepTool();
     const auto system_root = ResolveCaptureSystemRoot(ExecutableDirectory());
     if (!system_root) return {};
     const TemporaryDirectory directory;
@@ -615,11 +636,16 @@ std::vector<char> CaptureAppBundle(std::span<const AppBundleLibrary> libraries) 
         lib_paths.push_back(path.wstring());
     }
     const auto app_out = directory.path() / L"app-bundle.bin";
+    // Resolve the ART bridge from the explicit runtime layout that owns
+    // the staged system tree (sibling bin/ directory). The bundled prep
+    // tool itself does not require winandsys DLLs beside winand.exe.
+    const auto bridge = system_root->parent_path() / L"bin" / L"winand_art_bridge.dll";
     // "-" selects app-only capture: restore the prebuilt staging
     // framework-bundle.bin instead of recapturing the framework per app.
     std::vector<std::wstring> args{
         L"capture-bundle", system_root->wstring(), L"-",
-        app_out.wstring(), std::to_wstring(lib_paths.size())};
+        app_out.wstring(), L"--bridge", bridge.wstring(),
+        std::to_wstring(lib_paths.size())};
     args.insert(args.end(), lib_paths.begin(), lib_paths.end());
     Decode(planner, args);
     const PackageFile bundle(app_out);
