@@ -62,6 +62,12 @@ struct Mapping {
     std::shared_ptr<struct SectionView> shared_view;
 };
 
+struct PublishedCodeRange {
+    uint64_t begin;
+    uint64_t end;
+    uint64_t generation;
+};
+
 struct SectionView {
     explicit SectionView(void* value) : base(value) {}
     ~SectionView() { if (base) UnmapViewOfFile(base); }
@@ -70,12 +76,16 @@ struct SectionView {
 
 std::mutex mapping_mutex;
 std::map<uintptr_t, Mapping> mappings;
+std::map<uint64_t, std::vector<PublishedCodeRange>> published_code_ranges;
 std::map<const void*, std::vector<bionic::vfs::MappingRegion>> loaded_images;
 std::map<std::pair<uint64_t, uint64_t>, int64_t> deferred_file_truncates;
 using GuestJitTranslator = int (*)(void*, void*, size_t);
 std::atomic<GuestJitTranslator> guest_jit_translator{nullptr};
 
 bool currently_executable(uintptr_t start, size_t length);
+uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t length,
+                                   bool require_executable, bool apply_final_protection,
+                                   DWORD final_protection);
 
 // WUGE: process-wide monotonic source for executable generations. Every
 // publish/unpublish takes the next value, so a stale translation can never
@@ -108,6 +118,8 @@ void assign_guest_memory_identity(Mapping& mapping) {
 
 void bump_exec_generation(Mapping& mapping) {
     if (!mapping.executable) return;
+    if (mapping.jit_backing_object)
+        published_code_ranges.erase(mapping.jit_backing_object);
     const uint64_t generation =
         next_exec_generation.fetch_add(1, std::memory_order_relaxed);
     mapping.exec_generation = generation;
@@ -124,6 +136,7 @@ void bump_exec_generation(Mapping& mapping) {
 
 uint64_t bump_object_exec_generation(uint64_t object_id, bool published) {
     if (!object_id) return 0;
+    if (!published) published_code_ranges.erase(object_id);
     const uint64_t generation =
         next_exec_generation.fetch_add(1, std::memory_order_relaxed);
     for (auto& [base, mapping] : mappings) {
@@ -238,6 +251,26 @@ bool object_is_published(uint64_t object_id) {
     return false;
 }
 
+bool object_range_is_published(uint64_t object_id, uint64_t begin, uint64_t length,
+                               uint64_t generation) {
+    if (!object_id || !length || length > (std::numeric_limits<uint64_t>::max)() - begin)
+        return false;
+    const auto ranges = published_code_ranges.find(object_id);
+    if (ranges == published_code_ranges.end()) return false;
+    const uint64_t end = begin + length;
+    return std::ranges::any_of(ranges->second, [&](const PublishedCodeRange& range) {
+        return range.generation == generation && begin >= range.begin && end <= range.end;
+    });
+}
+
+void discard_unmapped_code_object_ranges(uint64_t object_id) {
+    if (!object_id) return;
+    const bool still_mapped = std::ranges::any_of(mappings, [&](const auto& entry) {
+        return entry.second.jit_backing_object == object_id;
+    });
+    if (!still_mapped) published_code_ranges.erase(object_id);
+}
+
 void initialize_exec_generation(Mapping& mapping) {
     if (!mapping.executable) return;
     if (mapping.jit_backing_object) {
@@ -254,7 +287,10 @@ void initialize_exec_generation(Mapping& mapping) {
     }
     mapping.exec_generation =
         next_exec_generation.fetch_add(1, std::memory_order_relaxed);
-    mapping.jit_published = true;
+    // An executable mapping has an identity and generation, but that alone
+    // does not mean its bytes have passed through WUGE translation. Only an
+    // explicit successful publication may make a new generation queryable.
+    mapping.jit_published = false;
 }
 
 uint64_t exec_generation_locked(uintptr_t address) {
@@ -909,6 +945,7 @@ int munmap(void* address, size_t length) {
     if (!release(mapping)) return fail(memory_error(GetLastError()));
     Mapping released = std::move(mapping);
     mappings.erase(entry);
+    discard_unmapped_code_object_ranges(released.jit_backing_object);
     released.shared_view.reset();
     apply_deferred_file_truncate(released);
     close_mapping_file(released);
@@ -927,9 +964,12 @@ int mprotect(void* address, size_t length, int protection) {
     const auto* mapping = containing(start, rounded);
     if (!mapping) return protect_current_stack_reserve(address, rounded, protection) ? 0 : fail(12);
     const auto end = start + rounded;
+    const bool was_executable = currently_executable(start, rounded);
+    const bool will_be_executable = (protection & PROT_EXEC) != 0;
+    bool generation_invalidated = false;
     if ((protection & PROT_WRITE) && mapping->writable && mapping->executable &&
         !(protection & PROT_EXEC) &&
-        currently_executable(start, rounded) &&
+        was_executable &&
         object_is_published(mapping->jit_backing_object)) {
         // A permission transition that removes execute and grants write is an
         // explicit code-cache reuse boundary for this executable view. Withdraw
@@ -944,27 +984,41 @@ int mprotect(void* address, size_t length, int protection) {
             bump_exec_generation(*mutable_mapping);
             mutable_mapping->jit_published = false;
         }
+        generation_invalidated = true;
     }
-    for (const auto& sealed : mapping->sealed_write_ranges) {
-        const auto sealed_start = reinterpret_cast<uintptr_t>(sealed.address);
-        const auto sealed_end = sealed_start + sealed.length;
-        if (start < sealed_end && sealed_start < end) return fail(13);
+    if (protection & PROT_WRITE) {
+        for (const auto& sealed : mapping->sealed_write_ranges) {
+            const auto sealed_start = reinterpret_cast<uintptr_t>(sealed.address);
+            const auto sealed_end = sealed_start + sealed.length;
+            if (start < sealed_end && sealed_start < end) return fail(13);
+        }
     }
     if ((protection & PROT_WRITE) &&
         object_is_published(mapping->jit_backing_object)) return fail(13);
     if (((protection & PROT_READ) && !mapping->readable) ||
         ((protection & PROT_WRITE) && !mapping->writable) ||
         ((protection & PROT_EXEC) && !mapping->executable)) return fail(13);
+    const auto translator = guest_jit_translator.load(std::memory_order_acquire);
+    if (will_be_executable && !was_executable && translator) {
+        if (protection & PROT_WRITE) return fail(13);
+        auto* mutable_mapping = const_cast<Mapping*>(mapping);
+        if (!publish_guest_code_locked(*mutable_mapping, start, rounded, false, true,
+                                       page_protection(protection, mapping->copy)))
+            return -1;
+        return 0;
+    }
+    if (will_be_executable && !was_executable &&
+        !FlushInstructionCache(GetCurrentProcess(), address, rounded))
+        return fail(memory_error(GetLastError()));
     DWORD old;
     if (!VirtualProtect(address, rounded, page_protection(protection, mapping->copy), &old)) {
         return fail(memory_error(GetLastError()));
     }
     // Gaining or losing PROT_EXEC publishes/unpublishes code: new generation.
-    if (mapping->executable) {
+    if (mapping->executable && was_executable != will_be_executable &&
+        !generation_invalidated) {
         auto* mutable_mapping = const_cast<Mapping*>(mapping);
         bump_exec_generation(*mutable_mapping);
-        if (protection & PROT_EXEC)
-            FlushInstructionCache(GetCurrentProcess(), address, rounded);
     }
     return 0;
 }
@@ -1203,6 +1257,31 @@ bool currently_executable(uintptr_t start, size_t length) {
     return true;
 }
 
+bool currently_readable(uintptr_t start, size_t length) {
+    const uintptr_t end = start + length;
+    for (uintptr_t cursor = start; cursor < end;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &info, sizeof(info)) ||
+            info.State != MEM_COMMIT)
+            return false;
+        switch (info.Protect & 0xff) {
+            case PAGE_READONLY:
+            case PAGE_READWRITE:
+            case PAGE_WRITECOPY:
+            case PAGE_EXECUTE_READ:
+            case PAGE_EXECUTE_READWRITE:
+            case PAGE_EXECUTE_WRITECOPY:
+                break;
+            default:
+                return false;
+        }
+        const uintptr_t region_end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+        if (region_end <= cursor) return false;
+        cursor = std::min(region_end, end);
+    }
+    return true;
+}
+
 bool currently_writable(uintptr_t start, size_t length) {
     const uintptr_t end = start + length;
     for (uintptr_t cursor = start; cursor < end;) {
@@ -1238,14 +1317,99 @@ void* writable_code_alias_locked(const Mapping& source, uintptr_t code, size_t l
     return nullptr;
 }
 
-bool translate_guest_code_locked(Mapping& mapping, uintptr_t start, size_t length) {
+bool translate_guest_code_locked(uintptr_t start, size_t length, void* writable_alias) {
     const auto translator = guest_jit_translator.load(std::memory_order_acquire);
     if (!translator) return fail(95), false;
-    void* writable_alias = writable_code_alias_locked(mapping, start, length);
     if (!writable_alias) return fail(13), false;
     if (translator(reinterpret_cast<void*>(start), writable_alias, length) != 0)
         return fail(95), false;
     return true;
+}
+
+uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t length,
+                                   bool require_executable, bool apply_final_protection,
+                                   DWORD final_protection) {
+    if (!mapping.executable || !length ||
+        (require_executable && !currently_executable(start, length)))
+        return fail(13), 0;
+
+    constexpr size_t max_publication_size = 16 * 1024 * 1024;
+    if (length > max_publication_size) return fail(7), 0;
+    const uint64_t displacement = static_cast<uint64_t>(start - mapping.region.start);
+    if (mapping.jit_backing_offset >
+            (std::numeric_limits<uint64_t>::max)() - displacement ||
+        length > (std::numeric_limits<uint64_t>::max)() -
+            (mapping.jit_backing_offset + displacement))
+        return fail(75), 0;
+    const uint64_t backing_start = mapping.jit_backing_offset + displacement;
+
+    if (!currently_readable(start, length)) return fail(13), 0;
+
+    if (mapping.jit_backing_object)
+        bump_object_exec_generation(mapping.jit_backing_object, false);
+    else {
+        mapping.jit_published = false;
+        bump_exec_generation(mapping);
+    }
+
+    if (mapping.jit_backing_object) {
+        try {
+            auto& ranges = published_code_ranges[mapping.jit_backing_object];
+            ranges.reserve(ranges.size() + 1);
+        } catch (const std::bad_alloc&) {
+            return fail(12), 0;
+        }
+    }
+
+    void* writable_alias = writable_code_alias_locked(mapping, start, length);
+    if (!writable_alias) return fail(13), 0;
+
+    std::vector<unsigned char> original;
+    try {
+        original.resize(length);
+    } catch (const std::bad_alloc&) {
+        return fail(12), 0;
+    }
+    std::memcpy(original.data(), reinterpret_cast<const void*>(start), length);
+    if (std::memcmp(writable_alias, original.data(), length) != 0)
+        return fail(13), 0;
+
+    const auto rollback = [&](int error) -> uint64_t {
+        if (mapping.jit_backing_object &&
+            !restore_object_writable_aliases(mapping.jit_backing_object))
+            return fail(13), 0;
+        if (!currently_writable(reinterpret_cast<uintptr_t>(writable_alias), length))
+            return fail(13), 0;
+        std::memcpy(writable_alias, original.data(), length);
+        if (!FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(start), length))
+            return fail(memory_error(GetLastError())), 0;
+        return fail(error), 0;
+    };
+
+    if (!translate_guest_code_locked(start, length, writable_alias)) {
+        const int translation_error = errno ? errno : 95;
+        return rollback(translation_error);
+    }
+    if (mapping.jit_backing_object &&
+        !seal_object_writable_aliases(mapping.jit_backing_object))
+        return rollback(13);
+    if (!FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(start), length))
+        return rollback(memory_error(GetLastError()));
+
+    if (apply_final_protection) {
+        DWORD ignored = 0;
+        if (!VirtualProtect(reinterpret_cast<void*>(start), length, final_protection, &ignored))
+            return rollback(memory_error(GetLastError()));
+    }
+
+    if (mapping.jit_backing_object) {
+        const auto generation = bump_object_exec_generation(mapping.jit_backing_object, true);
+        published_code_ranges[mapping.jit_backing_object].push_back(
+            {backing_start, backing_start + length, generation});
+        return generation;
+    }
+    mapping.jit_published = true;
+    return mapping.exec_generation;
 }
 
 } // namespace
@@ -1255,36 +1419,13 @@ extern "C" BIONIC_API void winand_guest_jit_set_translator(GuestJitTranslator tr
 }
 
 extern "C" BIONIC_API uint64_t winand_guest_jit_publish(void* code, size_t length) {
+    constexpr size_t max_publication_size = 16 * 1024 * 1024;
+    if (!length || length > max_publication_size) return fail(7), 0;
     std::lock_guard lock(mapping_mutex);
     const auto start = reinterpret_cast<uintptr_t>(code);
     auto* mapping = code ? mapping_for_code_range_locked(start, length) : nullptr;
-    if (!mapping || !mapping->executable || !currently_executable(start, length))
-        return 0;
-    if (mapping->jit_backing_object)
-        bump_object_exec_generation(mapping->jit_backing_object, false);
-    else {
-        mapping->jit_published = false;
-        bump_exec_generation(*mapping);
-    }
-    if (!translate_guest_code_locked(*mapping, start, length)) return 0;
-    if (!mapping->jit_backing_object) {
-        mapping->jit_published = true;
-        if (!FlushInstructionCache(GetCurrentProcess(), code, length)) {
-            mapping->jit_published = false;
-            return 0;
-        }
-        return mapping->exec_generation;
-    }
-    if (!seal_object_writable_aliases(mapping->jit_backing_object)) {
-        fail(13);
-        return 0;
-    }
-    if (!FlushInstructionCache(GetCurrentProcess(), code, length)) {
-        (void)restore_object_writable_aliases(mapping->jit_backing_object);
-        fail(memory_error(GetLastError()));
-        return 0;
-    }
-    return bump_object_exec_generation(mapping->jit_backing_object, true);
+    if (!mapping) return fail(22), 0;
+    return publish_guest_code_locked(*mapping, start, length, true, false, 0);
 }
 
 extern "C" BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t length) {
@@ -1331,8 +1472,12 @@ extern "C" BIONIC_API int winand_guest_jit_query(const void* code, size_t length
     if (mapping->jit_backing_offset >
         (std::numeric_limits<uint64_t>::max)() - displacement)
         return fail(75);
+    const uint64_t backing_offset = mapping->jit_backing_offset + displacement;
+    if (!object_range_is_published(mapping->jit_backing_object, backing_offset,
+                                   length, mapping->exec_generation))
+        return fail(22);
     identity->object_id = mapping->jit_backing_object;
-    identity->backing_offset = mapping->jit_backing_offset + displacement;
+    identity->backing_offset = backing_offset;
     identity->object_generation = mapping->exec_generation;
     return 0;
 }

@@ -186,14 +186,16 @@ accesses, including runtime entry-point and exception-state accesses. Staged
 ELF thunk records do not cover executable memory emitted after startup. ART's
 `JitMemoryRegion::CommitCode` can copy generated method bytes through a
 writable alias of an existing executable mapping, so a page protection hook
-alone cannot identify each method publication. The transitional ART patch now
-provides that boundary, and WUGE's registered publication callback decodes
-each code range before entrypoint installation. The current callback supports
-only aligned fixed-slot Bionic FS loads and rejects other FS/GS forms and
-syscalls. It does not yet translate unmodified ART output, dispatch code by
-generation, or adapt ART runtime metadata. JIT therefore remains opt-in and
-unsafe; generated-code syscall sites still need explicit translation and
-verification.
+alone cannot identify each method or its ART metadata. The transitional ART
+patch provides that boundary, and WUGE's registered publication callback
+decodes each code range before entrypoint installation. As a generic backstop,
+`mprotect` gaining execute permission also routes through the registered WUGE
+translator before exposing the range, but this does not associate ART stack
+maps or other method metadata. The current callback supports only aligned
+fixed-slot Bionic FS loads and rejects other FS/GS forms and syscalls. It does
+not yet translate unmodified ART output, dispatch code by generation, or adapt
+ART runtime metadata. JIT therefore remains opt-in and unsafe; generated-code
+syscall sites still need explicit translation and verification.
 The patched ART build offers a separate opt-in app JIT path. Enabling JIT alone
 would not eliminate cold class-loading time because compilation is triggered
 after methods become hot.

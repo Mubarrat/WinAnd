@@ -39,6 +39,22 @@ Android window, graphics, and input pipelines remain in development.
   The runtime uses staged, non-GMS x86-64 AOSP artifacts. Third-party components
   retain their own licenses. [License and third-party notices](LICENSE.md)
 
+### Built for future Android releases
+
+Our goal is to make Android version upgrades straightforward. Once WinAnd's Android 17 implementation is complete, subsequent Android releases should require substantially less architectural work.
+
+Unlike approaches that maintain modified AOSP forks or independently reimplement parts of Android, WinAnd is designed to work with upstream Android. We build the compatibility architecture around Android rather than creating a permanently divergent Android distribution.
+
+When Android 18 arrives, we aim to be among the first compatibility platforms to support it: adopt the new AOSP system image, adapt to changes in Bionic, ART, and the Android framework, and validate application compatibility.
+
+### Genuine Google Mobile Services support
+
+We also aim to support user-provided Google Mobile Services (GMS), including Google Play Store, without requiring third-party reimplementations such as microG.
+
+Our goal is to achieve this through legitimate, user-provided components and supported integration methods, respecting Google's licensing, distribution, and service terms. WinAnd will not bundle or redistribute proprietary Google components without authorization.
+
+**Build the compatibility architecture once. Evolve it with Android.**
+
 ## Project status
 
 **Current status:** DevTools verifies Breezy Weather creating and resuming its
@@ -109,17 +125,21 @@ integrity details.
 current pinned ART build still requires it, and its revision and artifact
 provenance checks remain active until WUGE can translate and safely dispatch
 unmodified ART JIT code. WUGE provides WinAnd-managed mapping identities and
-explicit JIT publication/invalidation hooks for shared file aliases. The
-transitional ART runtime calls them before code-cache reuse and after stack
-maps and roots are committed. Executable-to-writable `mprotect` transitions
-also invalidate the backing object. The ART bridge now decodes published code
-and rewrites supported aligned Bionic FS-slot loads into same-length Windows
-TEB TLS loads. Other FS/GS forms, syscall instructions, and direct FS/GS-base
-instructions fail publication; offline native preparation also rejects the
-direct base instructions.
+explicit JIT publication/invalidation hooks for shared file aliases. Queries
+authorize only code ranges translated for the current generation. The
+transitional ART runtime calls the hooks before code-cache reuse and after
+stack maps and roots are committed. When a translator is registered,
+`mprotect` gaining execute permission translates and seals the code range
+before making it executable; failure restores the source bytes and leaves the
+mapping non-executable. Executable-to-writable transitions also invalidate the
+backing object. The ART bridge rewrites supported aligned Bionic FS-slot loads
+into same-length Windows TEB TLS loads. Other FS/GS forms, syscall instructions,
+and direct FS/GS-base instructions fail publication; offline native
+preparation also rejects direct base instructions.
 Windows integration tests cover translation through shared mappings,
-publication and execution. This limited translation path does not support
-unmodified ART JIT or provide a generation-aware dispatcher. See
+publication and execution, plus the `mprotect` transition and failure rollback.
+This limited translation path does not support unmodified ART JIT or provide a
+generation-aware dispatcher. See
 [the WUGE design](docs/design/6-Unified-Guest-Execution.md) for status and
 removal gates. The patch is pinned to the AOSP manifest and
 `platform/art` revisions recorded in [the ART design](docs/design/1-AOT-Translation.md). To build its
@@ -218,6 +238,24 @@ silently leaving them untranslated.
 ## Build and test on Windows
 
 Open an x64 Visual Studio developer prompt with the Windows SDK, clang-cl, Ninja, and CMake 3.24 or newer available.
+
+If configuration fails in `ValidatePatchedArt.cmake` with an `art_patch_sha256`
+mismatch, the cached `WINAND_PATCHED_ART_DIR` points to artifacts built from a
+different revision of `art-winand.patch`. To build the WinAnd source without
+staging AOSP artifacts, turn off AOSP staging and clear that cached path:
+
+```powershell
+cmake --preset ninja-clang-cl-debug `
+  -DWINAND_FETCH_AOSP_PREBUILTS=OFF `
+  -DWINAND_PATCHED_ART_DIR=
+cmake --build --preset build-ninja-clang-debug
+```
+
+This compiles WinAnd but does not stage the Android system image, framework
+libraries, or ART artifacts, so it is not a complete app runtime. To run Android
+apps, build or download the pinned ART artifact set described above and use its
+matching `art-winand.patch` revision; do not edit the generated artifact
+metadata to bypass the checksum check.
 
 ```powershell
 cmake --preset ninja-clang-cl-debug

@@ -1271,6 +1271,28 @@ int wuge_test_jit_translator(void* executable_code, void* writable_alias, size_t
     return 0;
 }
 
+int wuge_mutating_failure_jit_translator(void*, void* writable_alias, size_t length) {
+    require(writable_alias != nullptr && length == 8192);
+    static_cast<unsigned char*>(writable_alias)[0] = 0x55;
+    return -1;
+}
+
+int wuge_mprotect_jit_translator(void* executable_code, void* writable_alias, size_t length) {
+    require(executable_code != nullptr && writable_alias != nullptr && length == 4096);
+    auto* source = static_cast<const unsigned char*>(executable_code);
+    auto* destination = static_cast<unsigned char*>(writable_alias);
+    require(source[0] == destination[0]);
+    if (source[0] == 0xcc) destination[0] = 0x90;
+    ++jit_translation_hook_calls;
+    return 0;
+}
+
+int wuge_mprotect_mutating_failure_jit_translator(void*, void* writable_alias, size_t length) {
+    require(writable_alias != nullptr && length == 4096);
+    static_cast<unsigned char*>(writable_alias)[0] = 0x55;
+    return -1;
+}
+
 void wuge_jit_publication_invalidates_executable_aliases() {
     constexpr size_t length = 8192;
     const int fd = memfd_create("wuge-code", MFD_CLOEXEC);
@@ -1286,27 +1308,39 @@ void wuge_jit_publication_invalidates_executable_aliases() {
     require(writable != MAP_FAILED && executable != MAP_FAILED &&
         executable_alias != MAP_FAILED && unrelated != MAP_FAILED);
 
+    winand_guest_code_identity executable_identity{};
+    require(winand_guest_jit_query(executable, length, &executable_identity) == -1 &&
+        executable_identity.object_id == 0 && executable_identity.object_generation == 0);
+    require(winand_guest_jit_query(executable_alias, length, &executable_identity) == -1 &&
+        executable_identity.object_id == 0 && executable_identity.object_generation == 0);
+
     winand_guest_jit_set_translator(wuge_test_jit_translator);
     const auto alias_before_publish = winand_guest_jit_generation(executable_alias, length);
+    writable[0] = 0x77;
+    winand_guest_jit_set_translator(wuge_mutating_failure_jit_translator);
+    require(winand_guest_jit_publish(executable, length) == 0);
+    require(executable[0] == 0x77 && writable[0] == 0x77);
+    require(winand_guest_jit_query(executable, length, &executable_identity) == -1);
+
     writable[0] = 0xcc;
+    winand_guest_jit_set_translator(wuge_test_jit_translator);
     const auto published = winand_guest_jit_publish(executable, length);
     require(published != 0);
     require(jit_translation_hook_calls == 1 && executable[0] == 0x90);
-    winand_guest_code_identity executable_identity{};
     winand_guest_code_identity alias_identity{};
     winand_guest_code_identity unrelated_identity{};
     require(winand_guest_jit_query(executable, length, &executable_identity) == 0);
     require(winand_guest_jit_query(executable_alias, length, &alias_identity) == 0);
-    require(winand_guest_jit_query(unrelated, length, &unrelated_identity) == 0);
+    require(winand_guest_jit_query(unrelated, length, &unrelated_identity) == -1 &&
+        unrelated_identity.object_id == 0 && unrelated_identity.object_generation == 0);
     require(executable_identity.object_id != 0 &&
         executable_identity.object_id == alias_identity.object_id &&
         executable_identity.backing_offset == alias_identity.backing_offset &&
         executable_identity.object_generation == published &&
         alias_identity.object_generation == executable_identity.object_generation &&
         alias_identity.object_generation == winand_guest_jit_generation(executable_alias, length));
-    require(unrelated_identity.object_id == executable_identity.object_id &&
-        unrelated_identity.backing_offset == executable_identity.backing_offset + length * 2 &&
-        unrelated_identity.object_generation == executable_identity.object_generation);
+    require(winand_guest_jit_query(executable + 1, length - 1, &alias_identity) == 0 &&
+        alias_identity.backing_offset == executable_identity.backing_offset + 1);
     MEMORY_BASIC_INFORMATION write_view_protection{};
     require(VirtualQuery(writable, &write_view_protection, sizeof(write_view_protection)) != 0 &&
         write_view_protection.Protect == PAGE_READONLY);
@@ -1340,10 +1374,11 @@ void wuge_jit_publication_invalidates_executable_aliases() {
     const auto alias_after_write = winand_guest_jit_generation(executable_alias, length);
 
     // Distinct offsets share an object generation. Invalidation is currently
-    // object-wide, so it conservatively invalidates all offsets in that object.
+    // object-wide, while publication authorizes only the translated range.
     const auto executable_generation = winand_guest_jit_generation(executable, length);
     const auto unrelated_generation = winand_guest_jit_generation(unrelated, length);
     require(executable_generation != 0 && alias_after_write != 0 && unrelated_generation != 0);
+    require(winand_guest_jit_query(unrelated, length, &unrelated_identity) == -1);
     require(winand_guest_jit_invalidate(executable, length) != 0);
     require(winand_guest_jit_generation(executable_alias, length) != alias_after_write);
     require(winand_guest_jit_generation(unrelated, length) != unrelated_generation);
@@ -1377,6 +1412,44 @@ void wuge_jit_publication_requires_a_translator() {
     require(winand_guest_jit_publish(code, length) == 0);
     winand_guest_code_identity identity{};
     require(winand_guest_jit_query(code, length, &identity) == -1);
+    require(munmap(code, length) == 0);
+}
+
+void wuge_mprotect_publishes_translated_code() {
+    constexpr size_t length = 4096;
+    auto* code = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(code != MAP_FAILED && code != nullptr);
+    code[0] = 0xcc;
+    code[1] = 0xc3;
+
+    const int calls_before = jit_translation_hook_calls;
+    winand_guest_jit_set_translator(wuge_mprotect_mutating_failure_jit_translator);
+    require(mprotect(code, length, PROT_READ | PROT_EXEC) == -1);
+    require(code[0] == 0xcc);
+    MEMORY_BASIC_INFORMATION protection{};
+    require(VirtualQuery(code, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READWRITE);
+
+    winand_guest_jit_set_translator(wuge_mprotect_jit_translator);
+    require(mprotect(code, length, PROT_READ | PROT_WRITE | PROT_EXEC) == -1);
+    require(jit_translation_hook_calls == calls_before && code[0] == 0xcc);
+    require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
+    require(jit_translation_hook_calls == calls_before + 1 && code[0] == 0x90);
+
+    winand_guest_code_identity identity{};
+    require(winand_guest_jit_query(code, length, &identity) == 0);
+    require(identity.object_id != 0 && identity.object_generation != 0);
+    require(VirtualQuery(code, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_EXECUTE_READ);
+    const auto published_generation = identity.object_generation;
+    require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
+    require(jit_translation_hook_calls == calls_before + 1);
+    require(winand_guest_jit_query(code, length, &identity) == 0 &&
+        identity.object_generation == published_generation);
+    reinterpret_cast<void (*)()>(code)();
+
+    winand_guest_jit_set_translator(nullptr);
     require(munmap(code, length) == 0);
 }
 
@@ -1475,6 +1548,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--wuge-jit-identity") {
         wuge_jit_publication_requires_a_translator();
         wuge_jit_publication_invalidates_executable_aliases();
+        wuge_mprotect_publishes_translated_code();
         return 0;
     }
     _set_error_mode(_OUT_TO_STDERR);
@@ -1510,6 +1584,7 @@ int main(int argc, char** argv) {
     wuge_exec_generation_tracks_executable_mappings();
     wuge_jit_publication_requires_a_translator();
     wuge_jit_publication_invalidates_executable_aliases();
+    wuge_mprotect_publishes_translated_code();
     wuge_shadow_pc_maps_thunk_to_guest_site();
     translated_gs_threads_start_with_an_independent_base();
     guest_mprotect_can_install_a_guard_below_the_windows_stack_guard();

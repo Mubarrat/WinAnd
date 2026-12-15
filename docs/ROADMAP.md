@@ -230,20 +230,26 @@ WUGE now assigns WinAnd-managed identities to guest mappings, joins shared
 file-backed aliases by file identity and offset, exposes explicit code
 publication and invalidation notifications, and provides a validated query
 for an executable range's process-local backing ID, offset, and object
-generation. Executable aliases share a generation; invalidation currently
-advances the whole backing object, including disjoint offsets, so it may cause
-extra recompilation. Publishing seals registered writable aliases read-only;
-invalidation withdraws the code from identity queries and restores write access
-until the next publish. An executable view that drops execute while gaining
-write through `mprotect` also invalidates its backing object before the
-permission change. Other runtimes must use this explicit protocol.
+generation. Queries authorize only backing ranges that have passed through the
+translator; executable aliases share a generation for the published range.
+Invalidation currently advances the whole backing object, including disjoint
+offsets, so it may cause extra recompilation. Publishing seals registered
+writable aliases read-only; invalidation withdraws the code from identity
+queries and restores write access until the next publish. When a translator is
+registered, gaining execute permission through `mprotect` translates and seals
+the range before applying executable protection; translation failure restores
+the original bytes and leaves the mapping non-executable. Without a registered
+translator, the legacy transition remains and does not provide that guarantee.
 The pinned Zydis decoder supplies the in-process x86-64 instruction frontend
 and validates static guest-sensitive instruction candidates by bytes. The
 transitional ART runtime patch notifies before reusing a code-cache range and
 after committing its roots and stack maps. `winand_guest_jit_publish` now
 requires a registered translation callback, passes the executable range and a
 tracked writable alias to it, and withholds publication if it is absent or
-rejects the code. The ART bridge registers a decoder-backed translator that
+rejects the code. `mprotect` uses the same publication transaction when a
+registered translator is present. Publication queries are range-scoped even
+though invalidation remains object-wide. The ART bridge registers a
+decoder-backed translator that
 rewrites aligned Bionic FS-slot loads at offsets 0 through 88 into same-length
 reads from validated per-thread TEB TLS slots. Other FS/GS accesses, syscall
 instructions, direct FS/GS-base operations, and malformed code fail

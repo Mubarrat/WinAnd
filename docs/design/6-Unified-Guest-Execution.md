@@ -103,7 +103,11 @@ then published executable. WinAnd tracks each executable mapping with a
 generation counter keyed by backing identity (not just virtual address, since
 JITs use writable/executable aliases of one section):
 
-- `mmap` establishing an executable mapping publishes generation 1.
+- `mmap` establishing an executable mapping assigns a generation but leaves it
+  unpublished. A successful translator callback through explicit publication
+  or a registered `mprotect` transition makes only the translated backing range
+  queryable. New aliases inherit the current object generation, and their
+  queries are checked against the published backing ranges.
 - `mprotect` gaining `PROT_EXEC`, `mremap`, and `munmap` bump or retire the
   generation.
 - A translated block is valid only while its recorded generation matches the
@@ -128,11 +132,16 @@ This remains incomplete runtime behavior. `winand_guest_exec_generation`
 tracks selected mapping and protection changes. WinAnd now assigns internal
 identities to guest mappings, shares identities across shared file-backed
 views, exposes explicit JIT publish/invalidate calls, and invalidates the
-generation shared by executable mappings of a backing object. The
-publication call checks current executable page protection and flushes the
+generation shared by executable mappings of a backing object. Publication
+authorization is tracked by backing byte range, so translating one range does
+not authorize other, untranslated offsets in the same object. The
+publication call snapshots the code range, invokes the translator, and
+restores the original bytes if translation, alias sealing, or instruction-cache
+flush fails. It checks current executable page protection and flushes the
 instruction cache. `winand_guest_jit_query` returns the WinAnd-owned backing
-object ID and byte offset plus the current object generation for an executable
-range contained in one mapping. Executable aliases report the same generation.
+object ID and byte offset plus the current object generation only when the
+complete requested range has been translated and published. Executable aliases
+report the same generation for that range.
 Invalidation currently advances the whole object's generation, including
 disjoint offsets; this is conservative and can cause extra recompilation. IDs
 are process-local and must not be persisted across launches. Publishing seals
@@ -153,6 +162,11 @@ publishing the generation. A missing translator or rejected code range fails
 publication. The callback runs while the mapping registry is locked and must
 not call back into its mapping APIs. The runtime producer must also prevent
 concurrent writes while the callback validates and rewrites its snapshot.
+When a translator is registered, `mprotect` gaining `PROT_EXEC` routes the
+range through the same publication operation before applying executable page
+protection. A rejected translation restores the original bytes and leaves the
+mapping non-executable. Without a registered translator, the transitional
+legacy `mprotect` path still exists and does not provide this guarantee.
 
 The ART bridge registers a decoder-backed dynamic translator before loading
 ART. It currently rewrites 9-byte 64-bit MOV loads from aligned Bionic FS slots
@@ -213,7 +227,7 @@ ART JIT code passes the dynamic-code correctness gates below.
 | 2 | Static ELF and prepared-code syscall/FS/GS translation | Implemented for supported instruction forms |
 | 3 | Executable mapping generations | Partial. Selected mapping and protection changes are tracked; ordinary writes through writable aliases are not observed |
 | 4 | Backing-object identity across mappings and aliases | Partial. WinAnd-owned IDs cover mappings and shared file-backed aliases; private mappings are distinct. The query API exposes object ID, offset, and object generation for one executable mapping range |
-| 5 | Observable code publication and invalidation | Partial. Explicit hooks advance the shared generation across executable mappings of a backing object, invoke a registered translator before publication, seal registered writable aliases after publication, and withdraw the object from queries until the next publish. Invalidation currently covers disjoint offsets conservatively. The ART producer lock supplies the current snapshot boundary; generic producer synchronization is not implemented |
+| 5 | Observable code publication and invalidation | Partial. Explicit hooks and `mprotect` with a registered translator translate before publication and seal registered writable aliases; queries authorize only translated backing ranges. Generation invalidation remains object-wide, and ordinary stores through aliases are not observed. The ART producer lock supplies the current snapshot boundary; generic producer synchronization is not implemented |
 | 6 | One translator and dispatcher for static and generated code | Partial. Static candidate validation and dynamic publication share the pinned decoder. Dynamic translation handles aligned Bionic FS-slot loads 0 through 88 with same-length TEB TLS rewriting. Other FS/GS operations, syscalls, and direct FS/GS-base operations are rejected; a generation-aware execution dispatcher and a common static/dynamic rewrite backend remain unsupported |
 | 7 | Generation invalidation and safe translated-code reclamation | Partial invalidation: explicit publication, invalidation, executable-to-writable transitions, and alias sealing update mapping generations. Safe retirement while threads may still execute old code is planned |
 | 8 | Runtime metadata adapters, including ART GC and deoptimization | Planned |
@@ -239,7 +253,7 @@ translation tests or a JIT startup check alone does not satisfy these gates.
 | 2 | Guest FS/GS bases in `GuestThreadState` | Implemented (this change) |
 | 3 | Thunks resolve via TEB anchor | Implemented: runtime FS thunks use the anchor when the probe-validated fast path is active (`BuildGuestFsAnchorPatch`, with the `fs:0` elision); AOT-prepared plans are now **WATLS003** (117-byte records, anchor fixup + flags; loader still accepts WATLS002 vector plans). Anchor plans fail loudly at load when the fast path is unavailable on the loading host |
 | 4 | Unified syscall gateway | Implemented previously; audited in this change (see below) |
-| 5 | Executable-memory registry and publication hooks | Partial: selected mmap publication, mprotect exec transitions, munmap, mremap, `MADV_DONTNEED`, and `msync(MS_INVALIDATE)` are tracked. Shared file-backed aliases receive a WinAnd-managed identity; explicit publication flushes the instruction cache and seals writable aliases, while invalidation advances the shared object generation and restores those aliases. Other runtimes must call the explicit protocol |
+| 5 | Executable-memory registry and publication hooks | Partial: selected mmap generations, mprotect transitions, munmap, mremap, `MADV_DONTNEED`, and `msync(MS_INVALIDATE)` are tracked. When a translator is registered, gaining execute permission translates and publishes before making pages executable; explicit publication follows the same path. Queries authorize only translated backing ranges, while invalidation advances the shared object generation conservatively. Shared file-backed aliases receive WinAnd-managed identities, and publication flushes instructions and seals writable aliases. Writes through untracked stores and legacy transitions without a translator remain unsupported |
 | 6 | Universal dynamic-code translator and execution dispatcher | Partial translator: Windows tests cover aligned Bionic FS-slot loads through the publication callback and shared writable aliases. Other FS/GS forms, syscalls, unmodified ART output, generation-aware dispatch, and stale-code reclamation remain unsupported |
 | 7 | Integrity view / PC reconstruction | Implemented: original bytes remain the guest-visible baseline; every emitted thunk (prepared/runtime GS/FS, syscall stubs) registers a shadow-PC mapping (`winand_guest_pc_for_shadow`, `(thunk+0xN)` fault descriptions), persisted in framework bundles (format v3; v2 bundles read with an empty map) |
 | 8 | Hot-trace optimization | Planned |
