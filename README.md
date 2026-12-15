@@ -105,8 +105,24 @@ integrity details.
 
 ### Build the WinAnd ART binaries
 
-`art-winand.patch` is pinned to the AOSP manifest and `platform/art` revisions
-recorded in [the ART design](docs/design/1-AOT-Translation.md). To build its
+`art-winand.patch` is a deprecated transitional ART-specific mechanism. The
+current pinned ART build still requires it, and its revision and artifact
+provenance checks remain active until WUGE can translate and safely dispatch
+unmodified ART JIT code. WUGE provides WinAnd-managed mapping identities and
+explicit JIT publication/invalidation hooks for shared file aliases. The
+transitional ART runtime calls them before code-cache reuse and after stack
+maps and roots are committed. Executable-to-writable `mprotect` transitions
+also invalidate the backing object. The ART bridge now decodes published code
+and rewrites supported aligned Bionic FS-slot loads into same-length Windows
+TEB TLS loads. Other FS/GS forms, syscall instructions, and direct FS/GS-base
+instructions fail publication; offline native preparation also rejects the
+direct base instructions.
+Windows integration tests cover translation through shared mappings,
+publication and execution. This limited translation path does not support
+unmodified ART JIT or provide a generation-aware dispatcher. See
+[the WUGE design](docs/design/6-Unified-Guest-Execution.md) for status and
+removal gates. The patch is pinned to the AOSP manifest and
+`platform/art` revisions recorded in [the ART design](docs/design/1-AOT-Translation.md). To build its
 x86-64 `libart.so` and Linux-host `dex2oat` yourself, use Ubuntu 24.04 under
 WSL. The script initializes the pinned AOSP manifest and syncs only the ART,
 Soong, Bionic, required system/external library, device-config, and host-tool

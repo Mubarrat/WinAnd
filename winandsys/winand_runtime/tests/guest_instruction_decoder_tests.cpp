@@ -1,0 +1,87 @@
+#include "winand/guest_instruction_decoder.h"
+
+#include <array>
+#include <cstdlib>
+#include <iostream>
+
+namespace {
+
+void require(bool condition, const char* message) {
+    if (condition) return;
+    std::cerr << message << '\n';
+    std::exit(1);
+}
+
+void decodes_instruction_boundaries_and_guest_sensitive_operations() {
+    constexpr std::array<uint8_t, 26> code{
+        0x64, 0x48, 0x8b, 0x04, 0x25, 0x88, 0x00, 0x00, 0x00, // mov rax, fs:[0x88]
+        0x65, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, // mov rax, gs:[0x28]
+        0x0f, 0x05,                                           // syscall
+        0xe8, 0x00, 0x00, 0x00, 0x00,                         // call next
+        0x90};                                                 // nop
+    constexpr uint64_t base = 0x10000000;
+    const auto decoded = winand::guest::DecodeGuestCode(code, base);
+    require(decoded.size() == 5, "decoder instruction count mismatch");
+    require(decoded[0].guest_address == base && decoded[0].length == 9 &&
+            decoded[0].segment_accesses.size() == 1 &&
+            decoded[0].segment_accesses[0].segment == winand::guest::SegmentRegister::fs &&
+            decoded[0].segment_accesses[0].reads && !decoded[0].segment_accesses[0].writes,
+            "FS load decode mismatch");
+    require(decoded[1].guest_address == base + 9 && decoded[1].length == 9 &&
+            decoded[1].segment_accesses.size() == 1 &&
+            decoded[1].segment_accesses[0].segment == winand::guest::SegmentRegister::gs,
+            "GS load decode mismatch");
+    require(decoded[2].guest_address == base + 18 && decoded[2].length == 2 &&
+            decoded[2].is_syscall, "syscall decode mismatch");
+    require(decoded[3].guest_address == base + 20 && decoded[3].length == 5 &&
+            decoded[3].direct_control_flow_target == base + 25,
+            "relative call target mismatch");
+    require(decoded[4].guest_address == base + 25 && decoded[4].length == 1 &&
+            decoded[4].segment_accesses.empty(), "final instruction boundary mismatch");
+}
+
+void rejects_invalid_and_truncated_streams() {
+    constexpr std::array<uint8_t, 2> truncated{0x48, 0x8b};
+    bool failed = false;
+    try {
+        (void)winand::guest::DecodeGuestCode(truncated, 0x2000);
+    } catch (const winand::guest::DecodeError&) {
+        failed = true;
+    }
+    require(failed, "truncated instruction was accepted");
+
+    constexpr std::array<uint8_t, 1> invalid{0x0f};
+    failed = false;
+    try {
+        (void)winand::guest::DecodeGuestCode(invalid, 0x3000);
+    } catch (const winand::guest::DecodeError&) {
+        failed = true;
+    }
+    require(failed, "invalid instruction was accepted");
+}
+
+void identifies_host_segment_base_instructions() {
+    constexpr std::array<uint8_t, 23> code{
+        0xf3, 0x48, 0x0f, 0xae, 0xc0, // rdfsbase rax
+        0xf3, 0x48, 0x0f, 0xae, 0xc8, // rdgsbase rax
+        0xf3, 0x48, 0x0f, 0xae, 0xd0, // wrfsbase rax
+        0xf3, 0x48, 0x0f, 0xae, 0xd8, // wrgsbase rax
+        0x0f, 0x01, 0xf8};             // swapgs
+    const auto decoded = winand::guest::DecodeGuestCode(code, 0x4000);
+    require(decoded.size() == 5, "segment-base instruction count mismatch");
+    for (const auto& instruction : decoded) {
+        require(instruction.is_segment_base_instruction,
+                "host segment-base instruction was not identified");
+        require(instruction.segment_accesses.empty(),
+                "segment-base instruction unexpectedly reported a memory operand");
+    }
+}
+
+} // namespace
+
+int main() {
+    decodes_instruction_boundaries_and_guest_sensitive_operations();
+    rejects_invalid_and_truncated_streams();
+    identifies_host_segment_base_instructions();
+    return 0;
+}

@@ -83,7 +83,8 @@ DWORD Run(const fs::path &executable, std::initializer_list<std::wstring> args) 
 }
 
 std::string BuildElf(const fs::path &path, const fs::path &clang, const fs::path &linker, bool shared,
-                     bool unsupported = false, bool nterp_boundary = false) {
+                     bool unsupported = false, bool nterp_boundary = false,
+                     bool segment_base = false) {
     auto source = path;
     source.replace_extension(L".S");
     std::string assembly = R"(.text
@@ -95,6 +96,8 @@ BORINGSSL_bcm_text_start:
 guest_code:
 )";
     assembly += unsupported ? "mov %fs:(%rdi), %rax\n" : "mov %fs:0x28, %rax\n";
+    if (segment_base)
+        assembly += ".byte 0xf3, 0x48, 0x0f, 0xae, 0xd0\n"; // wrfsbase %rax
     assembly += R"(mov %fs:0x58, %r11
 mov %gs:0x18, %r10
 syscall
@@ -268,6 +271,11 @@ void CheckPreparation(wchar_t **argv) {
         const auto nterp_tls=Read(nterp_boundary.wstring()+L".winand-tls.bin");
         Require(nterp_tls.starts_with("WATLS003") && nterp_tls.size()>112+3*117,
                 "Native AOT preparation did not retain the recovered Nterp GS load");
+
+        const auto host_segment_base=root/"host-segment-base.so";
+        BuildElf(host_segment_base,clang,linker,false,false,false,true);
+        Require(Run(native_prep,{L"aot-plan",host_segment_base.wstring(),L"--objdump",decoder.wstring()})!=0,
+                "Native AOT preparation accepted guest WRFSBASE code that can alter the Windows host FS base");
 
         Require(Run(native_prep,{L"fips-plan",library.wstring()})==0,
                 "Native binary FIPS preparation failed");

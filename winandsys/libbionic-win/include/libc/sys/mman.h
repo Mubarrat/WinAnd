@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "export.h"
+#include "libc/guest_code_identity.h"
 #include "libc/linux/memfd.h"
 
 #define PROT_NONE 0
@@ -63,6 +64,24 @@ BIONIC_API int posix_madvise(void* address, size_t length, int advice);
 // not bump yet (write-barrier tracking is a later phase).
 BIONIC_API uint64_t winand_guest_exec_generation(const void* address);
 BIONIC_API uint64_t winand_guest_exec_range_generation(const void* address, size_t length);
+
+// WUGE JIT code publication and invalidation.
+// These allow dynamic-code translators (e.g. ART JIT) to publish generated
+// executable memory and invalidate cached translations when code changes.
+// Backing identities and offsets come from WinAnd's guest memory registry;
+// aliases of shared file mappings are associated automatically. The query
+// API returns a stable process-local backing identity for executable ranges.
+BIONIC_API uint64_t winand_guest_jit_publish(void* code, size_t length);
+// Installs the process's JIT translation callback. Publication fails closed
+// until one is registered. The callback runs under the mapping registry lock,
+// must not call mapping APIs, and must validate fully before writing its
+// result through writable_alias. Passing nullptr removes the callback.
+BIONIC_API void winand_guest_jit_set_translator(
+    int (*translator)(void* executable_code, void* writable_alias, size_t length));
+BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t length);
+BIONIC_API uint64_t winand_guest_jit_generation(const void* code, size_t length);
+BIONIC_API uint64_t winand_guest_jit_track_alias(void* alias, size_t length,
+    const void* source, size_t source_offset);
 
 #ifdef __cplusplus
 }

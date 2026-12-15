@@ -183,22 +183,30 @@ byte is reachable code or that all runtime-generated instructions have been
 identified. Guest JIT code and self-modifying code need separate treatment.
 Unpatched ART starts with `-Xint`. AOSP's x86-64 JIT emits GS-relative thread
 accesses, including runtime entry-point and exception-state accesses. Staged
-ELF thunk records do not cover executable memory emitted after startup, and
-the Bionic `mprotect` path is not a JIT publication translator. ART's
+ELF thunk records do not cover executable memory emitted after startup. ART's
 `JitMemoryRegion::CommitCode` can copy generated method bytes through a
-writable alias of an existing executable mapping. A page protection hook
-alone cannot identify or intercept each method publication. Translation
-needs the exact instruction range before the method entry point is installed.
-Therefore
-removing `-Xint` before adding a runtime code-cache publication hook, a
-validated decoder/translator, and regression coverage would allow generated
-code to read or write Windows' GS-based TEB instead of guest ART thread state.
-Generated-code syscall sites also need explicit translation and verification.
+writable alias of an existing executable mapping, so a page protection hook
+alone cannot identify each method publication. The transitional ART patch now
+provides that boundary, and WUGE's registered publication callback decodes
+each code range before entrypoint installation. The current callback supports
+only aligned fixed-slot Bionic FS loads and rejects other FS/GS forms and
+syscalls. It does not yet translate unmodified ART output, dispatch code by
+generation, or adapt ART runtime metadata. JIT therefore remains opt-in and
+unsafe; generated-code syscall sites still need explicit translation and
+verification.
 The patched ART build offers a separate opt-in app JIT path. Enabling JIT alone
 would not eliminate cold class-loading time because compilation is triggered
 after methods become hot.
 
 ### ART source patch for direct TLS emission
+
+> **Deprecated transitional mechanism.** `art-winand.patch` is retained for
+> the current pinned ART build and artifact provenance checks. New universal
+> dynamic-code translation and execution behavior belongs in WUGE. The patch
+> will be removed only after unmodified ART JIT output passes the dynamic-code
+> correctness gates in [6-Unified-Guest-Execution.md](./6-Unified-Guest-Execution.md).
+> This deprecation does not remove source revision, checksum, architecture, or
+> compatibility validation for staged ART artifacts.
 
 [`art-winand.patch`](../../art-winand.patch) applies from the root of
 AOSP's `platform/art` repository. Its base commit is

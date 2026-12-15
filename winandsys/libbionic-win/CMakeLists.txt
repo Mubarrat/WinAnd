@@ -72,6 +72,8 @@ if(BIONIC_TEST_SOURCES)
 
     add_test(NAME libbionic-win.all COMMAND libbionic-win_tests)
     set_tests_properties(libbionic-win.all PROPERTIES TIMEOUT 30)
+    add_test(NAME libbionic-win.wuge_jit_identity
+        COMMAND libbionic-win_tests --wuge-jit-identity)
 endif()
 
 add_executable(libbionic_win_process_start_tests tests/libc/process_start.cpp)

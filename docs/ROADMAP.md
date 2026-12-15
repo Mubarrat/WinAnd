@@ -203,19 +203,82 @@ for that GC mode.
    and reducing framework/lifecycle work. Enabling JIT alone is not a
    cold-start fix and remains blocked on boot-image and generated-code
    translation.
-6. **Make patched ART AOT and JIT execution safe.** A pinned WSL build script
-   and manual GitHub Actions workflow produce the patched x86-64 `libart.so`
+6. **Maintain the transitional ART build while developing universal JIT.** A
+   pinned WSL build script and manual GitHub Actions workflow produce the
+   patched x86-64 `libart.so`
    and Linux-host `dex2oat`; CMake validates and stages those artifacts. The
-   cache-hit test executes a compiled Breezy constructor and renders a frame.
-   Verify compiled JIT method dispatch and measure repeated launches. See the
-   [AOT design](design/1-AOT-Translation.md) for artifact retrieval and current
-   limitations.
+   patch is deprecated but remains necessary until WUGE translates and safely
+   dispatches unmodified ART JIT code. Do not enable JIT by default while its
+   corruption remains unresolved. See the
+   [AOT design](design/1-AOT-Translation.md) for artifact retrieval and
+   current limitations.
 7. **Expand compatibility from observed app needs.** Add Binder services,
    framework behavior, input, storage, and rendering APIs as compatibility
    tests expose requirements. Current service handlers and framework behavior
    are partial, not a complete Android system server.
 
 ## Longer-term roadmap
+
+### Universal dynamic-code execution (WUGE)
+
+`art-winand.patch` is deprecated as a transitional ART-specific mechanism.
+The current pinned ART artifact still depends on the patch and its hash-based
+provenance validation, so the build and artifact checks remain in place. Do not
+remove them until unmodified ART JIT output passes WUGE's dynamic-code gates.
+
+WUGE now assigns WinAnd-managed identities to guest mappings, joins shared
+file-backed aliases by file identity and offset, exposes explicit code
+publication and invalidation notifications, and provides a validated query
+for an executable range's process-local backing ID, offset, and object
+generation. Executable aliases share a generation; invalidation currently
+advances the whole backing object, including disjoint offsets, so it may cause
+extra recompilation. Publishing seals registered writable aliases read-only;
+invalidation withdraws the code from identity queries and restores write access
+until the next publish. An executable view that drops execute while gaining
+write through `mprotect` also invalidates its backing object before the
+permission change. Other runtimes must use this explicit protocol.
+The pinned Zydis decoder supplies the in-process x86-64 instruction frontend
+and validates static guest-sensitive instruction candidates by bytes. The
+transitional ART runtime patch notifies before reusing a code-cache range and
+after committing its roots and stack maps. `winand_guest_jit_publish` now
+requires a registered translation callback, passes the executable range and a
+tracked writable alias to it, and withholds publication if it is absent or
+rejects the code. The ART bridge registers a decoder-backed translator that
+rewrites aligned Bionic FS-slot loads at offsets 0 through 88 into same-length
+reads from validated per-thread TEB TLS slots. Other FS/GS accesses, syscall
+instructions, direct FS/GS-base operations, and malformed code fail
+publication; offline native preparation also rejects direct base operations.
+Windows tests publish a
+synthetic code range through the same callback, verify that code is rewritten
+before the generation becomes visible, execute the rewritten load, and confirm
+unsupported code is left unchanged and unpublished.
+
+This does not observe direct stores by other runtimes through writable aliases,
+translate unmodified ART's GS-based accesses, dispatch every guest entry
+through a current generation, adapt ART metadata, or safely reclaim
+invalidated translations. ART JIT remains unsafe and opt-in. The remaining
+universal JIT work proceeds through these gates:
+
+1. Extend backing identity coverage to every supported shared memory object
+   and mapping operation; preserve identity through splits and remaps.
+2. Extend the publication boundary to every producer, snapshot or lock code
+   while translating it, and publish only after metadata validation.
+3. Route static ELF and runtime-generated code through one translator and
+   generation-aware dispatcher.
+4. Invalidate all affected aliases before writes and keep old generations
+   alive until no thread can enter or return into them.
+5. Add runtime metadata adapters and validate guest PCs, stack maps, exception
+   unwinding, GC safepoints, and deoptimization.
+6. Run repeated Windows ART JIT and `sizing_flood.ps1` mode `vary` tests,
+   including concurrent publication, modification, and execution.
+7. Remove patch application and patch-specific provenance only after
+   unmodified ART JIT passes those checks. Continue validating ART source,
+   checksums, architecture, and binary compatibility independently.
+
+Static ELF translation, executable mapping counters, JIT startup, and an
+isolated compiled-method marker are not proof of universal JIT correctness.
+See [6-Unified-Guest-Execution.md](design/6-Unified-Guest-Execution.md) for the
+architecture, implementation status, and correctness gates.
 
 The following sections describe broader directions beyond the immediate
 first-frame and interaction work. Their design notes are not claims that these

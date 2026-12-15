@@ -49,6 +49,10 @@ BIONIC_API bool winand_guest_thread_anchor_fast_path(void);
 BIONIC_API unsigned long winand_guest_thread_anchor_index(void);
 BIONIC_API void winand_set_guest_fs_base(uintptr_t base);
 BIONIC_API void winand_set_guest_gs_base(uintptr_t base);
+// Returns the validated GS-relative TEB offset of the Windows TLS slot that
+// mirrors a fixed Bionic FS slot. guest_offset must be an aligned slot offset
+// from 0 through 88; zero means the inline TEB path is unavailable.
+BIONIC_API uint32_t winand_guest_fs_slot_teb_displacement(uint32_t guest_offset);
 
 #ifdef __cplusplus
 }

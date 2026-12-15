@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "export.h"
+#include "libc/guest_code_identity.h"
 
 typedef struct {
     uint32_t p_type;

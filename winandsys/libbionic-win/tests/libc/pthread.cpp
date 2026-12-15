@@ -11,6 +11,7 @@
 #include "libc/linux/futex.h"
 
 #include <Windows.h>
+#include <intrin.h>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -1152,6 +1153,9 @@ void wuge_teb_anchor_is_per_thread_and_tracks_guest_bases() {
     // validated probe result (either value is acceptable -- correctness is
     // that both read paths agree, which peek()==current() above proves).
     require(winand_guest_thread_anchor_index() != TLS_OUT_OF_INDEXES);
+    const auto bionic_self_teb_displacement = winand_guest_fs_slot_teb_displacement(0);
+    if (bionic_self_teb_displacement != 0)
+        require(__readgsqword(bionic_self_teb_displacement) == state->guest_fs_base);
 
     // GS generation bumps on every set; FS generation mirrors slot 0.
     using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
@@ -1164,6 +1168,10 @@ void wuge_teb_anchor_is_per_thread_and_tracks_guest_bases() {
     require(winand_guest_thread_state_gs_generation() == gs_before + 1);
     require(state->guest_gs_base == 0x12345000);
     require(winand_guest_gs_base() == 0x12345000);
+    const auto teb_displacement = winand_guest_fs_slot_teb_displacement(88);
+    if (teb_displacement != 0) {
+        require(__readgsqword(teb_displacement) == 0x12345000);
+    }
 
     // A new host thread gets its own state object with its own bases.
     pthread_t thread{};
@@ -1250,6 +1258,126 @@ void wuge_exec_generation_tracks_executable_mappings() {
         require(winand_guest_exec_generation(region) == 0);
     }
     // `code` was consumed by the mremap sequence above.
+}
+
+int jit_translation_hook_calls = 0;
+int wuge_test_jit_translator(void* executable_code, void* writable_alias, size_t length) {
+    require(executable_code != nullptr && writable_alias != nullptr && length == 8192);
+    auto* source = static_cast<const unsigned char*>(executable_code);
+    auto* destination = static_cast<unsigned char*>(writable_alias);
+    require(source[0] == destination[0]);
+    if (source[0] == 0xcc) destination[0] = 0x90;
+    ++jit_translation_hook_calls;
+    return 0;
+}
+
+void wuge_jit_publication_invalidates_executable_aliases() {
+    constexpr size_t length = 8192;
+    const int fd = memfd_create("wuge-code", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, static_cast<int64_t>(length * 3)) == 0);
+    auto* writable = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    auto* executable_alias = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    auto* unrelated = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, static_cast<int64_t>(length * 2)));
+    require(writable != MAP_FAILED && executable != MAP_FAILED &&
+        executable_alias != MAP_FAILED && unrelated != MAP_FAILED);
+
+    winand_guest_jit_set_translator(wuge_test_jit_translator);
+    const auto alias_before_publish = winand_guest_jit_generation(executable_alias, length);
+    writable[0] = 0xcc;
+    const auto published = winand_guest_jit_publish(executable, length);
+    require(published != 0);
+    require(jit_translation_hook_calls == 1 && executable[0] == 0x90);
+    winand_guest_code_identity executable_identity{};
+    winand_guest_code_identity alias_identity{};
+    winand_guest_code_identity unrelated_identity{};
+    require(winand_guest_jit_query(executable, length, &executable_identity) == 0);
+    require(winand_guest_jit_query(executable_alias, length, &alias_identity) == 0);
+    require(winand_guest_jit_query(unrelated, length, &unrelated_identity) == 0);
+    require(executable_identity.object_id != 0 &&
+        executable_identity.object_id == alias_identity.object_id &&
+        executable_identity.backing_offset == alias_identity.backing_offset &&
+        executable_identity.object_generation == published &&
+        alias_identity.object_generation == executable_identity.object_generation &&
+        alias_identity.object_generation == winand_guest_jit_generation(executable_alias, length));
+    require(unrelated_identity.object_id == executable_identity.object_id &&
+        unrelated_identity.backing_offset == executable_identity.backing_offset + length * 2 &&
+        unrelated_identity.object_generation == executable_identity.object_generation);
+    MEMORY_BASIC_INFORMATION write_view_protection{};
+    require(VirtualQuery(writable, &write_view_protection, sizeof(write_view_protection)) != 0 &&
+        write_view_protection.Protect == PAGE_READONLY);
+    const auto write_upgrade = mprotect(writable, length, PROT_READ | PROT_WRITE);
+    if (write_upgrade != -1)
+        std::fprintf(stderr, "published writable alias mprotect returned %d\n", write_upgrade);
+    require(write_upgrade == -1);
+    require(mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED);
+    auto* late_reader = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ, MAP_SHARED, fd, 0));
+    require(late_reader != MAP_FAILED);
+    require(mprotect(late_reader, length, PROT_READ | PROT_WRITE) == -1);
+    require(munmap(late_reader, length) == 0);
+    require(winand_guest_jit_publish(writable, length) == 0);
+    require(winand_guest_jit_generation(executable_alias, length) != alias_before_publish);
+    const auto alias_generation = winand_guest_jit_track_alias(
+        executable, length, writable, 0);
+    require(alias_generation != 0);
+    require(winand_guest_jit_generation(executable, length) == published);
+
+    // A write through an alias advances the shared object generation so no
+    // executable view can keep using a cache entry from the prior version.
+    const auto invalidated = winand_guest_jit_invalidate(writable + 128, 16);
+    require(invalidated != 0 && invalidated != published);
+    require(VirtualQuery(writable, &write_view_protection, sizeof(write_view_protection)) != 0 &&
+        write_view_protection.Protect == PAGE_READWRITE);
+    require(winand_guest_jit_generation(executable, length) != published);
+    require(winand_guest_jit_query(executable, length, &executable_identity) == -1);
+    writable[128] = 0x90;
+    require(executable[128] == 0x90);
+    const auto alias_after_write = winand_guest_jit_generation(executable_alias, length);
+
+    // Distinct offsets share an object generation. Invalidation is currently
+    // object-wide, so it conservatively invalidates all offsets in that object.
+    const auto executable_generation = winand_guest_jit_generation(executable, length);
+    const auto unrelated_generation = winand_guest_jit_generation(unrelated, length);
+    require(executable_generation != 0 && alias_after_write != 0 && unrelated_generation != 0);
+    require(winand_guest_jit_invalidate(executable, length) != 0);
+    require(winand_guest_jit_generation(executable_alias, length) != alias_after_write);
+    require(winand_guest_jit_generation(unrelated, length) != unrelated_generation);
+    require(winand_guest_jit_query(executable_alias, length, &alias_identity) == -1);
+    require(winand_guest_jit_publish(executable, length) != 0);
+    require(winand_guest_jit_query(executable_alias, length, &alias_identity) == 0);
+    require(alias_identity.object_generation ==
+        winand_guest_jit_generation(executable_alias, length));
+
+    require(winand_guest_jit_publish(reinterpret_cast<void*>(uintptr_t{0x1234}), length) == 0);
+    require(winand_guest_jit_generation(nullptr, length) == 0);
+    require(winand_guest_jit_query(executable, length + 1, &executable_identity) == -1);
+    require(executable_identity.object_id == 0 && executable_identity.object_generation == 0);
+    require(winand_guest_jit_query(nullptr, length, &executable_identity) == -1);
+    require(winand_guest_jit_query(executable, length, nullptr) == -1);
+    require(winand_guest_jit_track_alias(executable, length, writable, length) == 0);
+    require(munmap(writable, length) == 0);
+    require(munmap(executable, length) == 0);
+    require(munmap(executable_alias, length) == 0);
+    require(munmap(unrelated, length) == 0);
+    require(close(fd) == 0);
+    winand_guest_jit_set_translator(nullptr);
+}
+
+void wuge_jit_publication_requires_a_translator() {
+    constexpr size_t length = 4096;
+    winand_guest_jit_set_translator(nullptr);
+    void* code = mmap(nullptr, length, PROT_READ | PROT_WRITE | PROT_EXEC,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(code != MAP_FAILED && code != nullptr);
+    require(winand_guest_jit_publish(code, length) == 0);
+    winand_guest_code_identity identity{};
+    require(winand_guest_jit_query(code, length, &identity) == -1);
+    require(munmap(code, length) == 0);
 }
 
 void wuge_shadow_pc_maps_thunk_to_guest_site() {
@@ -1344,6 +1472,11 @@ static void guest_pthread_guard_size_round_trips_without_rounding() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--assert-child") __assert2(__FILE__, __LINE__, __func__, "intentional test failure");
+    if (argc == 2 && std::string_view(argv[1]) == "--wuge-jit-identity") {
+        wuge_jit_publication_requires_a_translator();
+        wuge_jit_publication_invalidates_executable_aliases();
+        return 0;
+    }
     _set_error_mode(_OUT_TO_STDERR);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #ifdef _DEBUG
@@ -1375,6 +1508,8 @@ int main(int argc, char** argv) {
     translated_guest_gs_base_survives_scope_boundaries();
     wuge_teb_anchor_is_per_thread_and_tracks_guest_bases();
     wuge_exec_generation_tracks_executable_mappings();
+    wuge_jit_publication_requires_a_translator();
+    wuge_jit_publication_invalidates_executable_aliases();
     wuge_shadow_pc_maps_thunk_to_guest_site();
     translated_gs_threads_start_with_an_independent_base();
     guest_mprotect_can_install_a_guard_below_the_windows_stack_guard();

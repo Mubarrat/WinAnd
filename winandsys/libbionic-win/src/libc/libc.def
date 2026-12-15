@@ -65,8 +65,15 @@ EXPORTS
     winand_guest_thread_anchor_index
     winand_set_guest_fs_base
     winand_set_guest_gs_base
+    winand_guest_fs_slot_teb_displacement
     winand_guest_exec_generation
     winand_guest_exec_range_generation
+    winand_guest_jit_publish
+    winand_guest_jit_set_translator
+    winand_guest_jit_invalidate
+    winand_guest_jit_generation
+    winand_guest_jit_query
+    winand_guest_jit_track_alias
     winand_register_guest_thunk_range
     winand_unregister_guest_thunk_range
     winand_guest_pc_for_shadow

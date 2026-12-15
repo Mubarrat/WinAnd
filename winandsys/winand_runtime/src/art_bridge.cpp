@@ -24,8 +24,10 @@
 #include "libdl/dlfcn.h"
 #include "libc/android/dlext.h"
 #include "libc/sys/system_properties.h"
+#include "libc/sys/mman.h"
 #include "libc/stdlib.h"
 #include "libc/tls.h"
+#include "winand/guest_code_translator.h"
 #include "winand/desktop_transport.hpp"
 #include "winand/dl_backend.h"
 #include "winand/runtime_namespace.h"
@@ -2876,6 +2878,10 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
         return Fail(error, capacity, L"Invalid ART bridge launch request.", ERROR_INVALID_PARAMETER);
     *session = nullptr;
     try {
+        // Install WUGE's dynamic-code publication translator before ART is
+        // loaded or any compiler thread can publish executable code.
+        winand_guest_jit_set_translator(
+            winand::guest::TranslatePublishedGuestCodeInPlace);
         auto runtime = std::make_unique<ArtSession>();
         runtime->system = std::filesystem::path(guest->runtime_folder).parent_path() / L"system";
         std::wstring app_config_error;

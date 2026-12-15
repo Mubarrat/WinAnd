@@ -1,0 +1,46 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace winand::guest {
+
+enum class SegmentRegister : uint8_t { fs, gs };
+
+struct SegmentMemoryAccess {
+    SegmentRegister segment;
+    uint8_t operand_index;
+    bool reads;
+    bool writes;
+};
+
+struct DecodedInstruction {
+    static constexpr size_t kMaximumLength = 15;
+
+    uint64_t guest_address = 0;
+    uint8_t length = 0;
+    std::array<uint8_t, kMaximumLength> bytes{};
+    bool is_syscall = false;
+    // Instructions that read or change the host FS/GS base directly must not
+    // pass through as ordinary guest code on Windows.
+    bool is_segment_base_instruction = false;
+    std::vector<SegmentMemoryAccess> segment_accesses;
+    std::optional<uint64_t> direct_control_flow_target;
+};
+
+class DecodeError final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// Decodes a complete contiguous x86-64 instruction stream. Invalid or
+// truncated instructions fail with their guest address; no byte scanning or
+// best-effort resynchronization is performed.
+std::vector<DecodedInstruction> DecodeGuestCode(std::span<const uint8_t> bytes,
+                                                uint64_t guest_base);
+
+} // namespace winand::guest

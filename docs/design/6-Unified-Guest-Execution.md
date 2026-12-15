@@ -116,6 +116,121 @@ while the CPU executes the translated shadow. Hashes of the original image and
 of the translated pages are recorded in the WATLS plan manifest. A file hash
 detects accidental changes and stale artifacts; it is not a signature.
 
+## Universal dynamic-code execution
+
+The long-term WUGE contract covers code generated or modified at runtime as
+well as executable bytes loaded from ELF files. The source of a code stream
+must not select a different instruction translator. A runtime may provide a
+publication boundary and metadata adapter, while WUGE owns guest instruction
+translation, code generations, dispatch, and invalidation.
+
+This remains incomplete runtime behavior. `winand_guest_exec_generation`
+tracks selected mapping and protection changes. WinAnd now assigns internal
+identities to guest mappings, shares identities across shared file-backed
+views, exposes explicit JIT publish/invalidate calls, and invalidates the
+generation shared by executable mappings of a backing object. The
+publication call checks current executable page protection and flushes the
+instruction cache. `winand_guest_jit_query` returns the WinAnd-owned backing
+object ID and byte offset plus the current object generation for an executable
+range contained in one mapping. Executable aliases report the same generation.
+Invalidation currently advances the whole object's generation, including
+disjoint offsets; this is conservative and can cause extra recompilation. IDs
+are process-local and must not be persisted across launches. Publishing seals
+registered writable aliases by removing write permission; new writable aliases
+of an already published object are rejected. Explicit invalidation first
+withdraws the object from identity queries, advances its generation, and then
+restores the previous write permissions. Identity queries become valid again
+only after a successful publish. An `mprotect` transition on an actively
+executable view that drops execute and grants write also withdraws the object
+and restores its aliases before changing protections; a writable alias that
+does not itself execute remains blocked while another view is published. The
+transitional ART runtime patch calls
+invalidation before reusing a code-cache range, then calls publication after
+roots and stack maps are committed and before installing the method entrypoint.
+`winand_guest_jit_publish` now requires a registered translator, locates a
+tracked writable alias, and invokes the translator before sealing aliases and
+publishing the generation. A missing translator or rejected code range fails
+publication. The callback runs while the mapping registry is locked and must
+not call back into its mapping APIs. The runtime producer must also prevent
+concurrent writes while the callback validates and rewrites its snapshot.
+
+The ART bridge registers a decoder-backed dynamic translator before loading
+ART. It currently rewrites 9-byte 64-bit MOV loads from aligned Bionic FS slots
+0 through 88 into same-length GS-relative reads from validated Windows TEB TLS
+slots. The slot for Bionic offset 88 contains the current thread's ART
+`Thread*`; other slots mirror their corresponding Bionic TLS values. Each
+inline TEB slot is probed against `TlsGetValue`, and values are synchronized
+when a thread enters guest FS and whenever the corresponding Bionic slot
+changes. Since instruction lengths do not change, branch targets and ART
+native-PC offsets remain fixed for these loads. The translator decodes the
+complete publication snapshot before copying any rewritten bytes. Other FS/GS
+forms, stores, syscall instructions, direct `RDFSBASE`/`WRFSBASE`/
+`RDGSBASE`/`WRGSBASE`/`SWAPGS` operations, invalid streams, and unavailable
+TEB slots reject publication. Offline native preparation also rejects those
+direct segment-base instructions. Windows integration tests exercise
+publication, execution, alias coherence, and fail-closed behavior.
+
+This is a first runtime translation path, not universal JIT support. It still
+depends on patched ART output, does not translate unmodified ART's GS accesses,
+and can reject methods containing unsupported operations. There is no
+generation-aware execution dispatcher, general static/dynamic shared backend,
+runtime metadata adapter, or translated-code reclamation protocol. Direct
+segment-base operations are detected and rejected; their semantics are not
+translated yet. ART JIT is
+still opt-in and not declared safe. The pinned Zydis frontend reports
+instruction boundaries, segment-memory operands, syscall instructions, and
+direct branch targets, and rejects invalid or truncated streams. Do not
+describe this subset as end-to-end or runtime-independent JIT support.
+
+The implementation must preserve guest registers, flags, stack and ABI
+behavior, memory ordering, and exception behavior. It must map translated PCs
+back to guest PCs and preserve runtime metadata required for stack walking,
+exceptions, garbage collection, and deoptimization. ART-specific metadata
+belongs in an ART adapter. Publication and invalidation must prevent entry into
+partially published or stale code, including through aliases and direct
+branches. Old translated code can be reclaimed only after no thread can enter
+it or return into it.
+
+### `art-winand.patch` deprecation
+
+`art-winand.patch` is deprecated as a transitional ART-specific execution
+mechanism. It modifies ART's x86-64 compiler and runtime so portions of ART
+can emit or use WinAnd-specific guest TLS access. It remains required by the
+current pinned ART build and its provenance checks. Keep it available for
+current builds and compatibility while WUGE's replacement is incomplete.
+Do not add new architecture features to the patch when they belong in WUGE.
+
+Deprecation does not change the independent source, checksum, architecture, or
+compatibility validation for staged ART artifacts. Remove patch application,
+patch-hash provenance, validation, and the patch itself only after unmodified
+ART JIT code passes the dynamic-code correctness gates below.
+
+### Dynamic-code implementation phases
+
+| Phase | Capability | Status |
+| --- | --- | --- |
+| 1 | Guest thread anchor and FS/GS state | Implemented for documented current paths |
+| 2 | Static ELF and prepared-code syscall/FS/GS translation | Implemented for supported instruction forms |
+| 3 | Executable mapping generations | Partial. Selected mapping and protection changes are tracked; ordinary writes through writable aliases are not observed |
+| 4 | Backing-object identity across mappings and aliases | Partial. WinAnd-owned IDs cover mappings and shared file-backed aliases; private mappings are distinct. The query API exposes object ID, offset, and object generation for one executable mapping range |
+| 5 | Observable code publication and invalidation | Partial. Explicit hooks advance the shared generation across executable mappings of a backing object, invoke a registered translator before publication, seal registered writable aliases after publication, and withdraw the object from queries until the next publish. Invalidation currently covers disjoint offsets conservatively. The ART producer lock supplies the current snapshot boundary; generic producer synchronization is not implemented |
+| 6 | One translator and dispatcher for static and generated code | Partial. Static candidate validation and dynamic publication share the pinned decoder. Dynamic translation handles aligned Bionic FS-slot loads 0 through 88 with same-length TEB TLS rewriting. Other FS/GS operations, syscalls, and direct FS/GS-base operations are rejected; a generation-aware execution dispatcher and a common static/dynamic rewrite backend remain unsupported |
+| 7 | Generation invalidation and safe translated-code reclamation | Partial invalidation: explicit publication, invalidation, executable-to-writable transitions, and alias sealing update mapping generations. Safe retirement while threads may still execute old code is planned |
+| 8 | Runtime metadata adapters, including ART GC and deoptimization | Planned |
+| 9 | Remove the ART-specific patch after unmodified ART passes the gates | Planned |
+
+### Dynamic-code correctness gates
+
+Universal JIT support requires repeated Windows runs proving that static ELF
+execution remains correct; ART-generated code is translated before
+publication; writes through aliases invalidate all affected generations;
+threads cannot enter stale code; translated register, flag, control-flow, and
+memory behavior is correct; and ART stack maps, exceptions, GC safepoints, and
+deoptimization remain valid. Run the JIT `sizing_flood.ps1` mode repeatedly,
+exercise concurrent publication, modification, invalidation, and execution,
+and observe compiled-method execution through DevTools. Passing static
+translation tests or a JIT startup check alone does not satisfy these gates.
+
 ## Status
 
 | Phase | Capability | Status |
@@ -124,7 +239,8 @@ detects accidental changes and stale artifacts; it is not a signature.
 | 2 | Guest FS/GS bases in `GuestThreadState` | Implemented (this change) |
 | 3 | Thunks resolve via TEB anchor | Implemented: runtime FS thunks use the anchor when the probe-validated fast path is active (`BuildGuestFsAnchorPatch`, with the `fs:0` elision); AOT-prepared plans are now **WATLS003** (117-byte records, anchor fixup + flags; loader still accepts WATLS002 vector plans). Anchor plans fail loudly at load when the fast path is unavailable on the loading host |
 | 4 | Unified syscall gateway | Implemented previously; audited in this change (see below) |
-| 5–6 | Executable-memory generations | Implemented (`winand_guest_exec_generation`/`..._range_generation`): bumped on mmap publish (incl. ART memfd tail split), mprotect exec transitions, munmap (incl. partial splits), mremap shrink/grow/move, `MADV_DONTNEED` zero-fill, and `msync(MS_INVALIDATE)`. Plain writes through a permanently writable alias do not bump yet — no current consumer translates JIT output, so there is nothing to invalidate |
+| 5 | Executable-memory registry and publication hooks | Partial: selected mmap publication, mprotect exec transitions, munmap, mremap, `MADV_DONTNEED`, and `msync(MS_INVALIDATE)` are tracked. Shared file-backed aliases receive a WinAnd-managed identity; explicit publication flushes the instruction cache and seals writable aliases, while invalidation advances the shared object generation and restores those aliases. Other runtimes must call the explicit protocol |
+| 6 | Universal dynamic-code translator and execution dispatcher | Partial translator: Windows tests cover aligned Bionic FS-slot loads through the publication callback and shared writable aliases. Other FS/GS forms, syscalls, unmodified ART output, generation-aware dispatch, and stale-code reclamation remain unsupported |
 | 7 | Integrity view / PC reconstruction | Implemented: original bytes remain the guest-visible baseline; every emitted thunk (prepared/runtime GS/FS, syscall stubs) registers a shadow-PC mapping (`winand_guest_pc_for_shadow`, `(thunk+0xN)` fault descriptions), persisted in framework bundles (format v3; v2 bundles read with an empty map) |
 | 8 | Hot-trace optimization | Planned |
 

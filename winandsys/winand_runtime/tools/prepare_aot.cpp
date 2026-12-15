@@ -3,6 +3,7 @@
 #include "guest_fips.h"
 #include "guest_fs_patch.h"
 #include "winand/guest_syscall_fast_path.h"
+#include "winand/guest_instruction_decoder.h"
 #include "aosp_symbol_archive.h"
 
 #include <windows.h>
@@ -108,6 +109,13 @@ static std::wstring FindExe(std::wstring name) {
     return path;
 }
 
+static bool HasSegmentBaseMnemonic(std::string_view line) {
+    constexpr std::array<std::string_view, 5> mnemonics{
+        "rdfsbase", "rdgsbase", "wrfsbase", "wrgsbase", "swapgs"};
+    return std::ranges::any_of(mnemonics,
+        [line](std::string_view mnemonic) { return line.find(mnemonic) != line.npos; });
+}
+
 static std::string Run(const std::wstring &exe, const std::vector<std::wstring> &args,
                        std::function<void(std::string_view)> consume_line = {},
                        bool retain_nterp_candidates = false, bool retain_all_lines = false) {
@@ -181,7 +189,7 @@ static std::string Run(const std::wstring &exe, const std::vector<std::wstring> 
     std::string line;
     while (std::getline(decoded, line)) {
         if (retain_all_lines || line.find("%gs:") != std::string::npos || line.find("%fs:") != std::string::npos ||
-            line.ends_with("syscall") ||
+            line.ends_with("syscall") || HasSegmentBaseMnemonic(line) ||
             (retain_nterp_candidates && (line.find("65 48") != std::string::npos ||
                                          line.find("65 4c") != std::string::npos))) {
             if (consume_line) {
@@ -587,6 +595,12 @@ static void AnalyzeFsDecodedLine(std::string_view line, std::span<const char> im
         size_t at = colon + 1;
         while (at < line.size() && (line[at] == ' ' || line[at] == '\t')) ++at;
         Bytes code = ReadInstructionBytes(line, at);
+        const auto decoded = winand::guest::DecodeGuestCode(
+            {reinterpret_cast<const uint8_t*>(code.data()), code.size()}, address);
+        Need(decoded.size() == 1 && decoded[0].length == code.size() &&
+             std::ranges::any_of(decoded[0].segment_accesses, [](const auto& access) {
+                 return access.segment == winand::guest::SegmentRegister::fs;
+             }), "LLVM FS candidate is not one decoded FS-memory instruction");
         const auto encoding = std::span(reinterpret_cast<const unsigned char*>(code.data()),code.size());
         // ART x86-64 code uses FS for TLS through ModRM-based loads. A moffs
         // absolute operand has a 64-bit literal address and can appear in the
@@ -660,11 +674,15 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder, const fs::path
     Need(GetTempFileNameW(fs::temp_directory_path().c_str(),L"WAT",0,temporary)!=0,
          "cannot create AOT decoder snapshot");
     const fs::path snapshot=fs::path(temporary).wstring()+L".so";
-    fs::remove(temporary);
     struct SnapshotCleanup {
         fs::path path;
-        ~SnapshotCleanup() { std::error_code ignored; fs::remove(path, ignored); }
-    } snapshot_cleanup{snapshot};
+        fs::path reservation;
+        ~SnapshotCleanup() {
+            std::error_code ignored;
+            fs::remove(path, ignored);
+            fs::remove(reservation, ignored);
+        }
+    } snapshot_cleanup{snapshot, temporary};
     const auto decoder_image=DecoderSnapshot(image);
     WriteAtomic(snapshot,decoder_image);
     const bool boot_oat = elf.extension() == L".oat";
@@ -1150,8 +1168,9 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
                                const std::wstring& decoder, const fs::path& snapshot,
                                SiteMap& gs, SiteMap& syscalls,
                                std::vector<Site>* sequential_sites) {
+    const bool segment_base_candidate = HasSegmentBaseMnemonic(line);
     if (line.find("%gs:") == line.npos && line.find("gs:") == line.npos &&
-        !line.ends_with("syscall")) return;
+        !line.ends_with("syscall") && !segment_base_candidate) return;
         size_t c = line.find(':');
         if (c == line.npos) return;
         size_t p = c + 1;
@@ -1165,23 +1184,25 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
         std::string instruction(line.substr(p));
         while (!instruction.empty() && std::isspace((unsigned char)instruction.back()))
             instruction.pop_back();
-        const bool syscall = instruction == "syscall";
+        bool syscall = instruction == "syscall";
+        const bool segment_base_instruction = HasSegmentBaseMnemonic(instruction);
         if (!syscall && instruction.find("%gs:") == std::string::npos &&
-            instruction.find("gs:") == std::string::npos) return;
+            instruction.find("gs:") == std::string::npos && !segment_base_instruction) return;
         // ART's GS TLS operands are explicit absolute displacements. OAT
         // methods may also end in inline relative-branch tables; starting a
         // disassembly at one of those table entries can decode the byte pair
         // 65 ad (or another GS-prefixed string opcode) as a short LODS/MOVS
         // instruction. It is data, not a TLS access, and cannot be rewritten
         // by the fixed-width TLS thunk format.
-        if (sequential_sites && !syscall && code.size() == 2 &&
+        if (sequential_sites && !syscall && !segment_base_instruction && code.size() == 2 &&
             static_cast<uint8_t>(code[0]) == 0x65 &&
             static_cast<uint8_t>(code[1]) >= 0xa4 &&
             static_cast<uint8_t>(code[1]) <= 0xaf) return;
         // Method ranges can contain inline literal pools. A real ART GS slot
         // encoding begins with the GS prefix; decoder output that reaches GS
         // after an unrelated segment override is a data-byte interpretation.
-        if (sequential_sites && !syscall && (code.empty() || uint8_t(code[0]) != 0x65)) return;
+        if (sequential_sites && !syscall && !segment_base_instruction &&
+            (code.empty() || uint8_t(code[0]) != 0x65)) return;
         if (syscall && (code.size() != 2 || uint8_t(code[0]) != 0x0f || uint8_t(code[1]) != 0x05))
             throw std::runtime_error("unsupported decoded syscall encoding");
         if (code.size() >= 5 && uint8_t(code[0]) == 0x67 && uint8_t(code[1]) == 0xf0 &&
@@ -1192,6 +1213,18 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
                         reinterpret_cast<const char*>(corrected.bytes.data() + corrected.size));
             instruction = std::move(corrected.instruction);
         }
+        const auto decoded = winand::guest::DecodeGuestCode(
+            {reinterpret_cast<const uint8_t*>(code.data()), code.size()}, address);
+        Need(decoded.size() == 1 && decoded[0].length == code.size(),
+             "LLVM guest-sensitive candidate is not one decoded instruction");
+        Need(decoded[0].is_syscall == syscall,
+             "LLVM syscall text does not match decoded instruction bytes");
+        Need(!decoded[0].is_segment_base_instruction,
+             "guest FS/GS base instruction cannot execute on the Windows host");
+        syscall = decoded[0].is_syscall;
+        const bool gs_memory_access = std::ranges::any_of(decoded[0].segment_accesses,
+            [](const auto& access) { return access.segment == winand::guest::SegmentRegister::gs; });
+        if (!syscall && !gs_memory_access) return;
         std::optional<uint64_t> fileoff;
         for (const auto &s : segments)
             if (address >= s.begin && address <= s.end && code.size() <= s.end - address) {

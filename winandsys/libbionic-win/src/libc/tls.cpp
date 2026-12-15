@@ -9,6 +9,7 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -108,6 +109,7 @@ ThreadState& thread_state() {
 // Keep the Bionic slots at their existing offsets. The optional WinAnd ART
 // compiler uses the following slot to load the emulated GS base via FS.
 constexpr size_t art_thread_base_slot = 11;
+constexpr uint32_t kLastGuestFsOffset = static_cast<uint32_t>(art_thread_base_slot * 8);
 static_assert(art_thread_base_slot * sizeof(uintptr_t) == 88);
 alignas(16) thread_local uintptr_t guest_slots[art_thread_base_slot + 1]{};
 thread_local unsigned guest_fs_depth;
@@ -135,6 +137,14 @@ constexpr unsigned long kTebInlineTlsSlots = 64;
 unsigned long guest_anchor_index = TLS_OUT_OF_INDEXES;
 bool guest_anchor_fast_path = false;
 std::once_flag guest_anchor_once;
+constexpr size_t kGuestTlsSlotCount = art_thread_base_slot + 1;
+std::array<unsigned long, kGuestTlsSlotCount> guest_tls_slot_indexes = [] {
+    std::array<unsigned long, kGuestTlsSlotCount> indexes{};
+    indexes.fill(TLS_OUT_OF_INDEXES);
+    return indexes;
+}();
+std::array<bool, kGuestTlsSlotCount> guest_tls_slot_fast_path{};
+std::array<std::once_flag, kGuestTlsSlotCount> guest_tls_slot_once{};
 
 void probe_guest_anchor() noexcept {
     guest_anchor_index = ::TlsAlloc();
@@ -167,6 +177,40 @@ void guest_anchor_write(winand_guest_thread_state* state) noexcept {
     std::call_once(guest_anchor_once, probe_guest_anchor);
     if (guest_anchor_index == TLS_OUT_OF_INDEXES) return;
     ::TlsSetValue(guest_anchor_index, state);
+}
+
+void probe_guest_tls_slot(size_t slot) noexcept {
+    const auto index = ::TlsAlloc();
+    guest_tls_slot_indexes[slot] = index;
+    if (index == TLS_OUT_OF_INDEXES) return;
+    const uintptr_t sentinel = 0xA17A17 + slot;
+    if (!::TlsSetValue(index, reinterpret_cast<LPVOID>(sentinel))) return;
+    wchar_t opt[2]{};
+    const bool disabled =
+        ::GetEnvironmentVariableW(L"WINAND_DISABLE_TEB_ANCHOR_FAST_PATH", opt, 2) == 1 &&
+        opt[0] == L'1';
+    if (!disabled && index < kTebInlineTlsSlots) {
+        const auto direct = __readgsqword(kTebInlineTlsOffset + index * sizeof(uintptr_t));
+        const auto api = reinterpret_cast<uintptr_t>(::TlsGetValue(index));
+        guest_tls_slot_fast_path[slot] = direct == sentinel && api == direct;
+    }
+    (void)::TlsSetValue(index, nullptr);
+}
+
+void guest_tls_slot_write(size_t slot, uintptr_t value) noexcept {
+    std::call_once(guest_tls_slot_once[slot], probe_guest_tls_slot, slot);
+    const auto index = guest_tls_slot_indexes[slot];
+    if (index != TLS_OUT_OF_INDEXES)
+        (void)::TlsSetValue(index, reinterpret_cast<LPVOID>(value));
+}
+
+void sync_guest_tls_slots_to_teb() noexcept {
+    for (size_t slot = 0; slot < kGuestTlsSlotCount; ++slot) {
+        std::call_once(guest_tls_slot_once[slot], probe_guest_tls_slot, slot);
+        const auto index = guest_tls_slot_indexes[slot];
+        if (index != TLS_OUT_OF_INDEXES)
+            (void)::TlsSetValue(index, reinterpret_cast<LPVOID>(guest_slots[slot]));
+    }
 }
 
 // Process-wide count of level-2 VEH guest-TLS recoveries (see the
@@ -485,9 +529,12 @@ int winand_enter_guest_fs(uintptr_t* previous) {
             uintptr_t guard = 0;
             if (getrandom(&guard, sizeof(guard), 0) != sizeof(guard)) return -1;
             guest_slots[5] = guard & ~uintptr_t{0xff};
+            guest_tls_slot_write(5, guest_slots[5]);
         }
         guest_slots[0] = reinterpret_cast<uintptr_t>(guest_slots);
+        guest_tls_slot_write(0, guest_slots[0]);
     }
+    sync_guest_tls_slots_to_teb();
     static const StackGuardRecovery recovery;
     if (!recovery.handler) return -1;
     if (!fs_emulate_only() && (winand_guest_fs_hardware_available() || guest_fs_writable)) {
@@ -507,6 +554,7 @@ void android_reset_stack_guards() {
     uintptr_t guard = 0;
     if (getrandom(&guard, sizeof(guard), 0) != sizeof(guard)) bionic_abort();
     guest_slots[5] = guard & ~uintptr_t{0xff};
+    guest_tls_slot_write(5, guest_slots[5]);
 }
 
 void winand_leave_guest_fs(uintptr_t previous) {
@@ -578,6 +626,7 @@ unsigned long winand_guest_thread_anchor_index(void) {
 
 void winand_set_guest_fs_base(uintptr_t base) {
     guest_slots[0] = base;
+    guest_tls_slot_write(0, base);
     if (auto* state = winand_guest_thread_state_current()) {
         state->guest_fs_base = base;
         ++state->guest_fs_generation;
@@ -588,10 +637,26 @@ void winand_set_guest_fs_base(uintptr_t base) {
 
 void winand_set_guest_gs_base(uintptr_t base) {
     guest_slots[art_thread_base_slot] = base;
+    guest_tls_slot_write(art_thread_base_slot, base);
     if (auto* state = winand_guest_thread_state_current()) {
         state->guest_gs_base = base;
         ++state->guest_gs_generation;
     }
+}
+
+uint32_t winand_guest_fs_slot_teb_displacement(uint32_t guest_offset) {
+    if (guest_offset % sizeof(uintptr_t) || guest_offset > kLastGuestFsOffset) return 0;
+    const size_t slot = guest_offset / sizeof(uintptr_t);
+    std::call_once(guest_tls_slot_once[slot], probe_guest_tls_slot, slot);
+    if (!guest_tls_slot_fast_path[slot]) return 0;
+    guest_tls_slot_write(slot, guest_slots[slot]);
+    const auto index = guest_tls_slot_indexes[slot];
+    const auto displacement = kTebInlineTlsOffset + index * sizeof(uintptr_t);
+    if (displacement > UINT32_MAX ||
+        __readgsqword(displacement) != guest_slots[slot] ||
+        reinterpret_cast<uintptr_t>(::TlsGetValue(index)) != guest_slots[slot])
+        return 0;
+    return static_cast<uint32_t>(displacement);
 }
 
 // The packed layout uses a TLS vector index in the upper half and a byte

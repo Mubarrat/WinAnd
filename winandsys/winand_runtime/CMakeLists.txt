@@ -1,3 +1,57 @@
+include(FetchContent)
+
+# WUGE decodes guest bytes in-process. Pin both upstream projects to immutable
+# commits so every runtime and preparation build uses the same x86 semantics.
+set(ZYCORE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ZYCORE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(wuge_zycore
+    GIT_REPOSITORY https://github.com/zyantific/zycore-c.git
+    GIT_TAG 0b2432ced0884fd152b471d97ecf0258ff4d859f
+    GIT_SHALLOW FALSE)
+FetchContent_MakeAvailable(wuge_zycore)
+
+set(ZYAN_ZYCORE_PATH "${wuge_zycore_SOURCE_DIR}" CACHE PATH "Zydis Zycore source" FORCE)
+set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(ZYDIS_FEATURE_ENCODER OFF CACHE BOOL "" FORCE)
+set(ZYDIS_FEATURE_FORMATTER OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(wuge_zydis
+    GIT_REPOSITORY https://github.com/zyantific/zydis.git
+    GIT_TAG a2278f1d254e492f6a6b39f6cb5d1f5d515659dc
+    GIT_SHALLOW FALSE)
+FetchContent_MakeAvailable(wuge_zydis)
+
+add_library(winand_guest_instruction_decoder STATIC src/guest_instruction_decoder.cpp)
+winand_apply_defaults(winand_guest_instruction_decoder)
+target_include_directories(winand_guest_instruction_decoder PUBLIC include)
+target_link_libraries(winand_guest_instruction_decoder PUBLIC Zydis)
+
+add_library(winand_guest_code_translator STATIC src/guest_code_translator.cpp)
+winand_apply_defaults(winand_guest_code_translator)
+target_include_directories(winand_guest_code_translator PUBLIC include)
+target_link_libraries(winand_guest_code_translator PUBLIC
+    winand_guest_instruction_decoder libbionic-win)
+
+add_executable(winand_guest_instruction_decoder_tests
+    tests/guest_instruction_decoder_tests.cpp)
+winand_apply_defaults(winand_guest_instruction_decoder_tests)
+target_include_directories(winand_guest_instruction_decoder_tests PRIVATE include)
+target_link_libraries(winand_guest_instruction_decoder_tests PRIVATE
+    winand_guest_instruction_decoder)
+add_test(NAME winand_runtime.guest_instruction_decoder
+    COMMAND winand_guest_instruction_decoder_tests)
+
+add_executable(winand_guest_code_translator_tests tests/guest_code_translator_tests.cpp)
+winand_apply_defaults(winand_guest_code_translator_tests)
+target_include_directories(winand_guest_code_translator_tests PRIVATE include)
+target_include_directories(winand_guest_code_translator_tests PRIVATE
+    "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include")
+target_link_libraries(winand_guest_code_translator_tests PRIVATE
+    winand_guest_code_translator libbionic-win)
+add_test(NAME winand_runtime.guest_code_translator
+    COMMAND winand_guest_code_translator_tests)
+
 add_library(winand_runtime SHARED src/runtime.cpp)
 winand_apply_defaults(winand_runtime)
 target_link_libraries(winand_runtime PRIVATE winand_framework winand_common
@@ -136,7 +190,7 @@ if(WINAND_PATCHED_ART_DIR)
     target_compile_definitions(winand_art_bridge PRIVATE WINAND_HAS_PATCHED_APP_OAT_ART=1)
 endif()
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common
-    winandsys_ipc libbionic-win bcrypt version)
+    winandsys_ipc libbionic-win winand_guest_code_translator bcrypt version)
 add_dependencies(winand_runtime winand_art_bridge)
 add_executable(winand_aot_worker tools/aot_worker.cpp)
 winand_apply_defaults(winand_aot_worker)
@@ -204,7 +258,8 @@ target_include_directories(winand_native_prep PRIVATE
     "${PROJECT_SOURCE_DIR}/common/include"
     "${PROJECT_SOURCE_DIR}/winand/winand/include"
     "${PROJECT_SOURCE_DIR}/winand/winand/src")
-target_link_libraries(winand_native_prep PRIVATE winand_common bcrypt winhttp)
+target_link_libraries(winand_native_prep PRIVATE winand_common
+    winand_guest_instruction_decoder bcrypt winhttp)
 add_custom_command(TARGET winand_native_prep POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${WINAND_BUNDLED_OBJDUMP}"
