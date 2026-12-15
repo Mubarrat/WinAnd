@@ -173,10 +173,10 @@ winand_guest_thread_state* guest_anchor_read() noexcept {
     return reinterpret_cast<winand_guest_thread_state*>(::TlsGetValue(guest_anchor_index));
 }
 
-void guest_anchor_write(winand_guest_thread_state* state) noexcept {
+bool guest_anchor_write(winand_guest_thread_state* state) noexcept {
     std::call_once(guest_anchor_once, probe_guest_anchor);
-    if (guest_anchor_index == TLS_OUT_OF_INDEXES) return;
-    ::TlsSetValue(guest_anchor_index, state);
+    if (guest_anchor_index == TLS_OUT_OF_INDEXES) return false;
+    return ::TlsSetValue(guest_anchor_index, state) != FALSE;
 }
 
 void probe_guest_tls_slot(size_t slot) noexcept {
@@ -600,7 +600,10 @@ winand_guest_thread_state* winand_guest_thread_state_current(void) {
     state->guest_fs_base = reinterpret_cast<uintptr_t>(guest_slots);
     state->guest_gs_base = guest_slots[art_thread_base_slot];
     state->bionic_tcb = guest_slots[0] ? guest_slots : nullptr;
-    guest_anchor_write(state);
+    if (!guest_anchor_write(state)) {
+        delete state;
+        return nullptr;
+    }
     return state;
 }
 
@@ -784,6 +787,12 @@ namespace bionic { void cleanup_pthread_keys(); }
 void winand_cleanup_guest_thread() {
     bionic::finalize_thread_destructors();
     bionic::cleanup_pthread_keys();
+    // GuestThreadState is allocated lazily for every host thread and stored
+    // in a process-wide TlsAlloc slot. Windows clears the slot at thread exit,
+    // but does not own or free the pointed-to object. Clear the anchor before
+    // deleting so repeated cleanup and later peek calls remain safe.
+    if (auto* state = guest_anchor_read(); state && guest_anchor_write(nullptr))
+        delete state;
 }
 
 extern "C" BIONIC_API int __cxa_thread_atexit_impl(Destructor callback, void* argument, void* dso) {

@@ -109,6 +109,14 @@ winand_apply_defaults(winand_guest_fast_path_tests)
 target_include_directories(winand_guest_fast_path_tests PRIVATE include "${PROJECT_SOURCE_DIR}/common/include")
 add_test(NAME winand_runtime.guest_fast_path COMMAND winand_guest_fast_path_tests)
 
+add_executable(winand_guest_thread_state_tests tests/guest_thread_state_tests.cpp)
+winand_apply_defaults(winand_guest_thread_state_tests)
+target_include_directories(winand_guest_thread_state_tests PRIVATE
+    include "${PROJECT_SOURCE_DIR}/common/include"
+    "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include")
+target_link_libraries(winand_guest_thread_state_tests PRIVATE libbionic-win)
+add_test(NAME winand_runtime.guest_thread_state COMMAND winand_guest_thread_state_tests)
+
 add_executable(winand_runtime_property_tests
     tests/art_runtime_properties_tests.cpp
     src/art_runtime_properties.cpp)

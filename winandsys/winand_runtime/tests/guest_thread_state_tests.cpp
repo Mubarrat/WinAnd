@@ -1,0 +1,65 @@
+#include "libc/tls.h"
+
+#include <Windows.h>
+
+#include <array>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <thread>
+#include <utility>
+
+namespace {
+
+void require(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+void run_thread(uintptr_t fs_base, uintptr_t gs_base) {
+    auto* state = winand_guest_thread_state_current();
+    require(state != nullptr, "thread state allocation failed");
+    require(winand_guest_thread_state_peek() == state, "peek did not return current state");
+    require(state->host_tid == GetCurrentThreadId(), "state has the wrong host thread id");
+    winand_set_guest_fs_base(fs_base);
+    winand_set_guest_gs_base(gs_base);
+    require(winand_guest_thread_state_current() == state, "current state changed unexpectedly");
+    require(state->guest_fs_base == fs_base, "guest FS base did not update");
+    require(state->guest_gs_base == gs_base, "guest GS base did not update");
+    require(winand_guest_thread_state_fs_generation() == 1, "guest FS generation mismatch");
+    require(winand_guest_thread_state_gs_generation() == 1, "guest GS generation mismatch");
+
+    winand_cleanup_guest_thread();
+    require(winand_guest_thread_state_peek() == nullptr, "cleanup left a stale TEB anchor");
+}
+
+} // namespace
+
+int main() {
+    try {
+        constexpr std::array<std::pair<uintptr_t, uintptr_t>, 2> bases{{
+            {0x11110000, 0x22220000},
+            {0x33330000, 0x44440000},
+        }};
+        std::array<std::exception_ptr, bases.size()> errors{};
+        std::array<std::thread, bases.size()> threads;
+        for (size_t index = 0; index < bases.size(); ++index) {
+            threads[index] = std::thread([&, index] {
+                try {
+                    run_thread(bases[index].first, bases[index].second);
+                } catch (...) {
+                    errors[index] = std::current_exception();
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        for (const auto& error : errors) {
+            if (error) std::rethrow_exception(error);
+        }
+
+        std::cout << "guest thread state isolation and cleanup passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
