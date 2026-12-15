@@ -218,6 +218,31 @@ thread base from WinAnd Bionic's `FS:[88]` slot and addresses fields relative
 to that pointer. The slot is updated by the existing guest `ARCH_SET_GS`
 implementation and is also the source for the existing GS thunks.
 
+Two emission invariants are load-bearing (both verified against crashes):
+
+- `GenerateInvokeRuntime` must not use the default R11 scratch: the
+  inline-cache check holds the `InlineCache*` in TMP (R11) across the call,
+  and `art_quick_update_inline_cache` reads it from `%r11`. Clobbering it
+  with the thread base made the stub write class pointers into `Thread`
+  fields. R10 is used directly instead (caller-saved, dead across the call;
+  a push/pop save would flip stack alignment and crash callees' aligned SSE
+  spills).
+- The managed heap must stay below 4GB (compressed references are 32-bit
+  negated addresses; JIT'd code unpoisons with `negl`): Bionic's `mmap`
+  honors `MAP_32BIT` and below-4GB hints by allocating from the low range.
+
+JIT remains **opt-in** (`runtime.optimization.jit`, default off): with
+FS-TLS emission, JIT-compiled code deterministically corrupts values
+(object pointers become small integers) during resize-storm churn and
+crashes with an access violation in Baker read-barrier checks
+(`testb $0x10, [obj+7]`). Emission was verified byte-equivalent to GS
+emission modulo the base-load substitution, and the corruption survives
+heap-low placement, baseline-only compilation, and OSR disablement; the
+exact corruptor (suspected deopt/OSR metadata interaction) is not yet
+isolated. Interpreter+AOT paths are stable. The guest FS VEH diagnostics
+(`[WinAnd FS] unrecovered AV ...` with module+offset resolution) make
+future guest faults identifiable from stderr alone.
+
 The opt-in output reads the emulated ART GS base from WinAnd Bionic's FS slot.
 It therefore requires the matching TLS layout and a runtime FS base that can
 serve that slot. Translator version 3 accepts the aligned FS slot at offset 88

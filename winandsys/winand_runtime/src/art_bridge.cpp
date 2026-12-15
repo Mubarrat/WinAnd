@@ -2489,7 +2489,15 @@ std::optional<PreparedAppOat> PrepareAppOat(
         L"7", L"ANDROID_ROOT=/system", L"ANDROID_DATA=/data",
         L"ANDROID_ART_ROOT=/apex/com.android.art",
         L"WINAND_SYSTEM=" + system.wstring(), L"WINAND_DATA=" + data_root.wstring(),
-        L"TMPDIR=/data/local/tmp", L"WINAND_ART_EMIT_FS_TLS=1"};
+        L"TMPDIR=/data/local/tmp",
+        // Host env may force GS emission (0) for AOT/JIT emission diffs;
+        // default preserves FS-TLS emission.
+        L"WINAND_ART_EMIT_FS_TLS=" + [&] {
+            wchar_t value[8]{};
+            return ::GetEnvironmentVariableW(L"WINAND_ART_EMIT_FS_TLS", value,
+                                             static_cast<DWORD>(std::size(value))) > 0
+                ? std::wstring(value) : std::wstring(L"1");
+        }()};
     compiler_arguments.insert(compiler_arguments.end(), compiler_tail.begin(), compiler_tail.end());
     if (::RunWindowsTool(runtime_folder / L"winand_aot_worker.exe", compiler_arguments,
                          30 * 60 * 1000, temporary / L"dex2oat.log", cancelled) != 0) {

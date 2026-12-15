@@ -156,7 +156,7 @@ void report_unrecovered_av(EXCEPTION_POINTERS* pointers) {
         "[WinAnd FS] unrecovered AV #%llu: tid=%lu rip=%#llx (%s) addr=%#llx access=%s "
         "fs_depth=%u slots11=%#llx guest_code=%d bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n"
         "  regs: rax=%#llx rcx=%#llx rdx=%#llx rbx=%#llx rsp=%#llx rbp=%#llx rsi=%#llx rdi=%#llx "
-        "r8=%#llx r9=%#llx r10=%#llx r11=%#llx\n"
+        "r8=%#llx r9=%#llx r10=%#llx r11=%#llx r12=%#llx r13=%#llx r14=%#llx r15=%#llx\n"
         "  stack guest addrs: %d [%#llx] [%#llx] [%#llx] [%#llx] [%#llx] [%#llx]\n"
         "  frames: %s | %s | %s\n"
         "  pre-bytes[-32..0]: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
@@ -176,6 +176,8 @@ void report_unrecovered_av(EXCEPTION_POINTERS* pointers) {
         static_cast<unsigned long long>(cpu.Rsi), static_cast<unsigned long long>(cpu.Rdi),
         static_cast<unsigned long long>(cpu.R8), static_cast<unsigned long long>(cpu.R9),
         static_cast<unsigned long long>(cpu.R10), static_cast<unsigned long long>(cpu.R11),
+        static_cast<unsigned long long>(cpu.R12), static_cast<unsigned long long>(cpu.R13),
+        static_cast<unsigned long long>(cpu.R14), static_cast<unsigned long long>(cpu.R15),
         static_cast<int>(frame_count), frames[0], frames[1], frames[2], frames[3], frames[4], frames[5],
         frame_desc[0][0] ? frame_desc[0] : "?", frame_desc[1][0] ? frame_desc[1] : "?",
         frame_desc[2][0] ? frame_desc[2] : "?",

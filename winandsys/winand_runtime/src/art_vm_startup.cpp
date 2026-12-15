@@ -2275,6 +2275,29 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
                 "-Xjitwarmupthreshold:" + std::to_string(*app->jit_threshold);
             options.push_back({jit_warmup_threshold_option.data(), nullptr});
         }
+        // Diagnostic overrides: separate warmup/optimize thresholds without
+        // rebuilding the packaged app config (e.g. baseline-only JIT).
+        {
+            wchar_t value[16]{};
+            if (::GetEnvironmentVariableW(L"WINAND_JIT_WARMUP_THRESHOLD", value,
+                                          static_cast<DWORD>(std::size(value))) > 0) {
+                const auto parsed = std::wcstoul(value, nullptr, 10);
+                if (parsed <= 65535) {
+                    jit_warmup_threshold_option =
+                        "-Xjitwarmupthreshold:" + std::to_string(parsed);
+                    options.push_back({jit_warmup_threshold_option.data(), nullptr});
+                }
+            }
+            if (::GetEnvironmentVariableW(L"WINAND_JIT_OPTIMIZE_THRESHOLD", value,
+                                          static_cast<DWORD>(std::size(value))) > 0) {
+                const auto parsed = std::wcstoul(value, nullptr, 10);
+                if (parsed <= 65535) {
+                    jit_threshold_option =
+                        "-Xjitthreshold:" + std::to_string(parsed);
+                    options.push_back({jit_threshold_option.data(), nullptr});
+                }
+            }
+        }
     } else {
         options.push_back({interpreted, nullptr});
     }

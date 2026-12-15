@@ -221,8 +221,9 @@ void winand_unregister_image(const void* base) {
 
 void* mmap64(void* address, size_t length, int protection, int flags, int fd, int64_t offset) {
     constexpr int map_noreserve = 0x4000;
+    constexpr int map_32bit = 0x40;
     constexpr int supported = MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED |
-                              MAP_FIXED_NOREPLACE | map_noreserve;
+                              MAP_FIXED_NOREPLACE | map_noreserve | map_32bit;
     const bool anonymous = (flags & MAP_ANONYMOUS) != 0;
     const bool shared = (flags & MAP_SHARED) != 0;
     const bool fixed = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0;
@@ -457,6 +458,42 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         return address;
     }
 
+    // ART's managed heap (and JIT code cache) must live below 4GB: x86_64
+    // compressed references are 32-bit negated absolute addresses, so a heap
+    // allocated high makes JIT'd ref loads produce small-int garbage
+    // pointers. Honor MAP_32BIT and below-4GB hints by allocating from the
+    // low address range (hint first, then scan down from 4GB).
+    const bool want_low_4gb = !fixed &&
+        ((flags & map_32bit) != 0 ||
+         (address != nullptr && requested + rounded > requested &&
+          requested + rounded <= static_cast<size_t>(4ULL * 1024 * 1024 * 1024)));
+    auto allocate_low_4gb = [&]() -> void* {
+        constexpr uintptr_t kLowLimit = static_cast<uintptr_t>(4ULL * 1024 * 1024 * 1024);
+        const DWORD protect = page_protection(protection, false);
+        const uintptr_t granularity = sys.dwAllocationGranularity;
+        const auto try_at = [&](uintptr_t candidate) -> void* {
+            if (!section) {
+                return VirtualAlloc(reinterpret_cast<void*>(candidate), rounded,
+                                    MEM_RESERVE | MEM_COMMIT, protect);
+            }
+            if (candidate % granularity != 0) return nullptr;
+            return MapViewOfFileEx(object.value, view_access,
+                                   static_cast<DWORD>(view_offset >> 32),
+                                   static_cast<DWORD>(view_offset), view_length,
+                                   reinterpret_cast<void*>(candidate));
+        };
+        if (address != nullptr && requested >= sys.dwPageSize &&
+            requested + rounded <= kLowLimit) {
+            if (void* base = try_at(requested - prefix)) return base;
+        }
+        if (rounded >= kLowLimit) return nullptr;
+        for (uintptr_t candidate = (kLowLimit - rounded) & ~(granularity - 1);
+             candidate >= granularity; candidate -= granularity) {
+            if (void* base = try_at(candidate)) return base;
+            if (candidate == 0) break;
+        }
+        return nullptr;
+    };
     auto allocate = [&](void* hint) -> void* {
         if (!section) {
             return VirtualAlloc(hint, rounded, MEM_RESERVE | MEM_COMMIT,
@@ -465,7 +502,8 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         return MapViewOfFileEx(object.value, view_access, static_cast<DWORD>(view_offset >> 32),
                                static_cast<DWORD>(view_offset), view_length, hint);
     };
-    void* base = aligned_hint ? allocate(reinterpret_cast<void*>(requested - prefix)) : nullptr;
+    void* base = want_low_4gb ? allocate_low_4gb()
+               : aligned_hint ? allocate(reinterpret_cast<void*>(requested - prefix)) : nullptr;
     if (!base && fixed) {
         const DWORD error = GetLastError();
         char trace[2]{};
@@ -487,6 +525,7 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         }
         return map_failure(no_replace && error == ERROR_INVALID_ADDRESS ? 17 : memory_error(error));
     }
+    if (!base && (flags & map_32bit) != 0) return map_failure(12);
     if (!base) base = allocate(nullptr);
     if (!base) return map_failure(memory_error(GetLastError()));
     void* result = static_cast<unsigned char*>(base) + prefix;
