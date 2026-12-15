@@ -66,6 +66,7 @@ std::vector<DecodedInstruction> DecodeGuestCode(std::span<const uint8_t> bytes,
         decoded.length = instruction.length;
         std::copy_n(bytes.data() + offset, decoded.length, decoded.bytes.data());
         decoded.is_syscall = instruction.mnemonic == ZYDIS_MNEMONIC_SYSCALL;
+        decoded.is_ud2 = instruction.mnemonic == ZYDIS_MNEMONIC_UD2;
         decoded.is_segment_base_instruction =
             is_segment_base_instruction(instruction.mnemonic);
 
@@ -109,6 +110,14 @@ std::vector<DecodedInstruction> DecodeGuestCode(std::span<const uint8_t> bytes,
         offset += instruction.length;
     }
     return result;
+}
+
+DecodedInstruction DecodeGuestInstruction(std::span<const uint8_t> bytes,
+                                           uint64_t guest_address) {
+    auto decoded = DecodeGuestCode(bytes, guest_address);
+    if (decoded.size() != 1 || decoded.front().length != bytes.size())
+        throw DecodeError("guest translation site does not contain exactly one instruction");
+    return std::move(decoded.front());
 }
 
 } // namespace winand::guest

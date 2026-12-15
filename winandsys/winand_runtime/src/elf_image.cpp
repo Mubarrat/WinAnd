@@ -1,6 +1,7 @@
 #include "elf_image.h"
 #include "elf_debug_mapping.h"
 #include "guest_fs_patch.h"
+#include "winand/guest_instruction_decoder.h"
 #include "winand/guest_syscall_fast_path.h"
 #include "libc/tls.h"
 #include "libc/link.h"
@@ -896,6 +897,12 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 auto* site = reinterpret_cast<unsigned char*>(base + address);
                 constexpr unsigned char indexed_load[] = {0x65, 0x67, 0x4c, 0x8b, 0x30};
                 if (std::memcmp(site, indexed_load, sizeof(indexed_load)) == 0) {
+                    const auto original = file.At(address, sizeof(indexed_load));
+                    const auto decoded = winand::guest::DecodeGuestInstruction(
+                        {reinterpret_cast<const uint8_t*>(original.data()), original.size()}, address);
+                    if (decoded.length != sizeof(indexed_load) || decoded.segment_accesses.size() != 1 ||
+                        decoded.segment_accesses.front().segment != winand::guest::SegmentRegister::gs)
+                        throw std::runtime_error("Invalid decoded ELF guest GS site");
                     // movq %gs:(%eax), %r14: zero-extend EAX in a saved scratch
                     // register before adding it to the full-width guest GS base.
                     unsigned char thunk[] = {
@@ -945,6 +952,12 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     opcode[2] != 0x25 || (compare && (opcode[1] != 0x3c ||
                     (!narrow_compare && site[1] != 0x48))) || !segment_at(address, length, 1))
                     throw std::runtime_error("Unsupported ELF guest GS encoding at virtual address " + std::to_string(address));
+                const auto original = file.At(address, length);
+                const auto decoded = winand::guest::DecodeGuestInstruction(
+                    {reinterpret_cast<const uint8_t*>(original.data()), original.size()}, address);
+                if (decoded.segment_accesses.size() != 1 ||
+                    decoded.segment_accesses.front().segment != winand::guest::SegmentRegister::gs)
+                    throw std::runtime_error("Invalid decoded ELF guest GS site");
                 const unsigned reg = (opcode[1] >> 3) & 7;
                 const unsigned extension = no_rex || zero_extend || word_store ?
                     0 : (site[1] >> 2) & 1;
@@ -1064,6 +1077,11 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 const auto original = file.At(address, length);
                 if (std::memcmp(site, original.data(), length) != 0)
                     throw std::runtime_error("Overlapping ELF guest FS code patch");
+                const auto decoded = winand::guest::DecodeGuestInstruction(
+                    {reinterpret_cast<const uint8_t*>(original.data()), original.size()}, address);
+                if (decoded.segment_accesses.size() != 1 ||
+                    decoded.segment_accesses.front().segment != winand::guest::SegmentRegister::fs)
+                    throw std::runtime_error("Invalid decoded ELF guest FS site");
                 const auto patch = use_anchor
                     ? BuildGuestFsAnchorPatch({site, length}, address, thunk_address,
                                               anchor_disp, kGuestFsBaseCtxOffset)
@@ -1095,6 +1113,12 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             if (address < previous_site_end || !segment_at(address, sizeof(instruction), 1) ||
                 std::memcmp(base + address, instruction, sizeof(instruction)) != 0)
                 throw std::runtime_error("Invalid inline guest syscall site");
+            const auto original = file.At(address, sizeof(instruction));
+            const auto decoded = winand::guest::DecodeGuestInstruction(
+                {reinterpret_cast<const uint8_t*>(original.data()), original.size()}, address);
+            if (decoded.length != sizeof(instruction) ||
+                (prepared ? !decoded.is_ud2 : !decoded.is_syscall))
+                throw std::runtime_error("Invalid decoded ELF guest syscall site");
             auto* site = reinterpret_cast<unsigned char*>(base + address);
             // Prepared images already contain UD2. Register the trap without
             // modifying their instruction bytes.

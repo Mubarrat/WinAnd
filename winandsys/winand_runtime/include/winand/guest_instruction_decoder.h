@@ -31,6 +31,7 @@ struct DecodedInstruction {
     uint8_t length = 0;
     std::array<uint8_t, kMaximumLength> bytes{};
     bool is_syscall = false;
+    bool is_ud2 = false;
     // Instructions that read or change the host FS/GS base directly must not
     // pass through as ordinary guest code on Windows.
     bool is_segment_base_instruction = false;
@@ -48,5 +49,11 @@ public:
 // best-effort resynchronization is performed.
 std::vector<DecodedInstruction> DecodeGuestCode(std::span<const uint8_t> bytes,
                                                 uint64_t guest_base);
+
+// Decode one complete instruction record. Rejects a byte span that contains
+// zero or multiple instructions; useful for validating externally supplied
+// translation-site metadata against its original instruction bytes.
+DecodedInstruction DecodeGuestInstruction(std::span<const uint8_t> bytes,
+                                           uint64_t guest_address);
 
 } // namespace winand::guest

@@ -91,7 +91,7 @@ add_library(winand_elf STATIC src/elf_image.cpp src/elf_bundle.cpp)
 winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
-target_link_libraries(winand_elf PRIVATE libbionic-win bcrypt)
+target_link_libraries(winand_elf PRIVATE libbionic-win bcrypt winand_guest_instruction_decoder)
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
 
 add_executable(winand_elf_export_index_tests tests/elf_export_index_tests.cpp)

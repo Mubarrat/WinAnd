@@ -39,6 +39,11 @@ void decodes_instruction_boundaries_and_guest_sensitive_operations() {
             "relative call target mismatch");
     require(decoded[4].guest_address == base + 25 && decoded[4].length == 1 &&
             decoded[4].segment_accesses.empty(), "final instruction boundary mismatch");
+
+    constexpr std::array<uint8_t, 2> ud2{0x0f, 0x0b};
+    const auto decoded_ud2 = winand::guest::DecodeGuestInstruction(ud2, base + 0x40);
+    require(decoded_ud2.is_ud2 && !decoded_ud2.is_syscall,
+            "prepared syscall trap decode mismatch");
 }
 
 void rejects_invalid_and_truncated_streams() {
@@ -82,6 +87,22 @@ void rejects_invalid_or_truncated_tail_after_valid_code() {
     require(failed_at_tail, "truncated trailing instruction was not rejected at its guest address");
 }
 
+void decodes_exactly_one_translation_site() {
+    constexpr std::array<uint8_t, 1> ret{0xc3};
+    const auto decoded = winand::guest::DecodeGuestInstruction(ret, 0x7000);
+    require(decoded.guest_address == 0x7000 && decoded.length == ret.size(),
+            "single-instruction decoder returned the wrong site");
+
+    constexpr std::array<uint8_t, 2> two_instructions{0x90, 0xc3};
+    bool rejected = false;
+    try {
+        (void)winand::guest::DecodeGuestInstruction(two_instructions, 0x7000);
+    } catch (const winand::guest::DecodeError&) {
+        rejected = true;
+    }
+    require(rejected, "multiple instructions were accepted as one translation site");
+}
+
 void identifies_host_segment_base_instructions() {
     constexpr std::array<uint8_t, 23> code{
         0xf3, 0x48, 0x0f, 0xae, 0xc0, // rdfsbase rax
@@ -105,6 +126,7 @@ int main() {
     decodes_instruction_boundaries_and_guest_sensitive_operations();
     rejects_invalid_and_truncated_streams();
     rejects_invalid_or_truncated_tail_after_valid_code();
+    decodes_exactly_one_translation_site();
     identifies_host_segment_base_instructions();
     return 0;
 }
