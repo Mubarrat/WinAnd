@@ -210,6 +210,13 @@ after methods become hot.
 > This deprecation does not remove source revision, checksum, architecture, or
 > compatibility validation for staged ART artifacts.
 
+**Migration status:** only the architectural deprecation is in effect. The
+current build script still applies the patch, and CMake still validates the
+patch hash in the ART artifact metadata. Generic dynamic-code translation,
+generation-aware dispatch, and ART metadata integration have not passed the
+unmodified-ART JIT gates, so patch application and patch-specific provenance
+validation remain required for the current artifact pipeline.
+
 [`art-winand.patch`](../../art-winand.patch) applies from the root of
 AOSP's `platform/art` repository. Its base commit is
 `17abc0efe3aaf5bf18abc9de2c3c9d01f7af84d2`, on the

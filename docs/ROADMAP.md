@@ -207,9 +207,11 @@ for that GC mode.
    pinned WSL build script and manual GitHub Actions workflow produce the
    patched x86-64 `libart.so`
    and Linux-host `dex2oat`; CMake validates and stages those artifacts. The
-   patch is deprecated but remains necessary until WUGE translates and safely
-   dispatches unmodified ART JIT code. Do not enable JIT by default while its
-   corruption remains unresolved. See the
+   patch is architecturally deprecated, but migration has not started: the
+   script still applies it and CMake still requires its hash in artifact
+   provenance. It remains necessary until WUGE translates and safely dispatches
+   unmodified ART JIT code, including ART metadata handling. Do not enable JIT
+   by default while its corruption remains unresolved. See the
    [AOT design](design/1-AOT-Translation.md) for artifact retrieval and
    current limitations.
 7. **Expand compatibility from observed app needs.** Add Binder services,
