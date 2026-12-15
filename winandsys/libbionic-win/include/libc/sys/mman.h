@@ -53,6 +53,17 @@ BIONIC_API int mincore(void* address, size_t length, unsigned char* residency);
 BIONIC_API int madvise(void* address, size_t length, int advice);
 BIONIC_API int posix_madvise(void* address, size_t length, int advice);
 
+// WUGE executable-memory generations (WinAnd-internal, also declared in
+// libc/link.h): current generation of the executable-capable mapping
+// containing an address, or of the whole range when a single mapping covers
+// it; 0 when no such mapping covers it. Anonymous mappings are
+// executable-capable (mprotect may grant PROT_EXEC later). Bumped on mmap
+// publish, mprotect exec transitions, munmap/mremap, and MADV_DONTNEED
+// zero-fill of executable pages. Plain writes through a writable alias do
+// not bump yet (write-barrier tracking is a later phase).
+BIONIC_API uint64_t winand_guest_exec_generation(const void* address);
+BIONIC_API uint64_t winand_guest_exec_range_generation(const void* address, size_t length);
+
 #ifdef __cplusplus
 }
 #endif

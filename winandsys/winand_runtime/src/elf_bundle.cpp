@@ -14,7 +14,10 @@ namespace winand::elf {
 namespace {
 
 constexpr char kMagic[4] = {'W', 'F', 'B', '1'};
-constexpr std::uint32_t kFormatVersion = 2;
+// v3 appends per-image shadow-PC thunk sites to the manifest record;
+// v2 bundles remain readable (empty thunk list).
+constexpr std::uint32_t kFormatVersion = 3;
+constexpr std::uint32_t kMinReadableVersion = 2;
 constexpr std::uint32_t kHeaderSize = 128;
 constexpr std::uint64_t kAlignment = 64 * 1024;
 
@@ -161,6 +164,12 @@ bool WriteFrameworkBundle(const BundleData& bundle,
                 }
                 manifest.U32(static_cast<std::uint32_t>(image.capture.import_names.size()));
                 for (const auto& name : image.capture.import_names) manifest.Str(name);
+                manifest.U32(static_cast<std::uint32_t>(image.capture.thunk_sites.size()));
+                for (const auto& thunk : image.capture.thunk_sites) {
+                    manifest.U64(thunk.site_offset);
+                    manifest.U64(thunk.thunk_offset);
+                    manifest.U64(thunk.thunk_size);
+                }
                 manifest.U64(payload_offsets[index]);
                 manifest.U64(image.capture.segment_bytes.size());
             }
@@ -363,7 +372,8 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
         unsigned char stored_hash[32]{};
         r.Need(32);
         std::memcpy(stored_hash, r.base + r.pos, 32);
-        if (version != kFormatVersion || header_size != kHeaderSize ||
+        if (version < kMinReadableVersion || version > kFormatVersion ||
+            header_size != kHeaderSize ||
             manifest_offset != kHeaderSize ||
             manifest_offset > view_size_ || manifest_size > view_size_ - manifest_offset)
             throw std::runtime_error("Invalid framework bundle header");
@@ -457,6 +467,16 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
             const auto import_count = m.U32();
             for (std::uint32_t s2 = 0; s2 < import_count; ++s2)
                 image.capture.import_names.push_back(m.Str());
+            if (version >= 3) {
+                const auto thunk_count = m.U32();
+                for (std::uint32_t s2 = 0; s2 < thunk_count; ++s2) {
+                    SnapshotCapture::ThunkSite thunk;
+                    thunk.site_offset = m.U64();
+                    thunk.thunk_offset = m.U64();
+                    thunk.thunk_size = m.U64();
+                    image.capture.thunk_sites.push_back(thunk);
+                }
+            }
             const auto payload_offset = m.U64();
             const auto payload_size = m.U64();
             if (payload_offset > view_size_ ||

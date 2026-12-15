@@ -243,6 +243,28 @@ isolated. Interpreter+AOT paths are stable. The guest FS VEH diagnostics
 (`[WinAnd FS] unrecovered AV ...` with module+offset resolution) make
 future guest faults identifiable from stderr alone.
 
+Further narrowing (WUGE investigation): with a low JIT warmup threshold the
+corruption also fires during startup class init (`String.split` bounds),
+and under `WINAND_FS_EMULATE_ONLY=1` the faulting JIT methods show the ART
+`Thread*` in an object register (R12/R13) at GC card-mark stores, with no
+direct `FS:[88]` load ever targeting those registers
+(`WINAND_FS_TRACE_CALLEE_SAVED=1`). Changing the FS ThreadAddress default
+scratch to R10 (`WINAND_ART_FS_SCRATCH=r10`) moves the symptom (a
+`StackVisitor::GetDexPc` null deref) rather than fixing it. Remaining
+suspects: stack-map/native-PC metadata in FS emission and entrypoint
+publication under churn. See
+[6-Unified-Guest-Execution.md](./6-Unified-Guest-Execution.md).
+
+The CPU-state model is being unified under
+[6-Unified-Guest-Execution.md](./6-Unified-Guest-Execution.md): guest
+FS/GS bases now also live in a TEB-anchored `GuestThreadState` (with
+generation counters bumped by `arch_prctl` setters), runtime FS thunks can
+resolve through that anchor when the direct TEB read is probe-validated,
+and executable mappings carry generation counters
+(`winand_guest_exec_generation`) bumped on publish/unpublish transitions.
+The FS/GS thunk formats and the JIT opt-in default above are unchanged
+until the storm corruption is root-caused.
+
 The opt-in output reads the emulated ART GS base from WinAnd Bionic's FS slot.
 It therefore requires the matching TLS layout and a runtime FS base that can
 serve that slot. Translator version 3 accepts the aligned FS slot at offset 88

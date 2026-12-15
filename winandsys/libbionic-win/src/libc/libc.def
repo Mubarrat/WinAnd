@@ -57,6 +57,19 @@ EXPORTS
     winand_is_guest_code_range
     winand_guest_fs_recovery_count
     winand_reinstall_guest_fs
+    winand_guest_thread_state_peek
+    winand_guest_thread_state_current
+    winand_guest_thread_state_fs_generation
+    winand_guest_thread_state_gs_generation
+    winand_guest_thread_anchor_fast_path
+    winand_guest_thread_anchor_index
+    winand_set_guest_fs_base
+    winand_set_guest_gs_base
+    winand_guest_exec_generation
+    winand_guest_exec_range_generation
+    winand_register_guest_thunk_range
+    winand_unregister_guest_thunk_range
+    winand_guest_pc_for_shadow
     dup
     dup2
     dup3

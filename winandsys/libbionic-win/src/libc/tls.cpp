@@ -3,6 +3,7 @@
 #include "libc/sys/random.h"
 #include "libc/stdlib.h"
 #include "libdl/image_lifetime.h"
+#include "winand/guest_thread_state.h"
 
 #include <Windows.h>
 #include <intrin.h>
@@ -17,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <string_view>
 #include <vector>
 #include "libc/errno.h"
 
@@ -111,6 +113,62 @@ alignas(16) thread_local uintptr_t guest_slots[art_thread_base_slot + 1]{};
 thread_local unsigned guest_fs_depth;
 thread_local unsigned guest_gs_translation_depth;
 thread_local uintptr_t guest_native_fs_base;
+// ---------------------------------------------------------------------------
+// WUGE TEB anchor (phase 1)
+//
+// One TlsAlloc index in the Windows TEB points at this thread's
+// GuestThreadState. The documented baseline is TlsGetValue; the direct
+// GS:[0x1480 + index*8] read of the inline TEB TLS slots is an optional fast
+// path that is enabled ONLY when all of the following hold:
+//   * the allocated index is inside the 64 inline slots [0,64),
+//   * a runtime probe proves the direct read returns exactly what
+//     TlsGetValue returns, for both a sentinel value and nullptr round-trips,
+//   * the process is not running under an environment that forbids it
+//     (WINAND_DISABLE_TEB_ANCHOR_FAST_PATH=1 forces the API path).
+// Failure of any check falls back to TlsGetValue permanently for the process.
+// The TEB layout is an implementation detail of the current Windows build,
+// never an ABI; the probe is the correctness boundary.
+// ---------------------------------------------------------------------------
+constexpr unsigned long kTebInlineTlsOffset = 0x1480;
+constexpr unsigned long kTebInlineTlsSlots = 64;
+
+unsigned long guest_anchor_index = TLS_OUT_OF_INDEXES;
+bool guest_anchor_fast_path = false;
+std::once_flag guest_anchor_once;
+
+void probe_guest_anchor() noexcept {
+    guest_anchor_index = ::TlsAlloc();
+    if (guest_anchor_index == TLS_OUT_OF_INDEXES) return;
+    if (::TlsSetValue(guest_anchor_index, reinterpret_cast<LPVOID>(uintptr_t{0xC0FFEE}))) {
+        wchar_t opt[2]{};
+        const bool disabled =
+            ::GetEnvironmentVariableW(L"WINAND_DISABLE_TEB_ANCHOR_FAST_PATH", opt, 2) == 1 &&
+            opt[0] == L'1';
+        if (!disabled && guest_anchor_index < kTebInlineTlsSlots) {
+            const auto direct = __readgsqword(kTebInlineTlsOffset + guest_anchor_index * 8);
+            const auto api = reinterpret_cast<uintptr_t>(::TlsGetValue(guest_anchor_index));
+            if (direct == uintptr_t{0xC0FFEE} && api == direct) guest_anchor_fast_path = true;
+        }
+        ::TlsSetValue(guest_anchor_index, nullptr);
+    }
+}
+
+winand_guest_thread_state* guest_anchor_read() noexcept {
+    std::call_once(guest_anchor_once, probe_guest_anchor);
+    if (guest_anchor_index == TLS_OUT_OF_INDEXES) return nullptr;
+    if (guest_anchor_fast_path) {
+        return reinterpret_cast<winand_guest_thread_state*>(
+            __readgsqword(kTebInlineTlsOffset + guest_anchor_index * 8));
+    }
+    return reinterpret_cast<winand_guest_thread_state*>(::TlsGetValue(guest_anchor_index));
+}
+
+void guest_anchor_write(winand_guest_thread_state* state) noexcept {
+    std::call_once(guest_anchor_once, probe_guest_anchor);
+    if (guest_anchor_index == TLS_OUT_OF_INDEXES) return;
+    ::TlsSetValue(guest_anchor_index, state);
+}
+
 // Process-wide count of level-2 VEH guest-TLS recoveries (see the
 // bug-reporting comment in recover_guest_tls_load).
 std::atomic<unsigned long long> guest_fs_recoveries{0};
@@ -150,6 +208,28 @@ void report_unrecovered_av(EXCEPTION_POINTERS* pointers) {
     char rip_desc[256]{};
     char frame_desc[3][256]{};
     winand_describe_guest_address(cpu.Rip, rip_desc, sizeof(rip_desc));
+    // Real backtrace (frames via RtlCaptureStackBackTrace): the qword stack
+    // scan below can produce coincidental hits; this gives the true chain
+    // for JIT fault root-causing. Printed only for JIT-cache faults.
+    if (std::string_view(rip_desc).starts_with("jit-cache")) {
+        void* bt[16]{};
+        const USHORT bt_count = RtlCaptureStackBackTrace(1, 16, bt, nullptr);
+        std::fprintf(stderr, "  backtrace (%u):", bt_count);
+        for (USHORT i = 0; i < bt_count; ++i) {
+            char desc[256]{};
+            const auto addr = reinterpret_cast<uintptr_t>(bt[i]);
+            std::fprintf(stderr, "\n    #%u %#llx", i, static_cast<unsigned long long>(addr));
+            if (winand_describe_guest_address(addr, desc, sizeof(desc)) > 0)
+                std::fprintf(stderr, " (%s)", desc);
+            uintptr_t guest_pc = 0, thunk_off = 0;
+            if (winand_guest_pc_for_shadow(addr, &guest_pc, &thunk_off)) {
+                char gdesc[256]{};
+                if (winand_describe_guest_address(guest_pc, gdesc, sizeof(gdesc)) > 0)
+                    std::fprintf(stderr, " [guest PC %s]", gdesc);
+            }
+        }
+        std::fprintf(stderr, "\n");
+    }
     for (unsigned index = 0; index < 3 && index < frame_count; ++index)
         winand_describe_guest_address(frames[index], frame_desc[index], sizeof(frame_desc[index]));
     std::fprintf(stderr,
@@ -187,7 +267,38 @@ void report_unrecovered_av(EXCEPTION_POINTERS* pointers) {
         pre_bytes[18], pre_bytes[19], pre_bytes[20], pre_bytes[21], pre_bytes[22], pre_bytes[23],
         pre_bytes[24], pre_bytes[25], pre_bytes[26], pre_bytes[27], pre_bytes[28], pre_bytes[29],
         pre_bytes[30], pre_bytes[31]);
+    // Wider window for JIT-cache faults (root-cause dumps): 8192 bytes before
+    // RIP on the first hit only, so the faulting sequence and method entry
+    // can be disassembled offline.
+    if (hit == 1 && std::string_view(rip_desc).starts_with("jit-cache")) {
+        unsigned char window[8192]{};
+        __try {
+            const auto* code = reinterpret_cast<const unsigned char*>(cpu.Rip) - sizeof(window);
+            for (unsigned index = 0; index < sizeof(window); ++index) window[index] = code[index];
+            std::fprintf(stderr, "  jit-window[-8192..0] @%#llx:\n",
+                         static_cast<unsigned long long>(cpu.Rip - sizeof(window)));
+            for (unsigned line = 0; line < sizeof(window); line += 32) {
+                std::fprintf(stderr, "    +%03u:", line);
+                for (unsigned i = 0; i < 32; ++i)
+                    std::fprintf(stderr, " %02x", window[line + i]);
+                std::fprintf(stderr, "\n");
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
     std::fflush(stderr);
+}
+
+// DIAGNOSTIC ONLY (root-cause experiments): when WINAND_FS_EMULATE_ONLY=1,
+// never install the hardware FS base; every guest FS fixed-slot load then
+// goes through the VEH emulation path. This separates "FS reset dynamics"
+// from "FS emission shape" when hunting JIT corruption. Default off.
+bool fs_emulate_only() {
+    static const bool enabled = [] {
+        wchar_t value[2]{};
+        return ::GetEnvironmentVariableW(L"WINAND_FS_EMULATE_ONLY", value, 2) == 1 && value[0] == L'1';
+    }();
+    return enabled;
 }
 
 LONG CALLBACK recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
@@ -224,6 +335,34 @@ LONG CALLBACK recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
                             &cpu.R12, &cpu.R13, &cpu.R14, &cpu.R15};
     const unsigned destination = ((instruction[3] >> 3) & 7) | ((instruction[1] & 4) << 1);
     if (destination == 4) return EXCEPTION_CONTINUE_SEARCH;
+    // DIAGNOSTIC (JIT root-cause): FS:[88] loads into callee-saved registers
+    // are suspicious -- ThreadAddress sequences should only clobber scratch
+    // (r10/r11) or an instruction-defined destination. If a destination-
+    // register site (GetCurrentThread/LoadRawPtrFromThread) targets a
+    // callee-saved register that the caller also allocated for a live value,
+    // this trace localizes it. Gated by WINAND_FS_TRACE_CALLEE_SAVED=1.
+    {
+        static const bool trace_callee_saved = [] {
+            wchar_t value[2]{};
+            return ::GetEnvironmentVariableW(L"WINAND_FS_TRACE_CALLEE_SAVED", value, 2) == 1 &&
+                   value[0] == L'1';
+        }();
+        static std::atomic<unsigned long long> cs_hits{0};
+        static std::atomic<unsigned long long> cs_hits_r{0};
+        const bool callee_saved = destination == 3 || destination == 5 ||
+                                  (destination >= 12 && destination <= 15);
+        if (trace_callee_saved && callee_saved && offset == 88) {
+            if (destination >= 12) {
+                const auto n = cs_hits_r.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 64)
+                    std::fprintf(stderr,
+                        "[WinAnd FS] FS:[88] -> callee-saved r%u hit #%llu rip=%#llx\n",
+                        destination, n, static_cast<unsigned long long>(cpu.Rip));
+            } else {
+                cs_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
     // Level-2 recovery is a last resort and must never be silent: report
     // every hit (throttled). In hardware-FS mode any hit means the OS reset
     // a preserved FS base, which is a bug worth filing.
@@ -240,7 +379,7 @@ LONG CALLBACK recover_guest_tls_load(EXCEPTION_POINTERS* pointers) {
         std::fflush(stderr);
         ::OutputDebugStringA("[WinAnd FS] VEH guest TLS recovery (last-resort handler)\n");
     }
-    if (guest_fs_writable && guest_slots[0]) {
+    if (!fs_emulate_only() && guest_fs_writable && guest_slots[0]) {
         // FS was reset by a kernel transition/thread switch: reinstall the
         // guest base and retry the faulting instruction against real
         // memory. Subsequent accesses are free until the next reset, so
@@ -337,6 +476,10 @@ void winand_reinstall_guest_fs(void) {
 
 int winand_enter_guest_fs(uintptr_t* previous) {
     if (!previous) return -1;
+    // WUGE: ensure this host thread has a GuestThreadState whose bases mirror
+    // the legacy Bionic slots (phase 2 keeps guest_slots authoritative for
+    // existing thunks; the anchor state is authoritative for new thunks).
+    (void)winand_guest_thread_state_current();
     if (!guest_slots[0]) {
         if (!guest_slots[5]) {
             uintptr_t guard = 0;
@@ -347,7 +490,7 @@ int winand_enter_guest_fs(uintptr_t* previous) {
     }
     static const StackGuardRecovery recovery;
     if (!recovery.handler) return -1;
-    if (winand_guest_fs_hardware_available() || guest_fs_writable) {
+    if (!fs_emulate_only() && (winand_guest_fs_hardware_available() || guest_fs_writable)) {
         // Install opportunistically: even when Windows does not preserve
         // the user FS base across switches, guest FS accesses hit real
         // memory until the next reset (the VEH recovery reinstalls).
@@ -368,7 +511,7 @@ void android_reset_stack_guards() {
 
 void winand_leave_guest_fs(uintptr_t previous) {
     --guest_fs_depth;
-    if (winand_guest_fs_hardware_available() || guest_fs_writable)
+    if (!fs_emulate_only() && (winand_guest_fs_hardware_available() || guest_fs_writable))
         winand_write_fs(previous);
 }
 
@@ -393,6 +536,62 @@ void winand_leave_guest_gs_translation() {
 
 uintptr_t winand_guest_gs_base() {
     return guest_slots[art_thread_base_slot];
+}
+
+// --- WUGE anchor exports ----------------------------------------------------
+
+winand_guest_thread_state* winand_guest_thread_state_peek(void) {
+    return guest_anchor_read();
+}
+
+winand_guest_thread_state* winand_guest_thread_state_current(void) {
+    if (auto* state = guest_anchor_read()) return state;
+    auto* state = new (std::nothrow) winand_guest_thread_state{};
+    if (!state) return nullptr;
+    state->host_tid = ::GetCurrentThreadId();
+    state->guest_fs_base = reinterpret_cast<uintptr_t>(guest_slots);
+    state->guest_gs_base = guest_slots[art_thread_base_slot];
+    state->bionic_tcb = guest_slots[0] ? guest_slots : nullptr;
+    guest_anchor_write(state);
+    return state;
+}
+
+uint64_t winand_guest_thread_state_fs_generation(void) {
+    auto* state = guest_anchor_read();
+    return state ? state->guest_fs_generation : 0;
+}
+
+uint64_t winand_guest_thread_state_gs_generation(void) {
+    auto* state = guest_anchor_read();
+    return state ? state->guest_gs_generation : 0;
+}
+
+bool winand_guest_thread_anchor_fast_path(void) {
+    std::call_once(guest_anchor_once, probe_guest_anchor);
+    return guest_anchor_fast_path;
+}
+
+unsigned long winand_guest_thread_anchor_index(void) {
+    std::call_once(guest_anchor_once, probe_guest_anchor);
+    return guest_anchor_index;
+}
+
+void winand_set_guest_fs_base(uintptr_t base) {
+    guest_slots[0] = base;
+    if (auto* state = winand_guest_thread_state_current()) {
+        state->guest_fs_base = base;
+        ++state->guest_fs_generation;
+    }
+    if (guest_fs_depth && (winand_guest_fs_hardware_available() || guest_fs_writable) && base)
+        winand_write_fs(base);
+}
+
+void winand_set_guest_gs_base(uintptr_t base) {
+    guest_slots[art_thread_base_slot] = base;
+    if (auto* state = winand_guest_thread_state_current()) {
+        state->guest_gs_base = base;
+        ++state->guest_gs_generation;
+    }
 }
 
 // The packed layout uses a TLS vector index in the upper half and a byte
@@ -429,8 +628,7 @@ int winand_guest_arch_prctl(int operation, uintptr_t argument) {
             return 0;
         case set_fs:
             if (guest_fs_depth && argument == guest_slots[0]) {
-                if (winand_guest_fs_hardware_available() || guest_fs_writable)
-                    winand_write_fs(argument);
+                winand_set_guest_fs_base(argument);
                 return 0;
             }
             errno = 95;
@@ -447,7 +645,7 @@ int winand_guest_arch_prctl(int operation, uintptr_t argument) {
                     errno = 1;
                     return -1;
                 }
-                guest_slots[art_thread_base_slot] = argument;
+                winand_set_guest_gs_base(argument);
                 return 0;
             }
             __try {

@@ -239,7 +239,7 @@ index f5f603e..989d4dc 100644
  
    __ FinalizeCode();
 diff --git a/compiler/utils/x86_64/assembler_x86_64.cc b/compiler/utils/x86_64/assembler_x86_64.cc
-index 46258c9..ac07141 100644
+index 46258c9..5f7815d 100644
 --- a/compiler/utils/x86_64/assembler_x86_64.cc
 +++ b/compiler/utils/x86_64/assembler_x86_64.cc
 @@ -16,6 +16,9 @@
@@ -252,7 +252,7 @@ index 46258c9..ac07141 100644
  #include "base/casts.h"
  #include "base/memory_region.h"
  #include "entrypoints/quick/quick_entrypoints.h"
-@@ -4948,6 +4951,30 @@ X86_64Assembler* X86_64Assembler::gs() {
+@@ -4948,6 +4951,40 @@ X86_64Assembler* X86_64Assembler::gs() {
    return this;
  }
  
@@ -265,11 +265,21 @@ index 46258c9..ac07141 100644
 +  return enabled;
 +}
 +
-+Address X86_64Assembler::ThreadAddress(const Address& address, CpuRegister scratch) {
++Address X86_64Assembler::ThreadAddress(const Address& address, CpuRegister scratch_in) {
 +  if (!UseWinAndThreadAddress()) {
 +    gs();
 +    return address;
 +  }
++  // Diagnostic (WinAnd JIT root-cause): allow selecting the default scratch
++  // register via WINAND_ART_FS_SCRATCH=r10. Callers that pass an explicit
++  // scratch are unaffected; the R11 default doubles as the sentinel because
++  // no call site passes R11 explicitly.
++  static const bool use_r10_scratch = [] {
++    const char* mode = std::getenv("WINAND_ART_FS_SCRATCH");
++    return mode != nullptr && std::strcmp(mode, "r10") == 0;
++  }();
++  const CpuRegister scratch =
++      (use_r10_scratch && scratch_in.AsRegister() == R11) ? CpuRegister(R10) : scratch_in;
 +  // WinAnd's Bionic TLS ABI stores the emulated ART GS base in FS:[88].
 +  // The emitted MOV preserves the flags used by adjacent instructions.
 +  CHECK_NE(scratch.AsRegister(), RSP);

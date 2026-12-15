@@ -6,6 +6,7 @@
 #include "libc/sys/resource.h"
 #include "libc/sys/mman.h"
 #include "libc/tls.h"
+#include "libc/link.h"
 #include "libc/sys/utsname.h"
 #include "libc/linux/futex.h"
 
@@ -1128,6 +1129,157 @@ void translated_guest_gs_base_survives_scope_boundaries() {
     }
 }
 
+void* BIONIC_CALL wuge_anchor_child(void* argument) {
+    auto* expected = reinterpret_cast<winand_guest_thread_state*>(argument);
+    auto* state = winand_guest_thread_state_current();
+    if (!state || state == expected) return nullptr;
+    if (state->host_tid != GetCurrentThreadId()) return nullptr;
+    // Anchor must agree through the API path as well.
+    auto* peeked = winand_guest_thread_state_peek();
+    return peeked == state ? argument : nullptr;
+}
+
+void wuge_teb_anchor_is_per_thread_and_tracks_guest_bases() {
+    // Arrange: a guest FS scope on this thread creates the anchor state.
+    const winand::GuestFsScope fs;
+    require(fs.active());
+    auto* state = winand_guest_thread_state_current();
+    require(state != nullptr);
+    require(winand_guest_thread_state_peek() == state);
+    require(state->host_tid == GetCurrentThreadId());
+    require(state->guest_fs_base != 0);
+    // The anchor index is a valid TlsAlloc index; the fast-path flag is a
+    // validated probe result (either value is acceptable -- correctness is
+    // that both read paths agree, which peek()==current() above proves).
+    require(winand_guest_thread_anchor_index() != TLS_OUT_OF_INDEXES);
+
+    // GS generation bumps on every set; FS generation mirrors slot 0.
+    using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
+    const auto syscall = reinterpret_cast<Syscall>(
+        GetProcAddress(GetModuleHandleW(L"libbionic-win.dll"), "syscall"));
+    require(syscall != nullptr);
+    const winand::GuestGsTranslationScope gs;
+    const uint64_t gs_before = winand_guest_thread_state_gs_generation();
+    require(syscall(158, 0x1001, uintptr_t{0x12345000}) == 0);
+    require(winand_guest_thread_state_gs_generation() == gs_before + 1);
+    require(state->guest_gs_base == 0x12345000);
+    require(winand_guest_gs_base() == 0x12345000);
+
+    // A new host thread gets its own state object with its own bases.
+    pthread_t thread{};
+    void* result = nullptr;
+    require(pthread_create(&thread, nullptr, wuge_anchor_child, state) == 0);
+    require(pthread_join(thread, &result) == 0);
+    require(result == state);
+    // Parent bases are untouched by the child.
+    require(state->guest_gs_base == 0x12345000);
+}
+
+void wuge_exec_generation_tracks_executable_mappings() {
+    constexpr size_t length = 8192;
+    // Executable-ness is fixed at mmap time in this implementation (mprotect
+    // cannot grant PROT_EXEC to a non-executable mapping), so publish is the
+    // mmap itself; generation changes then come from exec transitions.
+    void* code = mmap(nullptr, length, PROT_READ | PROT_WRITE | PROT_EXEC,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(code != MAP_FAILED && code != nullptr);
+    const uint64_t gen1 = winand_guest_exec_generation(code);
+    require(gen1 != 0);
+    require(winand_guest_exec_range_generation(code, length) == gen1);
+    require(winand_guest_exec_range_generation(code, length + length) == 0);
+
+    // Dropping and regaining exec is a new generation.
+    require(mprotect(code, length, PROT_READ | PROT_WRITE) == 0);
+    require(mprotect(code, length, PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+    const uint64_t gen2 = winand_guest_exec_generation(code);
+    require(gen2 != 0 && gen2 != gen1);
+
+    // Anonymous mappings are executable-capable in this implementation
+    // (mprotect may later grant PROT_EXEC, as ART's code cache relies on),
+    // so they carry a generation from creation; exec transitions bump it.
+    void* data = mmap(nullptr, length, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(data != MAP_FAILED);
+    const uint64_t data_gen1 = winand_guest_exec_generation(data);
+    require(data_gen1 != 0);
+    require(mprotect(data, length, PROT_READ | PROT_EXEC) == 0);
+    require(winand_guest_exec_generation(data) != data_gen1);
+    require(munmap(data, length) == 0);
+    require(winand_guest_exec_generation(data) == 0);
+    require(winand_guest_exec_generation(nullptr) == 0);
+
+    // A range extending past the executable mapping has no generation.
+    require(winand_guest_exec_range_generation(code, length + length) == 0);
+
+    // A range spanning two adjacent executable mappings has no single
+    // generation (distinct generations), while each mapping alone does.
+    void* adjacent = static_cast<unsigned char*>(code) + length;
+    void* code2 = mmap(adjacent, length, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (code2 == adjacent) {
+        require(winand_guest_exec_range_generation(code2, length) != 0);
+        require(winand_guest_exec_range_generation(code, length * 2) == 0);
+        require(munmap(code2, length) == 0);
+    }
+
+    // msync(MS_INVALIDATE) on an executable mapping bumps the generation.
+    {
+        const uint64_t before = winand_guest_exec_generation(code);
+        require(before != 0);
+        require(msync(code, length, MS_INVALIDATE) == 0);
+        const uint64_t after = winand_guest_exec_generation(code);
+        require(after != 0 && after != before);
+    }
+
+    // mremap shrink and grow both bump; a partial munmap re-keys the
+    // survivor under a new generation.
+    {
+        void* region = mremap(code, length, length / 2, 0);
+        require(region == code);
+        const uint64_t shrunk = winand_guest_exec_generation(code);
+        require(shrunk != 0);
+        region = mremap(code, length / 2, length, MREMAP_MAYMOVE);
+        require(region != MAP_FAILED && region != nullptr);
+        const uint64_t grown = winand_guest_exec_generation(region);
+        require(grown != 0 && grown != shrunk);
+        const uint64_t before_split = grown;
+        require(munmap(static_cast<unsigned char*>(region) + length / 2, length / 2) == 0);
+        const uint64_t survivor = winand_guest_exec_generation(region);
+        require(survivor != 0 && survivor != before_split);
+        require(munmap(region, length / 2) == 0);
+        require(winand_guest_exec_generation(region) == 0);
+    }
+    // `code` was consumed by the mremap sequence above.
+}
+
+void wuge_shadow_pc_maps_thunk_to_guest_site() {
+    // Allocate a fake "thunk" buffer and a fake guest site inside a real
+    // executable guest mapping so describe can resolve the image path.
+    constexpr size_t length = 8192;
+    void* code = mmap(nullptr, length, PROT_READ | PROT_WRITE | PROT_EXEC,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(code != MAP_FAILED && code != nullptr);
+    require(winand_register_guest_thunk_range(code, 64, reinterpret_cast<uintptr_t>(code) + 0x100) == 0);
+    // Duplicate registration is rejected.
+    require(winand_register_guest_thunk_range(code, 64, reinterpret_cast<uintptr_t>(code)) == -1);
+
+    uintptr_t guest_pc = 0, thunk_offset = 0;
+    require(winand_guest_pc_for_shadow(reinterpret_cast<uintptr_t>(code) + 9, &guest_pc, &thunk_offset));
+    require(guest_pc == reinterpret_cast<uintptr_t>(code) + 0x100);
+    require(thunk_offset == 9);
+    require(!winand_guest_pc_for_shadow(reinterpret_cast<uintptr_t>(code) + 64, &guest_pc, &thunk_offset));
+
+    char description[256]{};
+    const int written = winand_describe_guest_address(
+        reinterpret_cast<uintptr_t>(code) + 9, description, sizeof(description));
+    require(written > 0);
+    require(std::string_view(description).find("(thunk+0x9)") != std::string_view::npos);
+
+    winand_unregister_guest_thunk_range(code, 64);
+    require(!winand_guest_pc_for_shadow(reinterpret_cast<uintptr_t>(code) + 9, &guest_pc, &thunk_offset));
+    require(munmap(code, length) == 0);
+}
+
 void guest_mprotect_can_install_a_guard_below_the_windows_stack_guard() {
     pthread_attr_t attr{};
     require(pthread_getattr_np(pthread_self(), &attr) == 0);
@@ -1221,6 +1373,9 @@ int main(int argc, char** argv) {
     guest_arch_prctl_reports_managed_fs_and_rejects_windows_gs();
     translated_guest_gs_keeps_windows_teb();
     translated_guest_gs_base_survives_scope_boundaries();
+    wuge_teb_anchor_is_per_thread_and_tracks_guest_bases();
+    wuge_exec_generation_tracks_executable_mappings();
+    wuge_shadow_pc_maps_thunk_to_guest_site();
     translated_gs_threads_start_with_an_independent_base();
     guest_mprotect_can_install_a_guard_below_the_windows_stack_guard();
     guest_assert_exits_without_a_dialog();

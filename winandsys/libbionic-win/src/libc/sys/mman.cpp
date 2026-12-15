@@ -34,6 +34,12 @@ struct Mapping {
     bool writable;
     bool executable;
     bool flush;
+    // WUGE executable-memory generation: bumped whenever this mapping's
+    // executable content may have changed (publish via mmap/mprotect,
+    // unpublish, remap, or MADV_DONTNEED zero-fill). A translated block is
+    // valid only while the generation it was emitted against still matches.
+    // 0 means "not executable / never published".
+    uint64_t exec_generation = 0;
     bionic::vfs::MappingRegion region;
     HANDLE truncate_file = INVALID_HANDLE_VALUE;
     std::shared_ptr<struct SectionView> shared_view;
@@ -49,6 +55,29 @@ std::mutex mapping_mutex;
 std::map<uintptr_t, Mapping> mappings;
 std::map<const void*, std::vector<bionic::vfs::MappingRegion>> loaded_images;
 std::map<std::pair<uint64_t, uint64_t>, int64_t> deferred_file_truncates;
+
+// WUGE: process-wide monotonic source for executable generations. Every
+// publish/unpublish takes the next value, so a stale translation can never
+// accidentally match a later generation of the same or an unrelated range.
+std::atomic<uint64_t> next_exec_generation{1};
+
+void bump_exec_generation(Mapping& mapping) {
+    if (!mapping.executable) return;
+    mapping.exec_generation =
+        next_exec_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t exec_generation_locked(uintptr_t address) {
+    // Caller holds mapping_mutex. Returns the generation of the executable
+    // mapping containing `address`, or 0 when no executable mapping covers it.
+    auto it = mappings.upper_bound(address);
+    if (it == mappings.begin()) return 0;
+    --it;
+    const Mapping& mapping = it->second;
+    if (!mapping.executable) return 0;
+    if (address < it->first || address - it->first >= mapping.length) return 0;
+    return mapping.exec_generation;
+}
 
 const SYSTEM_INFO& system_info() {
     static const SYSTEM_INFO info = [] {
@@ -422,6 +451,9 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         }
 
         Mapping tail = existing->second;
+        // Publishing the executable tail is a new source generation.
+        tail.exec_generation =
+            next_exec_generation.fetch_add(1, std::memory_order_relaxed);
         tail.length = rounded;
         tail.readable = (protection & PROT_READ) != 0;
         tail.writable = writable;
@@ -533,7 +565,7 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
     region.end = region.start + rounded;
     const HANDLE truncate_file = !anonymous && !ashmem ? file.value : INVALID_HANDLE_VALUE;
     Mapping mapping{base, rounded, section, copy, readable, writable, executable,
-                    !anonymous && !ashmem && shared, std::move(region), truncate_file, {}};
+                    !anonymous && !ashmem && shared, 0, std::move(region), truncate_file, {}};
     if (section) {
         try {
             mapping.shared_view = std::make_shared<SectionView>(base);
@@ -554,6 +586,9 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
             return map_failure(memory_error(error));
         }
     }
+    if (mapping.executable)
+        mapping.exec_generation =
+            next_exec_generation.fetch_add(1, std::memory_order_relaxed);
     try {
         mappings.emplace(reinterpret_cast<uintptr_t>(result), std::move(mapping));
     } catch (const std::bad_alloc&) {
@@ -586,6 +621,7 @@ void* mremap(void* address, size_t old_size, size_t new_size, int flags, ...) {
             return map_failure(memory_error(GetLastError()));
         mapping.length = new_length;
         mapping.region.end = start + new_length;
+        bump_exec_generation(mapping);
         return address;
     }
 
@@ -603,6 +639,7 @@ void* mremap(void* address, size_t old_size, size_t new_size, int flags, ...) {
         VirtualAlloc(bytes + old_length, new_length - old_length, MEM_COMMIT, protection)) {
         mapping.length = new_length;
         mapping.region.end = start + new_length;
+        bump_exec_generation(mapping);
         return address;
     }
     if (!(flags & MREMAP_MAYMOVE)) return map_failure(12);
@@ -625,6 +662,7 @@ void* mremap(void* address, size_t old_size, size_t new_size, int flags, ...) {
     node.mapped().length = new_length;
     node.mapped().region.start = node.key();
     node.mapped().region.end = node.key() + new_length;
+    bump_exec_generation(node.mapped());
     mappings.insert(std::move(node));
     return replacement;
 }
@@ -651,6 +689,7 @@ int munmap(void* address, size_t length) {
         node.mapped().length -= rounded;
         node.mapped().region.start += rounded;
         node.mapped().region.offset += rounded;
+        bump_exec_generation(node.mapped());
         mappings.insert(std::move(node));
         return 0;
     }
@@ -660,6 +699,7 @@ int munmap(void* address, size_t length) {
         // The host reservation remains until the guest unmaps the surviving prefix.
         mapping.length = offset;
         mapping.region.end = start;
+        bump_exec_generation(mapping);
         return 0;
     }
     if (!release(mapping)) return fail(memory_error(GetLastError()));
@@ -689,6 +729,14 @@ int mprotect(void* address, size_t length, int protection) {
     if (!VirtualProtect(address, rounded, page_protection(protection, mapping->copy), &old)) {
         return fail(memory_error(GetLastError()));
     }
+    // Gaining or losing PROT_EXEC publishes/unpublishes code: new generation.
+    if (mapping->executable) {
+        auto* mutable_mapping = const_cast<Mapping*>(mapping);
+        mutable_mapping->exec_generation =
+            next_exec_generation.fetch_add(1, std::memory_order_relaxed);
+        if (protection & PROT_EXEC)
+            FlushInstructionCache(GetCurrentProcess(), address, rounded);
+    }
     return 0;
 }
 
@@ -704,6 +752,12 @@ int msync(void* address, size_t length, int flags) {
     if (!mapping) return fail(12);
     if (mapping->flush && (flags & MS_SYNC) && !FlushViewOfFile(address, length)) {
         return fail(memory_error(GetLastError()));
+    }
+    // MS_INVALIDATE discards cached views of the range: content may differ.
+    if ((flags & MS_INVALIDATE) && mapping->executable) {
+        auto* mutable_mapping = const_cast<Mapping*>(mapping);
+        mutable_mapping->exec_generation =
+            next_exec_generation.fetch_add(1, std::memory_order_relaxed);
     }
     return 0;
 }
@@ -747,6 +801,12 @@ int madvise(void* address, size_t length, int advice) {
     }
     std::memset(address, 0, rounded);
     if (mapping->executable) FlushInstructionCache(GetCurrentProcess(), address, rounded);
+    // Zero-filling executable pages changes their content: new generation.
+    if (mapping->executable) {
+        auto* mutable_mapping = const_cast<Mapping*>(mapping);
+        mutable_mapping->exec_generation =
+            next_exec_generation.fetch_add(1, std::memory_order_relaxed);
+    }
     return 0;
 }
 
@@ -852,4 +912,26 @@ int mincore(void* address, size_t length, unsigned char* residency) {
         offset += batch;
     }
     return 0;
+}
+
+// WUGE executable-memory generations (see docs/design/6-Unified-Guest-Execution.md).
+// These are WinAnd-internal query APIs, not guest syscalls: translators use
+// them to validate that a cached translation still matches the current
+// source generation before entering it.
+extern "C" BIONIC_API uint64_t winand_guest_exec_generation(const void* address) {
+    if (!address) return 0;
+    std::lock_guard lock(mapping_mutex);
+    return exec_generation_locked(reinterpret_cast<uintptr_t>(address));
+}
+
+extern "C" BIONIC_API uint64_t winand_guest_exec_range_generation(const void* address,
+                                                                     size_t length) {
+    if (!address || !length) return 0;
+    const auto start = reinterpret_cast<uintptr_t>(address);
+    if (length > (std::numeric_limits<uintptr_t>::max)() - start) return 0;
+    std::lock_guard lock(mapping_mutex);
+    const uint64_t first = exec_generation_locked(start);
+    if (!first) return 0;
+    const uint64_t last = exec_generation_locked(start + length - 1);
+    return last == first ? first : 0;
 }

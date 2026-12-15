@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "export.h"
+#include "winand/guest_thread_state.h"
 #include <stdbool.h>
 
 struct bionic_tls_index {
@@ -33,6 +34,21 @@ BIONIC_API uint64_t winand_guest_gs_static_tls_layout(void);
 BIONIC_API bool winand_guest_gs_translation_active(void);
 BIONIC_API void winand_enter_guest_gs_translation(void);
 BIONIC_API void winand_leave_guest_gs_translation(void);
+
+// WUGE: per-thread GuestThreadState anchored through one Windows TLS index.
+// winand_guest_thread_state_current() lazily creates the state for the calling
+// host thread; the _peek variant returns nullptr without creating it (safe
+// from fault handlers and thread-exit paths). The generations and the
+// anchor fast-path flag are exposed for translated-thunk validation and
+// diagnostics.
+BIONIC_API struct winand_guest_thread_state* winand_guest_thread_state_peek(void);
+BIONIC_API struct winand_guest_thread_state* winand_guest_thread_state_current(void);
+BIONIC_API uint64_t winand_guest_thread_state_fs_generation(void);
+BIONIC_API uint64_t winand_guest_thread_state_gs_generation(void);
+BIONIC_API bool winand_guest_thread_anchor_fast_path(void);
+BIONIC_API unsigned long winand_guest_thread_anchor_index(void);
+BIONIC_API void winand_set_guest_fs_base(uintptr_t base);
+BIONIC_API void winand_set_guest_gs_base(uintptr_t base);
 
 #ifdef __cplusplus
 }

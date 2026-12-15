@@ -1049,6 +1049,15 @@ static void check_prepared_tls_execution(const winand::PackageFile& file) {
         if (guard() != expected)
             throw std::runtime_error("Prepared FS template lost guest TLS after FS reset");
     }
+    // Shadow-PC: the GS thunk at image+end must map back to the GS site.
+    {
+        uintptr_t guest_pc = 0, thunk_offset = 0;
+        const auto thunk_addr = reinterpret_cast<uintptr_t>(translated.MappingBase()) + end + 3;
+        if (!winand_guest_pc_for_shadow(thunk_addr, &guest_pc, &thunk_offset) ||
+            guest_pc != reinterpret_cast<uintptr_t>(translated.MappingBase()) + gs ||
+            thunk_offset != 3)
+            throw std::runtime_error("Shadow-PC did not map prepared GS thunk to its site");
+    }
     patches[0].slot_offset = 64;
     bool rejected = false;
     try {
@@ -1073,8 +1082,93 @@ static void check_prepared_tls_execution(const winand::PackageFile& file) {
     if (!rejected) throw std::runtime_error("Prepared TLS accepted unordered overlapping sites");
 }
 
+// WATLS003 anchor templates: same fixtures, but the thunk resolves the guest
+// base through the TEB-anchored GuestThreadState. Skipped when this host's
+// validated fast path is unavailable (the binder must refuse such plans).
+static void check_prepared_tls_anchor_execution(const winand::PackageFile& file) {
+    if (!winand_guest_thread_anchor_fast_path() ||
+        winand_guest_thread_anchor_index() >= 64) return;
+    using Image = winand::elf::Image;
+    using Load = uintptr_t (BIONIC_CALL *)();
+    const Image original(file.bytes());
+    uint64_t end = 0;
+    {
+        const auto bytes = file.bytes();
+        uint64_t phoff = 0;
+        uint16_t phnum = 0; // e_phnum is 16-bit at offset 56
+        std::memcpy(&phoff, bytes.data() + 32, sizeof(phoff));
+        std::memcpy(&phnum, bytes.data() + 56, sizeof(phnum));
+        for (unsigned i = 0; i < phnum; ++i) {
+            Elf64_Phdr phdr;
+            std::memcpy(&phdr, bytes.data() + phoff + i * sizeof(phdr), sizeof(phdr));
+            if (phdr.p_type == 1 && phdr.p_memsz)
+                end = std::max(end, (phdr.p_vaddr + phdr.p_memsz + 4095) & ~uint64_t{4095});
+        }
+    }
+    const auto make_anchor_patch = [&](const char* name, bool fs, uint64_t target) {
+        const auto function = original.FindFunction(name);
+        Image::AddressInfo location{};
+        if (!function || !original.DescribeAddress(function, location))
+            throw std::runtime_error("Missing anchor TLS fixture");
+        Image::PreparedTlsPatch patch{};
+        patch.address = reinterpret_cast<uintptr_t>(function) -
+            reinterpret_cast<uintptr_t>(location.base);
+        patch.thunk_address = target;
+        patch.fs = fs;
+        patch.anchor = true;
+        patch.anchor_offset = 5; // disp32 of `mov rax, gs:[anchor]`
+        const auto* instruction = static_cast<const unsigned char*>(function);
+        patch.expected_size = 9;
+        patch.replacement_size = 9;
+        patch.expected = {};
+        std::memcpy(patch.expected.data(), instruction, patch.expected_size);
+        patch.replacement = {0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90};
+        // mov rax, gs:[0] ; mov rax,[rax+ctx] ; (fs slot load) ; final [rax+8]
+        std::array<unsigned char, 30> thunk{
+            0x65, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0,
+            0x48, 0x8b, 0x80, static_cast<unsigned char>(fs ? 0 : 8), 0, 0, 0,
+            0x48, 0x8b, 0x80, static_cast<unsigned char>(fs ? 40 : 8), 0, 0, 0};
+        patch.thunk_size = 23; // 9 (anchor) + 7 (ctx) + 7 (final) for both forms
+        std::copy_n(thunk.begin(), patch.thunk_size, patch.thunk.begin());
+        patch.thunk[patch.thunk_size] = 0xe9;
+        const auto forward = static_cast<uint32_t>(target - (patch.address + 5));
+        const auto backward =
+            static_cast<uint32_t>(patch.address + 9 - (target + patch.thunk_size + 5));
+        std::memcpy(patch.replacement.data() + 1, &forward, 4);
+        std::memcpy(patch.thunk.data() + patch.thunk_size + 1, &backward, 4);
+        patch.thunk_size += 5;
+        return patch;
+    };
+    Image::PreparedTlsPatch patches[]{make_anchor_patch("elf_gs_load_fixture", false, end),
+                                     make_anchor_patch("elf_fs_guard_fixture", true, end + 64)};
+    const uint64_t gs = patches[0].address, fs = patches[1].address;
+    const Image translated(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+        {}, {}, {&gs, 1}, {}, {&fs, 1}, Image::SyscallEncoding::original, patches);
+    const auto load = reinterpret_cast<Load>(translated.FindFunction("elf_gs_load_fixture"));
+    const auto guard = reinterpret_cast<Load>(translated.FindFunction("elf_fs_guard_fixture"));
+    const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
+    using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
+    const auto syscall = reinterpret_cast<Syscall>(GetProcAddress(bionic, "syscall"));
+    {
+        const winand::GuestGsTranslationScope scope;
+        uintptr_t values[] = {0x1234, 0xabcd};
+        if (!load || !syscall || syscall(158, 0x1001, values) != 0 || load() != values[1])
+            throw std::runtime_error("Anchor GS template did not read guest TLS");
+    }
+    {
+        const winand::GuestFsScope scope;
+        if (!guard || !scope.active() || !guard())
+            throw std::runtime_error("Anchor FS template did not read guest TLS");
+        const auto expected = guard();
+        clear_fs_base();
+        if (guard() != expected)
+            throw std::runtime_error("Anchor FS template lost guest TLS after FS reset");
+    }
+}
+
 static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
     check_prepared_tls_execution(file);
+    check_prepared_tls_anchor_execution(file);
     using Image = winand::elf::Image;
     using Load = uintptr_t (BIONIC_CALL *)();
     const Image original(file.bytes());

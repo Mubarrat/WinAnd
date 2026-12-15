@@ -273,15 +273,23 @@ static Bytes DecoderSnapshot(std::span<const char> image) {
     return snapshot;
 }
 
+// WATLS003 record (116 bytes): v2's 115 bytes plus anchor_fixup/flags.
+// flags bit 0: the thunk resolves its guest base through the TEB-anchored
+// GuestThreadState (anchor_fixup marks the GS-absolute placeholder that the
+// loader binds to 0x1480 + anchor_index*8); the ctx base-offset load and all
+// guest displacements are baked. v2 records (flags=0 semantics) keep the
+// Windows-TLS-vector binding for previously prepared bundles.
 #pragma pack(push, 1)
 struct TlsRecord {
     uint64_t address, target;
     uint8_t is_fs, instruction_size, thunk_size, first_fixup, second_fixup;
     std::array<unsigned char, 15> original, replacement;
     std::array<unsigned char, 64> thunk;
+    uint8_t anchor_fixup, flags;
 };
 #pragma pack(pop)
-static_assert(sizeof(TlsRecord) == 115);
+static_assert(sizeof(TlsRecord) == 117);
+inline constexpr uint8_t kTlsRecordAnchorFlag = 0x01;
 
 static void AppendRelativeJump(std::vector<unsigned char>& output, uint64_t from, uint64_t to,
                                unsigned char opcode = 0xe9) {
@@ -297,9 +305,10 @@ static void AppendRelativeJump(std::vector<unsigned char>& output, uint64_t from
 static void
 TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t target, bool fs,
             std::vector<unsigned char>& replacement, std::vector<unsigned char>& code,
-            unsigned& first_fixup, unsigned& second_fixup) {
+            unsigned& first_fixup, unsigned& second_fixup, unsigned& anchor_fixup) {
     replacement.clear();
     code.clear();
+    first_fixup = second_fixup = anchor_fixup = 0;
     auto emit = [&](std::initializer_list<unsigned char> bytes) { code.insert(code.end(), bytes); };
     auto disp = [&](uint32_t value, bool fix = false) {
         if (fix) {
@@ -308,11 +317,6 @@ TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t 
         }
         const auto* raw = reinterpret_cast<const unsigned char*>(&value);
         code.insert(code.end(), raw, raw + sizeof(value));
-    };
-    auto vector = [&](unsigned reg) {
-        emit({0x65, static_cast<unsigned char>(0x48 | ((reg >> 3) << 2)), 0x8b,
-              static_cast<unsigned char>(((reg & 7) << 3) | 4), 0x25});
-        disp(0x58);
     };
     auto memory = [&](unsigned scratch, unsigned operation, unsigned operand, uint32_t displacement,
                       bool wide = true, bool escaped = false, bool fix = false) {
@@ -323,10 +327,18 @@ TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t 
         if (low == 4) emit({0x24});
         disp(displacement, fix);
     };
-    auto load_base = [&](unsigned scratch, unsigned slot = 0) {
-        vector(scratch);
-        memory(scratch, 0x8b, scratch, 0, true, false, true);
-        memory(scratch, 0x8b, scratch, slot, true, false, true);
+    // WATLS003 anchor base load: mov scratch, gs:[anchor placeholder] ->
+    // GuestThreadState*; mov scratch, [scratch + ctx_base_off]. The loader
+    // binds the placeholder to 0x1480 + anchor_index*8 (probe-validated).
+    auto load_base = [&](unsigned scratch, uint32_t ctx_base_off) {
+        const unsigned low = scratch & 7, high = scratch >> 3;
+        emit({0x65, static_cast<unsigned char>(0x48 | (high << 2)), 0x8b,
+              static_cast<unsigned char>((low << 3) | 4), 0x25});
+        anchor_fixup = static_cast<unsigned>(code.size());
+        const uint32_t placeholder = 0;
+        const auto* raw = reinterpret_cast<const unsigned char*>(&placeholder);
+        code.insert(code.end(), raw, raw + sizeof(placeholder));
+        memory(scratch, 0x8b, scratch, ctx_base_off);
     };
     bool call = false;
     if (fs) {
@@ -338,11 +350,13 @@ TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t 
              "unsupported guest FS load");
         const unsigned reg = ((encoding[3] >> 3) & 7) | ((encoding[1] & 4) << 1);
         Need(reg != 4, "guest FS load cannot use RSP as scratch");
-        load_base(reg, encoding[5]);
+        load_base(reg, winand::elf::kGuestFsBaseCtxOffset);
+        // fs:0 IS the guest FS base (TLS_SLOT_SELF): the final load is elided.
+        if (encoding[5] != 0) memory(reg, 0x8b, reg, encoding[5]);
     } else if (encoding.size() == 5 && std::equal(encoding.begin(), encoding.end(),
                std::array<unsigned char, 5>{0x65,0x67,0x4c,0x8b,0x30}.begin())) {
         emit({0x48,0x8d,0x64,0x24,0x80,0x41,0x53});
-        load_base(14);
+        load_base(14, winand::elf::kGuestGsBaseCtxOffset);
         emit({0x41,0x89,0xc3,0x4f,0x8b,0x34,0x1e,0x41,0x5b,0x48,0x8d,0xa4,0x24,0x80,0,0,0});
     } else if (!fs && (encoding.size() == 10 || encoding.size() == 11) &&
                encoding[0] == 0x65 && encoding[1] == 0xf0) {
@@ -360,7 +374,7 @@ TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t 
             ((has_rex && (encoding[2] & 4)) ? 8 : 0);
         const unsigned scratch = source == 10 ? 11 : 10;
         emit({0x41, static_cast<unsigned char>(0x50 + (scratch & 7))});
-        load_base(scratch);
+        load_base(scratch, winand::elf::kGuestGsBaseCtxOffset);
         const unsigned char rex = static_cast<unsigned char>((has_rex ? encoding[2] : 0x40) | 0x01);
         const unsigned char modrm = static_cast<unsigned char>(
             0x80 | (encoding[modrm_at] & 0x38) | (scratch & 7));
@@ -412,7 +426,7 @@ TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t 
             emit({0x48,0x8d,0x64,0x24,0x80,static_cast<unsigned char>(0x41),static_cast<unsigned char>(0x50 + (scratch & 7))});
             if (stack) emit({0x41,0x52,0x4c,0x8d,0x94,0x24,0x90,0,0,0});
         }
-        load_base(scratch);
+        load_base(scratch, winand::elf::kGuestGsBaseCtxOffset);
         uint32_t displacement{};
         std::memcpy(&displacement, opcode.data() + 3, sizeof(displacement));
         const unsigned operand = stack ? 10 : source;
@@ -443,7 +457,10 @@ TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t 
         replacement.resize(encoding.size(), 0x90);
         AppendRelativeJump(code, target + code.size(), address + encoding.size());
     }
-    Need(code.size() <= 64 && first_fixup && second_fixup, "guest TLS thunk exceeds slot");
+    // WATLS003 anchor templates carry exactly the anchor fixup; the old
+    // vector index/slot fixups are gone (ctx offsets are baked constants).
+    Need(code.size() <= 64 && anchor_fixup && !first_fixup && !second_fixup,
+         "guest TLS thunk exceeds slot");
 }
 
 static void WriteAtomic(const fs::path&, std::span<const char>);
@@ -505,10 +522,10 @@ static std::vector<char> PackAotTls(std::span<const char> image, std::span<const
                                       reinterpret_cast<const unsigned char*>(image.data() + site.offset)),
                  "guest TLS source bytes do not match ELF");
             const uint64_t target = end + records.size() * 64;
-            unsigned first = 0, second = 0;
+            unsigned first = 0, second = 0, anchor = 0;
             const auto source = std::span(site.bytes.data(), site.size);
             try {
-                TlsTemplate(source, site.address, target, is_fs, replacement, thunk, first, second);
+                TlsTemplate(source, site.address, target, is_fs, replacement, thunk, first, second, anchor);
             } catch (const std::exception& failure) {
                 if (ignore_non_tls_guest_segment_instructions && !is_fs &&
                     std::string_view(failure.what()).starts_with("unsupported guest GS encoding"))
@@ -527,6 +544,8 @@ static std::vector<char> PackAotTls(std::span<const char> image, std::span<const
             record.instruction_size=site.size;
             record.thunk_size=static_cast<uint8_t>(thunk.size());
             record.first_fixup=static_cast<uint8_t>(first); record.second_fixup=static_cast<uint8_t>(second);
+            record.anchor_fixup=static_cast<uint8_t>(anchor);
+            record.flags=static_cast<uint8_t>(kTlsRecordAnchorFlag);
             std::copy(source.begin(),source.end(),record.original.begin());
             std::copy(replacement.begin(),replacement.end(),record.replacement.begin());
             std::copy(thunk.begin(),thunk.end(),record.thunk.begin());
@@ -541,7 +560,7 @@ static std::vector<char> PackAotTls(std::span<const char> image, std::span<const
     if (!payload.empty()) std::memcpy(payload.data(),records.data(),payload.size());
     const auto source_hash=Sha256Bytes(image), translated_hash=Sha256Bytes(translated), payload_hash=Sha256Bytes(payload);
     std::vector<char> output;
-    output.insert(output.end(),{'W','A','T','L','S','0','0','2'});
+    output.insert(output.end(),{'W','A','T','L','S','0','0','3'});
     const uint32_t count=static_cast<uint32_t>(records.size()), syscalls=0;
     output.insert(output.end(),reinterpret_cast<const char*>(&count),reinterpret_cast<const char*>(&count)+4);
     output.insert(output.end(),reinterpret_cast<const char*>(&syscalls),reinterpret_cast<const char*>(&syscalls)+4);
@@ -973,7 +992,7 @@ static void PrepareFips(const fs::path& elf, const fs::path &layout_path = {},
     fs::path tls_path=elf.wstring()+L".winand-tls.bin";
     winand::PackageFile tls_file(tls_path);
     const auto tls=tls_file.bytes();
-    Need(tls.size()>=112 && std::memcmp(tls.data(),"WATLS002",8)==0 &&
+    Need(tls.size()>=112 && std::memcmp(tls.data(),"WATLS003",8)==0 &&
          std::memcmp(tls.data()+16,Sha256Bytes(image).data(),32)==0,
          "missing or stale packed TLS plan for BoringCrypto");
     uint32_t count{}; std::memcpy(&count,tls.data()+8,4);

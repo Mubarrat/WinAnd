@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -40,6 +41,22 @@ struct GuestCodeRange {
     size_t size;
 };
 std::vector<GuestCodeRange> guest_jit_ranges;
+
+// Shadow-code (thunk) ranges emitted by the ELF loader to implement single
+// guest instructions. A fault inside a thunk faults at a host PC that is not
+// guest-visible code; mapping it back to the guest site makes diagnostics
+// and unwinds report the instruction the guest actually executed.
+struct GuestThunkRange {
+    uintptr_t begin;
+    size_t size;
+    uintptr_t guest_pc;
+};
+std::vector<GuestThunkRange> guest_thunk_ranges;
+// O(1) duplicate guard for registration: framework restore registers
+// ~1e5 thunks; a linear duplicate scan per registration is O(n^2) and
+// dominated bundle construction (~50s). Begin addresses are unique per
+// live image allocation, so keying on begin is sufficient.
+std::unordered_set<uintptr_t> guest_thunk_begins;
 unsigned long long loads = 0;
 unsigned long long unloads = 0;
 
@@ -61,6 +78,50 @@ std::shared_ptr<const void> bionic::pin_elf_image(uintptr_t address) {
 extern "C" BIONIC_API int winand_describe_guest_address(uintptr_t pc, char* buffer, size_t size) {
     if (!buffer || !size) return -1;
     std::lock_guard lock(images_mutex);
+    // Shadow thunk hit: describe the guest site it implements, plus the
+    // offset inside the thunk where execution actually faulted.
+    for (const auto& thunk : guest_thunk_ranges) {
+        if (pc >= thunk.begin && pc - thunk.begin < thunk.size) {
+            char guest_desc[192]{};
+            // Describe the guest PC through the image/JIT paths below by
+            // temporarily recursing without the thunk check would loop;
+            // inline the image search for the guest PC instead.
+            bool described = false;
+            for (const auto& range : guest_jit_ranges) {
+                if (thunk.guest_pc >= range.begin &&
+                    thunk.guest_pc - range.begin < range.size) {
+                    std::snprintf(guest_desc, sizeof(guest_desc), "jit-cache+0x%llx",
+                        static_cast<unsigned long long>(thunk.guest_pc - range.begin));
+                    described = true;
+                    break;
+                }
+            }
+            if (!described) {
+                for (const auto& image : images) {
+                    if (thunk.guest_pc < image->base) continue;
+                    const auto offset = thunk.guest_pc - image->base;
+                    for (const auto& header : image->headers) {
+                        if (header.p_type == 1 && (header.p_flags & 1) &&
+                            offset >= header.p_vaddr &&
+                            offset - header.p_vaddr < header.p_memsz) {
+                            std::snprintf(guest_desc, sizeof(guest_desc), "%s+0x%llx",
+                                image->path.c_str(),
+                                static_cast<unsigned long long>(offset));
+                            described = true;
+                            break;
+                        }
+                    }
+                    if (described) break;
+                }
+            }
+            if (!described)
+                std::snprintf(guest_desc, sizeof(guest_desc), "%#llx",
+                    static_cast<unsigned long long>(thunk.guest_pc));
+            const int written = std::snprintf(buffer, size, "%s (thunk+0x%llx)", guest_desc,
+                static_cast<unsigned long long>(pc - thunk.begin));
+            return written > 0 && static_cast<size_t>(written) < size ? written : -1;
+        }
+    }
     for (const auto& range : guest_jit_ranges) {
         if (pc >= range.begin && pc - range.begin < range.size) {
             const int written = std::snprintf(buffer, size, "jit-cache+0x%llx",
@@ -127,6 +188,48 @@ extern "C" BIONIC_API void winand_unregister_guest_jit_code_range(const void* be
         return entry.begin == address && entry.size == size;
     });
     if (range != guest_jit_ranges.end()) guest_jit_ranges.erase(range);
+}
+
+extern "C" BIONIC_API int winand_register_guest_thunk_range(const void* begin, size_t size,
+                                                             uintptr_t guest_pc) {
+    const auto address = reinterpret_cast<uintptr_t>(begin);
+    if (!address || !size || size > UINTPTR_MAX - address) return -1;
+    try {
+        std::lock_guard lock(images_mutex);
+        if (!guest_thunk_begins.insert(address).second) return -1;
+        guest_thunk_ranges.push_back({address, size, guest_pc});
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return -1;
+    }
+}
+
+extern "C" BIONIC_API void winand_unregister_guest_thunk_range(const void* begin, size_t size) {
+    const auto address = reinterpret_cast<uintptr_t>(begin);
+    std::lock_guard lock(images_mutex);
+    const auto range = std::ranges::find_if(guest_thunk_ranges, [&](const auto& entry) {
+        return entry.begin == address && entry.size == size;
+    });
+    if (range != guest_thunk_ranges.end()) {
+        guest_thunk_ranges.erase(range);
+        guest_thunk_begins.erase(address);
+    }
+}
+
+// Shadow-PC reconstruction: if `pc` lies in a registered thunk, returns true
+// and writes the guest-visible PC plus the offset inside the thunk. Used by
+// fault reporting and unwind consumers. `guest_pc`/`thunk_offset` may be null.
+extern "C" BIONIC_API bool winand_guest_pc_for_shadow(uintptr_t pc, uintptr_t* guest_pc,
+                                                      uintptr_t* thunk_offset) {
+    std::lock_guard lock(images_mutex);
+    for (const auto& thunk : guest_thunk_ranges) {
+        if (pc >= thunk.begin && pc - thunk.begin < thunk.size) {
+            if (guest_pc) *guest_pc = thunk.guest_pc;
+            if (thunk_offset) *thunk_offset = pc - thunk.begin;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool winand_is_guest_code(uintptr_t pc) noexcept {

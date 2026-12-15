@@ -40,6 +40,12 @@ public:
     struct PreparedTlsPatch {
         uint64_t address, thunk_address;
         bool fs;
+        // WATLS003 anchor templates: resolve the guest base through the
+        // TEB-anchored GuestThreadState. anchor_offset marks the GS-absolute
+        // placeholder bound to 0x1480 + anchor_index*8 at load; index/slot
+        // offsets are unused (0) for anchor patches.
+        bool anchor = false;
+        unsigned anchor_offset = 0;
         unsigned index_offset, slot_offset;
         std::array<unsigned char, 15> expected{};
         std::array<unsigned char, 15> replacement{};
@@ -60,6 +66,7 @@ public:
         kHostFunction = 1,  // 8-byte host import address (via resolver name in aux index)
         kTlsIndex = 2,      // 4-byte Windows TLS index displacement field
         kTlsSlot = 3,       // 4-byte Windows TLS slot displacement field
+        kTlsAnchor = 7,     // 4-byte TEB anchor displacement (0x1480+index*8)
         kDispatcher = 4,    // 8-byte fused-syscall dispatcher address
         kGuestPointer = 5,  // 8-byte absolute pointer into own image; delta-applied
         kTlsModule = 6,     // 8-byte DTPMOD module ID; delta-applied (aux = recorded ID)
@@ -84,6 +91,14 @@ public:
         std::vector<char> segment_bytes;  // concatenated mem_size bytes per segment
         std::vector<SnapshotFixup> fixups;
         std::vector<std::uint64_t> trap_sites;  // guest offsets to register as VEH traps
+        // Shadow-PC map: (guest site offset, thunk guest offset, thunk size)
+        // for every emitted thunk, so restore can re-register them.
+        struct ThunkSite {
+            std::uint64_t site_offset = 0;
+            std::uint64_t thunk_offset = 0;
+            std::uint64_t thunk_size = 0;
+        };
+        std::vector<ThunkSite> thunk_sites;
         std::vector<std::uint64_t> initializers;  // guest offsets
         struct SymbolInfo {
             std::string name;
@@ -162,6 +177,11 @@ public:
 
 private:
     void Release() noexcept;
+    // Registers one shadow thunk (guest site at `site_offset` within this
+    // image, emitted at guest offset `thunk_offset`) for shadow-PC
+    // reconstruction; also records it into `capture` when non-null.
+    void RegisterThunkRange(std::uint64_t site_offset, std::uint64_t thunk_offset,
+                            std::uint64_t size, SnapshotCapture* capture);
     struct Symbol {
         std::string name;
         void* address;
@@ -176,6 +196,8 @@ private:
     std::uint64_t tls_module_ = 0;
     std::uint64_t tls_size_ = 0;
     std::vector<std::pair<std::string, std::uint64_t>> tls_symbols_;
+    // Registered shadow-thunk ranges (absolute begin, size) for Release().
+    std::vector<std::pair<std::uintptr_t, std::size_t>> thunk_ranges_;
     bool registered_ = false;
     bool phdrs_registered_ = false;
     bool debug_published_ = false;

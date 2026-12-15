@@ -3,6 +3,7 @@
 #include "guest_fs_patch.h"
 #include "winand/guest_syscall_fast_path.h"
 #include "libc/tls.h"
+#include "libc/link.h"
 #include "winand/mapped_image.h"
 #include "winand/guest_syscall.h"
 
@@ -788,9 +789,10 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     patch.expected[0] != (fs ? 0x64 : 0x65) ||
                     patch.replacement_size != length || patch.thunk_size < 8 ||
                     patch.thunk_size > thunk_stride ||
-                    patch.index_offset > patch.thunk_size - 4 ||
+                    (!patch.anchor && (patch.index_offset > patch.thunk_size - 4 ||
                     patch.slot_offset > patch.thunk_size - 4 ||
-                    patch.index_offset + 4 > patch.slot_offset ||
+                    patch.index_offset + 4 > patch.slot_offset)) ||
+                    (patch.anchor && patch.anchor_offset > patch.thunk_size - 4) ||
                     address < (fs ? previous_fs_end : previous_gs_end) ||
                     !segment_at(address, length, 1) ||
                     std::memcmp(base + address, patch.expected.data(), length) != 0 ||
@@ -801,6 +803,34 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 // TLS block directly as FS. The recorded original bytes above
                 // remain the integrity baseline; no thunk or code patch is needed.
                 if (fs && fs_hardware) continue;
+                auto* destination = base + target;
+                if (patch.anchor) {
+                    // WATLS003: bind the TEB anchor displacement. Requires the
+                    // probe-validated direct TEB read; without it this plan
+                    // cannot run correctly -- fail loudly (re-prepare on a
+                    // supported host) instead of emitting wrong code.
+                    if (!winand_guest_thread_anchor_fast_path() ||
+                        winand_guest_thread_anchor_index() >= 64)
+                        throw std::runtime_error(
+                            "Prepared WATLS003 TLS plan requires the validated TEB anchor fast "
+                            "path; re-prepare on a supported Windows host");
+                    if (patch.anchor_offset > patch.thunk_size - 4)
+                        throw std::runtime_error("Invalid prepared TLS anchor offset");
+                    uint32_t placeholder;
+                    std::memcpy(&placeholder, patch.thunk.data() + patch.anchor_offset, 4);
+                    if (placeholder != 0)
+                        throw std::runtime_error("Invalid prepared TLS anchor placeholder");
+                    const uint32_t anchor_displacement = kGuestThreadAnchorTebBase +
+                        static_cast<uint32_t>(winand_guest_thread_anchor_index()) * 8;
+                    std::memcpy(destination, patch.thunk.data(), patch.thunk_size);
+                    std::memcpy(destination + patch.anchor_offset, &anchor_displacement, 4);
+                    std::memcpy(base + address, patch.replacement.data(), length);
+                    RegisterThunkRange(address, target, patch.thunk_size, capture);
+                    if (capture)
+                        capture->fixups.push_back({target + patch.anchor_offset,
+                                                   SnapshotFixupKind::kTlsAnchor, 0, 0});
+                    continue;
+                }
                 const auto layout = fs ? fs_layout : gs_layout;
                 const auto index = static_cast<uint32_t>(layout >> 32);
                 const auto slot = static_cast<uint32_t>(layout);
@@ -813,13 +843,13 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     throw std::runtime_error("Invalid prepared TLS displacement");
                 // AOT has already selected the instructions, emitted the code,
                 // and resolved internal rel32 branches. Bind host TLS only.
-                auto* destination = base + target;
                 std::memcpy(destination, patch.thunk.data(), patch.thunk_size);
                 const uint32_t index_displacement = index * 8;
                 const uint32_t slot_displacement = slot + extra;
                 std::memcpy(destination + patch.index_offset, &index_displacement, 4);
                 std::memcpy(destination + patch.slot_offset, &slot_displacement, 4);
                 std::memcpy(base + address, patch.replacement.data(), length);
+                RegisterThunkRange(address, target, patch.thunk_size, capture);
                 if (capture) {
                     capture->fixups.push_back({target + patch.index_offset,
                                                SnapshotFixupKind::kTlsIndex,
@@ -884,6 +914,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     previous_site_end = address + sizeof(indexed_load);
                     jump(destination + sizeof(thunk), thunk_address + sizeof(thunk), previous_site_end);
                     jump(site, address, thunk_address);
+                    RegisterThunkRange(address, thunk_address, sizeof(thunk) + 5, capture);
                     thunk_address += thunk_stride;
                     continue;
                 }
@@ -965,6 +996,9 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     std::memset(site, 0x90, prefix);
                     jump(site + prefix, address + prefix, thunk_address);
                     site[prefix] = 0xe8;
+                    RegisterThunkRange(address, thunk_address,
+                                       static_cast<uint64_t>(reinterpret_cast<char*>(cursor) - (base + thunk_address)),
+                                       capture);
                     previous_site_end = address + length;
                     thunk_address += thunk_stride;
                     continue;
@@ -999,6 +1033,9 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 jump(cursor, static_cast<uint64_t>(reinterpret_cast<char*>(cursor) - base), address + length);
                 jump(site, address, thunk_address);
                 std::memset(site + 5, 0x90, length - 5);
+                RegisterThunkRange(address, thunk_address,
+                                   static_cast<uint64_t>(reinterpret_cast<char*>(cursor) - (base + thunk_address)) + 5,
+                                   capture);
                 previous_site_end = address + length;
                 thunk_address += thunk_stride;
             }
@@ -1006,6 +1043,15 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
 
         if (prepared_tls.empty() && !fs_hardware && !fs_sites.empty()) {
             const auto layout = winand_guest_fs_static_tls_layout();
+            // WUGE: prefer the TEB-anchored thunk when the validated fast
+            // path is active; the Windows-TLS-vector builder remains the
+            // fallback whenever direct TEB access is unavailable.
+            const bool anchor_fast = winand_guest_thread_anchor_fast_path();
+            const unsigned long anchor_index = winand_guest_thread_anchor_index();
+            const bool use_anchor = anchor_fast && anchor_index < 64 &&
+                anchor_index <= (UINT32_MAX - kGuestThreadAnchorTebBase) / 8;
+            const uint32_t anchor_disp =
+                use_anchor ? kGuestThreadAnchorTebBase + static_cast<uint32_t>(anchor_index) * 8 : 0;
             uint64_t thunk_address = end + gs_sites.size() * thunk_stride;
             uint64_t previous_site_end = 0;
             for (const auto address : fs_sites) {
@@ -1018,10 +1064,14 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 const auto original = file.At(address, length);
                 if (std::memcmp(site, original.data(), length) != 0)
                     throw std::runtime_error("Overlapping ELF guest FS code patch");
-                const auto patch = BuildGuestFsPatch({site, length}, address, thunk_address, layout);
+                const auto patch = use_anchor
+                    ? BuildGuestFsAnchorPatch({site, length}, address, thunk_address,
+                                              anchor_disp, kGuestFsBaseCtxOffset)
+                    : BuildGuestFsPatch({site, length}, address, thunk_address, layout);
                 static_assert(sizeof(patch.thunk) <= thunk_stride);
                 std::memcpy(base + thunk_address, patch.thunk.data(), patch.thunk_size);
                 std::memcpy(site, patch.instruction.data(), patch.instruction.size());
+                RegisterThunkRange(address, thunk_address, patch.thunk_size, capture);
                 previous_site_end = address + length;
                 thunk_address += thunk_stride;
             }
@@ -1127,6 +1177,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                         throw std::runtime_error("Guest syscall bridge is outside rel32 range");
                     const auto relative = static_cast<uint32_t>(displacement);
                     std::memcpy(stub + 6, &relative, sizeof(relative));
+                    RegisterThunkRange(fused.address + 5, stub_address, 16, capture);
                     previous_fused_end = fused.address + 7;
                 }
             } else {
@@ -1415,6 +1466,16 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                 std::memcpy(base + fixup.offset, &value, sizeof(value));
                 break;
             }
+            case SnapshotFixupKind::kTlsAnchor: {
+                if (!winand_guest_thread_anchor_fast_path() ||
+                    winand_guest_thread_anchor_index() >= 64)
+                    throw std::runtime_error(
+                        "Snapshot requires the validated TEB anchor fast path");
+                const uint32_t value = kGuestThreadAnchorTebBase +
+                    static_cast<uint32_t>(winand_guest_thread_anchor_index()) * 8;
+                std::memcpy(base + fixup.offset, &value, sizeof(value));
+                break;
+            }
             case SnapshotFixupKind::kDispatcher: {
                 const auto dispatcher =
                     reinterpret_cast<std::uintptr_t>(&DispatchDirectGuestSyscall);
@@ -1446,6 +1507,8 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
             if (!handler.registration)
                 throw std::runtime_error("Cannot install guest syscall handler");
         }
+        for (const auto& thunk : snapshot.thunk_sites)
+            RegisterThunkRange(thunk.site_offset, thunk.thunk_offset, thunk.thunk_size, nullptr);
 
         functions_.reserve(snapshot.functions.size());
         for (const auto& symbol : snapshot.functions)
@@ -1607,7 +1670,21 @@ Image::~Image() {
     Release();
 }
 
+void Image::RegisterThunkRange(std::uint64_t site_offset, std::uint64_t thunk_offset,
+                               std::uint64_t size, SnapshotCapture* capture) {
+    const auto base = reinterpret_cast<std::uintptr_t>(memory_);
+    const auto thunk_begin = base + static_cast<std::uintptr_t>(thunk_offset);
+    const auto guest_pc = base + static_cast<std::uintptr_t>(site_offset);
+    if (winand_register_guest_thunk_range(
+            reinterpret_cast<void*>(thunk_begin), static_cast<size_t>(size), guest_pc) == 0)
+        thunk_ranges_.emplace_back(thunk_begin, static_cast<size_t>(size));
+    if (capture) capture->thunk_sites.push_back({site_offset, thunk_offset, size});
+}
+
 void Image::Release() noexcept {
+    for (const auto& [begin, size] : thunk_ranges_)
+        winand_unregister_guest_thunk_range(reinterpret_cast<void*>(begin), size);
+    thunk_ranges_.clear();
     if (debug_published_) {
         try { if (::IsDebuggerPresent()) ::OutputDebugStringA(winand::debug_mapping::Unload(reinterpret_cast<uintptr_t>(memory_)).c_str()); }
         catch (...) {}

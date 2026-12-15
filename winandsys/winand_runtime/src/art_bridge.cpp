@@ -274,10 +274,14 @@ struct OriginalElf {
     }
 };
 
-constexpr size_t tls_record_size = 115;
+constexpr size_t tls_record_size_v2 = 115;
+// WATLS003 appends anchor_fixup (offset 115) and flags (offset 116).
+constexpr size_t tls_record_size_v3 = 117;
 constexpr size_t max_tls_records = 256 * 1024 * 1024 / 64;
 
-std::vector<winand::elf::Image::PreparedTlsPatch> ReadTlsRecords(std::span<const char> payload) {
+std::vector<winand::elf::Image::PreparedTlsPatch> ReadTlsRecords(std::span<const char> payload,
+                                                                  bool anchor_plan) {
+    const size_t tls_record_size = anchor_plan ? tls_record_size_v3 : tls_record_size_v2;
     const auto count = payload.size() / tls_record_size;
     std::vector<winand::elf::Image::PreparedTlsPatch> result;
     result.reserve(count);
@@ -300,6 +304,12 @@ std::vector<winand::elf::Image::PreparedTlsPatch> ReadTlsRecords(std::span<const
         patch.thunk_size = thunk_size;
         patch.index_offset = record[19];
         patch.slot_offset = record[20];
+        if (anchor_plan) {
+            patch.anchor = (record[116] & 0x01) != 0;
+            patch.anchor_offset = record[115];
+            if (patch.anchor && !patch.anchor_offset)
+                throw std::runtime_error("Invalid prepared TLS anchor record");
+        }
         std::memcpy(patch.expected.data(), record + 21, length);
         std::memcpy(patch.replacement.data(), record + 36, length);
         std::memcpy(patch.thunk.data(), record + 51, thunk_size);
@@ -325,11 +335,15 @@ std::optional<PackedTlsPlan> ReadPackedTls(const std::filesystem::path& path,
     const MappedPlan file(binary);
     const auto bytes = file.bytes();
     constexpr size_t hash_offset = 16, hash_size = 32;
-    // WATLS002 is self-contained: source ELF digest, translated executable
-    // digest, and payload digest. No JSON planner manifests are needed.
+    // WATLS002/WATLS003 are self-contained: source ELF digest, translated
+    // executable digest, and payload digest. No JSON planner manifests are
+    // needed. v3 records carry the TEB-anchor fields (see ReadTlsRecords).
     constexpr size_t header_size = hash_offset + 3 * hash_size;
-    if (bytes.size() < header_size || std::memcmp(bytes.data(), "WATLS002", 8))
+    const bool anchor_plan = bytes.size() >= 8 && std::memcmp(bytes.data(), "WATLS003", 8) == 0;
+    if (bytes.size() < header_size ||
+        (!anchor_plan && std::memcmp(bytes.data(), "WATLS002", 8)))
         throw std::runtime_error("Invalid packed guest TLS header");
+    const size_t tls_record_size = anchor_plan ? tls_record_size_v3 : tls_record_size_v2;
     // A Windows x86-64 build is little endian. Copy unaligned fields explicitly.
     uint32_t count{}, syscall_count{};
     std::memcpy(&count, bytes.data() + 8, sizeof(count));
@@ -354,7 +368,7 @@ std::optional<PackedTlsPlan> ReadPackedTls(const std::filesystem::path& path,
         throw std::runtime_error("Packed guest TLS source or payload digest mismatch");
     PackedTlsPlan result;
     const auto parse_started = plan_timings ? PlanClock::now() : PlanClock::time_point{};
-    result.patches = ReadTlsRecords(payload.first(record_bytes));
+    result.patches = ReadTlsRecords(payload.first(record_bytes), anchor_plan);
     if (plan_timings) plan_timings->parse += PlanClock::now() - parse_started;
     for (const auto& patch : result.patches)
         (patch.fs ? result.sites.fs : result.sites.gs).push_back(patch.address);
