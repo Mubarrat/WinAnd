@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdlib>
 #include <iostream>
+#include <string>
 
 namespace {
 
@@ -60,6 +61,27 @@ void rejects_invalid_and_truncated_streams() {
     require(failed, "invalid instruction was accepted");
 }
 
+void rejects_invalid_or_truncated_tail_after_valid_code() {
+    constexpr uint64_t base = 0x5000;
+    constexpr std::array<uint8_t, 2> invalid_tail{0x90, 0x0f};
+    bool failed_at_tail = false;
+    try {
+        (void)winand::guest::DecodeGuestCode(invalid_tail, base);
+    } catch (const winand::guest::DecodeError& error) {
+        failed_at_tail = std::string(error.what()).find("0x5001") != std::string::npos;
+    }
+    require(failed_at_tail, "invalid trailing byte was not rejected at its guest address");
+
+    constexpr std::array<uint8_t, 3> truncated_tail{0x90, 0x48, 0x8b};
+    failed_at_tail = false;
+    try {
+        (void)winand::guest::DecodeGuestCode(truncated_tail, base);
+    } catch (const winand::guest::DecodeError& error) {
+        failed_at_tail = std::string(error.what()).find("0x5001") != std::string::npos;
+    }
+    require(failed_at_tail, "truncated trailing instruction was not rejected at its guest address");
+}
+
 void identifies_host_segment_base_instructions() {
     constexpr std::array<uint8_t, 23> code{
         0xf3, 0x48, 0x0f, 0xae, 0xc0, // rdfsbase rax
@@ -82,6 +104,7 @@ void identifies_host_segment_base_instructions() {
 int main() {
     decodes_instruction_boundaries_and_guest_sensitive_operations();
     rejects_invalid_and_truncated_streams();
+    rejects_invalid_or_truncated_tail_after_valid_code();
     identifies_host_segment_base_instructions();
     return 0;
 }
