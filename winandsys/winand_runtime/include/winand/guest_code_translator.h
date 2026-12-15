@@ -10,14 +10,17 @@ using GuestFsSlotResolver = uint32_t (*)(uint32_t guest_offset);
 
 struct DynamicTranslation final {
     std::vector<uint8_t> bytes;
-    size_t translated_thread_loads = 0;
+    size_t translated_thread_accesses = 0;
+    std::vector<size_t> syscall_sites;
 };
 
-// Translate the narrowly supported dynamic-code subset in place-compatible
-// form. Supported segment accesses are 9-byte 64-bit MOV loads from aligned
-// Bionic FS slots 0 through 88. They become equivalent GS:TEB-inline-TLS
-// loads with the same instruction length. Other FS/GS forms, stores, and
-// SYSCALL instructions fail closed.
+// Translate read-only FS memory operations whose absolute displacement lies
+// within a mirrored Bionic TLS slot (0 through 88). The operation must access
+// at most one pointer-sized slot and retain a fixed disp32 encoding. The FS
+// prefix and displacement are rewritten to the equivalent Windows GS:TEB TLS
+// address without changing instruction length. SYSCALL is replaced with UD2
+// and recorded for the shared guest syscall gateway. Other FS/GS forms,
+// stores, and segment-base instructions fail closed.
 DynamicTranslation TranslatePublishedGuestCode(std::span<const uint8_t> code,
                                                 GuestFsSlotResolver resolve_slot);
 

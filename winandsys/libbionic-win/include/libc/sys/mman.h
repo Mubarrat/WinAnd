@@ -72,6 +72,10 @@ BIONIC_API uint64_t winand_guest_exec_range_generation(const void* address, size
 // aliases of shared file mappings are associated automatically. The query
 // API returns a stable process-local backing identity for executable ranges.
 BIONIC_API uint64_t winand_guest_jit_publish(void* code, size_t length);
+// Called only by the active translator callback. Records a syscall instruction
+// offset so the memory authority can register it with the shared guest syscall
+// gateway when this code generation is published.
+BIONIC_API int winand_guest_jit_record_syscall_site(size_t instruction_offset);
 // Installs the process's JIT translation callback. Publication fails closed
 // until one is registered. The callback runs under the mapping registry lock,
 // must not call mapping APIs, and must validate fully before writing its

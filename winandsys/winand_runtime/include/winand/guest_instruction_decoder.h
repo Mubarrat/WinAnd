@@ -16,6 +16,12 @@ struct SegmentMemoryAccess {
     uint8_t operand_index;
     bool reads;
     bool writes;
+    uint16_t size_bits;
+    bool absolute_address;
+    int64_t displacement;
+    uint8_t displacement_offset;
+    uint8_t displacement_size;
+    uint8_t segment_prefix_offset;
 };
 
 struct DecodedInstruction {

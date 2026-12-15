@@ -376,12 +376,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
             VERBATIM)
         add_custom_target(winand_guest_process_entry_plan DEPENDS "${guest_process_entry_plan}")
         add_dependencies(winand_aot_worker winand_guest_process_entry_plan)
-        add_test(NAME winand_runtime.aot_worker_smoke
-            COMMAND "${CMAKE_COMMAND}"
-                "-DWORKER=$<TARGET_FILE:winand_aot_worker>"
-                "-DSYSTEM_ROOT=${CMAKE_BINARY_DIR}/winandsys/system"
-                "-DFIXTURE=${guest_process_entry_fixture}"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/aot_worker_smoke_test.cmake")
+        if(WINAND_FETCH_AOSP_PREBUILTS)
+            add_test(NAME winand_runtime.aot_worker_smoke
+                COMMAND "${CMAKE_COMMAND}"
+                    "-DWORKER=$<TARGET_FILE:winand_aot_worker>"
+                    "-DSYSTEM_ROOT=${CMAKE_BINARY_DIR}/winandsys/system"
+                    "-DFIXTURE=${guest_process_entry_fixture}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/aot_worker_smoke_test.cmake")
+        endif()
         add_executable(winand_elf_tests tests/elf_tests.cpp tests/guest_fips_patch_tests.cpp
             tests/preparation_tests.cpp src/guest_fips.cpp)
         winand_apply_defaults(winand_elf_tests)

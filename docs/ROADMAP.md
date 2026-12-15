@@ -232,28 +232,55 @@ publication and invalidation notifications, and provides a validated query
 for an executable range's process-local backing ID, offset, and object
 generation. Queries authorize only backing ranges that have passed through the
 translator; executable aliases share a generation for the published range.
-Invalidation currently advances the whole backing object, including disjoint
-offsets, so it may cause extra recompilation. Publishing seals registered
+Explicit JIT invalidation advances the backing object's generation and carries
+forward unchanged published ranges, withdrawing only bytes that overlap the
+invalidated range. Other mapping transitions without an exact publication range
+advance the generation while preserving unchanged ranges when they only alter
+mapping topology; transitions that can change bytes still invalidate the
+affected range or whole object. Removing part of a mapping retires trap entries
+for the removed guest addresses while keeping unchanged backing bytes published;
+partial unmap and remap growth/move advance the generation, while shrink keeps
+it because the surviving bytes do not change. Whole-object invalidation also
+retires every dynamic syscall trap for that backing object.
+Fixed-address reservation
+materialization and same-file executable-tail replacement also withdraw the
+prior generation before exposing the remapped view. Publishing seals registered
 writable aliases read-only; invalidation withdraws the code from identity
 queries and restores write access until the next publish. When a translator is
-registered, gaining execute permission through `mprotect` translates and seals
-the range before applying executable protection; translation failure restores
-the original bytes and leaves the mapping non-executable. Without a registered
-translator, the legacy transition remains and does not provide that guarantee.
+registered, gaining execute permission through `mprotect` reuses a range that
+is already published at the current object generation, or translates and seals
+new code before applying executable protection. A rejected translation
+restores the original bytes and leaves the mapping non-executable. Without a
+registered translator, the legacy transition remains and does not provide that
+guarantee.
 The pinned Zydis decoder supplies the in-process x86-64 instruction frontend
 and validates static guest-sensitive instruction candidates by bytes. The
 transitional ART runtime patch notifies before reusing a code-cache range and
 after committing its roots and stack maps. `winand_guest_jit_publish` now
 requires a registered translation callback, passes the executable range and a
 tracked writable alias to it, and withholds publication if it is absent or
-rejects the code. `mprotect` uses the same publication transaction when a
-registered translator is present. Publication queries are range-scoped even
-though invalidation remains object-wide. The ART bridge registers a
-decoder-backed translator that
-rewrites aligned Bionic FS-slot loads at offsets 0 through 88 into same-length
-reads from validated per-thread TEB TLS slots. Other FS/GS accesses, syscall
-instructions, direct FS/GS-base operations, and malformed code fail
-publication; offline native preparation also rejects direct base operations.
+rejects the code. `mprotect` uses the publication transaction for new code and
+reuses verified published bytes for a late executable alias, registering its
+existing syscall traps without retranslating them. Publication queries and explicit JIT
+invalidation are range-scoped while the shared object generation advances
+across aliases. Dynamic syscall traps survive generation changes for unchanged
+published methods, and a late executable alias or executable subrange receives
+trap entries for the already translated syscall sites it covers. The ART
+bridge registers a decoder-backed translator that rewrites read-only absolute
+FS operations within mirrored Bionic TLS slots 0 through 88 into same-length
+accesses to validated per-thread TEB TLS slots. Indexed and RIP-relative FS operations,
+stores, GS accesses, direct FS/GS-base operations, and malformed code fail
+publication; dynamic `SYSCALL` instructions become registered UD2 traps routed
+through the shared Linux syscall gateway. Range invalidation removes trap
+sites in that range, and the handler rejects retained sites whose saved
+generation is no longer published. Only the unprefixed two-byte `SYSCALL`
+encoding is translated; other encodings fail closed because the current trap
+resume contract is two bytes. Alias generation tracking remains
+object-wide. Offline native preparation also rejects direct base operations.
+The ART adapter remains necessary for the dual-mapped release JIT: `CommitCode`
+writes through the writable alias, while the production
+`ScopedCodeCacheWrite` path does not change executable-view protection per
+method. The generic `mprotect` observer is not the ART publication signal.
 Windows tests publish a
 synthetic code range through the same callback, verify that code is rewritten
 before the generation becomes visible, execute the rewritten load, and confirm

@@ -74,12 +74,27 @@ std::vector<DecodedInstruction> DecodeGuestCode(std::span<const uint8_t> bytes,
             if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY) {
                 if (operand.mem.segment == ZYDIS_REGISTER_FS ||
                     operand.mem.segment == ZYDIS_REGISTER_GS) {
+                    uint8_t segment_prefix_offset = decoded.length;
+                    for (uint8_t prefix = 0; prefix < instruction.raw.prefix_count; ++prefix) {
+                        if (instruction.raw.prefixes[prefix].value ==
+                            (operand.mem.segment == ZYDIS_REGISTER_FS ? 0x64 : 0x65)) {
+                            segment_prefix_offset = prefix;
+                        }
+                    }
                     decoded.segment_accesses.push_back({
                         operand.mem.segment == ZYDIS_REGISTER_FS
                             ? SegmentRegister::fs : SegmentRegister::gs,
                         index,
                         (operand.actions & ZYDIS_OPERAND_ACTION_READ) != 0,
-                        (operand.actions & ZYDIS_OPERAND_ACTION_WRITE) != 0});
+                        (operand.actions & ZYDIS_OPERAND_ACTION_WRITE) != 0,
+                        operand.size,
+                        operand.mem.base == ZYDIS_REGISTER_NONE &&
+                            operand.mem.index == ZYDIS_REGISTER_NONE &&
+                            operand.mem.disp.has_displacement,
+                        operand.mem.disp.value,
+                        instruction.raw.disp.offset,
+                        static_cast<uint8_t>(instruction.raw.disp.size / 8),
+                        segment_prefix_offset});
                 }
             }
             if (!decoded.direct_control_flow_target && is_control_flow(instruction.meta.category) &&

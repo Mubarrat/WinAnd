@@ -110,6 +110,10 @@ JITs use writable/executable aliases of one section):
   queries are checked against the published backing ranges.
 - `mprotect` gaining `PROT_EXEC`, `mremap`, and `munmap` bump or retire the
   generation.
+- `MAP_FIXED` materialization inside a guest reservation and same-file
+  executable-tail replacement also invalidate the prior generation before
+  exposing the remapped view. These mapping paths remain transitional: they
+  are tracked, but they do not yet provide the unmodified ART dispatcher.
 - A translated block is valid only while its recorded generation matches the
   current one; stale translations must not be entered.
 
@@ -142,14 +146,22 @@ instruction cache. `winand_guest_jit_query` returns the WinAnd-owned backing
 object ID and byte offset plus the current object generation only when the
 complete requested range has been translated and published. Executable aliases
 report the same generation for that range.
-Invalidation currently advances the whole object's generation, including
-disjoint offsets; this is conservative and can cause extra recompilation. IDs
-are process-local and must not be persisted across launches. Publishing seals
+The explicit JIT publish and invalidate operations advance the shared object
+generation while carrying forward unchanged published ranges under the new
+generation; only overlapping bytes are withdrawn. Mapping-topology changes,
+such as partial unmap or remap growth/move, also advance the generation while
+retaining unchanged published backing bytes; shrinking a mapping preserves
+the generation because its surviving bytes do not change. Trap entries for
+removed guest addresses are retired. Transitions that can change bytes but lack
+an exact range still invalidate the whole object and may cause extra
+recompilation; they also retire syscall trap registrations for the object.
+IDs are process-local and must not be persisted
+across launches. Publishing seals
 registered writable aliases by removing write permission; new writable aliases
-of an already published object are rejected. Explicit invalidation first
-withdraws the object from identity queries, advances its generation, and then
-restores the previous write permissions. Identity queries become valid again
-only after a successful publish. An `mprotect` transition on an actively
+of an already published object are rejected. Explicit range invalidation
+withdraws that range, advances the object generation, and then restores the
+previous write permissions. Unchanged published ranges remain queryable at the
+new generation. An `mprotect` transition on an actively
 executable view that drops execute and grants write also withdraws the object
 and restores its aliases before changing protections; a writable alias that
 does not itself execute remains blocked while another view is published. The
@@ -162,27 +174,60 @@ publishing the generation. A missing translator or rejected code range fails
 publication. The callback runs while the mapping registry is locked and must
 not call back into its mapping APIs. The runtime producer must also prevent
 concurrent writes while the callback validates and rewrites its snapshot.
-When a translator is registered, `mprotect` gaining `PROT_EXEC` routes the
-range through the same publication operation before applying executable page
-protection. A rejected translation restores the original bytes and leaves the
-mapping non-executable. Without a registered translator, the transitional
-legacy `mprotect` path still exists and does not provide this guarantee.
+When a translator is registered, `mprotect` gaining `PROT_EXEC` reuses bytes
+already published for the current object generation, or routes new bytes
+through the publication operation before applying executable page protection.
+Reusing a published range also registers its syscall traps for the newly
+executable alias or subrange. A rejected translation restores the original
+bytes and leaves the mapping non-executable. Without a registered translator, the
+transitional legacy `mprotect` path still exists and does not provide this
+guarantee.
+
+This `mprotect` boundary does not observe ART's production dual-mapped JIT
+publication. In the local AOSP reference, `JitMemoryRegion::CommitCode` copies
+code through the writable alias and returns the executable alias;
+`ScopedCodeCacheWrite` changes permissions only for debug builds or when dual
+mapping is unavailable. The ART runtime adapter must therefore notify WUGE at
+code commit and before installing the method entrypoint. The pinned ART source
+has this boundary inside `JitCodeCache::Commit`, after code and metadata are
+committed but before its entrypoint update; it is an internal runtime method,
+not a public listener API. `InstrumentationListener` reports method events but
+does not provide a compiled code range and is not a publication callback.
+Removing the
+compiler-specific changes from `art-winand.patch` does not remove this runtime
+publication requirement; WUGE still needs an ART adapter or another reliable
+boundary for this producer.
 
 The ART bridge registers a decoder-backed dynamic translator before loading
-ART. It currently rewrites 9-byte 64-bit MOV loads from aligned Bionic FS slots
-0 through 88 into same-length GS-relative reads from validated Windows TEB TLS
-slots. The slot for Bionic offset 88 contains the current thread's ART
-`Thread*`; other slots mirror their corresponding Bionic TLS values. Each
-inline TEB slot is probed against `TlsGetValue`, and values are synchronized
-when a thread enters guest FS and whenever the corresponding Bionic slot
-changes. Since instruction lengths do not change, branch targets and ART
-native-PC offsets remain fixed for these loads. The translator decodes the
-complete publication snapshot before copying any rewritten bytes. Other FS/GS
-forms, stores, syscall instructions, direct `RDFSBASE`/`WRFSBASE`/
-`RDGSBASE`/`WRGSBASE`/`SWAPGS` operations, invalid streams, and unavailable
-TEB slots reject publication. Offline native preparation also rejects those
-direct segment-base instructions. Windows integration tests exercise
-publication, execution, alias coherence, and fail-closed behavior.
+ART. It rewrites read-only FS memory operations whose absolute displacement
+falls within one mirrored Bionic TLS pointer slot (offsets 0 through 88) to
+the matching Windows TEB TLS slot. This includes the original 64-bit MOV loads
+and other read-only operations, such as byte loads and compares. The slot at
+Bionic offset 88 contains the current thread's ART `Thread*`; other slots
+mirror their corresponding Bionic TLS values. Each inline TEB slot is probed
+against `TlsGetValue`, and values are synchronized when a thread enters guest
+FS and whenever the corresponding Bionic slot changes. Rewriting changes only
+the FS prefix and fixed disp32, so instruction lengths, branch targets, and
+ART native-PC offsets remain fixed. The translator decodes the complete
+publication snapshot before copying any rewritten bytes. Guest `SYSCALL`
+instructions become `UD2` traps registered to the same `winand_guest_raw_syscall`
+gateway used by static ELF syscall sites; invalidation removes trap sites whose
+two-byte instruction overlaps the invalidated backing range while object
+generations advance across aliases.
+Traps for unchanged published methods are retagged to the new generation, and
+executable aliases created after publication receive trap registrations for
+existing translated syscall sites. Before dispatch, the handler reads the trap
+registration and validates its mapping and published-range generation under a
+consistent registry lock snapshot, so concurrent generation retagging cannot
+spuriously reject a valid trap. The current trap supports only the
+unprefixed two-byte `SYSCALL` encoding; prefixed forms fail publication so the
+resume PC cannot be miscomputed. Indexed or RIP-relative FS addresses,
+accesses crossing a slot boundary, stores, GS operations, direct
+`RDFSBASE`/`WRFSBASE`/`RDGSBASE`/
+`WRGSBASE`/`SWAPGS` operations, invalid streams, and unavailable TEB slots
+reject publication. Offline native preparation also rejects those direct
+segment-base instructions. Windows integration tests exercise publication,
+execution, syscall dispatch, alias coherence, and fail-closed behavior.
 
 This is a first runtime translation path, not universal JIT support. It still
 depends on patched ART output, does not translate unmodified ART's GS accesses,
@@ -227,8 +272,8 @@ ART JIT code passes the dynamic-code correctness gates below.
 | 2 | Static ELF and prepared-code syscall/FS/GS translation | Implemented for supported instruction forms |
 | 3 | Executable mapping generations | Partial. Selected mapping and protection changes are tracked; ordinary writes through writable aliases are not observed |
 | 4 | Backing-object identity across mappings and aliases | Partial. WinAnd-owned IDs cover mappings and shared file-backed aliases; private mappings are distinct. The query API exposes object ID, offset, and object generation for one executable mapping range |
-| 5 | Observable code publication and invalidation | Partial. Explicit hooks and `mprotect` with a registered translator translate before publication and seal registered writable aliases; queries authorize only translated backing ranges. Generation invalidation remains object-wide, and ordinary stores through aliases are not observed. The ART producer lock supplies the current snapshot boundary; generic producer synchronization is not implemented |
-| 6 | One translator and dispatcher for static and generated code | Partial. Static candidate validation and dynamic publication share the pinned decoder. Dynamic translation handles aligned Bionic FS-slot loads 0 through 88 with same-length TEB TLS rewriting. Other FS/GS operations, syscalls, and direct FS/GS-base operations are rejected; a generation-aware execution dispatcher and a common static/dynamic rewrite backend remain unsupported |
+| 5 | Observable code publication and invalidation | Partial. Explicit JIT hooks advance the object generation while preserving unchanged published ranges; `mprotect` translates new code or reuses an already published range for a late executable alias. Queries authorize only translated backing ranges. Mapping transitions without an exact code range can still invalidate the whole object, ordinary stores through aliases are not observed, and generic producer synchronization is not implemented |
+| 6 | One translator and dispatcher for static and generated code | Partial. Static candidate validation and dynamic publication share the pinned decoder. Dynamic translation handles read-only absolute FS accesses contained within mirrored Bionic TLS slots 0 through 88 using same-length TEB TLS rewriting, and routes dynamic `SYSCALL` traps through the shared Linux syscall gateway. Indexed and RIP-relative accesses, stores, GS operations, and direct FS/GS-base operations are rejected; a generation-aware execution dispatcher and a common static/dynamic rewrite backend remain unsupported |
 | 7 | Generation invalidation and safe translated-code reclamation | Partial invalidation: explicit publication, invalidation, executable-to-writable transitions, and alias sealing update mapping generations. Safe retirement while threads may still execute old code is planned |
 | 8 | Runtime metadata adapters, including ART GC and deoptimization | Planned |
 | 9 | Remove the ART-specific patch after unmodified ART passes the gates | Planned |
@@ -254,7 +299,7 @@ translation tests or a JIT startup check alone does not satisfy these gates.
 | 3 | Thunks resolve via TEB anchor | Implemented: runtime FS thunks use the anchor when the probe-validated fast path is active (`BuildGuestFsAnchorPatch`, with the `fs:0` elision); AOT-prepared plans are now **WATLS003** (117-byte records, anchor fixup + flags; loader still accepts WATLS002 vector plans). Anchor plans fail loudly at load when the fast path is unavailable on the loading host |
 | 4 | Unified syscall gateway | Implemented previously; audited in this change (see below) |
 | 5 | Executable-memory registry and publication hooks | Partial: selected mmap generations, mprotect transitions, munmap, mremap, `MADV_DONTNEED`, and `msync(MS_INVALIDATE)` are tracked. When a translator is registered, gaining execute permission translates and publishes before making pages executable; explicit publication follows the same path. Queries authorize only translated backing ranges, while invalidation advances the shared object generation conservatively. Shared file-backed aliases receive WinAnd-managed identities, and publication flushes instructions and seals writable aliases. Writes through untracked stores and legacy transitions without a translator remain unsupported |
-| 6 | Universal dynamic-code translator and execution dispatcher | Partial translator: Windows tests cover aligned Bionic FS-slot loads through the publication callback and shared writable aliases. Other FS/GS forms, syscalls, unmodified ART output, generation-aware dispatch, and stale-code reclamation remain unsupported |
+| 6 | Universal dynamic-code translator and execution dispatcher | Partial translator: Windows tests cover read-only absolute FS operations within mirrored Bionic TLS slots and dynamic syscalls through shared writable/executable aliases, including aliases made executable after publication. Indexed FS addresses, stores, GS semantics, unmodified ART output, generation-aware dispatch, and stale-code reclamation remain unsupported |
 | 7 | Integrity view / PC reconstruction | Implemented: original bytes remain the guest-visible baseline; every emitted thunk (prepared/runtime GS/FS, syscall stubs) registers a shadow-PC mapping (`winand_guest_pc_for_shadow`, `(thunk+0xN)` fault descriptions), persisted in framework bundles (format v3; v2 bundles read with an empty map) |
 | 8 | Hot-trace optimization | Planned |
 

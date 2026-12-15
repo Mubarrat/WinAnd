@@ -1,10 +1,12 @@
 #include "winand/guest_code_translator.h"
 
 #include "winand/guest_instruction_decoder.h"
+#include "libc/sys/mman.h"
 #include "libc/tls.h"
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace winand::guest {
@@ -18,8 +20,6 @@ uint32_t ResolveBionicFsSlot(uint32_t guest_offset) {
 
 DynamicTranslation TranslatePublishedGuestCode(std::span<const uint8_t> code,
                                                 GuestFsSlotResolver resolve_slot) {
-    if (!resolve_slot)
-        throw std::runtime_error("guest FS slot resolver is unavailable");
     if (code.empty()) throw std::runtime_error("cannot translate an empty code range");
 
     const auto decoded = DecodeGuestCode(code, 0);
@@ -27,36 +27,49 @@ DynamicTranslation TranslatePublishedGuestCode(std::span<const uint8_t> code,
     result.bytes.assign(code.begin(), code.end());
 
     for (const auto& instruction : decoded) {
-        if (instruction.is_syscall || instruction.is_segment_base_instruction)
+        if (instruction.is_segment_base_instruction)
             throw std::runtime_error(
-                "dynamic guest syscall or segment-base instruction is unsupported");
-        if (instruction.segment_accesses.empty()) continue;
-        if (instruction.segment_accesses.size() != 1 ||
-            !instruction.segment_accesses.front().reads ||
-            instruction.segment_accesses.front().writes || instruction.length != 9)
-            throw std::runtime_error("unsupported dynamic guest FS/GS access");
-
-        const auto& bytes = instruction.bytes;
-        const bool expected_form = (bytes[1] == 0x48 || bytes[1] == 0x4c) &&
-            bytes[2] == 0x8b && (bytes[3] & 0xc7) == 0x04 && bytes[4] == 0x25;
-        if (!expected_form || bytes[0] != 0x64)
-            throw std::runtime_error("unsupported dynamic guest FS load encoding");
-
+                "dynamic guest segment-base instruction is unsupported");
         const size_t offset = static_cast<size_t>(instruction.guest_address);
-        const uint32_t guest_offset = static_cast<uint32_t>(bytes[5]) |
-            (static_cast<uint32_t>(bytes[6]) << 8) |
-            (static_cast<uint32_t>(bytes[7]) << 16) |
-            (static_cast<uint32_t>(bytes[8]) << 24);
-        if (guest_offset > 88 || guest_offset % 8)
-            throw std::runtime_error("unsupported dynamic guest FS slot");
-        const uint32_t teb_tls_displacement = resolve_slot(guest_offset);
-        if (!teb_tls_displacement)
+        if (instruction.is_syscall) {
+            if (instruction.length != 2 || instruction.bytes[0] != 0x0f ||
+                instruction.bytes[1] != 0x05)
+                throw std::runtime_error("prefixed dynamic guest SYSCALL is unsupported");
+            result.bytes[offset + 1] = 0x0b;
+            result.syscall_sites.push_back(offset);
+            continue;
+        }
+        if (instruction.segment_accesses.empty()) continue;
+        if (instruction.segment_accesses.size() != 1)
+            throw std::runtime_error("unsupported dynamic guest FS/GS access");
+        const auto& access = instruction.segment_accesses.front();
+        if (access.segment != SegmentRegister::fs || !access.reads || access.writes ||
+            !access.absolute_address || access.displacement_size != sizeof(uint32_t) ||
+            access.segment_prefix_offset >= instruction.length ||
+            access.displacement_offset > instruction.length ||
+            instruction.length - access.displacement_offset < sizeof(uint32_t) ||
+            access.displacement < 0 || access.size_bits == 0 || access.size_bits > 64)
+            throw std::runtime_error("unsupported dynamic guest FS memory operation");
+
+        const uint64_t guest_offset = static_cast<uint64_t>(access.displacement);
+        const uint64_t slot_offset = guest_offset & ~uint64_t{7};
+        const uint64_t within_slot = guest_offset - slot_offset;
+        const uint64_t access_bytes = (access.size_bits + 7) / 8;
+        if (slot_offset > 88 || access_bytes > sizeof(uintptr_t) - within_slot)
+            throw std::runtime_error("unsupported dynamic guest FS slot range");
+        if (!resolve_slot)
+            throw std::runtime_error("guest FS slot resolver is unavailable");
+        const uint32_t teb_slot_displacement = resolve_slot(static_cast<uint32_t>(slot_offset));
+        if (!teb_slot_displacement ||
+            teb_slot_displacement > std::numeric_limits<uint32_t>::max() - within_slot)
             throw std::runtime_error("Windows TEB TLS slot is unavailable");
-        result.bytes[offset] = 0x65; // Windows GS is the TEB segment.
+        result.bytes[offset + access.segment_prefix_offset] = 0x65;
+        const auto teb_tls_displacement = static_cast<uint32_t>(
+            teb_slot_displacement + within_slot);
         for (unsigned index = 0; index < 4; ++index)
-            result.bytes[offset + 5 + index] =
+            result.bytes[offset + access.displacement_offset + index] =
                 static_cast<uint8_t>(teb_tls_displacement >> (index * 8));
-        ++result.translated_thread_loads;
+        ++result.translated_thread_accesses;
     }
     return result;
 }
@@ -75,6 +88,9 @@ int TranslatePublishedGuestCodeInPlace(void* executable_code, void* writable_ali
         const auto translated = TranslatePublishedGuestCode(
             std::span<const uint8_t>(snapshot.data(), snapshot.size()),
             ResolveBionicFsSlot);
+        for (const auto site : translated.syscall_sites) {
+            if (winand_guest_jit_record_syscall_site(site) != 0) return -1;
+        }
         // The producer must hold its code publication lock while this callback
         // runs. Recheck the views after decode before the single commit copy.
         if (std::memcmp(source, snapshot.data(), length) != 0 ||

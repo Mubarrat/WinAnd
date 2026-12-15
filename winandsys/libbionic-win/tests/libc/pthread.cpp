@@ -1185,9 +1185,9 @@ void wuge_teb_anchor_is_per_thread_and_tracks_guest_bases() {
 
 void wuge_exec_generation_tracks_executable_mappings() {
     constexpr size_t length = 8192;
-    // Executable-ness is fixed at mmap time in this implementation (mprotect
-    // cannot grant PROT_EXEC to a non-executable mapping), so publish is the
-    // mmap itself; generation changes then come from exec transitions.
+    // Anonymous reservations may later gain execute permission through
+    // mprotect; generation changes cover both the initial mapping and each
+    // execute permission transition.
     void* code = mmap(nullptr, length, PROT_READ | PROT_WRITE | PROT_EXEC,
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     require(code != MAP_FAILED && code != nullptr);
@@ -1239,8 +1239,8 @@ void wuge_exec_generation_tracks_executable_mappings() {
         require(after != 0 && after != before);
     }
 
-    // mremap shrink and grow both bump; a partial munmap re-keys the
-    // survivor under a new generation.
+    // Shrinking a mapping leaves its surviving bytes unchanged. Growing it
+    // and partially unmapping it advance the surviving object's generation.
     {
         void* region = mremap(code, length, length / 2, 0);
         require(region == code);
@@ -1258,6 +1258,25 @@ void wuge_exec_generation_tracks_executable_mappings() {
         require(winand_guest_exec_generation(region) == 0);
     }
     // `code` was consumed by the mremap sequence above.
+}
+
+void wuge_fixed_mapping_transition_advances_generation() {
+    constexpr size_t length = 4096;
+    void* reservation = mmap(nullptr, length, PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(reservation != MAP_FAILED && reservation != nullptr);
+    const auto before = winand_guest_exec_generation(reservation);
+    require(before != 0);
+
+    void* executable = mmap(reservation, length, PROT_READ | PROT_EXEC,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    require(executable == reservation);
+    const auto after = winand_guest_exec_generation(executable);
+    require(after != 0 && after != before);
+
+    winand_guest_code_identity identity{};
+    require(winand_guest_jit_query(executable, length, &identity) == -1);
+    require(munmap(executable, length) == 0);
 }
 
 int jit_translation_hook_calls = 0;
@@ -1373,8 +1392,8 @@ void wuge_jit_publication_invalidates_executable_aliases() {
     require(executable[128] == 0x90);
     const auto alias_after_write = winand_guest_jit_generation(executable_alias, length);
 
-    // Distinct offsets share an object generation. Invalidation is currently
-    // object-wide, while publication authorizes only the translated range.
+    // Distinct backing offsets share object identity and the advancing object
+    // generation, while publication authorizes only translated byte ranges.
     const auto executable_generation = winand_guest_jit_generation(executable, length);
     const auto unrelated_generation = winand_guest_jit_generation(unrelated, length);
     require(executable_generation != 0 && alias_after_write != 0 && unrelated_generation != 0);
@@ -1546,6 +1565,7 @@ static void guest_pthread_guard_size_round_trips_without_rounding() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--assert-child") __assert2(__FILE__, __LINE__, __func__, "intentional test failure");
     if (argc == 2 && std::string_view(argv[1]) == "--wuge-jit-identity") {
+        wuge_fixed_mapping_transition_advances_generation();
         wuge_jit_publication_requires_a_translator();
         wuge_jit_publication_invalidates_executable_aliases();
         wuge_mprotect_publishes_translated_code();
@@ -1582,6 +1602,7 @@ int main(int argc, char** argv) {
     translated_guest_gs_base_survives_scope_boundaries();
     wuge_teb_anchor_is_per_thread_and_tracks_guest_bases();
     wuge_exec_generation_tracks_executable_mappings();
+    wuge_fixed_mapping_transition_advances_generation();
     wuge_jit_publication_requires_a_translator();
     wuge_jit_publication_invalidates_executable_aliases();
     wuge_mprotect_publishes_translated_code();

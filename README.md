@@ -60,10 +60,15 @@ Our goal is to achieve this through legitimate, user-provided components and sup
 **Current status:** DevTools verifies Breezy Weather creating and resuming its
 launcher Activity. The first-frame and interaction gates pass: clicking “Add a
 new location” launches `SearchActivity`, produces a changed software-frame
-fingerprint, and completes a newer `Choreographer.doFrame`. The full Windows
-Debug CTest suite passes 61/61. Input still uses the detached software
-fallback, and the normal Android `InputChannel` and `WindowManager`/Surface
-pipeline remain incomplete.
+fingerprint, and completes a newer `Choreographer.doFrame`. The latest full
+source-only Windows Debug CTest run passes 58/60: `winand.service_lifecycle`
+fails because its broker control section cannot be created, and
+`winandsys.binder_services` fails its Android 17 `WindowSession.relayout`
+reply-layout assertion. Input still uses the detached software fallback, and
+the normal Android `InputChannel` and `WindowManager`/Surface pipeline remain
+incomplete. The source-only build does not stage Android artifacts and cannot
+launch an app. It also omits the AOSP-dependent `aot_worker_smoke` integration
+test because there is no staged system tree in this configuration.
 
 | Area | Current result |
 | --- | --- |
@@ -129,16 +134,38 @@ explicit JIT publication/invalidation hooks for shared file aliases. Queries
 authorize only code ranges translated for the current generation. The
 transitional ART runtime calls the hooks before code-cache reuse and after
 stack maps and roots are committed. When a translator is registered,
-`mprotect` gaining execute permission translates and seals the code range
-before making it executable; failure restores the source bytes and leaves the
-mapping non-executable. Executable-to-writable transitions also invalidate the
-backing object. The ART bridge rewrites supported aligned Bionic FS-slot loads
-into same-length Windows TEB TLS loads. Other FS/GS forms, syscall instructions,
-and direct FS/GS-base instructions fail publication; offline native
-preparation also rejects direct base instructions.
+`mprotect` gaining execute permission reuses an already translated backing
+range or translates and seals new code before making it executable; rejected
+translation restores the source bytes and leaves the mapping non-executable.
+Executable-to-writable transitions also invalidate the
+backing object. The ART bridge rewrites supported read-only absolute FS
+operations within Bionic TLS slots into same-length Windows TEB TLS accesses.
+`SYSCALL` instructions become UD2 traps routed to WinAnd's Linux syscall
+dispatcher. Indexed or RIP-relative FS accesses, stores, GS operations, and
+direct FS/GS-base instructions fail publication; offline native preparation
+also rejects direct base instructions. Range invalidation removes dynamic trap
+sites whose two-byte instruction overlaps the invalidated backing bytes and
+retags traps for unchanged
+published methods as the object generation advances. Executable aliases created
+after publication receive trap entries for already translated syscall sites in
+the newly executable range.
+The handler reads a trap registration and its mapping/range generation in one
+consistent registry snapshot, avoiding a false stale-trap rejection during a
+concurrent generation retag. Dynamic syscall
+translation accepts only the unprefixed two-byte x86-64 encoding; other forms
+fail publication because the trap must resume at the exact following guest PC.
 Windows integration tests cover translation through shared mappings,
 publication and execution, plus the `mprotect` transition and failure rollback.
-This limited translation path does not support unmodified ART JIT or provide a
+The AOSP reference's production JIT writes each method through a separate
+writable code alias and does not change the executable alias's protection for
+each method. The mapping hooks alone therefore do not observe ART's publication
+boundary. The pinned ART source has an internal `JitCodeCache::Commit` point
+after code and metadata are committed but before the entrypoint is updated; it
+does not expose a public compiled-code publication listener. Its instrumentation
+listeners report method events but do not supply a code range suitable for
+publication. A runtime adapter or complete generic write and entry tracking is
+still required. This limited translation path does not support unmodified ART
+JIT or provide a
 generation-aware dispatcher. See
 [the WUGE design](docs/design/6-Unified-Guest-Execution.md) for status and
 removal gates. The patch is pinned to the AOSP manifest and
@@ -239,23 +266,34 @@ silently leaving them untranslated.
 
 Open an x64 Visual Studio developer prompt with the Windows SDK, clang-cl, Ninja, and CMake 3.24 or newer available.
 
-If configuration fails in `ValidatePatchedArt.cmake` with an `art_patch_sha256`
-mismatch, the cached `WINAND_PATCHED_ART_DIR` points to artifacts built from a
-different revision of `art-winand.patch`. To build the WinAnd source without
-staging AOSP artifacts, turn off AOSP staging and clear that cached path:
+If configuration fails in `ValidatePatchedArt.cmake` with an
+`art_patch_sha256` mismatch, the cached `WINAND_PATCHED_ART_DIR` points to ART
+artifacts built from a different revision of `art-winand.patch`. The regular
+Windows configure/build does not apply the ART patch; it validates any
+prebuilt ART directory supplied through that cache variable. Keep that check
+enabled. To compile WinAnd without staging AOSP artifacts or using patched ART,
+reconfigure the existing build directory with AOSP staging off and the ART path
+empty:
 
 ```powershell
-cmake --preset ninja-clang-cl-debug `
+cmake -S . -B build/winand `
   -DWINAND_FETCH_AOSP_PREBUILTS=OFF `
-  -DWINAND_PATCHED_ART_DIR=
-cmake --build --preset build-ninja-clang-debug
+  -DWINAND_PATCHED_ART_DIR=""
+cmake --build build/winand --parallel
 ```
 
-This compiles WinAnd but does not stage the Android system image, framework
-libraries, or ART artifacts, so it is not a complete app runtime. To run Android
-apps, build or download the pinned ART artifact set described above and use its
-matching `art-winand.patch` revision; do not edit the generated artifact
-metadata to bypass the checksum check.
+Run the configure command before building; setting `WINAND_PATCHED_ART_DIR`
+only during a later build does not clear its cached value. For an Android app
+runtime build, keep AOSP staging enabled and point `WINAND_PATCHED_ART_DIR` at
+artifacts whose metadata and checksums match the current patch. Do not bypass
+the provenance check or edit its recorded hash.
+
+This is a source-only build: it compiles WinAnd but does not stage the Android
+system image, framework libraries, or ART artifacts, so it cannot launch an
+Android app. To run apps, build or download the pinned ART artifact set
+described above and configure with its matching `art-winand.patch` revision.
+Do not edit generated metadata or disable provenance validation to work around
+a mismatch.
 
 ```powershell
 cmake --preset ninja-clang-cl-debug
@@ -352,9 +390,12 @@ WindowManager/Surface path is unavailable. Android `InputChannel` and gralloc
 integration are not implemented.
 
 Remaining work includes completing Android's InputChannel and
-WindowManager/Surface integration, implementing direct GPU presentation,
-translating the Android boot image and verifying execution of JIT-compiled
-methods. See the
+WindowManager/Surface integration, including the native
+SurfaceControl/BLAST/BufferQueue path. Direct ANGLE/D3D11 presentation through
+the host swap-chain buffer is implemented, but it is not Android's native
+surface pipeline. WUGE still depends on the transitional ART patch; translating
+unmodified ART JIT output, supporting its runtime metadata, and safely
+reclaiming invalidated code remain open. See the
 [roadmap](docs/ROADMAP.md) for current status and limitations.
 
 
