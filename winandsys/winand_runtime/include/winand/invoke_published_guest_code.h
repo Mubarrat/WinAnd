@@ -71,12 +71,17 @@ private:
     winand_guest_code_lease lease_{};
 };
 
+// Invoke a typed entry within the exact published range while its generation
+// is leased. Return values must be values or void. Reference returns are
+// rejected because they could outlive the code lease.
 template <typename Function, typename... Args>
 decltype(auto) InvokePublishedGuestCode(const void* code, std::size_t length,
                                         Function function, Args&&... args) {
     static_assert(std::is_pointer_v<Function> &&
                   std::is_function_v<std::remove_pointer_t<Function>>,
                   "function must be a typed guest function pointer");
+    static_assert(!std::is_reference_v<std::invoke_result_t<Function, Args...>>,
+                  "guest functions invoked under a lease cannot return references");
     detail::ValidatePublishedGuestEntry(code, length, function);
     PublishedGuestCodeLease lease(code, length);
     return std::invoke(function, std::forward<Args>(args)...);
@@ -89,6 +94,8 @@ decltype(auto) InvokePublishedGuestCode(const void* code, std::size_t length,
     static_assert(std::is_pointer_v<Function> &&
                   std::is_function_v<std::remove_pointer_t<Function>>,
                   "function must be a typed guest function pointer");
+    static_assert(!std::is_reference_v<std::invoke_result_t<Function, Args...>>,
+                  "guest functions invoked under a lease cannot return references");
     detail::ValidatePublishedGuestEntry(code, length, function);
     PublishedGuestCodeLease lease(code, length, expected_identity);
     return std::invoke(function, std::forward<Args>(args)...);
