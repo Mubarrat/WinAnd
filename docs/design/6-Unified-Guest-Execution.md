@@ -154,7 +154,16 @@ not authorize other, untranslated offsets in the same object. The
 published spans are sorted and adjacent spans in the same generation are
 coalesced. Range queries and dynamic syscall trap validation use binary search
 instead of scanning every published method.
-publication call snapshots the code range, invokes the translator, and
+Runtime adapters can use `winand_guest_jit_publish_producer_code` when their
+own code-cache lock guarantees the range is unpublished and cannot be entered
+until this call succeeds. It forces translation on address reuse and leaves
+the writable alias open for that producer's allocator. This does not observe
+subsequent writes or replace the producer's invalidation/reclamation contract;
+the stock ART runtime adapter resolves the local `JitMemoryRegion::CommitCode`
+symbol and installs a process-local entry detour before VM startup. The hook
+publishes each completed method through this producer API while ART still
+holds its JIT code-cache lock.
+The publication call snapshots the code range, invokes the translator, and
 restores the original bytes if translation, alias sealing, or instruction-cache
 flush fails. It checks current executable page protection and flushes the
 instruction cache. `winand_guest_jit_query` returns the WinAnd-owned backing

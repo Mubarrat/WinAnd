@@ -334,7 +334,9 @@ bool currently_executable(uintptr_t start, size_t length);
 int fail(int error);
 uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t length,
                                    size_t instruction_length, bool require_executable,
-                                   bool apply_final_protection, DWORD final_protection);
+                                   bool apply_final_protection, DWORD final_protection,
+                                   bool seal_writable_aliases = true,
+                                   bool force_retranslation = false);
 
 // WUGE: process-wide monotonic source for executable generations. Every
 // publish/unpublish takes the next value, so a stale translation can never
@@ -2083,7 +2085,9 @@ bool translate_guest_code_locked(uintptr_t start, size_t instruction_length,
 
 uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t length,
                                    size_t instruction_length, bool require_executable,
-                                   bool apply_final_protection, DWORD final_protection) {
+                                   bool apply_final_protection, DWORD final_protection,
+                                   bool seal_writable_aliases,
+                                   bool force_retranslation) {
     if (!mapping.executable || !length || !instruction_length ||
         instruction_length > length ||
         (require_executable && !currently_executable(start, length)))
@@ -2098,7 +2102,8 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
             (mapping.jit_backing_offset + displacement))
         return fail(75), 0;
     const uint64_t backing_start = mapping.jit_backing_offset + displacement;
-    const size_t previously_translated_prefix = mapping.jit_backing_object
+    const size_t previously_translated_prefix = mapping.jit_backing_object &&
+        !force_retranslation
         ? object_translated_prefix_length(mapping.jit_backing_object, backing_start, length)
         : 0;
 
@@ -2151,7 +2156,7 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
             retire_dynamic_syscall_traps(site, 2);
         if (mapping.jit_backing_object)
             retire_dynamic_syscall_traps(mapping.jit_backing_object, backing_start, length);
-        if (mapping.jit_backing_object &&
+        if (seal_writable_aliases && mapping.jit_backing_object &&
             !restore_object_writable_aliases(mapping.jit_backing_object))
             return fail(13), 0;
         if (!currently_writable(reinterpret_cast<uintptr_t>(writable_alias), length))
@@ -2170,7 +2175,7 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
         const int translation_error = errno ? errno : 95;
         return rollback(translation_error);
     }
-    if (mapping.jit_backing_object &&
+    if (seal_writable_aliases && mapping.jit_backing_object &&
         !seal_object_writable_aliases(mapping.jit_backing_object, backing_start, length))
         return rollback(13);
     if (!FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(start), length))
@@ -2331,6 +2336,24 @@ extern "C" BIONIC_API uint64_t winand_guest_jit_publish(void* code, size_t lengt
 extern "C" BIONIC_API uint64_t winand_guest_jit_publish_code(
     void* code, size_t allocation_length, size_t instruction_length) {
     return publish_guest_jit_code(code, allocation_length, instruction_length);
+}
+
+extern "C" BIONIC_API uint64_t winand_guest_jit_publish_producer_code(
+    void* code, size_t allocation_length, size_t instruction_length) {
+    constexpr size_t max_publication_size = 16 * 1024 * 1024;
+    if (!code || !allocation_length || allocation_length > max_publication_size ||
+        !instruction_length || instruction_length > allocation_length)
+        return fail(7), 0;
+    std::lock_guard lock(mapping_mutex);
+    const auto start = reinterpret_cast<uintptr_t>(code);
+    auto* mapping = mapping_for_code_range_locked(start, allocation_length);
+    if (!mapping || !mapping->executable || !currently_executable(start, allocation_length))
+        return fail(13), 0;
+    // The caller owns a runtime publication boundary: this range has not yet
+    // been exposed as a method entrypoint, and code-cache reuse is serialized
+    // by that runtime. Keep its writable alias available for future allocations.
+    return publish_guest_code_locked(*mapping, start, allocation_length,
+        instruction_length, true, false, 0, false, true);
 }
 
 extern "C" BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t length) {

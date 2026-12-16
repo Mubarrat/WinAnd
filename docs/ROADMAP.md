@@ -235,15 +235,26 @@ The former ART source patch files, all files under `scripts/`, and ART-specific
 workflows have been removed. The DevTools Windows workflow is the only
 remaining workflow. WinAnd uses stock ART from the pinned system image; an
 optional `WINAND_UNPATCHED_ART_DIR` override validates provenance, hashes, and
-x86-64 ELF identity. No ART source publication adapter is active. The
-translator rejects ART GS operations, stock ART's dual-mapped JIT writes are
-not observed by the `mprotect` path, and generation-aware dispatch, GC
-metadata, and safe-reclamation gates remain open.
+x86-64 ELF identity. A process-local runtime adapter resolves the local stock
+ART `JitMemoryRegion::CommitCode` symbol and publishes completed methods while
+ART holds its code-cache lock. This hook is active when app JIT is enabled,
+but the JIT execution gate still fails: the shared translator rejects common
+GS operations in ART's emitted methods (including `test gs:[0], 7` and a
+64-bit store to `gs:[0xb0]`). No untranslated method entrypoint is published.
+Guest-PC/ART metadata integration, later code modification observation,
+generation-aware dispatch, and safe reclamation remain open.
 
-A bounded ELF `.symtab` helper can resolve defined local functions omitted from
+A bounded ELF `.symtab` helper resolves defined local functions omitted from
 `.dynsym`, including the pinned artifact's local `JitMemoryRegion::CommitCode`
-symbol. It is tested but not wired into ART; no runtime publication hook is
-installed by this helper.
+symbol. It is tested and used by the stock ART runtime adapter; the adapter
+connects publication but does not yet translate all generated instruction
+forms.
+
+The generic publisher now also has a producer-serialized entrypoint for code
+committed under an external runtime's lock. It retranslates reused ranges and
+keeps the runtime's writable alias open. The ART adapter calls it under the
+ART code-cache lock. The existing ART JIT execution gate still fails on
+unsupported GS operations, so compiled Breezy Weather methods do not execute.
 
 WUGE now assigns WinAnd-managed identities to guest mappings, joins shared
 file-backed aliases by file identity and offset, exposes explicit code

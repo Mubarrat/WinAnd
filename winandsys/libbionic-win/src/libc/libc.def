@@ -69,6 +69,7 @@ EXPORTS
     winand_guest_exec_generation
     winand_guest_exec_range_generation
     winand_guest_jit_publish
+    winand_guest_jit_publish_producer_code
     winand_guest_jit_set_translator
     winand_guest_jit_invalidate
     winand_guest_jit_generation

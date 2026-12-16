@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 
 namespace winand::guest {
@@ -59,8 +60,25 @@ DynamicTranslation TranslatePublishedGuestCode(std::span<const uint8_t> code,
             access.segment_prefix_offset >= instruction.length ||
             access.displacement_offset > instruction.length ||
             instruction.length - access.displacement_offset < sizeof(uint32_t) ||
-            access.displacement < 0 || access.size_bits == 0 || access.size_bits > 64)
-            throw std::runtime_error("unsupported dynamic guest FS memory operation");
+            access.displacement < 0 || access.size_bits == 0 || access.size_bits > 64) {
+            std::ostringstream detail;
+            detail << "unsupported dynamic guest segment operation at +0x" << std::hex
+                   << instruction.guest_address << " (segment="
+                   << (access.segment == SegmentRegister::fs ? "FS" : "GS")
+                   << ", read=" << access.reads << ", write=" << access.writes
+                   << ", absolute=" << access.absolute_address << ", disp=0x"
+                   << access.displacement << ", disp_size="
+                   << std::dec << static_cast<unsigned>(access.displacement_size)
+                   << ", size=" << access.size_bits << ", bytes=";
+            for (uint8_t index = 0; index < instruction.length; ++index) {
+                if (index) detail << ' ';
+                detail.width(2);
+                detail.fill('0');
+                detail << std::hex << static_cast<unsigned>(instruction.bytes[index]);
+            }
+            detail << ')';
+            throw std::runtime_error(detail.str());
+        }
 
         const uint64_t guest_offset = static_cast<uint64_t>(access.displacement);
         const uint64_t slot_offset = guest_offset & ~uint64_t{7};

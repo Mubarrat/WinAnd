@@ -227,7 +227,8 @@ add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_input_dispatcher
     src/art_software_renderer.cpp src/app_config.cpp src/app_oat_cache.cpp
     src/app_dex_file.cpp src/app_oat_inputs.cpp src/guest_process_start.cpp src/guest_fips.cpp
     src/art_runtime_properties.cpp src/art_vm_startup.cpp src/angle_egl_bridge.cpp
-    src/prepared_syscall_plan.cpp src/prepared_tls_plan.cpp)
+    src/prepared_syscall_plan.cpp src/prepared_tls_plan.cpp
+    src/art_jit_publication_adapter.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common
     winandsys_ipc libbionic-win winand_guest_code_translator bcrypt version)

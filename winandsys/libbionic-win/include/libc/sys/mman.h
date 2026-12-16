@@ -78,6 +78,14 @@ BIONIC_API uint64_t winand_guest_jit_publish(void* code, size_t length);
 // published generation and are included in alias invalidation.
 BIONIC_API uint64_t winand_guest_jit_publish_code(
     void* code, size_t allocation_length, size_t instruction_length);
+// Runtime-adapter publication for a newly committed method. The producer
+// must serialize code-cache reuse, call this before exposing the method
+// entrypoint, and ensure code cannot enter while translation runs. The
+// producer retains responsibility for later code-cache invalidation; unlike
+// the general publication API this leaves writable aliases open for the
+// runtime's allocator.
+BIONIC_API uint64_t winand_guest_jit_publish_producer_code(
+    void* code, size_t allocation_length, size_t instruction_length);
 // Called only by the active translator callback. Records a syscall instruction
 // offset so the memory authority can register it with the shared guest syscall
 // gateway when this code generation is published.
