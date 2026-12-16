@@ -97,7 +97,7 @@ add_dependencies(winand_runtime_tests winand_runtime_test_dependencies)
 add_test(NAME winand_runtime.framework_handoff
     COMMAND winand_runtime_tests "$<TARGET_FILE_DIR:winand_engine_fixture>")
 
-add_library(winand_elf STATIC src/elf_image.cpp src/elf_bundle.cpp)
+add_library(winand_elf STATIC src/elf_image.cpp src/elf_bundle.cpp src/elf_local_symbol.cpp)
 winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
@@ -108,6 +108,12 @@ add_executable(winand_elf_export_index_tests tests/elf_export_index_tests.cpp)
 winand_apply_defaults(winand_elf_export_index_tests)
 target_include_directories(winand_elf_export_index_tests PRIVATE include)
 add_test(NAME winand_runtime.elf_export_index COMMAND winand_elf_export_index_tests)
+
+add_executable(winand_elf_local_symbol_tests tests/elf_local_symbol_tests.cpp
+    src/elf_local_symbol.cpp)
+winand_apply_defaults(winand_elf_local_symbol_tests)
+target_include_directories(winand_elf_local_symbol_tests PRIVATE include)
+add_test(NAME winand_runtime.elf_local_symbol COMMAND winand_elf_local_symbol_tests)
 
 add_executable(winand_guest_fs_patch_tests tests/guest_fs_patch_tests.cpp)
 winand_apply_defaults(winand_guest_fs_patch_tests)

@@ -199,6 +199,13 @@ mapping is unavailable. The generic `mprotect` boundary therefore does not
 observe each method publication or provide the instruction/data boundary.
 Stock ART can enter generated code without acquiring a WUGE execution lease.
 
+WinAnd now has a bounded ELF `.symtab` lookup helper for defined local
+functions, because `JitMemoryRegion::CommitCode` is local in the pinned ART
+artifact and absent from `.dynsym`. The helper is covered for valid, stripped,
+malformed, and non-executable symbol cases. It is groundwork only: it is not
+yet connected to ART, does not install a code hook, and does not change the
+stock JIT behavior described here.
+
 Consequently, the current WUGE publication hook is usable only by producers
 that explicitly call it or expose publication through observed protection
 changes. It does not make stock ART JIT safe. Ordinary writes through published

@@ -13,6 +13,13 @@
 
 namespace winand::elf {
 
+// Resolve a defined local ELF function from the original file's section
+// symbol table against an already mapped image. This is intended for
+// runtime adapters that need implementation symbols omitted from .dynsym;
+// it does not add local symbols to the guest dependency namespace.
+void* FindLocalElfFunction(std::span<const char> file, void* mapping_base,
+                           std::string_view name) noexcept;
+
 // Prints aggregate restore-constructor phase totals when
 // WINAND_PROFILE_ELF_PHASES=1 (diagnostic aid; no-op otherwise).
 void PrintPhaseTotalsIfRequested();

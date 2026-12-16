@@ -240,6 +240,11 @@ translator rejects ART GS operations, stock ART's dual-mapped JIT writes are
 not observed by the `mprotect` path, and generation-aware dispatch, GC
 metadata, and safe-reclamation gates remain open.
 
+A bounded ELF `.symtab` helper can resolve defined local functions omitted from
+`.dynsym`, including the pinned artifact's local `JitMemoryRegion::CommitCode`
+symbol. It is tested but not wired into ART; no runtime publication hook is
+installed by this helper.
+
 WUGE now assigns WinAnd-managed identities to guest mappings, joins shared
 file-backed aliases by file identity and offset, exposes explicit code
 publication and invalidation notifications, and provides a validated query
