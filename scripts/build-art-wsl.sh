@@ -127,16 +127,16 @@ winand_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 source "${winand_root}/scripts/aosp-projects.sh"
 source "${winand_root}/scripts/aosp-build-workarounds.sh"
 aosp_root="${WINAND_AOSP_ROOT:-${HOME}/src/aosp-winand}"
-art_source_state="${WINAND_ART_SOURCE_STATE:-patched}"
+art_source_state="${WINAND_ART_SOURCE_STATE:-unpatched}"
 case "$art_source_state" in
-    patched)
-        default_output_dir="${winand_root}/build/art-prebuilts"
-        ;;
     unpatched)
         default_output_dir="${winand_root}/build/art-prebuilts-unpatched"
         ;;
+    wuge-runtime-adapter)
+        default_output_dir="${winand_root}/build/art-prebuilts-wuge-runtime"
+        ;;
     *)
-        printf 'error: WINAND_ART_SOURCE_STATE must be patched or unpatched (found %s)\n' \
+        printf 'error: WINAND_ART_SOURCE_STATE must be unpatched or wuge-runtime-adapter (found %s)\n' \
             "$art_source_state" >&2
         exit 1
         ;;
@@ -149,8 +149,8 @@ cpu_jobs="$(nproc)"
 memory_jobs="$(awk '/^MemTotal:/ { print int($2 / 1024 / 4096) }' /proc/meminfo)"
 (( memory_jobs > 0 )) || memory_jobs=1
 jobs="${WINAND_ART_JOBS:-$((cpu_jobs < memory_jobs ? cpu_jobs : memory_jobs))}"
-patch_file="${winand_root}/art-winand.patch"
-patched_by_script=0
+wuge_runtime_patch_file="${winand_root}/art-wuge-runtime.patch"
+applied_wuge_runtime_patch=0
 service_art_workaround_applied=0
 service_art_backup=""
 ahat_errorprone_workaround_applied=0
@@ -278,11 +278,13 @@ git -C "${aosp_root}/art" diff --quiet || \
 [[ -z "$(git -C "${aosp_root}/art" status --porcelain --untracked-files=all)" ]] || \
     fail "platform/art has local or untracked files; use a clean AOSP checkout"
 
-if [[ "$art_source_state" == patched ]]; then
-    git -C "${aosp_root}/art" apply --check "$patch_file" || \
-        fail "art-winand.patch does not apply to the pinned platform/art checkout"
-    git -C "${aosp_root}/art" apply "$patch_file"
-    patched_by_script=1
+if [[ "$art_source_state" == wuge-runtime-adapter ]]; then
+    [[ -f "$wuge_runtime_patch_file" ]] || fail \
+        "Missing ART runtime publication adapter ${wuge_runtime_patch_file}"
+    git -C "${aosp_root}/art" apply --check "$wuge_runtime_patch_file" || \
+        fail "art-wuge-runtime.patch does not apply to the pinned platform/art checkout"
+    git -C "${aosp_root}/art" apply "$wuge_runtime_patch_file"
+    applied_wuge_runtime_patch=1
 fi
 
 restore_patch() {
@@ -353,10 +355,11 @@ restore_patch() {
                 "$service_art_backup" >&2
         fi
     fi
-    if (( patched_by_script )); then
-        git -C "${aosp_root}/art" apply --reverse "$patch_file" || \
-            printf 'warning: failed to reverse art-winand.patch in %s\n' "${aosp_root}/art" >&2
-        patched_by_script=0
+    if (( applied_wuge_runtime_patch )); then
+        git -C "${aosp_root}/art" apply --reverse "$wuge_runtime_patch_file" || \
+            printf 'warning: failed to reverse WUGE ART runtime adapter in %s\n' \
+                "${aosp_root}/art" >&2
+        applied_wuge_runtime_patch=0
     fi
     if (( ! service_art_workaround_applied )) && [[ -n "$service_art_backup" ]]; then
         rm -f -- "$service_art_backup"
@@ -488,9 +491,9 @@ art_base_commit=${art_revision}
 art_source_state=${art_source_state}
 target_product=${TARGET_PRODUCT}
 EOF
-    if [[ "$art_source_state" == patched ]]; then
-        patch_sha256="$(sha256sum "$patch_file" | cut -d ' ' -f 1)"
-        printf 'art_patch_sha256=%s\n' "$patch_sha256"
+    if [[ "$art_source_state" == wuge-runtime-adapter ]]; then
+        patch_sha256="$(sha256sum "$wuge_runtime_patch_file" | cut -d ' ' -f 1)"
+        printf 'art_wuge_runtime_patch_sha256=%s\n' "$patch_sha256"
     fi
 } >"${output_dir}/BUILD-METADATA.txt"
 (cd "$output_dir" && sha256sum libart.so dex2oat > SHA256SUMS)

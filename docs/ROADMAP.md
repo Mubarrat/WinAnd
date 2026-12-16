@@ -28,20 +28,18 @@ in a disjoint arena. Packaged startup loads supported x86-64 APK libraries
 through the ELF loader, from the app bundle when present. See
 [docs/design/5-framework-app-bundles.md](design/5-framework-app-bundles.md). An opt-in WinAndSys first-launch path runs
 Android-target `dex2oat64`, publishes a content-keyed ODEX/VDEX cache, and
-defers generation until after the first Activity frame. With patched ART,
-a cache hit verifies the ODEX before startup. The Breezy test observed a
-compiled constructor and the first Activity frame with FS slot 88 translated.
-JIT startup is reported when configured. The latest DevTools run reaches
-compiled app methods and the compiled-method marker, then faults in `libart.so`
-during Activity construction before its first frame. The pinned patched ART
-artifact was rebuilt and its metadata matches the current patch. An AOT launch
-rendered a first frame before a later ART access violation, so neither path is
+   defers generation until after the first Activity frame. Compiled ODEX
+   installation and execution are not verified with stock ART. JIT startup is
+   requested when configured, but the current translator rejects ART GS
+   operations and no compiled-method execution is verified. An AOT launch
+   rendered a first frame before a later ART access violation, so neither path is
 stable end to end. The
 gate sets both JIT thresholds
 to zero, waits for the first Activity frame, posts a Breezy click, and requires
-both Android input dispatch and an app-loader method execution marker. The ART
-source patch now emits that marker after the interpreter-to-compiled bridge
-returns, covering managed-to-managed dispatch. In ART's JIT-at-first-use mode,
+both Android input dispatch and an app-loader method execution marker. That
+marker came from the legacy ART-specific instrumentation and does not verify
+stock compiled-method execution. The runtime-adapter experiment is not yet
+verified. In ART's JIT-at-first-use mode,
 zero compiles synchronously from the interpreter on first entry to a compilable
 method; nonzero thresholds use the normal asynchronous hotness path. The
 latest instrumented run reached its first frame in 25.755 seconds with cold
@@ -49,9 +47,8 @@ host/runtime caches; an immediate repeat took 8.648 seconds. In the cold run,
 framework ELF loading took 8.078 seconds, `JNI_CreateJavaVM` 4.328 seconds,
 and parallel system typeface initialization 5.500 seconds. These phase costs
 overlap and the instrumented values are diagnostic, not a speed claim. Both
-runs used an earlier ART artifact. The rebuilt pinned artifact now reports the
-compiled-method marker, but the end-to-end gate still fails. Latest Windows
-checks on 2026-12-16: the full CTest run passed 71/76. `art_first_frame` timed
+runs used earlier ART artifacts. The end-to-end gate still fails. The last
+recorded Windows checks on 2026-12-16: the full CTest run passed 71/76. `art_first_frame` timed
 out; `art_jit_execution` reached compiled app methods and the marker, then
 faulted in `libart.so` during Activity construction before its first frame;
 `art_aot_first_frame` rendered a frame after 22.054 seconds, then faulted in
@@ -217,15 +214,13 @@ for that GC mode.
    and reducing framework/lifecycle work. Enabling JIT alone is not a
    cold-start fix and remains blocked on boot-image and generated-code
    translation.
-6. **Maintain the transitional ART build while developing universal JIT.** A
-   pinned WSL build script and manual GitHub Actions workflow produce the
-   patched x86-64 `libart.so`
-   and Linux-host `dex2oat`; CMake validates and stages those artifacts. The
-   patch is architecturally deprecated, but migration has not started: the
-   script still applies it and CMake still requires its hash in artifact
-   provenance. It remains necessary until WUGE translates and safely dispatches
-   unmodified ART JIT code, including ART metadata handling. Do not enable JIT
-   by default while its corruption remains unresolved. See the
+6. **Build pinned ART artifacts for WUGE integration.** A pinned WSL build
+   script and manual GitHub Actions workflow produce unmodified ART or an
+   experimental runtime-publication adapter build, plus Linux-host `dex2oat`.
+   CMake validates source provenance and artifacts; the deprecated compiler
+   patch is no longer applied. The experimental adapter does not yet pass the
+   GS translation, metadata, or safe-reclamation gates. Do not treat JIT as
+   supported until those gates pass. See the
    [AOT design](design/1-AOT-Translation.md) for artifact retrieval and
    current limitations.
 7. **Expand compatibility from observed app needs.** Add Binder services,
@@ -237,10 +232,11 @@ for that GC mode.
 
 ### Universal dynamic-code execution (WUGE)
 
-`art-winand.patch` is deprecated as a transitional ART-specific mechanism.
-The current pinned ART artifact still depends on the patch and its hash-based
-provenance validation, so the build and artifact checks remain in place. Do not
-remove them until unmodified ART JIT output passes WUGE's dynamic-code gates.
+`art-winand.patch` is deprecated and is no longer applied or required by the
+ART build and artifact validation paths. ART source revision, artifact hashes,
+and x86-64 ELF validation remain required. The separate runtime-publication
+adapter is experimental; the current translator rejects ART GS operations and
+the JIT, GC metadata, and safe-reclamation gates remain open.
 
 WUGE now assigns WinAnd-managed identities to guest mappings, joins shared
 file-backed aliases by file identity and offset, exposes explicit code

@@ -59,24 +59,24 @@ set(aosp_art_override_arguments "")
 set(aosp_art_override_dependencies "")
 set(aosp_art_dir "")
 set(aosp_art_validator "")
-if(WINAND_UNPATCHED_ART_DIR)
+if(WINAND_WUGE_ART_DIR)
+    get_filename_component(aosp_art_dir "${WINAND_WUGE_ART_DIR}" ABSOLUTE)
+    set(aosp_art_validator "${CMAKE_CURRENT_LIST_DIR}/ValidateWugeArt.cmake")
+    execute_process(COMMAND "${CMAKE_COMMAND}"
+        "-DART_DIR=${aosp_art_dir}"
+        "-DWUGE_PATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/../../art-wuge-runtime.patch"
+        -P "${aosp_art_validator}"
+        RESULT_VARIABLE validation_result)
+    if(NOT validation_result EQUAL 0)
+        message(FATAL_ERROR "WINAND_WUGE_ART_DIR failed provenance, checksum, or ELF validation")
+    endif()
+    set(aosp_art_override_arguments "-DWUGE_ART_LIBRARY=${aosp_art_dir}/libart.so")
+    message(STATUS "Using pinned ART artifacts with the WUGE runtime adapter")
+elseif(WINAND_UNPATCHED_ART_DIR)
     get_filename_component(aosp_art_dir "${WINAND_UNPATCHED_ART_DIR}" ABSOLUTE)
     set(aosp_art_validator "${CMAKE_CURRENT_LIST_DIR}/ValidateUnpatchedArt.cmake")
     set(aosp_art_override_arguments "-DUNPATCHED_ART_LIBRARY=${aosp_art_dir}/libart.so")
     message(STATUS "Using pinned unpatched ART artifacts")
-elseif(WINAND_PATCHED_ART_DIR)
-    get_filename_component(aosp_art_dir "${WINAND_PATCHED_ART_DIR}" ABSOLUTE)
-    set(aosp_art_validator "${CMAKE_CURRENT_LIST_DIR}/ValidatePatchedArt.cmake")
-    execute_process(COMMAND "${CMAKE_COMMAND}"
-        "-DART_DIR=${aosp_art_dir}"
-        "-DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/../../art-winand.patch"
-        -P "${aosp_art_validator}"
-        RESULT_VARIABLE validation_result)
-    if(NOT validation_result EQUAL 0)
-        message(FATAL_ERROR "WINAND_PATCHED_ART_DIR failed provenance, checksum, or ELF validation")
-    endif()
-    set(aosp_art_override_arguments "-DPATCHED_ART_LIBRARY=${aosp_art_dir}/libart.so")
-    message(STATUS "Using legacy patched ART artifacts")
 endif()
 if(aosp_art_dir)
     if(WINAND_UNPATCHED_ART_DIR)
@@ -97,8 +97,11 @@ if(aosp_art_dir)
         "${aosp_art_dir}/libart.so" "${aosp_art_dir}/dex2oat"
         "${aosp_art_dir}/BUILD-METADATA.txt" "${aosp_art_dir}/SHA256SUMS"
         "${aosp_art_dir}/AOSP-ART-LICENSE" "${aosp_art_dir}/AOSP-ART-NOTICE"
-        "${CMAKE_CURRENT_LIST_DIR}/ValidatePatchedArt.cmake"
-        "${CMAKE_CURRENT_LIST_DIR}/ValidateUnpatchedArt.cmake")
+        "${aosp_art_validator}")
+    if(WINAND_WUGE_ART_DIR)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_LIST_DIR}/../../art-wuge-runtime.patch")
+    endif()
 endif()
 option(WINAND_AOSP_PREPARE_NATIVE "Prepare and verify native AOT artifacts while staging AOSP" ON)
 set(WINAND_FIPS_LAYOUT_DIR "" CACHE PATH "Matching BoringCrypto layouts named by original ELF SHA-256")
@@ -216,8 +219,8 @@ add_custom_command(
         "${CMAKE_CURRENT_LIST_DIR}/AospPreparedCache.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/AospProcessRetry.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/RestoreBootVdexAliases.cmake"
-        "${CMAKE_CURRENT_LIST_DIR}/ValidatePatchedArt.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/ValidateUnpatchedArt.cmake"
+        "${CMAKE_CURRENT_LIST_DIR}/ValidateWugeArt.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/RemoveAospReparsePoints.ps1"
         ${WINAND_AOSP_IMAGE_NOTICES} ${aosp_art_override_dependencies} ${aosp_native_dependencies}
         "${aosp_erofs_tools_SOURCE_DIR}/fsck.erofs.exe" "${aosp_tools}/7zr.exe" "${aosp_tools}/7z2606-x64.exe"

@@ -150,14 +150,13 @@ running this CTest to also print the ART phase timings captured in the same run.
 The `winand_devtools.art_jit_execution` gate enables ART JIT at first use,
 waits for a frame, posts a Breezy click, confirms Android dispatches it, and
 requires an app-loader execution marker.
-The ART source patch emits that marker after the interpreter-to-compiled
-bridge returns, covering managed-to-managed JIT dispatch. The pinned ART
-binary has been rebuilt from the current patch and its metadata hash matches
-`art-winand.patch`. The latest JIT run reports compiled app methods and reaches
-the JIT execution marker, but crashes in `libart.so` during Activity
-construction before its first frame. The recorded access violation is in
-`FindMethodToCall` after interpreter opcode dispatch; this does not establish
-that JIT startup or frame rendering is correct. On a timeout, the test writes
+The old ART-specific marker is not evidence that stock ART compiled code ran.
+The current runtime-adapter experiment adds a publication hook, but the
+translator still rejects ART GS operations and the source hook has unresolved
+publication-order and alias-protection risks. Stock compiled-method execution
+has not been verified. The last recorded JIT run reported an access violation
+in `FindMethodToCall` before a first frame; that run used an earlier ART
+artifact. On a timeout, the test writes
 the captured WinAnd diagnostics and process output to a
 `winand-dap-session-*.json` file in the system temporary directory. Set
 `WINAND_ART_VERBOSE_JIT=1` to request ART's `-verbose:jit` diagnostics during

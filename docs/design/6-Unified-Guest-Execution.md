@@ -4,8 +4,9 @@ WUGE's external goal is coherent execution of all supported Android x86-64
 guest code, including code generated or modified at runtime. The current
 implementation is a partial foundation: static ELF translation covers
 documented forms, while dynamic publication and translation cover a narrow
-subset and depend on a transitional patched-ART hook. The ART metadata adapter
-and generation-aware entry dispatcher remain planned work. Stock ART JIT and
+subset. An experimental runtime-only ART publication adapter is available, but
+it does not yet translate ART's GS instructions. The ART metadata adapter and
+generation-aware entry dispatcher remain planned work. Stock ART JIT and
 boot-image code execution are not yet verified capabilities.
 
 WinAnd runs Android x86-64 code natively inside a Windows process. The guest
@@ -208,23 +209,28 @@ The `mprotect` boundary alone does not observe ART's production dual-mapped JIT
 publication. In the pinned AOSP source, `JitMemoryRegion::CommitCode` copies
 code through the writable alias and returns the executable alias;
 `ScopedCodeCacheWrite` changes permissions only for debug builds or when dual
-mapping is unavailable. The transitional ART runtime adapter therefore calls
-WUGE from `JitCodeCache::Commit`, after code and metadata are committed but
-before ART installs the method entrypoint. ART's x86-64 backend also reports
+mapping is unavailable. The experimental ART runtime adapter in
+`art-wuge-runtime.patch` calls WUGE from `JitCodeCache::Commit`, after code and
+metadata are committed but before ART installs the method entrypoint. ART's
+x86-64 backend also reports
 the instruction-only byte count before it aligns and appends literal/jump-table
 data. WUGE uses that boundary to translate instructions without decoding the
-trailing data as machine code. This is a compiler-specific portion of
-`art-winand.patch`; `InstrumentationListener` is not a substitute because it
-does not provide a compiled code range or a pre-entrypoint publication hook.
+trailing data as machine code. The adapter does not modify ART's compiler. The
+current translator still rejects ART's GS memory operations, so this callback
+has not produced a working ART JIT execution path. `InstrumentationListener`
+is not a substitute because it does not provide a compiled code range or a
+pre-entrypoint publication hook.
 
-This adapter establishes a usable publication boundary for the pinned ART
-build, but it does not gate every direct ART entrypoint through a WUGE
-generation dispatcher. A thread that already holds a compiled-method pointer
-can still enter code while its generation is withdrawn, and ordinary writes
-through writable aliases are not comprehensively observed. Removing the
-compiler-specific changes from `art-winand.patch` still requires a generic
-publication boundary, instruction/data boundary metadata, execution leases,
-and runtime metadata integration for GC, exceptions, stack walking, and
+This source adapter has not passed a build or runtime test. Review identified
+three unresolved correctness risks: it can publish before ART's final CHA
+rejection, invalidation can reopen writable aliases across the full shared JIT
+backing object, and absent optional symbols can leave a pending `dlerror`.
+It also does not gate every direct ART entrypoint through a WUGE generation
+dispatcher. A thread that already holds a compiled-method pointer can still
+enter code while its generation is withdrawn, and ordinary writes through
+writable aliases are not comprehensively observed. A complete runtime path
+still requires instruction/data boundary metadata, execution leases, and
+runtime metadata integration for GC, exceptions, stack walking, and
 deoptimization.
 
 The ART bridge registers a decoder-backed dynamic translator before loading
@@ -257,20 +263,16 @@ reject publication. Offline native preparation also rejects those direct
 segment-base instructions. Windows integration tests exercise publication,
 execution, syscall dispatch, alias coherence, and fail-closed behavior.
 
-The dynamic translator linearly decodes its instruction range. The transitional
-ART adapter now passes the x86-64 optimizing backend's instruction-only size
-separately from `method_header->GetCodeSize()`, which includes the allocation's
-constant/jump-table tail. The translator decodes only the instruction bytes;
-publication still tracks the complete ART allocation. This resolves the
-instruction/data boundary for that patched x86-64 backend, but it is not yet a
-generic producer contract. Other producers must supply a validated instruction
-range or equivalent reachability metadata. Do not skip undecodable instruction
+The dynamic translator linearly decodes its instruction range. The experimental
+ART runtime adapter passes ART's `CodeVector` length as the instruction range.
+It has not been built and verified end to end; other producers must supply a
+validated instruction range or equivalent reachability metadata. Do not skip undecodable instruction
 bytes or call them padding: WUGE must know which offsets are instructions
 before it can guarantee that FS/GS or syscall operations were not missed.
 
-This is a first runtime translation path, not universal JIT support. It still
-depends on patched ART output, does not translate unmodified ART's GS accesses,
-and can reject methods containing unsupported operations. There is no
+This is a first runtime translation path, not universal JIT support. It does
+not translate unmodified ART's GS accesses and can reject methods containing
+unsupported operations. There is no
 generation-aware execution dispatcher, general static/dynamic shared backend,
 runtime metadata adapter, or translated-code reclamation protocol. Direct
 segment-base operations are detected and rejected; their semantics are not
@@ -291,17 +293,15 @@ it or return into it.
 
 ### `art-winand.patch` deprecation
 
-`art-winand.patch` is deprecated as a transitional ART-specific execution
-mechanism. It modifies ART's x86-64 compiler and runtime so portions of ART
-can emit or use WinAnd-specific guest TLS access. It remains required by the
-current pinned ART build and its provenance checks. Keep it available for
-current builds and compatibility while WUGE's replacement is incomplete.
-Do not add new architecture features to the patch when they belong in WUGE.
+`art-winand.patch` is deprecated and is no longer applied or required by the
+ART build and artifact validation paths. It modified ART's x86-64 compiler and
+runtime to emit or use WinAnd-specific guest TLS access. Do not add new work
+to that legacy path or make it a dependency of new builds.
 
-Deprecation does not change the independent source, checksum, architecture, or
-compatibility validation for staged ART artifacts. Remove patch application,
-patch-hash provenance, validation, and the patch itself only after unmodified
-ART JIT code passes the dynamic-code correctness gates below.
+ART source revision, artifact checksum, architecture, and compatibility
+validation remain required. The legacy artifact override is rejected. The
+patch file remains in the repository until unmodified ART JIT code passes the
+correctness gates below and its removal is separately reviewed.
 
 ### Dynamic-code implementation phases
 

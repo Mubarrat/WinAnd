@@ -57,12 +57,12 @@
             "aot": {
               "type": "boolean",
               "default": true,
-              "description": "Use/generate a verified app OAT cache entry (compiled app methods on a cache hit with patched ART)."
+              "description": "Prepare a verified app OAT cache entry; compiled app method execution is not yet verified with stock ART."
             },
             "jit": {
               "type": "boolean",
               "default": true,
-              "description": "Enable ART JIT compilation for app methods (-Xwinand-app-jit). Downgraded automatically under a debugger unless set explicitly."
+              "description": "Request ART JIT compilation for app methods; compiled execution is experimental and unverified. Downgraded automatically under a debugger unless set explicitly."
             },
             "jit_threshold": {
               "type": "integer",

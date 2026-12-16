@@ -1334,17 +1334,56 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
             } else if (name == L"exited" || name == L"terminated") {
                 throw std::runtime_error("Packaged process exited before app.frame.rendered. Output: " +
                     winand::encode_text(output, winand::Encoding::Utf8));
-            } else if (aot && name == L"stopped") {
+            } else if ((aot || attach_debugger || jit_execution) && name == L"stopped") {
                 const auto thread = Number(event, {L"body", L"threadId"});
-                auto detail = L"AOT process stopped before app.frame.rendered: " +
+                auto detail = L"Packaged process stopped before app.frame.rendered: " +
                     winand::JsonSerializer::Serialize(event);
                 try {
                     const auto stack = session.Call(L"stackTrace", {{L"threadId", Value{thread}}});
                     detail += L"\nstackTrace: " + winand::JsonSerializer::Serialize(stack);
                     const auto frames = Items(stack, {L"stackFrames"});
                     if (!frames.empty()) {
-                        if (const auto address = String(frames.front(),
+                        const auto& code_frame = frames.size() > 1 &&
+                                String(frames.front(), {L"instructionPointerReference"}) == L"0x0"
+                            ? frames[1] : frames.front();
+                        try {
+                            const auto exception = session.Call(L"exceptionInfo",
+                                {{L"threadId", Value{thread}}});
+                            detail += L"\nexceptionInfo: " +
+                                winand::JsonSerializer::Serialize(exception);
+                            const auto scopes = Items(session.Call(L"scopes",
+                                {{L"frameId", Field(code_frame, {L"id"})}}), {L"scopes"});
+                            for (const auto& scope : scopes) {
+                                const auto values = Items(session.Call(L"variables",
+                                    {{L"variablesReference", Field(scope,
+                                        {L"variablesReference"})}}), {L"variables"});
+                                detail += L"\n" + String(scope, {L"name"}) + L": " +
+                                    winand::JsonSerializer::Serialize(Value{values});
+                                for (const auto& group : values) {
+                                    if (!Number(group, {L"variablesReference"})) continue;
+                                    const auto nested = Items(session.Call(L"variables",
+                                        {{L"variablesReference", Field(group,
+                                            {L"variablesReference"})}}), {L"variables"});
+                                    detail += L"\n" + String(group, {L"name"}) + L": " +
+                                        winand::JsonSerializer::Serialize(Value{nested});
+                                }
+                            }
+                        } catch (const std::exception& failure) {
+                            detail += L"\nexception/register query failed: " +
+                                winand::decode_text(failure.what());
+                        }
+                        if (const auto address = String(code_frame,
                                 {L"instructionPointerReference"}); !address.empty()) {
+                            try {
+                                detail += L"\ncaller memory: " +
+                                    winand::JsonSerializer::Serialize(session.Call(L"readMemory",
+                                        {{L"memoryReference", Text(address)},
+                                         {L"offset", Value{-16.0}},
+                                         {L"count", Value{32.0}}}));
+                            } catch (const std::exception& failure) {
+                                detail += L"\ncaller memory read failed: " +
+                                    winand::decode_text(failure.what());
+                            }
                             try {
                                 detail += L"\ndisassembly: " + winand::JsonSerializer::Serialize(
                                     session.Call(L"disassemble", {{L"memoryReference", Text(address)},

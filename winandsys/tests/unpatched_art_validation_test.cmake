@@ -26,6 +26,7 @@ if(result EQUAL 0 OR NOT "${output}${error}" MATCHES "art_source_state=unpatched
 endif()
 file(APPEND "${art_dir}/BUILD-METADATA.txt" "art_source_state=unpatched\n")
 file(APPEND "${art_dir}/BUILD-METADATA.txt" "art_patch_sha256=unexpected\n")
+file(APPEND "${art_dir}/BUILD-METADATA.txt" "art_wuge_runtime_patch_sha256=unexpected\n")
 execute_process(COMMAND "${CMAKE_COMMAND}" "-DART_DIR=${art_dir}"
     -P "${CMAKE_CURRENT_LIST_DIR}/../cmake/ValidateUnpatchedArt.cmake"
     RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)

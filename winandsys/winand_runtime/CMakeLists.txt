@@ -223,9 +223,6 @@ add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_input_dispatcher
     src/art_runtime_properties.cpp src/art_vm_startup.cpp src/angle_egl_bridge.cpp
     src/prepared_syscall_plan.cpp src/prepared_tls_plan.cpp)
 winand_apply_defaults(winand_art_bridge)
-if(WINAND_PATCHED_ART_DIR)
-    target_compile_definitions(winand_art_bridge PRIVATE WINAND_HAS_PATCHED_APP_OAT_ART=1)
-endif()
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common
     winandsys_ipc libbionic-win winand_guest_code_translator bcrypt version)
 add_dependencies(winand_runtime winand_art_bridge)

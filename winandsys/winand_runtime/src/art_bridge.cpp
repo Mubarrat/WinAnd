@@ -65,10 +65,10 @@
 
 namespace {
 
-#if defined(WINAND_HAS_PATCHED_APP_OAT_ART)
-constexpr bool kPatchedArtSupportsCompiledAppOat = true;
+#if defined(WINAND_HAS_LEGACY_PATCHED_ART)
+constexpr bool kLegacyPatchedArtSupportsCompiledAppOat = true;
 #else
-constexpr bool kPatchedArtSupportsCompiledAppOat = false;
+constexpr bool kLegacyPatchedArtSupportsCompiledAppOat = false;
 #endif
 
 void RecordDiagnostic(std::wstring event, std::wstring stage, std::wstring severity,
@@ -2326,7 +2326,9 @@ std::optional<PreparedAppOat> PrepareAppOat(
         L"7", L"ANDROID_ROOT=/system", L"ANDROID_DATA=/data",
         L"ANDROID_ART_ROOT=/apex/com.android.art",
         L"WINAND_SYSTEM=" + system.wstring(), L"WINAND_DATA=" + data_root.wstring(),
-        L"TMPDIR=/data/local/tmp",
+        L"TMPDIR=/data/local/tmp"
+#if defined(WINAND_HAS_LEGACY_PATCHED_ART)
+        ,
         // Host env may force GS emission (0) for AOT/JIT emission diffs;
         // default preserves FS-TLS emission.
         L"WINAND_ART_EMIT_FS_TLS=" + [&] {
@@ -2334,7 +2336,9 @@ std::optional<PreparedAppOat> PrepareAppOat(
             return ::GetEnvironmentVariableW(L"WINAND_ART_EMIT_FS_TLS", value,
                                              static_cast<DWORD>(std::size(value))) > 0
                 ? std::wstring(value) : std::wstring(L"1");
-        }()};
+        }()
+#endif
+        };
     compiler_arguments.insert(compiler_arguments.end(), compiler_tail.begin(), compiler_tail.end());
     if (::RunWindowsTool(runtime_folder / L"winand_aot_worker.exe", compiler_arguments,
                          30 * 60 * 1000, temporary / L"dex2oat.log", cancelled) != 0) {
@@ -3022,16 +3026,16 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                         : PrepareAppOat(system, guest->runtime_folder, cache_root, data_root,
                             runtime->app_libraries.apk_paths, false, true);
                     if (startup_app_oat) {
-                        if (kPatchedArtSupportsCompiledAppOat)
+                        if (kLegacyPatchedArtSupportsCompiledAppOat)
                             libraries.AllowVerifiedAppOat(startup_app_oat->selected_oat);
                         RecordDiagnostic(L"app.oat.cache.hit", L"app.oat.generation", L"information",
-                            kPatchedArtSupportsCompiledAppOat
+                            kLegacyPatchedArtSupportsCompiledAppOat
                                 ? L"Verified the cached app OAT before ART startup; compiled app methods are enabled."
                                 : L"Verified the cached app OAT; this build uses stock ART, so compiled app "
                                   L"methods remain disabled.",
                             startup_app_oat->selected_oat.wstring());
                         std::fprintf(stderr, "[WinAnd ART] App OAT cache hit; compiled app methods %s.\n",
-                            kPatchedArtSupportsCompiledAppOat ? "are enabled" : "remain disabled");
+                            kLegacyPatchedArtSupportsCompiledAppOat ? "are enabled" : "remain disabled");
                     } else {
                         runtime->pending_app_oat = PendingAppOat{system, guest->runtime_folder,
                             cache_root, data_root, runtime->app_libraries.apk_paths};
@@ -3066,7 +3070,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     app_identity.target_sdk_version, app_identity.startup_initializers,
                     winand::runtime::ParallelGcThreadCountFromAppConfig(*app_config),
                     gc_collector,
-                    startup_app_oat.has_value() && kPatchedArtSupportsCompiledAppOat,
+                    startup_app_oat.has_value() && kLegacyPatchedArtSupportsCompiledAppOat,
                     effective_jit, optimization.jit_threshold});
             }
             bool context_created = false;
@@ -3079,7 +3083,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                              runtime->vm ? L"information" : L"error", result);
             if (runtime->vm && effective_jit)
                 RecordDiagnostic(L"art.jit.enabled", L"art.vm.startup", L"information",
-                    L"ART started with app JIT enabled and WinAnd guest TLS emission configured.");
+                    L"ART started with application JIT enabled for this ART build.");
             RecordDiagnostic(activity_resumed ? L"app.activity.resumed" : L"app.activity.unavailable",
                 L"activity.launch", activity_resumed ? L"information" : L"warning", result);
             if (activity_resumed) {

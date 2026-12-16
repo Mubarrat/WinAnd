@@ -23,7 +23,9 @@ foreach(line IN LISTS expected_metadata)
     endif()
 endforeach()
 foreach(line IN LISTS metadata)
-    if(line MATCHES "^art_patch_sha256=" OR line STREQUAL "art_source_state=patched")
+    if(line MATCHES "^art_patch_sha256=" OR
+       line MATCHES "^art_wuge_runtime_patch_sha256=" OR
+       (line MATCHES "^art_source_state=" AND NOT line STREQUAL "art_source_state=unpatched"))
         message(FATAL_ERROR "Unpatched ART metadata must not claim patched source provenance")
     endif()
 endforeach()

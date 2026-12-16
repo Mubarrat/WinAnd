@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | The ART startup debugger gate passes. Software and JIT first-frame runs are intermittent. The latest JIT run reaches compiled app methods and the execution marker, then faults in `libart.so` during Activity construction before its first frame. An AOT run rendered a first frame before a later ART access violation. The latest full CTest run passed 71/76: `binder_services`, `art_first_frame`, `art_jit_execution`, `art_aot_first_frame`, and `art_hwui_interaction` failed. The Binder failure is in the Android 17 WindowSession out-parameter assertion and was left untouched. Software interaction and ANGLE resize pass; the latest ANGLE interaction gate failed. The host-backed EGL client-buffer surface is not the complete Android SurfaceControl/BLAST/BufferQueue path; native Android `InputChannel`, normal attached ViewRootImpl lifecycle, IME composition, and broad input remain incomplete. Patched ART JIT is not verified end to end. |
+| Android compatibility | Android app startup and Breezy rendering remain in development. The stock ART JIT publication adapter is experimental; GS translation, ART metadata integration, and safe reclamation are incomplete, and compiled-method execution is not verified. The legacy patched-artifact override is rejected. Software interaction and ANGLE resize pass; the latest ANGLE interaction gate failed. The host-backed EGL client-buffer surface is not the complete Android SurfaceControl/BLAST/BufferQueue path; native Android `InputChannel`, normal attached ViewRootImpl lifecycle, IME composition, and broad input remain incomplete. |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. `app build` prepares and embeds supported x86-64 APK libraries; packaged startup verifies and loads them through the ELF loader. Direct `app run` does not prepare APK native plans on demand |
 
 ## Release CRT packaging
@@ -38,10 +38,12 @@ cmake --install build/winand --config Release --prefix build/release
 The runtime DLLs and app-local CRT will be under `build/release/winandsys/bin`.
 This install rule does not stage the Android system image or other runtime data.
 
-## Building patched ART with WSL
+## Building pinned ART with WSL
 
-The AOSP x86-64 ART emitter patch is based on pinned source revisions and can
-be built with `scripts/build-art-wsl.sh` from Ubuntu 24.04 under WSL. The script
+The pinned AOSP x86-64 ART runtime can be built with
+`scripts/build-art-wsl.sh` from Ubuntu 24.04 under WSL. The default build uses
+unmodified ART; the optional runtime-adapter mode adds the WUGE publication
+callback without changing ART code generation. The script
 initializes the pinned manifest and syncs only its explicit ART/Soong/Bionic,
 system-library, external-library, device-config, host-tool, and required PGO
 profile, Abseil, GoogleTest headers, TinyXML2, Rust/C++ bridge, Rust toolchain
@@ -74,47 +76,47 @@ existing allowlisted checkout to the pinned Android 17 release manifest and
 reuses its source; it refuses unlisted projects and never deletes existing
 source. `WINAND_ART_OUTPUT` and `WINAND_ART_JOBS` override their defaults.
 
-The manual `Patched AOSP ART artifacts` GitHub Actions workflow runs the same
+The manual `WUGE ART runtime adapter artifacts` GitHub Actions workflow runs the same
 sparse source build on the selected Linux runner. Its disk and memory needs
 have not yet been measured; a runner that runs out of space will fail the
 build. The standard AOSP full-tree 400 GiB requirement does not describe this
 sparse checkout.
-Download the `winand-art-prebuilts-<commit>` workflow artifact with GitHub
+Download the `winand-art-wuge-runtime-<commit>` workflow artifact with GitHub
 CLI:
 
 ```powershell
-gh run list --repo Mubarrat/WinAnd --workflow art-winand.yml --limit 5
+gh run list --repo Mubarrat/WinAnd --workflow wuge-art-runtime.yml --limit 5
 gh run download <run-id> --repo Mubarrat/WinAnd `
-  --name winand-art-prebuilts-<commit> --dir .\art-prebuilts
+  --name winand-art-wuge-runtime-<commit> --dir .\art-prebuilts-wuge-runtime
 ```
 
-The downloaded artifact contains `winand-art-prebuilts.tar.gz`. Extract it
+The downloaded artifact contains `winand-art-wuge-runtime.tar.gz`. Extract it
 into a WSL Linux directory to preserve `dex2oat`'s executable bit, or run
 `wsl chmod +x` on the extracted binary when it resides on a Windows-mounted
 drive.
 
 ```powershell
-tar -xzf .\art-prebuilts\winand-art-prebuilts.tar.gz -C .\art-prebuilts
+tar -xzf .\art-prebuilts-wuge-runtime\winand-art-wuge-runtime.tar.gz -C .\art-prebuilts-wuge-runtime
 cmake --preset ninja-clang-cl-debug `
-  "-DWINAND_PATCHED_ART_DIR=$((Resolve-Path .\art-prebuilts).Path)"
+  "-DWINAND_WUGE_ART_DIR=$((Resolve-Path .\art-prebuilts-wuge-runtime).Path)"
 ```
 
-Configure WinAnd with `-DWINAND_PATCHED_ART_DIR=<artifact-directory>`. CMake
-validates artifact provenance, notices, and SHA-256 values, replaces the
-staged APEX `libart.so`, and regenerates its packed native plans. It also
+Configure WinAnd with `-DWINAND_WUGE_ART_DIR=<artifact-directory>`. CMake
+validates ART revision, runtime-adapter patch provenance, notices, SHA-256
+values, and ELF architecture, replaces the staged APEX `libart.so`, and
+regenerates its packed native plans. `WINAND_PATCHED_ART_DIR` is rejected; old
+build directories must clear that cache variable. The normal local artifact
+script defaults to unmodified ART; the workflow selects the runtime adapter.
+Both can be run locally, or the workflow can be forked and dispatched to
+produce artifacts. It also
 copies the Linux-host `dex2oat` into
 `build/winand/winandsys/aosp-tools/linux-x86/`; run that tool only from WSL.
-The Linux host `dex2oat` is not invoked by Windows. An opt-in OAT path uses
-Android-target `dex2oat64` from the staged system image through
-`winand_aot_worker.exe` and caches verified ODEX/VDEX and translation
-artifacts. On a cache miss, generation begins after the first frame.
-Closing the app cancels active guest-tool processes. With compatible patched
-ART, a cache hit verifies and installs the translated app ODEX before startup.
-The Breezy Weather DAP test observed execution of the compiled Application
-constructor and a software Activity frame. Platform code remains interpreted.
-OAT input selection supports ordered code-bearing split APKs and
-omits resource-only APKs; a code-bearing split package has not yet passed the
-end-to-end DAP gate. JIT startup and compiled ODEX execution are separate checks.
+Windows does not invoke this Linux-host binary. Legacy compiled app ODEX
+execution is no longer supported through this configuration. The stock ART JIT
+publication adapter remains experimental: the translator rejects GS operations,
+so compiled-method execution has not been verified. First-launch ODEX
+generation, GC-safe translated stack maps, and successful stock JIT execution
+remain open gates.
 `runtime.optimization.jit_threshold` optionally sets both ART JIT thresholds
 from 0 to 65535 for per-app tuning. Zero selects ART's JIT-at-first-use mode,
 which compiles synchronously from the interpreter on first entry to a
@@ -125,13 +127,10 @@ profiled run
 reached its first frame in 25.755 seconds with cold host/runtime caches; an
 immediate repeat took 8.648 seconds. The cold run measured 8.078 seconds for
 framework ELF loading, 4.328 seconds for `JNI_CreateJavaVM`, and 5.500 seconds
-for parallel system typeface initialization. The ART source patch now reports
-after an app-loader
-method returns through the interpreter-to-compiled bridge, including
-managed-to-managed JIT dispatch. The DevTools gate requires that marker and
-confirmed Android input dispatch. The patched ART binary matches the current
-source patch, but the latest JIT run faults in `libart.so` during Activity
-construction before first-frame and input verification complete.
+for parallel system typeface initialization. The previous ART-specific
+compiled-method marker does not establish stock ART JIT execution and is no
+longer used as a success claim. The latest stock JIT runtime gate failed before
+confirming a rendered frame and compiled-method execution.
 `WINAND_ART_VERBOSE_JIT=1` requests ART's
 verbose JIT logs; the current Windows log bridge did not expose compiler VLOG
 messages in the earlier run.
