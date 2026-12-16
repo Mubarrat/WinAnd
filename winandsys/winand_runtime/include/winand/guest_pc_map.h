@@ -20,12 +20,20 @@ struct GuestPcMapping final {
     uint64_t guest_begin = 0;
     uint64_t guest_size = 0;
     GuestPcMappingKind kind = GuestPcMappingKind::kLinear;
+    // Stable source identity. Zero object_id denotes a legacy mapping whose
+    // caller has not supplied backing metadata.
+    uint64_t source_object_id = 0;
+    uint64_t source_backing_offset = 0;
+    uint64_t source_generation = 0;
 };
 
 struct GuestPcLocation final {
     uint64_t guest_pc = 0;
     uint64_t translated_offset = 0;
     GuestPcMappingKind kind = GuestPcMappingKind::kLinear;
+    uint64_t source_object_id = 0;
+    uint64_t source_backing_offset = 0;
+    uint64_t source_generation = 0;
 };
 
 // Immutable piecewise map from translated instruction addresses to guest PCs.
@@ -36,6 +44,11 @@ public:
     explicit GuestPcMap(std::vector<GuestPcMapping> mappings);
 
     std::optional<GuestPcLocation> Lookup(uint64_t translated_pc) const noexcept;
+    // Generation-qualified lookup rejects stale translated PCs when the
+    // caller has since republished the same source backing range.
+    std::optional<GuestPcLocation> Lookup(uint64_t translated_pc,
+                                          uint64_t source_object_id,
+                                          uint64_t source_generation) const noexcept;
     const std::vector<GuestPcMapping>& mappings() const noexcept { return mappings_; }
 
 private:

@@ -53,6 +53,41 @@ void maps_unchanged_offsets_and_expanded_instructions() {
     require(!map.Lookup(0x3020));
 }
 
+void maps_backing_identity_and_rejects_stale_generations() {
+    using namespace winand::guest;
+    GuestPcMap map({
+        {0x8000, 0x18, 0x4000, 5, GuestPcMappingKind::kExpandedInstruction,
+         0xabc, 0x120, 7},
+        {0x8018, 0x08, 0x4005, 8, GuestPcMappingKind::kLinear,
+         0xabc, 0x125, 7},
+    });
+
+    const auto expanded = map.Lookup(0x8017);
+    require(expanded && expanded->guest_pc == 0x4000 &&
+            expanded->source_object_id == 0xabc &&
+            expanded->source_backing_offset == 0x120 &&
+            expanded->source_generation == 7);
+    require(map.Lookup(0x8017, 0xabc, 7).has_value());
+    require(!map.Lookup(0x8017, 0xabc, 6));
+    require(!map.Lookup(0x8017, 0xdef, 7));
+    require(!map.Lookup(0x8018, 0xabc, 6));
+
+    require_invalid([] {
+        GuestPcMap bad({
+            {0x9000, 8, 0x5000, 8, GuestPcMappingKind::kLinear, 0xabc, 0x200, 3},
+            {0x9010, 4, 0x6000, 4, GuestPcMappingKind::kLinear, 0xabc, 0x207, 3},
+        });
+    });
+    require_invalid([] {
+        GuestPcMap bad({{0x9000, 2, 0x5000, 2, GuestPcMappingKind::kLinear,
+                         0xabc, UINT64_MAX - 1, 3}});
+    });
+    require_invalid([] {
+        GuestPcMap bad({{0x9000, 2, 0x5000, 2, GuestPcMappingKind::kLinear,
+                         0xabc, 0x100, 0}});
+    });
+}
+
 void sorts_entries_and_rejects_ambiguous_spans() {
     using namespace winand::guest;
     GuestPcMap map({
@@ -102,6 +137,7 @@ void sorts_entries_and_rejects_ambiguous_spans() {
 int main() {
     try {
         maps_unchanged_offsets_and_expanded_instructions();
+        maps_backing_identity_and_rejects_stale_generations();
         sorts_entries_and_rejects_ambiguous_spans();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
