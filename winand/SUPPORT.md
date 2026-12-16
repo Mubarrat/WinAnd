@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | Android app startup and Breezy rendering remain in development. The stock ART JIT publication adapter is experimental; GS translation, ART metadata integration, and safe reclamation are incomplete, and compiled-method execution is not verified. The legacy patched-artifact override is rejected. Software interaction and ANGLE resize pass; the latest ANGLE interaction gate failed. The host-backed EGL client-buffer surface is not the complete Android SurfaceControl/BLAST/BufferQueue path; native Android `InputChannel`, normal attached ViewRootImpl lifecycle, IME composition, and broad input remain incomplete. |
+| Android compatibility | Android app startup and Breezy rendering remain in development. Stock ART has no active WUGE publication adapter; GS translation, ART metadata integration, and safe reclamation are incomplete, and compiled-method execution is not verified. The legacy patched-artifact override is rejected. Software interaction and ANGLE resize pass; the latest ANGLE interaction gate failed. The host-backed EGL client-buffer surface is not the complete Android SurfaceControl/BLAST/BufferQueue path; native Android `InputChannel`, normal attached ViewRootImpl lifecycle, IME composition, and broad input remain incomplete. |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. `app build` prepares and embeds supported x86-64 APK libraries; packaged startup verifies and loads them through the ELF loader. Direct `app run` does not prepare APK native plans on demand |
 
 ## Release CRT packaging
@@ -38,109 +38,24 @@ cmake --install build/winand --config Release --prefix build/release
 The runtime DLLs and app-local CRT will be under `build/release/winandsys/bin`.
 This install rule does not stage the Android system image or other runtime data.
 
-## Building pinned ART with WSL
+## ART and WUGE status
 
-The pinned AOSP x86-64 ART runtime can be built with
-`scripts/build-art-wsl.sh` from Ubuntu 24.04 under WSL. The default build uses
-unmodified ART; the optional runtime-adapter mode adds the WUGE publication
-callback without changing ART code generation. The script
-initializes the pinned manifest and syncs only its explicit ART/Soong/Bionic,
-system-library, external-library, device-config, host-tool, and required PGO
-profile, Abseil, GoogleTest headers, TinyXML2, Rust/C++ bridge, Rust toolchain
-and crate sources, ART native dependencies including `libcpu_features`,
-dlmalloc, zstd, procinfo, Rust standard libraries, SQLite and host sysroot, and Soong
-module-plugin projects in its allowlist;
-it does not fetch the full AOSP platform. It uses the 64-bit Soong-only
-`module_x86_64` product, avoiding unrelated full-GSI package dependencies. It
-builds only `libart` and host `dex2oat`, then restores the source tree to its
-original clean ART state. The
-sparse checkout's actual disk requirement has not yet been measured.
-The script initializes repositories with `repo init --depth=1` to avoid
-fetching full project history. Its `dex2oat` output is the Linux host executable
-used to compile app bytecode under WSL; it is not the Android target
-`dex2oat64` binary.
-For the target-only Soong invocation, the script temporarily skips
-`service-art`'s latest-API tracking check because that Java library is not an
-output target, then restores its blueprint. This does not build or validate
-`service-art`. It also temporarily disables the explicit Error Prone check on
-the unrelated ART `ahat` host tool; its large Error Prone dependency tree is
-not part of this sparse build. The build also excludes the test-only fake
-StatsD APEX blueprint, whose fixture configuration is not valid for the
-standalone product, and disables the unrelated `com.android.runtime` APEX,
-which has product-only dependency requirements. The sparse source includes
-`system/sepolicy` for ART APEX file contexts, and shared ART APEX defaults
-temporarily receive `min_sdk_version: "Baklava"` for the standalone target.
-All changed or hidden AOSP source files are restored on exit.
-`WINAND_AOSP_ROOT` must be a sparse checkout. The script reinitializes an
-existing allowlisted checkout to the pinned Android 17 release manifest and
-reuses its source; it refuses unlisted projects and never deletes existing
-source. `WINAND_ART_OUTPUT` and `WINAND_ART_JOBS` override their defaults.
+WinAnd stages the unmodified ART runtime from the pinned Android system image.
+The ART source patch files, ART-specific GitHub workflows, and every file in
+`scripts/` have been removed. WinAnd builds and runs on Windows without WSL.
 
-The manual `WUGE ART runtime adapter artifacts` GitHub Actions workflow runs the same
-sparse source build on the selected Linux runner. Its disk and memory needs
-have not yet been measured; a runner that runs out of space will fail the
-build. The standard AOSP full-tree 400 GiB requirement does not describe this
-sparse checkout.
-Download the `winand-art-wuge-runtime-<commit>` workflow artifact with GitHub
-CLI:
+An optional `WINAND_UNPATCHED_ART_DIR` can provide an externally built stock
+ART artifact set. Its manifest and ART revisions, checksums, notices, and
+x86-64 ELF identity are validated before `libart.so` is staged. The set includes
+the Linux-host `dex2oat` for provenance and manual tooling; WinAnd's Windows
+first-launch ODEX path invokes Android's target `dex2oat64` from the staged
+system image.
 
-```powershell
-gh run list --repo Mubarrat/WinAnd --workflow wuge-art-runtime.yml --limit 5
-gh run download <run-id> --repo Mubarrat/WinAnd `
-  --name winand-art-wuge-runtime-<commit> --dir .\art-prebuilts-wuge-runtime
-```
-
-The downloaded artifact contains `winand-art-wuge-runtime.tar.gz`. Extract it
-into a WSL Linux directory to preserve `dex2oat`'s executable bit, or run
-`wsl chmod +x` on the extracted binary when it resides on a Windows-mounted
-drive.
-
-```powershell
-tar -xzf .\art-prebuilts-wuge-runtime\winand-art-wuge-runtime.tar.gz -C .\art-prebuilts-wuge-runtime
-cmake --preset ninja-clang-cl-debug `
-  "-DWINAND_WUGE_ART_DIR=$((Resolve-Path .\art-prebuilts-wuge-runtime).Path)"
-```
-
-Configure WinAnd with `-DWINAND_WUGE_ART_DIR=<artifact-directory>`. CMake
-validates ART revision, runtime-adapter patch provenance, notices, SHA-256
-values, and ELF architecture, replaces the staged APEX `libart.so`, and
-regenerates its packed native plans. `WINAND_PATCHED_ART_DIR` is rejected; old
-build directories must clear that cache variable. The normal local artifact
-script defaults to unmodified ART; the workflow selects the runtime adapter.
-Both can be run locally, or the workflow can be forked and dispatched to
-produce artifacts. It also
-copies the Linux-host `dex2oat` into
-`build/winand/winandsys/aosp-tools/linux-x86/`; run that tool only from WSL.
-Windows does not invoke this Linux-host binary. Legacy compiled app ODEX
-execution is no longer supported through this configuration. The stock ART JIT
-publication adapter remains experimental: the translator rejects GS operations,
-so compiled-method execution has not been verified. First-launch ODEX
-generation, GC-safe translated stack maps, and successful stock JIT execution
-remain open gates.
-`runtime.optimization.jit_threshold` optionally sets both ART JIT thresholds
-from 0 to 65535 for per-app tuning. Zero selects ART's JIT-at-first-use mode,
-which compiles synchronously from the interpreter on first entry to a
-compilable method; nonzero thresholds use the normal asynchronous hotness
-path. The DevTools JIT gate posts a Breezy click after the first frame and
-requires Android input dispatch alongside the app-loader execution marker. A
-profiled run
-reached its first frame in 25.755 seconds with cold host/runtime caches; an
-immediate repeat took 8.648 seconds. The cold run measured 8.078 seconds for
-framework ELF loading, 4.328 seconds for `JNI_CreateJavaVM`, and 5.500 seconds
-for parallel system typeface initialization. The previous ART-specific
-compiled-method marker does not establish stock ART JIT execution and is no
-longer used as a success claim. The latest stock JIT runtime gate failed before
-confirming a rendered frame and compiled-method execution.
-`WINAND_ART_VERBOSE_JIT=1` requests ART's
-verbose JIT logs; the current Windows log bridge did not expose compiler VLOG
-messages in the earlier run.
-
-The sparse checkout's runner disk needs have not yet been measured. The
-workflow no longer rejects runners using the full-tree 400 GiB requirement;
-choose a runner with enough space for this subset and its build outputs.
-The workflow artifact contains AOSP ART `LICENSE` and `NOTICE` files and a
-`SHA256SUMS` manifest.
-
+WUGE currently translates a limited set of dynamic FS accesses and syscall
+traps. Stock ART's dual-mapped JIT writes are not observed by the generic
+`mprotect` publication hook, GS translation is unsupported, and generation-
+aware dispatch plus ART GC/stack-map integration are incomplete. App JIT and
+compiled ODEX execution are not verified; interpreter mode remains the default.
 ## Offline native preparation
 
 The native C++ executable exposes `aot-plan` and `fips-plan`. AOSP staging runs
@@ -544,11 +459,10 @@ On a machine that cannot download from CMake, set
 `WINAND_AOSP_DOWNLOAD_CACHE` to a directory containing the extraction tool
 archives and executables. CMake checks cached tools against pinned hashes.
 
-These are Linux Android binaries. The first execution milestone is an
-ART adapter that can load ELF and resolve its Bionic dependencies, then
-start a VM and call a trivial DEX method. Keep the image's boot classpath,
-boot image, and native libraries matched. Rebuild or disable precompiled
-boot images when experimenting with a changed classpath.
+These are Linux Android binaries. WinAnd loads ART through the ELF loader and
+resolves its Bionic dependencies before starting a VM. Keep the image's boot
+classpath, boot image, and native libraries matched. Rebuild or disable
+precompiled boot images when experimenting with a changed classpath.
 
 The first Android Activity additionally needs the Android native JNI
 registrations, an application and activity host, service or Binder

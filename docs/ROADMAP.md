@@ -37,9 +37,8 @@ stable end to end. The
 gate sets both JIT thresholds
 to zero, waits for the first Activity frame, posts a Breezy click, and requires
 both Android input dispatch and an app-loader method execution marker. That
-marker came from the legacy ART-specific instrumentation and does not verify
-stock compiled-method execution. The runtime-adapter experiment is not yet
-verified. In ART's JIT-at-first-use mode,
+marker came from an earlier ART build and does not verify stock compiled-method
+execution. In ART's JIT-at-first-use mode,
 zero compiles synchronously from the interpreter on first entry to a compilable
 method; nonzero thresholds use the normal asynchronous hotness path. The
 latest instrumented run reached its first frame in 25.755 seconds with cold
@@ -214,14 +213,14 @@ for that GC mode.
    and reducing framework/lifecycle work. Enabling JIT alone is not a
    cold-start fix and remains blocked on boot-image and generated-code
    translation.
-6. **Build pinned ART artifacts for WUGE integration.** A pinned WSL build
-   script and manual GitHub Actions workflow produce unmodified ART or an
-   experimental runtime-publication adapter build, plus Linux-host `dex2oat`.
-   CMake validates source provenance and artifacts; the deprecated compiler
-   patch is no longer applied. The experimental adapter does not yet pass the
-   GS translation, metadata, or safe-reclamation gates. Do not treat JIT as
-   supported until those gates pass. See the
-   [AOT design](design/1-AOT-Translation.md) for artifact retrieval and
+6. **Use stock ART for WUGE integration.** ART is staged from the pinned
+   Android system image. WinAnd no longer builds or patches ART from source;
+   the former ART patch files, scripts, and ART-specific workflows are
+   removed. An optional externally built stock ART artifact set remains
+   supported through `WINAND_UNPATCHED_ART_DIR` and is validated by CMake.
+   Stock ART JIT publication, GS translation, metadata, and safe reclamation
+   remain incomplete, so JIT is not supported. See the
+   [AOT design](design/1-AOT-Translation.md) for artifact requirements and
    current limitations.
 7. **Expand compatibility from observed app needs.** Add Binder services,
    framework behavior, input, storage, and rendering APIs as compatibility
@@ -232,11 +231,14 @@ for that GC mode.
 
 ### Universal dynamic-code execution (WUGE)
 
-`art-winand.patch` is deprecated and is no longer applied or required by the
-ART build and artifact validation paths. ART source revision, artifact hashes,
-and x86-64 ELF validation remain required. The separate runtime-publication
-adapter is experimental; the current translator rejects ART GS operations and
-the JIT, GC metadata, and safe-reclamation gates remain open.
+The former ART source patch files, all files under `scripts/`, and ART-specific
+workflows have been removed. The DevTools Windows workflow is the only
+remaining workflow. WinAnd uses stock ART from the pinned system image; an
+optional `WINAND_UNPATCHED_ART_DIR` override validates provenance, hashes, and
+x86-64 ELF identity. No ART source publication adapter is active. The
+translator rejects ART GS operations, stock ART's dual-mapped JIT writes are
+not observed by the `mprotect` path, and generation-aware dispatch, GC
+metadata, and safe-reclamation gates remain open.
 
 WUGE now assigns WinAnd-managed identities to guest mappings, joins shared
 file-backed aliases by file identity and offset, exposes explicit code
@@ -270,8 +272,8 @@ registered translator, the legacy transition remains and does not provide that
 guarantee.
 The pinned Zydis decoder supplies the in-process x86-64 instruction frontend
 and validates static guest-sensitive instruction candidates by bytes. The
-transitional ART runtime patch notifies before reusing a code-cache range and
-after committing its roots and stack maps. `winand_guest_jit_publish` now
+No ART runtime hook notifies WUGE before reusing a code-cache range or after
+committing method roots and stack maps. `winand_guest_jit_publish` now
 requires a registered translation callback, passes the executable range and a
 tracked writable alias to it, and withholds publication if it is absent or
 rejects the code. `mprotect` uses the publication transaction for new code and
@@ -295,10 +297,10 @@ resume contract is two bytes. Alias generation tracking uses the published
 code-range generation; the legacy execution-generation API continues to report
 the mapping-level epoch. Offline native preparation also rejects direct base
 operations.
-The ART adapter remains necessary for the dual-mapped release JIT: `CommitCode`
-writes through the writable alias, while the production
+Stock ART's dual-mapped release JIT writes through the writable alias, while the production
 `ScopedCodeCacheWrite` path does not change executable-view protection per
-method. The generic `mprotect` observer is not the ART publication signal.
+method. The generic `mprotect` observer is not the ART publication signal, and
+stock ART has no active WUGE publication adapter.
 Windows tests publish a
 synthetic code range through the same callback, verify that code is rewritten
 before the generation becomes visible, execute the rewritten load, and confirm
@@ -328,9 +330,9 @@ these gates:
    unwinding, GC safepoints, and deoptimization.
 6. Run repeated Windows ART JIT and `sizing_flood.ps1` mode `vary` tests,
    including concurrent publication, modification, and execution.
-7. Remove patch application and patch-specific provenance only after
-   unmodified ART JIT passes those checks. Continue validating ART source,
-   checksums, architecture, and binary compatibility independently.
+7. Keep ART source patching removed. Complete the stock ART JIT, translation,
+   dispatch, and metadata checks above; continue validating optional stock ART
+   artifacts by source revision, checksums, architecture, and compatibility.
 
 Static ELF translation, executable mapping counters, JIT startup, and an
 isolated compiled-method marker are not proof of universal JIT correctness.

@@ -74,10 +74,10 @@ test because there is no staged system tree in this configuration.
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
 | ART and app launch | ART creates the VM. First-launch app ODEX/VDEX preparation is runtime-owned and can produce a cache, but compiled ODEX installation/execution is not currently verified with stock ART. App JIT can be requested, but the current dynamic translator rejects ART GS operations; no successful compiled-method execution is verified. Boot-image code execution is also unverified. |
-| Universal guest execution (WUGE) | The goal is coherent execution of static ELF and dynamically generated or modified guest code through shared translation, publication, invalidation, and generation-aware dispatch. Current dynamic translation and publication hooks are partial; the separate ART runtime adapter is experimental. An ART metadata adapter for PC mapping, stack walking, exceptions, GC, and deoptimization is planned. Stock ART JIT execution and boot-image code execution are not yet verified; app JIT remains unsafe and opt-in. |
+| Universal guest execution (WUGE) | The goal is coherent execution of static ELF and dynamically generated or modified guest code through shared translation, publication, invalidation, and generation-aware dispatch. Dynamic translation is partial; no ART publication adapter or generation-aware entry dispatcher is active. GS translation, ART metadata integration, and stock ART compiled-method execution are not verified. App JIT remains unsafe and opt-in. |
 | Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. The software Breezy interaction gate passes through the detached DecorView fallback and advances Choreographer. GPU mode renders Breezy HWUI through ANGLE/D3D11 directly into the DirectComposition swap-chain buffer; the resize gate passes with `readbacks=0`, while the latest GPU interaction gate fails before confirming Android input dispatch, location-search launch, and the next frame. Software mode remains supported. Normal attached ViewRootImpl input and the Android SurfaceControl/BLAST/BufferQueue path are still incomplete. |
 | Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. It also has a tested bounded desktop Section/Event channel and in-memory task/window state, but framework launch/window transactions do not yet use that state. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
-| GPU and JIT | ANGLE chromium_7258#3 can be staged beside the runtime. GPU mode initializes HWUI on ANGLE/D3D11 and presents directly to the host swap chain without CPU pixel readback; Breezy resize passes, while the latest GPU interaction gate fails. This uses a host-backed EGL client-buffer surface, not a complete Android native-window/BufferQueue implementation. Stock ART's JIT publication adapter is experimental; GS translation, ART metadata integration, and safe invalidation remain incomplete. |
+| GPU and JIT | ANGLE chromium_7258#3 can be staged beside the runtime. GPU mode initializes HWUI on ANGLE/D3D11 and presents directly to the host swap chain without CPU pixel readback; Breezy resize passes, while the latest GPU interaction gate fails. This uses a host-backed EGL client-buffer surface, not a complete Android native-window/BufferQueue implementation. Stock ART JIT publication, GS translation, ART metadata integration, and safe invalidation remain incomplete. |
 
 See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics), the
 [Binder design](docs/design/2-nt-namespace-binder.md),
@@ -125,178 +125,23 @@ and are not loaded as guest ELF files. See the
 [native translation design](docs/design/1-AOT-Translation.md) for limits and
 integrity details.
 
-### Build the WinAnd ART binaries
+### ART and WUGE
 
-`art-winand.patch` is a deprecated transitional ART-specific mechanism and is
-no longer applied or checked by the ART build path. The external WUGE goal is
-universal dynamic guest-code
-execution and coherence, including an ART-specific metadata adapter. WUGE
-provides WinAnd-managed mapping identities and
-explicit JIT publication/invalidation hooks for shared file aliases. Queries
-authorize only ranges translated in one code-range generation; republishing a
-neighboring method preserves unaffected ranges and their generations. The
-published spans stay sorted and adjacent spans in the same generation are
-coalesced, so range queries and dynamic syscall trap validation use binary
-search instead of scanning every published method. An experimental ART runtime
-adapter calls the hooks around JIT code-cache reuse and publication, but the
-adapter has not passed build or runtime verification and has a known
-whole-backing writable-alias safety issue. When a translator is registered,
-`mprotect` gaining execute permission reuses an already translated backing
-range when contiguous published spans fully cover it, including adjacent
-methods with different generations, or translates and seals new code before
-making it executable; rejected translation restores the source bytes and
-leaves the mapping non-executable.
-Executable-to-writable transitions also invalidate the
-backing object. The ART bridge rewrites supported read-only absolute FS
-operations within Bionic TLS slots into same-length Windows TEB TLS accesses.
-`SYSCALL` instructions become UD2 traps routed to WinAnd's Linux syscall
-dispatcher. Indexed or RIP-relative FS accesses, stores, GS operations, and
-direct FS/GS-base instructions fail publication; offline native preparation
-also rejects direct base instructions. Range invalidation removes dynamic trap
-sites whose two-byte instruction overlaps the invalidated backing bytes and
-preserves traps for unchanged published methods under their range generations.
-Executable aliases created after publication receive trap entries for already
-translated syscall sites in
-the newly executable range.
-The handler reads a trap registration and its published range generation in
-one consistent registry snapshot. Dynamic syscall
-translation accepts only the unprefixed two-byte x86-64 encoding; other forms
-fail publication because the trap must resume at the exact following guest PC.
-Windows integration tests cover translation through shared mappings,
-publication and execution, plus the `mprotect` transition and failure rollback.
-The ART JIT adapter now supplies the x86-64 optimizing backend's instruction
-byte count separately from the full code allocation, which can include a
-constant area. Publication tracks the full allocation while translation
-decodes only the instruction range. This boundary currently comes from the
-transitional ART patch, not a generic runtime-neutral contract. The AOSP
-reference's production JIT writes each method through a separate writable code
-alias and does not change the executable alias's protection for each method.
-The pinned ART source has an internal `JitCodeCache::Commit` point after code
-and metadata are committed but before the entrypoint is updated. This limited
-adapter does not support unmodified ART JIT or provide a generation-aware
-dispatcher. See
-[the WUGE design](docs/design/6-Unified-Guest-Execution.md) for status and
-removal gates. The patch is pinned to the AOSP manifest and
-`platform/art` revisions recorded in [the ART design](docs/design/1-AOT-Translation.md). To build its
-x86-64 `libart.so` and Linux-host `dex2oat` yourself, use Ubuntu 24.04 under
-WSL. The script initializes the pinned AOSP manifest and syncs only the ART,
-Soong, Bionic, required system/external library, device-config, and host-tool
-projects plus the required Abseil, Go comparison, GoogleTest headers, TinyXML2,
-Rust/C++ bridge, PGO profile, Rust toolchain and crate sources, ART native
-dependencies including `libcpu_features`, dlmalloc, zstd, procinfo, Rust standard
-libraries, SQLite and host sysroot, Soong executor,
-and module-type plugin projects listed in the script.
-It does not sync the full Android platform source tree. It uses AOSP's 64-bit
-Soong-only `module_x86_64` product so ART
-compilation does not require the unrelated full GSI and Virtualization package
-graph. It installs missing Ubuntu build prerequisites with `sudo`,
-applies and reverts the patch safely, and writes the binaries plus AOSP notices
-and SHA-256 checksums under
-`build/art-prebuilts/` in the WinAnd checkout:
+WinAnd uses the pinned, unmodified ART runtime from the Android system image.
+Both ART source patch files and the ART build scripts have been removed; WSL is
+not required to build WinAnd. The deprecated `WINAND_PATCHED_ART_DIR` CMake
+cache variable is rejected. An optional `WINAND_UNPATCHED_ART_DIR` can supply a
+separately built ART artifact set; CMake validates its pinned source revision,
+checksums, notices, and x86-64 ELF identity.
 
-During this target-only build, the script temporarily disables Soong's
-`service-art` latest-API tracking check because that unrelated Java library is
-not an output target. It restores the AOSP blueprint on exit; this does not
-validate or produce `service-art`. It also disables explicit Error Prone
-execution for ART's unrelated `ahat` host tool, whose Error Prone implementation
-is outside the sparse build inputs, and excludes the ART fake StatsD APEX
-fixture that has test-only properties invalid for this standalone product.
-It also disables the unrequested `com.android.runtime` APEX while Soong checks
-the target modules. The sparse checkout includes `system/sepolicy` for ART
-APEX file contexts, and the script temporarily sets `min_sdk_version` to the
-active `Baklava` codename on shared ART APEX defaults. All source changes are
-restored on exit.
-
-```bash
-bash scripts/build-art-wsl.sh
-```
-
-Run it from the WinAnd repository root in WSL.
-
-Set `WINAND_AOSP_ROOT` to select a sparse AOSP source directory,
-`WINAND_ART_OUTPUT` to select the artifact directory, and `WINAND_ART_JOBS` to
-set build parallelism. The script refuses to reuse a checkout containing
-projects outside its allowlist and will not delete existing source. The first
-run downloads that subset and can still take time; the exact disk requirement
-for the sparse build has not yet been measured. Existing allowlisted checkouts
-are reinitialized to the pinned Android 17 release manifest and reused;
-`repo init --depth=1` limits
-project history to shallow clones.
-
-The WUGE ART runtime-adapter artifacts are available in three ways:
-
-1. Run `bash scripts/build-art-wsl.sh` locally from the WinAnd repository root
-   in WSL.
-2. If the local build is unavailable, open the repository's [WUGE ART runtime-adapter
-   artifacts workflow](https://github.com/Mubarrat/WinAnd/actions/workflows/wuge-art-runtime.yml)
-   and download the `winand-art-wuge-runtime-<commit>` artifact from its latest
-   successful run.
-3. If that artifact is unavailable, fork WinAnd, manually run the same workflow
-   in the fork, and download the artifact from that run.
-
-Each route produces a versioned artifact set with `libart.so`, Linux host
-`dex2oat`, source provenance, checksums, and notices. The runtime adapter adds
-a code-publication hook in ART's JIT cache; it does not modify ART's compiler
-or translate GS instructions. Keep each artifact set together so CMake can
-validate its revision and hashes.
-
-To stage the runtime-adapter ART build, point CMake at the downloaded or locally
-generated artifact folder. The CI workflow writes to
-`build/art-prebuilts-wuge-runtime` by default:
-
-```powershell
-$art = (Resolve-Path .\build\art-prebuilts-wuge-runtime).Path
-cmake --preset ninja-clang-cl-debug "-DWINAND_WUGE_ART_DIR=$art"
-cmake --build --preset build-ninja-clang-debug
-```
-
-CMake verifies the pinned manifest and ART revision, runtime-adapter patch
-hash, artifact checksums, licenses, and x86-64 ELF headers. It substitutes
-`libart.so` before staging. The Linux `dex2oat` executable is staged separately
-under `build/winand/winandsys/aosp-tools/linux-x86/` for WSL; Windows does not
-execute that Linux binary. Runtime-adapter publication is a planned integration
-and the stock ART JIT execution path remains unverified; ART starts in
-interpreter mode by default.
-
-To build plain unmodified ART for comparison, select the unpatched source mode
-in WSL:
-
-```bash
-WINAND_ART_SOURCE_STATE=unpatched bash scripts/build-art-wsl.sh
-```
-
-Then configure Windows with the resulting artifact directory:
-
-```powershell
-$art = (Resolve-Path .\build\art-prebuilts-unpatched).Path
-cmake --preset ninja-clang-cl-debug "-DWINAND_UNPATCHED_ART_DIR=$art"
-cmake --build --preset build-ninja-clang-debug
-```
-
-The unpatched override and runtime-adapter override are mutually exclusive.
-The legacy `WINAND_PATCHED_ART_DIR` option is rejected. Artifact hashes detect
-stale or corrupted files; they do not prove source authenticity. The current
-runtime translator supports only a limited set of dynamic FS accesses and
-syscalls. GS operations, complete code-cache invalidation, translated ART
-stack-map/GC integration, and successful compiled-method execution remain
-unfinished.
-
-An ART runtime-adapter build can opt into app JIT with
-`runtime.optimization.jit`.
-`runtime.optimization.jit_threshold` optionally sets ART's warmup and optimize
-thresholds together (an integer from 0 to 65535); when omitted, ART keeps its
-own defaults. At zero, ART's JIT-at-first-use mode compiles synchronously from
-the interpreter on first entry to a compilable method; nonzero thresholds use
-ART's asynchronous hotness path. Lower values increase compile work. JIT does
-not remove cold class-loading work. The WUGE JIT gate currently fails before a
-stable compiled-method execution is confirmed, so enabling app JIT is for
-development diagnostics only. An earlier startup profile took 25.755 seconds
-with cold host/runtime caches and 8.648 seconds on immediate repeat.
-Framework ELF load,
-ART VM initialization, and typeface initialization dominate these profiles;
-see [support diagnostics](winand/SUPPORT.md#art-startup-diagnostics). Native
-staging also rejects unsupported indexed `%fs` instruction forms rather than
-silently leaving them untranslated.
+WUGE currently tracks executable mapping identities and code-range generations,
+and translates a limited set of dynamic read-only absolute FS accesses and
+syscall traps. Unsupported GS operations fail publication. Stock ART's
+production JIT writes through a dual-mapped writable alias that the current
+`mprotect` publication path does not observe. Generation-aware dispatch,
+complete alias write tracking, ART stack-map/GC integration, and compiled ART
+method execution are not verified. App JIT remains disabled by default and is
+for diagnostics only.
 
 ## Build and test on Windows
 
@@ -310,20 +155,18 @@ build directory with staging disabled and both current ART override paths empty:
 cmake -S . -B build/winand `
   -DWINAND_FETCH_AOSP_PREBUILTS=OFF `
   -DWINAND_PATCHED_ART_DIR="" `
-  -DWINAND_UNPATCHED_ART_DIR="" `
-  -DWINAND_WUGE_ART_DIR=""
+  -DWINAND_UNPATCHED_ART_DIR=""
 cmake --build build/winand --parallel
 ```
 
 Run the configure command before building so CMake clears any old cache values.
-For an Android runtime build, keep AOSP staging enabled and set either
-`WINAND_UNPATCHED_ART_DIR` or `WINAND_WUGE_ART_DIR` to a matching artifact set.
+For an Android runtime build, keep AOSP staging enabled. An optional
+`WINAND_UNPATCHED_ART_DIR` can select a separately built stock ART artifact.
 
 This is a source-only build: it compiles WinAnd but does not stage the Android
 system image, framework libraries, or ART artifacts, so it cannot launch an
-Android app. To run apps, build or download an ART artifact set described above
-and configure with the matching provenance option. Do not edit generated
-metadata or disable provenance validation to work around a mismatch.
+Android app. Do not edit generated metadata or disable provenance validation
+to work around a mismatch.
 
 ```powershell
 cmake --preset ninja-clang-cl-debug
@@ -423,8 +266,8 @@ Remaining work includes completing Android's InputChannel and
 WindowManager/Surface integration, including the native
 SurfaceControl/BLAST/BufferQueue path. Direct ANGLE/D3D11 presentation through
 the host swap-chain buffer is implemented, but it is not Android's native
-surface pipeline. WUGE still depends on the transitional ART patch; translating
-unmodified ART JIT output, supporting its runtime metadata, and safely
+surface pipeline. WUGE uses unmodified ART; observing stock JIT publication,
+translating GS operations, supporting ART runtime metadata, and safely
 reclaiming invalidated code remain open. See the
 [roadmap](docs/ROADMAP.md) for current status and limitations.
 

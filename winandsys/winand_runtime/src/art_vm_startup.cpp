@@ -22,17 +22,6 @@ namespace winand::runtime {
 
 namespace {
 
-#if defined(WINAND_HAS_LEGACY_PATCHED_ART)
-bool SetGuestEnvironment(const char* name, const char* value) {
-    const HMODULE bionic = ::GetModuleHandleW(L"libbionic-win.dll");
-    if (!bionic) return false;
-    using SetEnvironment = int (BIONIC_CALL *)(const char*, const char*, int);
-    const auto set_environment = reinterpret_cast<SetEnvironment>(
-        ::GetProcAddress(bionic, "setenv"));
-    return set_environment && set_environment(name, value, 1) == 0;
-}
-#endif
-
 } // namespace
 
 bool detail::IsOptionalProcessLifecycleFailure(std::wstring_view initializer_name,
@@ -2255,11 +2244,7 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
         std::fprintf(stderr, "[WinAnd ART] ART JIT verbose logging enabled.\n");
     }
     char interpreted[] = "-Xint";
-#if defined(WINAND_HAS_LEGACY_PATCHED_ART)
-    char app_jit[] = "-Xwinand-app-jit";
-#else
     char app_jit[] = "-Xusejit:true";
-#endif
     // Give a contended class initializer time to release its thin lock before
     // ART suspends the owner for inflation. Each retry checks for suspension
     // and yields. Windows SwitchToThread can return immediately.
@@ -2267,10 +2252,6 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
     std::string jit_threshold_option;
     std::string jit_warmup_threshold_option;
     if (app && app->jit_compilation) {
-#if defined(WINAND_HAS_LEGACY_PATCHED_ART)
-        if (!SetGuestEnvironment("WINAND_ART_EMIT_FS_TLS", "1"))
-            return L"ART JIT could not enable WinAnd guest TLS code generation.";
-#endif
         options.push_back({app_jit, nullptr});
         options.push_back({thin_lock_spins, nullptr});
         if (app->jit_threshold) {
@@ -2309,11 +2290,6 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
     } else {
         options.push_back({interpreted, nullptr});
     }
-#if defined(WINAND_HAS_LEGACY_PATCHED_ART)
-    char compiled_app_oat[] = "-Xwinand-app-oat";
-    if (app && app->compiled_app_oat)
-        options.push_back({compiled_app_oat, nullptr});
-#endif
     std::string gc_collector_option;
     if (app && app->gc_collector) {
         gc_collector_option = *app->gc_collector == AppGcCollector::cmc

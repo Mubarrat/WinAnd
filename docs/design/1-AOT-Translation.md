@@ -206,229 +206,41 @@ exception-state accesses. Staged ELF thunk records do not cover executable
 memory emitted after startup. ART's
 `JitMemoryRegion::CommitCode` can copy generated method bytes through a
 writable alias of an existing executable mapping, so a page protection hook
-alone cannot identify each method or its ART metadata. The experimental WUGE
-runtime adapter adds a callback at that boundary, and the registered
-publication callback attempts to decode each code range before entrypoint
-installation. As a generic backstop,
-`mprotect` gaining execute permission also routes through the registered WUGE
-translator before exposing the range, but this does not associate ART stack
-maps or other method metadata. The current callback supports selected FS loads
-and syscalls, and rejects GS operations emitted by ART. It does not yet dispatch
-code by generation or adapt ART runtime metadata. JIT remains opt-in and unsafe;
-the runtime-adapter ART build and compiled-method execution are unverified.
+alone cannot identify each method or its ART metadata. No ART source adapter
+calls the WUGE publication API in the stock runtime. As a generic backstop,
+`mprotect` gaining execute permission routes the requested range through the
+registered WUGE translator before exposing it, but the ART dual-mapped JIT does
+not make that transition for each method. The translator supports selected FS
+loads and syscalls, and rejects GS operations emitted by ART. It does not
+dispatch code by generation or adapt ART runtime metadata. JIT remains opt-in
+and unsafe; compiled-method execution is unverified.
 Enabling JIT alone would not eliminate cold class-loading time because
 compilation is triggered after methods become hot.
 
-### Unpatched ART artifact input
+### Stock ART artifacts and source patch removal
 
-`WINAND_UNPATCHED_ART_DIR` accepts a pinned unmodified ART artifact set.
-`WINAND_WUGE_ART_DIR` accepts the same artifacts with the separate WUGE runtime
-publication adapter applied. Both sets contain `libart.so`, Linux-host
-`dex2oat`, checksums, notices, and `BUILD-METADATA.txt`; the validators check
-the pinned source revision, artifact hashes, and x86-64 ELF headers. The WUGE
-validator also binds the output to the runtime-adapter source patch hash. These
-hashes detect stale or corrupted files; they are not publisher signatures.
-`WINAND_PATCHED_ART_DIR` is rejected and must be removed from old CMake caches.
+The default runtime uses unmodified ART from the pinned Android 17 system
+image. Both former ART source patch files have been removed, along with the
+ART build scripts and ART-specific workflows; no ART source patch is applied
+by any build path. Git history retains the former implementations.
 
-### Legacy ART compiler patch (historical; deprecated)
+`WINAND_UNPATCHED_ART_DIR` optionally accepts an externally built stock ART
+artifact set containing `libart.so`, Linux-host `dex2oat`, `BUILD-METADATA.txt`,
+`SHA256SUMS`, and AOSP notices. The validator binds the set to the pinned AOSP
+manifest and ART base revisions, requires `art_source_state=unpatched`, verifies
+artifact hashes and x86-64 ELF headers, and rejects old patched-source
+provenance. These hashes detect stale or corrupted files; they are not publisher
+signatures. `WINAND_PATCHED_ART_DIR` is rejected and should be cleared from old
+CMake caches.
 
-The description below records the former ART compiler workaround. The current
-build workflow does not apply this patch or validate artifacts against it.
-
-> **Deprecated and no longer used by the ART build workflow.** New universal
-> dynamic-code translation and execution behavior belongs in WUGE. Keep the
-> legacy file out of new build paths; its eventual deletion follows the
-> unmodified ART JIT and metadata correctness gates in
-> [6-Unified-Guest-Execution.md](./6-Unified-Guest-Execution.md).
-
-**Migration status:** the ART build script defaults to unmodified ART, and the
-legacy patched-artifact override is rejected. A separate runtime-adapter build
-adds a callback at ART's JIT publication boundary without changing ART's code
-generator. That callback is not yet a working JIT path: the current translator
-rejects ART's GS memory operations, and ART GC/stack-map integration and
-generation-safe dispatch are not complete. The adapter's ART build and runtime
-execution have not passed validation.
-
-[`art-winand.patch`](../../art-winand.patch) applies from the root of
-AOSP's `platform/art` repository. Its base commit is
-`17abc0efe3aaf5bf18abc9de2c3c9d01f7af84d2`, on the
-`android17-qpr2-release` branch. The pinned AOSP `platform/manifest` revision
-is `ca5ae5d0d9caa5c93c6af2c1770b698ebe58b821`. This aligns the patched ART
-source with the Android 17 QPR2 framework image used by WinAnd. The patch was
-checked against the exact ART commit before updating the build pins; the
-artifact still requires a successful build and Breezy runtime verification.
-
-The patch adds an opt-in x86-64 emitter mode shared by the optimizing
-compiler, JNI stub compiler, intrinsics, and compiler-generated trampolines.
-Set `WINAND_ART_EMIT_FS_TLS=1` in the process that generates guest code, before
-compiler initialization. Default mode generates normal Android GS
-instructions. In the opt-in mode, generated code loads the emulated ART
-thread base from WinAnd Bionic's `FS:[88]` slot and addresses fields relative
-to that pointer. The slot is updated by the existing guest `ARCH_SET_GS`
-implementation and is also the source for the existing GS thunks.
-
-Two emission invariants are load-bearing (both verified against crashes):
-
-- `GenerateInvokeRuntime` must not use the default R11 scratch: the
-  inline-cache check holds the `InlineCache*` in TMP (R11) across the call,
-  and `art_quick_update_inline_cache` reads it from `%r11`. Clobbering it
-  with the thread base made the stub write class pointers into `Thread`
-  fields. R10 is used directly instead (caller-saved, dead across the call;
-  a push/pop save would flip stack alignment and crash callees' aligned SSE
-  spills).
-- The managed heap must stay below 4GB (compressed references are 32-bit
-  negated addresses; JIT'd code unpoisons with `negl`): Bionic's `mmap`
-  honors `MAP_32BIT` and below-4GB hints by allocating from the low range.
-
-JIT remains **opt-in** (`runtime.optimization.jit`, default off): with
-FS-TLS emission, JIT-compiled code deterministically corrupts values
-(object pointers become small integers) during resize-storm churn and
-crashes with an access violation in Baker read-barrier checks
-(`testb $0x10, [obj+7]`). Emission was verified byte-equivalent to GS
-emission modulo the base-load substitution, and the corruption survives
-heap-low placement, baseline-only compilation, and OSR disablement; the
-exact corruptor (suspected deopt/OSR metadata interaction) is not yet
-isolated. Interpreter+AOT paths are stable. The guest FS VEH diagnostics
-(`[WinAnd FS] unrecovered AV ...` with module+offset resolution) make
-future guest faults identifiable from stderr alone.
-
-Further narrowing (WUGE investigation): with a low JIT warmup threshold the
-corruption also fires during startup class init (`String.split` bounds),
-and under `WINAND_FS_EMULATE_ONLY=1` the faulting JIT methods show the ART
-`Thread*` in an object register (R12/R13) at GC card-mark stores, with no
-direct `FS:[88]` load ever targeting those registers
-(`WINAND_FS_TRACE_CALLEE_SAVED=1`). Changing the FS ThreadAddress default
-scratch to R10 (`WINAND_ART_FS_SCRATCH=r10`) moves the symptom (a
-`StackVisitor::GetDexPc` null deref) rather than fixing it. Remaining
-suspects: stack-map/native-PC metadata in FS emission and entrypoint
-publication under churn. See
-[6-Unified-Guest-Execution.md](./6-Unified-Guest-Execution.md).
-
-The CPU-state model is being unified under
-[6-Unified-Guest-Execution.md](./6-Unified-Guest-Execution.md): guest
-FS/GS bases now also live in a TEB-anchored `GuestThreadState` (with
-generation counters bumped by `arch_prctl` setters), runtime FS thunks can
-resolve through that anchor when the direct TEB read is probe-validated,
-and executable mappings carry generation counters
-(`winand_guest_exec_generation`) bumped on publish/unpublish transitions.
-The FS/GS thunk formats and the JIT opt-in default above are unchanged
-until the storm corruption is root-caused.
-
-The former patched-ART test path used an app-specific GS-base convention and
-reported compiled-method markers through ART's interpreter-to-compiled bridge.
-Those markers and cache-hit results came from the legacy patched artifact; they
-do not verify execution through the current stock ART runtime adapter. The last
-recorded patched JIT run faulted in `libart.so` during Activity construction
-before its first frame. An AOT run rendered a frame before a later ART access
-violation. Both results are historical and unstable; neither establishes
-current stock JIT or ODEX execution.
-
-App config may set `runtime.optimization.jit_threshold` to an integer from 0 to
-65535. WinAnd passes that value to ART as both the JIT warmup and optimize
-threshold. At zero, ART selects its JIT-at-first-use mode: the interpreter
-calls the compiler synchronously when a compilable method is first entered; a
-later call can run its compiled entrypoint. Nonzero thresholds use ART's normal
-hotness and asynchronous compilation flow. The default remains ART's own
-threshold when the key is omitted. Small values are intended for focused
-profiling because they trigger more compilation work; they are not a cold-start
-optimization setting. The existing Breezy `art_jit_execution` gate still
-expects a legacy compiled-method marker and therefore does not verify stock
-ART JIT execution. An earlier instrumented run reached its first frame in
-25.755 seconds with cold host/runtime caches; an immediate repeat took 8.648
-seconds. The cold profile measured 8.078 seconds for framework ELF loading,
-4.328 seconds for `JNI_CreateJavaVM`, and 5.500 seconds for parallel system
-typeface initialization. These historical phases overlap and do not measure
-the current adapter. Setting
-`WINAND_ART_VERBOSE_JIT=1` requests ART's `-verbose:jit` output. The current
-Windows log bridge did not surface ART's compiler VLOG messages during the
-earlier run.
-
-The repository script `scripts/build-art-wsl.sh` syncs a pinned, explicit
-subset of manifest projects for ART, Soong, Bionic, Abseil, GoogleTest headers,
-TinyXML2, the Rust/C++ bridge, Rust host toolchain and crate sources, ART native
-dependencies including `libcpu_features`, dlmalloc, zstd, procinfo, Rust standard
-libraries, SQLite, Expat, Perfetto, StatsD, modules-utils, proto_logging,
-JDK 25, legacy Maven jars, and host sysroot,
-required system/external
-libraries, host tools (including Soong's default Siso executor), bootstrap Go
-dependencies, the required PGO profile makefile, and Soong plugin providers for
-AIDL, XSD, and compatibility-suite modules, plus GWP-ASan, Scudo, and
-optimized string routines and LLVM libc for target libc, `frameworks/native`
-for binder dependencies, `system/libartpalette` for ART's platform layer,
-`system/libsysprop` and `system/tools/sysprop` for platform properties, and
-`system/tools/hidl` for module types used by HIDL declarations discovered in
-`frameworks/native`, with `hardware/interfaces`, `system/hardware/interfaces`,
-and `kernel/configs` providing their definitions and shared configuration;
-it does not sync the full AOSP
-platform. It selects the 64-bit Soong-only `module_x86_64` product rather than
-a full GSI product,
-which would require unrelated device and Virtualization package makefiles. It
-checks the exact `platform/art` base, applies the patch for the Soong build,
-and reverts it on exit. Older auxiliary projects already present in the sparse
-checkout are tolerated and left untouched, but are no longer synced as
-build inputs. It explicitly builds the Android x86-64 APEX variant
-of `libart.so` and host `dex2oat`; building the full `com.android.art` APEX
-would add unrelated image-packaging dependencies. It emits both artifacts,
-provenance, checksums, and AOSP notices. Repository projects are initialized with shallow
-history (`repo init --depth=1`). The `dex2oat` artifact is the Linux host tool
-that runs under WSL to generate app OAT files, not target `dex2oat64`. The
-script temporarily sets `unsafe_ignore_missing_latest_api: true` on the
-unrequested `service-art` Java library because this sparse target build does
-not include its released API snapshots. It restores that AOSP blueprint on
-exit. This bypasses the module's API compatibility check; it does not build or
-validate `service-art`. It also disables Error Prone for the unrelated ART
-`ahat` host tool, avoiding its external Error Prone dependency graph, and
-temporarily excludes the fake StatsD APEX fixture used only by ART chroot
-tests, whose product-specific properties fail validation for this standalone
-product. It sets Soong's `PRODUCT_SOURCE_ROOT_DIRS` to exclude the serial
-service, vehicle HAL, and device compatibility matrices from the standalone
-ART build. Those directories depend on ownership metadata and VINTF schemas
-outside the sparse source set. The script sets the exclusions in the product
-makefile and restores it on exit.
-The script disables the unrequested `com.android.runtime` APEX, whose
-crash-dump dependencies belong to product packaging, not the requested ART
-outputs. The sparse manifest includes `system/sepolicy` because the requested
-ART APEX uses its file-context modules. For this standalone target product,
-the script temporarily sets `min_sdk_version: "Baklava"` on the shared ART
-APEX defaults. All changed or hidden AOSP build files are restored on exit.
-The pinned sparse Rust prebuilt checkout no longer defines the
-`rust_static_std` C++ defaults module still referenced by `libunwindstack`.
-The script temporarily restores that defaults declaration using Soong's
-`cc_defaults_rust_static_std` module type, which selects the matching Rust
-standard library for host architecture variants, and restores the prebuilt
-blueprint on exit.
-These are target-only build workarounds and known limitations of the sparse
-build; they do not alter the emitted ART library or host compiler binaries.
-The script defaults to unmodified ART and writes to
-`build/art-prebuilts-unpatched`. To build ART with the runtime publication
-adapter, set `WINAND_ART_SOURCE_STATE=wuge-runtime-adapter`; output defaults to
-`build/art-prebuilts-wuge-runtime`. That mode applies only the separate
-`art-wuge-runtime.patch`, which adds an optional callback in
-`JitCodeCache::Commit` and does not modify ART code generation. The artifacts
-record the adapter patch hash. The callback remains experimental until the
-ART JIT, GS translation, and runtime metadata gates pass.
-
-To obtain the compiled files: run `scripts/build-art-wsl.sh` locally from WSL;
-if that is unavailable, download the `winand-art-wuge-runtime-<commit>`
-artifact from the latest successful [WUGE ART runtime-adapter workflow](https://github.com/Mubarrat/WinAnd/actions/workflows/wuge-art-runtime.yml);
-or fork WinAnd and manually dispatch that workflow. Keep `libart.so`, Linux
-host `dex2oat`, provenance, checksums, and notices from one artifact together.
-
-At the pinned ART revision, `art/NOTICE` is the license text declared in
-`art/Android.bp`. The build script checks for it before compiling and copies
-it under both artifact names required by the current artifact format.
-
-Set either `WINAND_UNPATCHED_ART_DIR` or `WINAND_WUGE_ART_DIR` to a generated or
-downloaded artifact directory to replace the staged APEX `libart.so`. CMake
-verifies the matching provenance, checksums, and x86-64 ELF headers, and
-includes the replacement library hash in the prepared-tree cache key. It then
-generates the regular packed binary plans for the replacement library. The Linux host
-`dex2oat` is copied to `winandsys/aosp-tools/linux-x86/` for manual WSL use;
-Windows does not execute this host binary. The first-launch app optimizer
-invokes the Android x86-64 `dex2oat64` staged in WinAndSys. Matching the
-artifact's ART revision with the staged Android framework image remains
-necessary for runtime compatibility.
-
+The old compiler workaround changed ART's x86-64 code generation to use
+WinAnd-specific TLS accesses. WUGE's replacement is runtime-side guest-code
+translation and coherence. Current translation supports selected dynamic FS
+loads and syscalls, while ART GS accesses fail closed. The stock ART dual-mapped
+JIT writes through writable aliases without a per-method `mprotect` transition;
+WinAnd does not yet observe those writes, dispatch entries by generation, or
+translate ART stack maps and GC metadata. Stock compiled-method execution is
+therefore unverified. App JIT remains opt-in for diagnostics only.
 ### Stock ART OAT loading status
 
 Stock ART's `DlOpenOatFile` calls `android_dlopen_ext` for executable OAT ELF

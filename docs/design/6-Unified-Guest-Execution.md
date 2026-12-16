@@ -186,53 +186,21 @@ their existing range generations. An `mprotect` transition on an actively
 executable view that drops execute and grants write also withdraws the object
 and restores its aliases before changing protections; a writable alias that
 does not itself execute remains blocked while another view is published. The
-transitional ART runtime patch calls
-invalidation before reusing a code-cache range, then calls publication after
-roots and stack maps are committed and before installing the method entrypoint.
-`winand_guest_jit_publish` now requires a registered translator, locates a
-tracked writable alias, and invokes the translator before sealing aliases and
-publishing the generation. A missing translator or rejected code range fails
-publication. The callback runs while the mapping registry is locked and must
-not call back into its mapping APIs. The runtime producer must also prevent
-concurrent writes while the callback validates and rewrites its snapshot.
-When a translator is registered, `mprotect` gaining `PROT_EXEC` reuses bytes
-when the requested backing range is fully covered by contiguous published
-spans, including adjacent spans with different range generations, or routes
-new bytes through the publication operation before applying executable page
-protection. Reusing a published range also registers its syscall traps for the newly
-executable alias or subrange. A rejected translation restores the original
-bytes and leaves the mapping non-executable. Without a registered translator, the
-transitional legacy `mprotect` path still exists and does not provide this
-guarantee.
+No ART source adapter calls these publication APIs in the stock runtime. The
+AOSP JIT uses a dual-mapped code cache: `JitMemoryRegion::CommitCode` writes a
+method through a writable alias and returns the executable alias, while
+`ScopedCodeCacheWrite` changes protections only in debug builds or when dual
+mapping is unavailable. The generic `mprotect` boundary therefore does not
+observe each method publication or provide the instruction/data boundary.
+Stock ART can enter generated code without acquiring a WUGE execution lease.
 
-The `mprotect` boundary alone does not observe ART's production dual-mapped JIT
-publication. In the pinned AOSP source, `JitMemoryRegion::CommitCode` copies
-code through the writable alias and returns the executable alias;
-`ScopedCodeCacheWrite` changes permissions only for debug builds or when dual
-mapping is unavailable. The experimental ART runtime adapter in
-`art-wuge-runtime.patch` calls WUGE from `JitCodeCache::Commit`, after code and
-metadata are committed but before ART installs the method entrypoint. ART's
-x86-64 backend also reports
-the instruction-only byte count before it aligns and appends literal/jump-table
-data. WUGE uses that boundary to translate instructions without decoding the
-trailing data as machine code. The adapter does not modify ART's compiler. The
-current translator still rejects ART's GS memory operations, so this callback
-has not produced a working ART JIT execution path. `InstrumentationListener`
-is not a substitute because it does not provide a compiled code range or a
-pre-entrypoint publication hook.
-
-This source adapter has not passed a build or runtime test. Review identified
-three unresolved correctness risks: it can publish before ART's final CHA
-rejection, invalidation can reopen writable aliases across the full shared JIT
-backing object, and absent optional symbols can leave a pending `dlerror`.
-It also does not gate every direct ART entrypoint through a WUGE generation
-dispatcher. A thread that already holds a compiled-method pointer can still
-enter code while its generation is withdrawn, and ordinary writes through
-writable aliases are not comprehensively observed. A complete runtime path
-still requires instruction/data boundary metadata, execution leases, and
-runtime metadata integration for GC, exceptions, stack walking, and
-deoptimization.
-
+Consequently, the current WUGE publication hook is usable only by producers
+that explicitly call it or expose publication through observed protection
+changes. It does not make stock ART JIT safe. Ordinary writes through published
+aliases are not comprehensively observed, direct ART entrypoints do not use a
+generation-aware dispatcher, and ART stack maps, GC, exceptions, stack walking,
+and deoptimization are not adapted. These are correctness requirements, not
+optional optimization work.
 The ART bridge registers a decoder-backed dynamic translator before loading
 ART. It rewrites read-only FS memory operations whose absolute displacement
 falls within one mirrored Bionic TLS pointer slot (offsets 0 through 88) to
@@ -263,12 +231,12 @@ reject publication. Offline native preparation also rejects those direct
 segment-base instructions. Windows integration tests exercise publication,
 execution, syscall dispatch, alias coherence, and fail-closed behavior.
 
-The dynamic translator linearly decodes its instruction range. The experimental
-ART runtime adapter passes ART's `CodeVector` length as the instruction range.
-It has not been built and verified end to end; other producers must supply a
-validated instruction range or equivalent reachability metadata. Do not skip undecodable instruction
-bytes or call them padding: WUGE must know which offsets are instructions
-before it can guarantee that FS/GS or syscall operations were not missed.
+The dynamic translator linearly decodes its instruction range. Stock ART does
+not supply WUGE with a validated instruction-only range. Other producers must
+supply a validated instruction range or equivalent reachability metadata. Do
+not skip undecodable instruction bytes or call them padding: WUGE must know
+which offsets are instructions before it can guarantee that FS/GS or syscall
+operations were not missed.
 
 This is a first runtime translation path, not universal JIT support. It does
 not translate unmodified ART's GS accesses and can reject methods containing
@@ -291,17 +259,16 @@ partially published or stale code, including through aliases and direct
 branches. Old translated code can be reclaimed only after no thread can enter
 it or return into it.
 
-### `art-winand.patch` deprecation
+### ART source patch removal
 
-`art-winand.patch` is deprecated and is no longer applied or required by the
-ART build and artifact validation paths. It modified ART's x86-64 compiler and
-runtime to emit or use WinAnd-specific guest TLS access. Do not add new work
-to that legacy path or make it a dependency of new builds.
+The former ART source patch files have been removed. New builds use the
+unmodified ART runtime from the pinned Android system image; no ART source
+patch is applied or required. Git history retains the old implementation.
 
 ART source revision, artifact checksum, architecture, and compatibility
-validation remain required. The legacy artifact override is rejected. The
-patch file remains in the repository until unmodified ART JIT code passes the
-correctness gates below and its removal is separately reviewed.
+validation remain required for optional stock ART artifact overrides. The
+legacy patched-artifact override is rejected. Removing source patches does not
+mean stock ART JIT has passed the correctness gates below.
 
 ### Dynamic-code implementation phases
 
@@ -315,7 +282,7 @@ correctness gates below and its removal is separately reviewed.
 | 6 | One translator and dispatcher for static and generated code | Partial. Static candidate validation and dynamic publication share the pinned decoder. Dynamic translation handles read-only absolute FS accesses contained within mirrored Bionic TLS slots 0 through 88 using same-length TEB TLS rewriting, and routes dynamic `SYSCALL` traps through the shared Linux syscall gateway. Indexed and RIP-relative accesses, stores, GS operations, and direct FS/GS-base operations are rejected; a generation-aware execution dispatcher and a common static/dynamic rewrite backend remain unsupported |
 | 7 | Generation invalidation and safe translated-code reclamation | Partial. `winand_guest_jit_acquire`/`release` provide an opt-in per-object execution lease and require the identity/generation captured from a prior query, rejecting stale identity after address reuse. `InvokePublishedGuestCode` is a typed RAII call primitive that queries a published range, acquires its current identity, invokes the supplied function pointer, and releases on return or exception. It permits value and `void` returns, and rejects reference returns so the lease cannot end before the result is consumed. A Windows regression executes generated code through this primitive while invalidation waits for the call to finish, and checks stale identity rejection. ART and ELF entrypoints do not use the primitive yet, so direct entry remains unsafe and universal retirement is not implemented |
 | 8 | Runtime metadata adapters, including ART GC and deoptimization | Planned |
-| 9 | Remove the ART-specific patch after unmodified ART passes the gates | Planned |
+| 9 | Remove ART source patch files and build paths | Complete; stock ART JIT correctness gates remain open |
 
 ### Dynamic-code correctness gates
 

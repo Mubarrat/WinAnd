@@ -1,11 +1,9 @@
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
 set(WINAND_PATCHED_ART_DIR "" CACHE PATH
-    "Deprecated and unsupported. Use WINAND_WUGE_ART_DIR or WINAND_UNPATCHED_ART_DIR")
+    "Deprecated and unsupported. Use WINAND_UNPATCHED_ART_DIR")
 set(WINAND_UNPATCHED_ART_DIR "" CACHE PATH
     "Optional pinned unpatched ART artifacts with explicit unpatched-source provenance")
-set(WINAND_WUGE_ART_DIR "" CACHE PATH
-    "Optional pinned ART artifacts with the WUGE runtime publication adapter")
 option(WINAND_FETCH_AOSP_PREBUILTS "Download or stage AOSP libraries and binary plans during the build" ON)
 
 # ANGLE is opt-in until the Android native-window/HWUI path is complete.
@@ -102,12 +100,9 @@ endif()
 
 set(WINAND_AOSP_SYSTEM_IMAGE "" CACHE FILEPATH "Optional local x86-64 system.img; empty downloads current AOSP CI image")
 if(WINAND_PATCHED_ART_DIR)
-    message(FATAL_ERROR "WINAND_PATCHED_ART_DIR is deprecated and unsupported; use WINAND_WUGE_ART_DIR")
+    message(FATAL_ERROR "WINAND_PATCHED_ART_DIR is deprecated and unsupported; use WINAND_UNPATCHED_ART_DIR")
 endif()
-if(WINAND_UNPATCHED_ART_DIR AND WINAND_WUGE_ART_DIR)
-    message(FATAL_ERROR "Select either WINAND_UNPATCHED_ART_DIR or WINAND_WUGE_ART_DIR")
-endif()
-if((WINAND_UNPATCHED_ART_DIR OR WINAND_WUGE_ART_DIR) AND NOT WINAND_FETCH_AOSP_PREBUILTS)
+if(WINAND_UNPATCHED_ART_DIR AND NOT WINAND_FETCH_AOSP_PREBUILTS)
     message(FATAL_ERROR "ART artifact overrides require WINAND_FETCH_AOSP_PREBUILTS=ON")
 endif()
 if(WINAND_FETCH_AOSP_PREBUILTS)
@@ -122,8 +117,3 @@ add_test(NAME winandsys.unpatched_art_validation
     COMMAND "${CMAKE_COMMAND}"
         "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/unpatched-art-validation-test"
         -P "${CMAKE_CURRENT_LIST_DIR}/tests/unpatched_art_validation_test.cmake")
-add_test(NAME winandsys.wuge_art_validation
-    COMMAND "${CMAKE_COMMAND}"
-        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/wuge-art-validation-test"
-        "-DWUGE_PATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/../art-wuge-runtime.patch"
-        -P "${CMAKE_CURRENT_LIST_DIR}/tests/wuge_art_validation_test.cmake")

@@ -65,11 +65,7 @@
 
 namespace {
 
-#if defined(WINAND_HAS_LEGACY_PATCHED_ART)
-constexpr bool kLegacyPatchedArtSupportsCompiledAppOat = true;
-#else
-constexpr bool kLegacyPatchedArtSupportsCompiledAppOat = false;
-#endif
+constexpr bool kStockArtSupportsCompiledAppOat = false;
 
 void RecordDiagnostic(std::wstring event, std::wstring stage, std::wstring severity,
                       std::wstring message, std::wstring module = {}, std::wstring symbol = {}) noexcept {
@@ -2327,17 +2323,6 @@ std::optional<PreparedAppOat> PrepareAppOat(
         L"ANDROID_ART_ROOT=/apex/com.android.art",
         L"WINAND_SYSTEM=" + system.wstring(), L"WINAND_DATA=" + data_root.wstring(),
         L"TMPDIR=/data/local/tmp"
-#if defined(WINAND_HAS_LEGACY_PATCHED_ART)
-        ,
-        // Host env may force GS emission (0) for AOT/JIT emission diffs;
-        // default preserves FS-TLS emission.
-        L"WINAND_ART_EMIT_FS_TLS=" + [&] {
-            wchar_t value[8]{};
-            return ::GetEnvironmentVariableW(L"WINAND_ART_EMIT_FS_TLS", value,
-                                             static_cast<DWORD>(std::size(value))) > 0
-                ? std::wstring(value) : std::wstring(L"1");
-        }()
-#endif
         };
     compiler_arguments.insert(compiler_arguments.end(), compiler_tail.begin(), compiler_tail.end());
     if (::RunWindowsTool(runtime_folder / L"winand_aot_worker.exe", compiler_arguments,
@@ -3026,16 +3011,16 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                         : PrepareAppOat(system, guest->runtime_folder, cache_root, data_root,
                             runtime->app_libraries.apk_paths, false, true);
                     if (startup_app_oat) {
-                        if (kLegacyPatchedArtSupportsCompiledAppOat)
+                        if (kStockArtSupportsCompiledAppOat)
                             libraries.AllowVerifiedAppOat(startup_app_oat->selected_oat);
                         RecordDiagnostic(L"app.oat.cache.hit", L"app.oat.generation", L"information",
-                            kLegacyPatchedArtSupportsCompiledAppOat
+                            kStockArtSupportsCompiledAppOat
                                 ? L"Verified the cached app OAT before ART startup; compiled app methods are enabled."
                                 : L"Verified the cached app OAT; this build uses stock ART, so compiled app "
                                   L"methods remain disabled.",
                             startup_app_oat->selected_oat.wstring());
                         std::fprintf(stderr, "[WinAnd ART] App OAT cache hit; compiled app methods %s.\n",
-                            kLegacyPatchedArtSupportsCompiledAppOat ? "are enabled" : "remain disabled");
+                            kStockArtSupportsCompiledAppOat ? "are enabled" : "remain disabled");
                     } else {
                         runtime->pending_app_oat = PendingAppOat{system, guest->runtime_folder,
                             cache_root, data_root, runtime->app_libraries.apk_paths};
@@ -3070,7 +3055,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     app_identity.target_sdk_version, app_identity.startup_initializers,
                     winand::runtime::ParallelGcThreadCountFromAppConfig(*app_config),
                     gc_collector,
-                    startup_app_oat.has_value() && kLegacyPatchedArtSupportsCompiledAppOat,
+                    startup_app_oat.has_value() && kStockArtSupportsCompiledAppOat,
                     effective_jit, optimization.jit_threshold});
             }
             bool context_created = false;
