@@ -314,7 +314,11 @@ through a current generation, adapt ART metadata, or safely reclaim
 invalidated translations. A per-object execution-lease API now closes admission
 and drains participating executions during invalidation and executable unmap;
 the ART and generic entry paths do not use it yet. ART JIT remains unsafe and
-opt-in. The remaining universal JIT work proceeds through these gates:
+opt-in. Stock ART JIT execution and boot-image code execution are not yet
+verified. ART-specific guest-PC, stack-walking, exception, GC, and deoptimization
+integration is a planned metadata adapter, not a capability supplied by the
+current publication hook. The remaining universal JIT work proceeds through
+these gates:
 
 1. Extend backing identity coverage to every supported shared memory object
    and mapping operation; preserve identity through splits and remaps.

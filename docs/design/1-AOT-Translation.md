@@ -2,6 +2,15 @@
 
 ## Status and scope
 
+WUGE's external goal is universal execution and coherence for Android x86-64
+guest code, whether loaded from ELF or generated or modified at runtime. Static
+ELF preparation is implemented for documented instruction forms; dynamic-code
+translation, publication, invalidation, and execution protection are partial.
+The ART publication hook is a transitional adapter tied to patched ART. The
+ART metadata adapter needed to preserve guest PCs, stack maps, exceptions, GC
+safepoints, and deoptimization is planned. Stock ART JIT execution and boot
+image code execution are not yet verified, so neither is a supported capability.
+
 WinAnd executes x86-64 Android ELF code in a native Windows process. The ELF
 loader resolves imports, performs relocations, and maps executable segments.
 Android and Windows do not have the same syscall ABI or thread segment

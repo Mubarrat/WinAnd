@@ -1,5 +1,13 @@
 # 6. Unified Guest Execution (WUGE)
 
+WUGE's external goal is coherent execution of all supported Android x86-64
+guest code, including code generated or modified at runtime. The current
+implementation is a partial foundation: static ELF translation covers
+documented forms, while dynamic publication and translation cover a narrow
+subset and depend on a transitional patched-ART hook. The ART metadata adapter
+and generation-aware entry dispatcher remain planned work. Stock ART JIT and
+boot-image code execution are not yet verified capabilities.
+
 WinAnd runs Android x86-64 code natively inside a Windows process. The guest
 expects Linux/Bionic thread state: an FS base pointing at the Bionic TCB, a GS
 base for ART's thread pointer, and Linux syscalls. Windows owns the real
