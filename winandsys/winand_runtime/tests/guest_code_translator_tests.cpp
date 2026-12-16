@@ -48,6 +48,51 @@ bool guest_code_raises_unhandled_ud2(void* code) {
     return false;
 }
 
+size_t observed_publication_instruction_length = 0;
+unsigned publication_translator_calls = 0;
+
+int record_publication_instruction_length(void*, void*, size_t length) {
+    observed_publication_instruction_length = length;
+    ++publication_translator_calls;
+    return 0;
+}
+
+void publication_cache_tracks_translated_instruction_prefix() {
+    constexpr size_t page_size = 4096;
+    const int fd = memfd_create("wuge-prefix-coverage", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, page_size) == 0);
+    auto* writable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && executable != MAP_FAILED);
+    std::fill(writable, writable + page_size, 0x90);
+    publication_translator_calls = 0;
+    observed_publication_instruction_length = 0;
+    winand_guest_jit_set_translator(record_publication_instruction_length);
+
+    const auto short_generation = winand_guest_jit_publish_code(executable, 16, 1);
+    require(short_generation != 0 && publication_translator_calls == 1 &&
+            observed_publication_instruction_length == 1);
+    require(winand_guest_jit_publish_code(executable, 16, 1) == short_generation &&
+            publication_translator_calls == 1);
+
+    const auto long_generation = winand_guest_jit_publish_code(executable, 16, 2);
+    require(long_generation != 0 && long_generation != short_generation &&
+            publication_translator_calls == 2 && observed_publication_instruction_length == 1);
+    require(winand_guest_jit_publish_code(executable, 16, 2) == long_generation &&
+            publication_translator_calls == 2);
+
+    require(winand_guest_jit_invalidate(executable, 16) != 0);
+    const auto republished_generation = winand_guest_jit_publish_code(executable, 16, 2);
+    require(republished_generation != 0 && republished_generation != long_generation &&
+            publication_translator_calls == 3 && observed_publication_instruction_length == 2);
+    winand_guest_jit_set_translator(nullptr);
+    require(munmap(writable, page_size) == 0);
+    require(munmap(executable, page_size) == 0);
+    require(close(fd) == 0);
+}
+
 uint32_t test_teb_tls_displacement(uint32_t guest_offset) {
     return guest_offset <= 88 && guest_offset % 8 == 0 ? 0x1500 + guest_offset : 0;
 }
@@ -612,6 +657,7 @@ void invoke_published_guest_code_holds_lease_until_return() {
 } // namespace
 
 int main() {
+    publication_cache_tracks_translated_instruction_prefix();
     translates_exact_art_thread_load_without_shifting_code();
     translates_other_read_only_absolute_tls_operations_without_resizing();
     rejects_unsupported_guest_operations_before_publishing_bytes();
