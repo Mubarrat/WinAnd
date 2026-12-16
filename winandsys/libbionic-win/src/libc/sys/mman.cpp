@@ -505,6 +505,13 @@ rollback:
 }
 
 bool restore_object_writable_aliases(uint64_t object_id) {
+    // Writable protection is shared at the backing-object level by the
+    // current alias registry. Never reopen aliases while any translated code
+    // in the object remains published, even if a caller missed its range
+    // preflight. Page-scoped restoration can relax this whole-object guard.
+    const auto published = published_code_ranges.find(object_id);
+    if (published != published_code_ranges.end() && !published->second.empty())
+        return false;
     bool restored = true;
     for (auto& [base, mapping] : mappings) {
         (void)base;
@@ -1284,6 +1291,10 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
             return map_failure(22);
 
         if (existing->second.jit_backing_object) {
+            if (object_has_published_bytes_outside_range(
+                    existing->second.jit_backing_object,
+                    static_cast<uint64_t>(offset), rounded))
+                return map_failure(16);
             if (!advance_object_generation_for_range(
                     existing->second.jit_backing_object,
                     static_cast<uint64_t>(offset), rounded))
@@ -1656,8 +1667,12 @@ int mprotect(void* address, size_t length, int protection) {
         // alias that remains non-executable still requires explicit invalidation.
         if (mapping->jit_backing_object) {
             uint64_t backing_start = 0;
-            if (!mapping_backing_range(*mapping, start, rounded, backing_start) ||
-                !advance_object_generation_for_range(mapping->jit_backing_object,
+            if (!mapping_backing_range(*mapping, start, rounded, backing_start))
+                return fail(75);
+            if (object_has_published_bytes_outside_range(
+                    mapping->jit_backing_object, backing_start, rounded))
+                return fail(16);
+            if (!advance_object_generation_for_range(mapping->jit_backing_object,
                                                       backing_start, rounded))
                 return fail(errno ? errno : 75);
             if (!restore_object_writable_aliases(mapping->jit_backing_object))
@@ -1716,8 +1731,9 @@ int mprotect(void* address, size_t length, int protection) {
         !generation_invalidated) {
         if (mapping->jit_backing_object) {
             uint64_t backing_start = 0;
-            if (!mapping_backing_range(*mapping, start, rounded, backing_start) ||
-                !advance_object_generation_for_range(mapping->jit_backing_object,
+            if (!mapping_backing_range(*mapping, start, rounded, backing_start))
+                return fail(75);
+            if (!advance_object_generation_for_range(mapping->jit_backing_object,
                                                       backing_start, rounded))
                 return fail(errno ? errno : 75);
         } else {
@@ -1750,8 +1766,12 @@ int msync(void* address, size_t length, int flags) {
     if ((flags & MS_INVALIDATE) && mapping->executable) {
         if (mapping->jit_backing_object) {
             uint64_t backing_start = 0;
-            if (!mapping_backing_range(*mapping, start, rounded, backing_start) ||
-                !advance_object_generation_for_range(mapping->jit_backing_object,
+            if (!mapping_backing_range(*mapping, start, rounded, backing_start))
+                return fail(75);
+            if (object_has_published_bytes_outside_range(
+                    mapping->jit_backing_object, backing_start, rounded))
+                return fail(16);
+            if (!advance_object_generation_for_range(mapping->jit_backing_object,
                                                       backing_start, rounded))
                 return fail(errno ? errno : 75);
             if (!restore_object_writable_aliases(mapping->jit_backing_object))
@@ -1805,8 +1825,12 @@ int madvise(void* address, size_t length, int advice) {
     if (mapping->executable) {
         if (mapping->jit_backing_object) {
             uint64_t backing_start = 0;
-            if (!mapping_backing_range(*mapping, start, rounded, backing_start) ||
-                !advance_object_generation_for_range(mapping->jit_backing_object,
+            if (!mapping_backing_range(*mapping, start, rounded, backing_start))
+                return fail(75);
+            if (object_has_published_bytes_outside_range(
+                    mapping->jit_backing_object, backing_start, rounded))
+                return fail(16);
+            if (!advance_object_generation_for_range(mapping->jit_backing_object,
                                                       backing_start, rounded))
                 return fail(errno ? errno : 75);
             if (!restore_object_writable_aliases(mapping->jit_backing_object))

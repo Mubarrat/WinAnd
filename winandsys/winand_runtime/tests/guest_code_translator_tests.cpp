@@ -387,16 +387,26 @@ void publication_translates_shared_alias_before_exposure() {
     require(executable[0] == 0x64 && executable[9] == 0x65);
     require(winand_guest_jit_query(executable, unsupported_after_supported.size(), &identity) == -1);
 
-    // Publication ranges are inserted by compiler completion order, which
-    // need not match their backing offsets. Both adjacent ranges remain
-    // individually queryable even when their code generations differ.
+    // A partial invalidation is rejected while any other range in the shared
+    // object remains published. After whole-object retirement, adjacent ranges
+    // can be republished with distinct generations.
     writable[1] = 0xc3;
     winand_guest_jit_set_translator(
         winand::guest::TranslatePublishedGuestCodeInPlace);
     require(winand_guest_jit_publish(executable + 1, 1) != 0);
-    require(winand_guest_jit_invalidate(executable, 1) != 0);
+    require(winand_guest_jit_invalidate(executable, 1) == 0);
+    winand_guest_code_identity first_identity{};
+    winand_guest_code_identity second_identity{};
+    require(winand_guest_jit_query(executable, 1, &first_identity) == -1);
+    require(winand_guest_jit_query(executable + 1, 1, &second_identity) == 0);
+    require(winand_guest_jit_invalidate(executable, 2) != 0);
+    require(winand_guest_jit_query(executable, 1, &first_identity) == -1);
+    require(winand_guest_jit_query(executable + 1, 1, &second_identity) == -1);
     writable[0] = 0xc3;
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeInPlace);
     require(winand_guest_jit_publish(executable, 1) != 0);
+    require(winand_guest_jit_publish(executable + 1, 1) != 0);
     winand_guest_jit_set_translator(nullptr);
     require(winand_guest_jit_query(executable, 1, &identity) == 0);
     require(identity.backing_offset == 0);
@@ -450,48 +460,53 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
     require(reinterpret_cast<GuestGetPid>(late_executable_alias)() == getpid());
     winand_guest_jit_set_translator(nullptr);
 
-    // ART invalidates each newly allocated method range before writing it.
-    // Advancing the shared object's generation must preserve the first method.
-    require(winand_guest_jit_invalidate(executable + second_method_offset, code.size()) != 0);
+    // The current alias protector reopens writable views at object scope.
+    // Reject a method-sized invalidation while other code in the same object
+    // remains published, then retire the complete published page.
+    require(winand_guest_jit_invalidate(executable + second_method_offset,
+                                       code.size()) == 0);
+    winand_guest_code_identity first_identity{};
+    winand_guest_code_identity second_identity{};
+    winand_guest_code_identity identity{};
+    require(winand_guest_jit_query(executable, code.size(), &first_identity) == 0);
+    require(winand_guest_jit_query(executable + second_method_offset,
+                                   code.size(), &second_identity) == 0);
+    require(reinterpret_cast<GuestGetPid>(executable)() == getpid() &&
+            reinterpret_cast<GuestGetPid>(executable + second_method_offset)() == getpid());
+    require(winand_guest_jit_invalidate(executable, page_size) != 0);
+    require(winand_guest_jit_query(executable, code.size(), &first_identity) == -1);
+    require(winand_guest_jit_query(executable + second_method_offset,
+                                   code.size(), &second_identity) == -1);
     std::copy(code.begin(), code.end(), writable + second_method_offset);
+    std::copy(code.begin(), code.end(), writable);
     winand_guest_jit_set_translator(
         winand::guest::TranslatePublishedGuestCodeInPlace);
-    auto second_generation = winand_guest_jit_publish(
-        executable + second_method_offset, code.size());
+    auto second_generation = winand_guest_jit_publish(executable, page_size);
     require(second_generation != 0 && second_generation != generation &&
             executable[second_method_offset + 5] == 0x0f &&
             executable[second_method_offset + 6] == 0x0b);
     winand_guest_jit_set_translator(nullptr);
     winand_guest_code_identity combined_identity{};
-    require(winand_guest_jit_query(executable, code.size() * 2, &combined_identity) == -1);
+    require(winand_guest_jit_query(executable, code.size() * 2, &combined_identity) == 0 &&
+            combined_identity.object_generation == second_generation);
 
-    // Invalidating only SYSCALL's second byte must retire the two-byte trap
-    // registration too, so this address can be translated and published again.
-    require(winand_guest_jit_invalidate(executable + second_method_offset + 6, 1) != 0);
-    std::copy(code.begin(), code.end(), writable + second_method_offset);
+    // A one-byte invalidation may not reopen the writable alias while the
+    // rest of the translated page remains published.
+    require(winand_guest_jit_invalidate(executable + second_method_offset + 6, 1) == 0);
+    // A late executable view can reuse the complete translated backing
+    // without attempting to translate already rewritten instructions again.
     winand_guest_jit_set_translator(
         winand::guest::TranslatePublishedGuestCodeInPlace);
-    const auto partial_republication =
-        winand_guest_jit_publish(executable + second_method_offset, code.size());
-    require(partial_republication != 0 &&
-            partial_republication != second_generation &&
-            executable[second_method_offset + 5] == 0x0f &&
-            executable[second_method_offset + 6] == 0x0b);
-    // A late executable view can cover adjacent spans published at different
-    // times. It must reuse the complete translated backing without attempting
-    // to translate already rewritten instructions again.
     require(mprotect(mixed_generation_mprotect_alias, page_size,
                      PROT_READ | PROT_EXEC) == 0);
-    require(reinterpret_cast<GuestGetPid>(mixed_generation_mprotect_alias)() == getpid());
-    require(reinterpret_cast<GuestGetPid>(mixed_generation_mprotect_alias +
-                                          second_method_offset)() == getpid());
+    require(!guest_code_raises_unhandled_ud2(mixed_generation_mprotect_alias));
+    require(!guest_code_raises_unhandled_ud2(mixed_generation_mprotect_alias +
+                                              second_method_offset));
     winand_guest_jit_set_translator(nullptr);
-    second_generation = partial_republication;
-    require(winand_guest_jit_query(executable, code.size() * 2, &combined_identity) == -1);
+    require(winand_guest_jit_query(executable, code.size() * 2, &combined_identity) == 0);
 
-    // A disjoint method remains callable while another method repeatedly
-    // advances the shared backing generation. Trap lookup must observe each
-    // generation and its trap registration as one consistent snapshot.
+    // Identity queries must observe only complete published generations while
+    // the writer invalidates and republishes the backing object.
     std::atomic<bool> reader_ready{false};
     std::atomic<bool> stop_reader{false};
     std::atomic<bool> reader_failed{false};
@@ -502,8 +517,8 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
         while (!stop_reader.load(std::memory_order_acquire)) {
             winand_guest_code_identity identity{};
             if (winand_guest_jit_query(executable + second_method_offset,
-                                       code.size(), &identity) != 0 ||
-                reinterpret_cast<GuestGetPid>(executable + second_method_offset)() != getpid()) {
+                                       code.size(), &identity) == 0 &&
+                (!identity.object_id || !identity.object_generation)) {
                 reader_failed.store(true, std::memory_order_release);
                 break;
             }
@@ -511,9 +526,11 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
     });
     while (!reader_ready.load(std::memory_order_acquire)) std::this_thread::yield();
     for (unsigned iteration = 0; iteration < 128; ++iteration) {
-        require(winand_guest_jit_invalidate(executable, code.size()) != 0);
+        require(winand_guest_jit_invalidate(executable, page_size) != 0);
         std::copy(code.begin(), code.end(), writable);
-        require(winand_guest_jit_publish(executable, code.size()) != 0);
+        std::copy(code.begin(), code.end(), writable + second_method_offset);
+        second_generation = winand_guest_jit_publish(executable, page_size);
+        require(second_generation != 0);
     }
     stop_reader.store(true, std::memory_order_release);
     reader.join();
@@ -522,13 +539,11 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
     require(winand_guest_jit_generation(
         executable + second_method_offset, code.size()) != 0);
 
-    winand_guest_code_identity first_identity{};
-    winand_guest_code_identity second_identity{};
     require(winand_guest_jit_query(executable, code.size(), &first_identity) == 0);
     require(winand_guest_jit_query(executable + second_method_offset,
                                    code.size(), &second_identity) == 0);
     require(first_identity.object_id == second_identity.object_id &&
-            first_identity.object_generation != second_identity.object_generation &&
+            first_identity.object_generation == second_identity.object_generation &&
             second_identity.object_generation == second_generation);
 
     require(reinterpret_cast<GuestGetPid>(executable)() == getpid());
@@ -541,21 +556,26 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
     require(reinterpret_cast<GuestGetPid>(mixed_generation_mprotect_alias +
                                           second_method_offset)() == getpid());
 
-    // Reuse of one method withdraws only that range. The disjoint published
-    // method remains callable at the advanced object generation.
-    require(winand_guest_jit_invalidate(executable, code.size()) != 0);
+    // A method-sized invalidation cannot expose a page that still contains
+    // another published method for writes.
+    require(winand_guest_jit_invalidate(executable, code.size()) == 0);
+    require(reinterpret_cast<GuestGetPid>(executable)() == getpid() &&
+            reinterpret_cast<GuestGetPid>(executable + second_method_offset)() == getpid());
+    require(winand_guest_jit_invalidate(executable, page_size) != 0);
     require(guest_code_raises_unhandled_ud2(executable));
+    require(guest_code_raises_unhandled_ud2(executable + second_method_offset));
     require(guest_code_raises_unhandled_ud2(executable_alias));
     require(guest_code_raises_unhandled_ud2(late_executable_alias));
     require(guest_code_raises_unhandled_ud2(late_mprotect_alias));
     require(winand_guest_jit_query(executable, code.size(), &first_identity) == -1);
     require(winand_guest_jit_query(executable + second_method_offset,
-                                   code.size(), &second_identity) == 0);
+                                   code.size(), &second_identity) == -1);
     constexpr std::array<uint8_t, 6> replacement{0xb8, 42, 0, 0, 0, 0xc3};
     std::copy(replacement.begin(), replacement.end(), writable);
+    std::copy(code.begin(), code.end(), writable + second_method_offset);
     winand_guest_jit_set_translator(
         winand::guest::TranslatePublishedGuestCodeInPlace);
-    require(winand_guest_jit_publish(executable, replacement.size()) != 0);
+    require(winand_guest_jit_publish(executable, page_size) != 0);
     winand_guest_jit_set_translator(nullptr);
     using GuestConstant = int (*)();
     require(reinterpret_cast<GuestConstant>(executable)() == 42);
@@ -568,11 +588,13 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
     require(winand_guest_jit_query(executable, replacement.size(), &first_identity) == 0);
     require(winand_guest_jit_query(executable + second_method_offset,
                                    code.size(), &second_identity) == 0);
-    require(first_identity.object_generation != second_identity.object_generation);
+    require(first_identity.object_generation == second_identity.object_generation);
 
     require(winand_guest_jit_invalidate(executable + second_method_offset,
-                                        code.size()) != 0);
-    winand_guest_code_identity identity{};
+                                        code.size()) == 0);
+    require(winand_guest_jit_query(executable + second_method_offset,
+                                   code.size(), &identity) == 0);
+    require(winand_guest_jit_invalidate(executable, page_size) != 0);
     require(winand_guest_jit_query(executable + second_method_offset,
                                    code.size(), &identity) == -1);
     require(guest_code_raises_unhandled_ud2(executable + second_method_offset));

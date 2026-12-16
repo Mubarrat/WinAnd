@@ -162,9 +162,14 @@ object ID, byte offset, and code-range generation only when the complete
 requested range belongs to one translated and published span. Executable
 aliases report the same range generation.
 The explicit JIT publish and invalidate operations advance the mapping-level
-execution epoch, withdraw only overlapping published bytes, and retain the
-original range generations of unaffected spans. Newly published code receives
-a new range generation. A query spanning multiple range generations fails.
+execution epoch. Invalidation succeeds only when its range covers every
+published span in the backing object. The current writable-alias protection
+is tracked at object scope, so a partial invalidation returns `EBUSY` while
+other spans remain published; reopening any writable alias then could modify
+those spans. Page-scoped alias transactions are needed before method-sized
+invalidation can be supported. After whole-object invalidation, newly
+published code receives a new range generation. A query spanning multiple
+range generations fails.
 Mapping-topology changes, such as partial unmap or remap growth/move, also
 advance the mapping-level epoch while retaining unchanged published backing
 bytes; shrinking a mapping preserves the epoch because its surviving bytes do
@@ -179,13 +184,13 @@ published range; a partially covered boundary page remains writable because
 unrelated allocator metadata can share it. New writable aliases of an already
 published object are rejected. This page-granularity fallback does not prevent
 writes to published bytes that share a writable boundary page, so it is not a
-complete atomic publication barrier. Explicit range invalidation
-withdraws that range, advances the mapping-level epoch, and then restores the
-previous write permissions. Unchanged published ranges remain queryable at
-their existing range generations. An `mprotect` transition on an actively
-executable view that drops execute and grants write also withdraws the object
-and restores its aliases before changing protections; a writable alias that
-does not itself execute remains blocked while another view is published. The
+complete atomic publication barrier. Explicit invalidation withdraws all of
+the object's published spans before restoring the previous write permissions.
+An invalidation that would leave any published span behind fails closed. An
+`mprotect` transition on an actively executable view that drops execute and
+grants write also requires invalidating all published spans in the object
+before restoring aliases; a writable alias that does not itself execute
+remains blocked while another view is published. The
 No ART source adapter calls these publication APIs in the stock runtime. The
 AOSP JIT uses a dual-mapped code cache: `JitMemoryRegion::CommitCode` writes a
 method through a writable alias and returns the executable alias, while
@@ -278,7 +283,7 @@ mean stock ART JIT has passed the correctness gates below.
 | 2 | Static ELF and prepared-code syscall/FS/GS translation | Implemented for supported instruction forms |
 | 3 | Executable mapping generations | Partial. Selected mapping and protection changes are tracked; ordinary writes through writable aliases are not observed |
 | 4 | Backing-object identity across mappings and aliases | Partial. WinAnd-owned IDs cover mappings and shared file-backed aliases; private mappings are distinct. The query API exposes object ID, offset, and code-range generation for one executable mapping range |
-| 5 | Observable code publication and invalidation | Partial. Explicit JIT hooks advance the mapping-level epoch while preserving unchanged published range generations; `mprotect` translates new code or reuses an already published range for a late executable alias. Queries authorize only translated backing ranges. Mapping transitions without an exact code range can still invalidate the whole object, ordinary stores through aliases are not observed, and generic producer synchronization is not implemented |
+| 5 | Observable code publication and invalidation | Partial. Explicit JIT hooks advance the mapping-level epoch; because writable-alias protection is object-scoped, invalidation must cover every published span or it fails closed with `EBUSY`. `mprotect` translates new code or reuses an already published range for a late executable alias. Queries authorize only translated backing ranges. Mapping transitions without an exact code range can still invalidate the whole object, ordinary stores through aliases are not observed, and generic producer synchronization is not implemented |
 | 6 | One translator and dispatcher for static and generated code | Partial. Static candidate validation and dynamic publication share the pinned decoder. Dynamic translation handles read-only absolute FS accesses contained within mirrored Bionic TLS slots 0 through 88 using same-length TEB TLS rewriting, and routes dynamic `SYSCALL` traps through the shared Linux syscall gateway. Indexed and RIP-relative accesses, stores, GS operations, and direct FS/GS-base operations are rejected; a generation-aware execution dispatcher and a common static/dynamic rewrite backend remain unsupported |
 | 7 | Generation invalidation and safe translated-code reclamation | Partial. `winand_guest_jit_acquire`/`release` provide an opt-in per-object execution lease and require the identity/generation captured from a prior query, rejecting stale identity after address reuse. `InvokePublishedGuestCode` is a typed RAII call primitive that queries a published range, acquires its current identity, invokes the supplied function pointer, and releases on return or exception. It permits value and `void` returns, and rejects reference returns so the lease cannot end before the result is consumed. A Windows regression executes generated code through this primitive while invalidation waits for the call to finish, and checks stale identity rejection. ART and ELF entrypoints do not use the primitive yet, so direct entry remains unsafe and universal retirement is not implemented |
 | 8 | Runtime metadata adapters, including ART GC and deoptimization | Planned |

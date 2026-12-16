@@ -246,13 +246,17 @@ publication and invalidation notifications, and provides a validated query
 for an executable range's process-local backing ID, offset, and code-range
 generation. Queries authorize only a complete backing span that has passed
 through the translator; executable aliases share that span's generation.
-Explicit JIT invalidation advances the mapping-level execution epoch and
-withdraws only overlapping published bytes. Unaffected spans keep their
-original range generations, and newly published spans receive a new generation.
-A query spanning multiple range generations fails. Other mapping transitions
-without an exact publication range advance the mapping epoch while preserving
-unchanged ranges when they only alter mapping topology; transitions that can
-change bytes still invalidate the affected range or whole object. Removing
+Explicit JIT invalidation advances the mapping-level execution epoch. Because
+the current writable-alias protector operates at backing-object scope,
+invalidation must cover all published spans in that object; a partial request
+fails closed with `EBUSY` while any span would remain published. Page-scoped
+alias transactions are required before method-sized invalidation can safely
+reopen writes. After whole-object invalidation, newly published spans receive
+a new generation. A query spanning multiple range generations fails. Other
+mapping transitions without an exact publication range advance the mapping
+epoch while preserving unchanged ranges when they only alter mapping topology;
+transitions that can change bytes still invalidate the affected range or whole
+object. Removing
 part of a mapping retires trap entries for the removed guest addresses while
 keeping unchanged backing bytes published; partial unmap and remap growth/move
 advance the mapping epoch, while shrink keeps it because the surviving bytes
