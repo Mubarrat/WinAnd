@@ -19,8 +19,11 @@ struct DynamicTranslation final {
 // at most one pointer-sized slot and retain a fixed disp32 encoding. The FS
 // prefix and displacement are rewritten to the equivalent Windows GS:TEB TLS
 // address without changing instruction length. SYSCALL is replaced with UD2
-// and recorded for the shared guest syscall gateway. Other FS/GS forms,
-// stores, and segment-base instructions fail closed.
+// and recorded for the shared guest syscall gateway. Guest GS memory accesses,
+// other FS forms, stores, and segment-base instructions fail closed. Correct
+// GS translation requires relocated code plus branch fixups, guest-PC/ART
+// metadata updates, and dispatch through the translated entry; rewriting the
+// segment prefix in place would access the Windows TEB and corrupt semantics.
 DynamicTranslation TranslatePublishedGuestCode(std::span<const uint8_t> code,
                                                 GuestFsSlotResolver resolve_slot);
 

@@ -224,6 +224,29 @@ void rejects_unsupported_guest_operations_before_publishing_bytes() {
     });
 }
 
+void rejects_guest_gs_without_partially_translating_the_code_range() {
+    // The first instruction is a supported FS slot load. The second is a GS
+    // load whose semantics require a guest GS base, not the host TEB. The
+    // current in-place publisher cannot grow code or update ART PC metadata,
+    // so the complete range must fail atomically instead of partially
+    // rewriting the FS instruction.
+    std::array<uint8_t, 19> code{
+        0x64, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00,
+        0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00,
+        0xc3};
+    const auto original = code;
+    require(winand::guest::TranslatePublishedGuestCodeInPlace(
+        code.data(), code.data(), code.size()) != 0);
+    require(code == original);
+
+    constexpr std::array<uint8_t, 9> gs_store{
+        0x65, 0x48, 0x89, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00};
+    require_rejected([&] {
+        (void)winand::guest::TranslatePublishedGuestCode(
+            gs_store, test_teb_tls_displacement);
+    });
+}
+
 void dynamic_syscalls_are_rewritten_and_reported_to_the_publication_layer() {
     constexpr std::array<uint8_t, 8> code{
         0xb8, 39, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3};
@@ -285,6 +308,27 @@ void translated_instruction_reads_current_windows_thread_slot() {
     using ReadByte = uint32_t (*)();
     require(reinterpret_cast<ReadByte>(byte_load_code)() == 0xde);
     require(VirtualFree(byte_load_code, 0, MEM_RELEASE));
+
+    // A length-preserving FS-to-TEB rewrite must not disturb the compared
+    // register or the flags produced by the original CMP.
+    std::array<uint8_t, 26> compare_and_return_equal{
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x64, 0x48, 0x3b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00,
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3};
+    std::memcpy(compare_and_return_equal.data() + 2, &expected, sizeof(expected));
+    const auto compare_translated = winand::guest::TranslatePublishedGuestCode(
+        compare_and_return_equal, resolve_live_bionic_slot);
+    auto* compare_code = static_cast<uint8_t*>(VirtualAlloc(
+        nullptr, compare_translated.bytes.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    require(compare_code != nullptr);
+    std::copy(compare_translated.bytes.begin(), compare_translated.bytes.end(), compare_code);
+    require(VirtualProtect(compare_code, compare_translated.bytes.size(),
+                           PAGE_EXECUTE_READ, &old_protection));
+    require(FlushInstructionCache(GetCurrentProcess(), compare_code,
+                                  compare_translated.bytes.size()));
+    using CompareGuestSlot = uint32_t (*)();
+    require(reinterpret_cast<CompareGuestSlot>(compare_code)() == 1);
+    require(VirtualFree(compare_code, 0, MEM_RELEASE));
     winand_set_guest_gs_base(previous_gs);
     require(VirtualFree(executable, 0, MEM_RELEASE));
 }
@@ -661,6 +705,7 @@ int main() {
     translates_exact_art_thread_load_without_shifting_code();
     translates_other_read_only_absolute_tls_operations_without_resizing();
     rejects_unsupported_guest_operations_before_publishing_bytes();
+    rejects_guest_gs_without_partially_translating_the_code_range();
     dynamic_syscalls_are_rewritten_and_reported_to_the_publication_layer();
     translated_instruction_reads_current_windows_thread_slot();
     publication_translates_shared_alias_before_exposure();
