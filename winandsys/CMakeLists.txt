@@ -1,7 +1,9 @@
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
 set(WINAND_PATCHED_ART_DIR "" CACHE PATH
-    "Optional WinAnd ART artifact directory containing libart.so, dex2oat, checksums, and provenance")
+    "Optional legacy patched ART artifacts containing libart.so, dex2oat, checksums, and provenance")
+set(WINAND_UNPATCHED_ART_DIR "" CACHE PATH
+    "Optional pinned unpatched ART artifacts with explicit unpatched-source provenance")
 option(WINAND_FETCH_AOSP_PREBUILTS "Download or stage AOSP libraries and binary plans during the build" ON)
 
 # ANGLE is opt-in until the Android native-window/HWUI path is complete.
@@ -97,8 +99,11 @@ if(MSVC)
 endif()
 
 set(WINAND_AOSP_SYSTEM_IMAGE "" CACHE FILEPATH "Optional local x86-64 system.img; empty downloads current AOSP CI image")
-if(WINAND_PATCHED_ART_DIR AND NOT WINAND_FETCH_AOSP_PREBUILTS)
-    message(FATAL_ERROR "WINAND_PATCHED_ART_DIR requires WINAND_FETCH_AOSP_PREBUILTS=ON")
+if(WINAND_PATCHED_ART_DIR AND WINAND_UNPATCHED_ART_DIR)
+    message(FATAL_ERROR "Select either WINAND_PATCHED_ART_DIR or WINAND_UNPATCHED_ART_DIR")
+endif()
+if((WINAND_PATCHED_ART_DIR OR WINAND_UNPATCHED_ART_DIR) AND NOT WINAND_FETCH_AOSP_PREBUILTS)
+    message(FATAL_ERROR "ART artifact overrides require WINAND_FETCH_AOSP_PREBUILTS=ON")
 endif()
 if(WINAND_FETCH_AOSP_PREBUILTS)
     include(cmake/FetchAospPrebuilts.cmake)
@@ -108,6 +113,10 @@ add_test(NAME winandsys.native_plan_cache
     COMMAND "${CMAKE_COMMAND}"
         "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/native-plan-cache-test"
         -P "${CMAKE_CURRENT_LIST_DIR}/tests/native_plan_cache_test.cmake")
+add_test(NAME winandsys.unpatched_art_validation
+    COMMAND "${CMAKE_COMMAND}"
+        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/unpatched-art-validation-test"
+        -P "${CMAKE_CURRENT_LIST_DIR}/tests/unpatched_art_validation_test.cmake")
 add_test(NAME winandsys.patched_art_validation
     COMMAND "${CMAKE_COMMAND}"
         "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/patched-art-validation-test"

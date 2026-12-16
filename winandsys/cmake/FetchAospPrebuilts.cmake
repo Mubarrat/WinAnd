@@ -55,42 +55,50 @@ if(WINAND_AOSP_IMAGE_NOTICES AND (NOT EXISTS "${WINAND_AOSP_IMAGE_NOTICES}" OR
    IS_DIRECTORY "${WINAND_AOSP_IMAGE_NOTICES}"))
     message(FATAL_ERROR "WINAND_AOSP_IMAGE_NOTICES must refer to a notices file")
 endif()
-set(aosp_patched_art_arguments "")
-set(aosp_patched_art_dependencies "")
-if(WINAND_PATCHED_ART_DIR)
-    get_filename_component(WINAND_PATCHED_ART_DIR "${WINAND_PATCHED_ART_DIR}" ABSOLUTE)
+set(aosp_art_override_arguments "")
+set(aosp_art_override_dependencies "")
+set(aosp_art_dir "")
+set(aosp_art_validator "")
+if(WINAND_UNPATCHED_ART_DIR)
+    get_filename_component(aosp_art_dir "${WINAND_UNPATCHED_ART_DIR}" ABSOLUTE)
+    set(aosp_art_validator "${CMAKE_CURRENT_LIST_DIR}/ValidateUnpatchedArt.cmake")
+    set(aosp_art_override_arguments "-DUNPATCHED_ART_LIBRARY=${aosp_art_dir}/libart.so")
+    message(STATUS "Using pinned unpatched ART artifacts")
+elseif(WINAND_PATCHED_ART_DIR)
+    get_filename_component(aosp_art_dir "${WINAND_PATCHED_ART_DIR}" ABSOLUTE)
+    set(aosp_art_validator "${CMAKE_CURRENT_LIST_DIR}/ValidatePatchedArt.cmake")
     execute_process(COMMAND "${CMAKE_COMMAND}"
-        "-DART_DIR=${WINAND_PATCHED_ART_DIR}"
+        "-DART_DIR=${aosp_art_dir}"
         "-DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/../../art-winand.patch"
-        -P "${CMAKE_CURRENT_LIST_DIR}/ValidatePatchedArt.cmake"
+        -P "${aosp_art_validator}"
         RESULT_VARIABLE validation_result)
     if(NOT validation_result EQUAL 0)
         message(FATAL_ERROR "WINAND_PATCHED_ART_DIR failed provenance, checksum, or ELF validation")
     endif()
-    set(aosp_patched_art_library "${WINAND_PATCHED_ART_DIR}/libart.so")
-    set(aosp_patched_art_arguments "-DPATCHED_ART_LIBRARY=${aosp_patched_art_library}")
-    set(aosp_patched_art_dependencies "${aosp_patched_art_library}")
+    set(aosp_art_override_arguments "-DPATCHED_ART_LIBRARY=${aosp_art_dir}/libart.so")
+    message(STATUS "Using legacy patched ART artifacts")
+endif()
+if(aosp_art_dir)
+    if(WINAND_UNPATCHED_ART_DIR)
+        execute_process(COMMAND "${CMAKE_COMMAND}"
+            "-DART_DIR=${aosp_art_dir}" -P "${aosp_art_validator}"
+            RESULT_VARIABLE validation_result)
+        if(NOT validation_result EQUAL 0)
+            message(FATAL_ERROR "WINAND_UNPATCHED_ART_DIR failed provenance, checksum, or ELF validation")
+        endif()
+    endif()
+    set(aosp_art_override_dependencies "${aosp_art_dir}/libart.so")
     set(aosp_linux_tools "${CMAKE_CURRENT_BINARY_DIR}/aosp-tools/linux-x86")
     file(MAKE_DIRECTORY "${aosp_linux_tools}")
-    file(COPY_FILE "${WINAND_PATCHED_ART_DIR}/dex2oat" "${aosp_linux_tools}/dex2oat"
-        ONLY_IF_DIFFERENT)
-    file(COPY_FILE "${WINAND_PATCHED_ART_DIR}/BUILD-METADATA.txt"
-        "${aosp_linux_tools}/BUILD-METADATA.txt" ONLY_IF_DIFFERENT)
-    file(COPY_FILE "${WINAND_PATCHED_ART_DIR}/SHA256SUMS"
-        "${aosp_linux_tools}/SHA256SUMS" ONLY_IF_DIFFERENT)
-    file(COPY_FILE "${WINAND_PATCHED_ART_DIR}/AOSP-ART-LICENSE"
-        "${aosp_linux_tools}/AOSP-ART-LICENSE" ONLY_IF_DIFFERENT)
-    file(COPY_FILE "${WINAND_PATCHED_ART_DIR}/AOSP-ART-NOTICE"
-        "${aosp_linux_tools}/AOSP-ART-NOTICE" ONLY_IF_DIFFERENT)
+    foreach(artifact IN ITEMS dex2oat BUILD-METADATA.txt SHA256SUMS AOSP-ART-LICENSE AOSP-ART-NOTICE)
+        file(COPY_FILE "${aosp_art_dir}/${artifact}" "${aosp_linux_tools}/${artifact}" ONLY_IF_DIFFERENT)
+    endforeach()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_LIST_DIR}/../../art-winand.patch"
-        "${WINAND_PATCHED_ART_DIR}/libart.so"
-        "${WINAND_PATCHED_ART_DIR}/dex2oat"
-        "${WINAND_PATCHED_ART_DIR}/BUILD-METADATA.txt"
-        "${WINAND_PATCHED_ART_DIR}/SHA256SUMS"
-        "${WINAND_PATCHED_ART_DIR}/AOSP-ART-LICENSE"
-        "${WINAND_PATCHED_ART_DIR}/AOSP-ART-NOTICE")
-    message(STATUS "Using patched ART; Linux dex2oat is staged at ${aosp_linux_tools}/dex2oat for WSL use")
+        "${aosp_art_dir}/libart.so" "${aosp_art_dir}/dex2oat"
+        "${aosp_art_dir}/BUILD-METADATA.txt" "${aosp_art_dir}/SHA256SUMS"
+        "${aosp_art_dir}/AOSP-ART-LICENSE" "${aosp_art_dir}/AOSP-ART-NOTICE"
+        "${CMAKE_CURRENT_LIST_DIR}/ValidatePatchedArt.cmake"
+        "${CMAKE_CURRENT_LIST_DIR}/ValidateUnpatchedArt.cmake")
 endif()
 option(WINAND_AOSP_PREPARE_NATIVE "Prepare and verify native AOT artifacts while staging AOSP" ON)
 set(WINAND_FIPS_LAYOUT_DIR "" CACHE PATH "Matching BoringCrypto layouts named by original ELF SHA-256")
@@ -199,7 +207,7 @@ add_custom_command(
         "-DOBJDUMP=${WINAND_FS_OBJDUMP}"
         "-DNATIVE_PREP=$<TARGET_FILE:winand_native_prep>"
         "-DFIPS_LAYOUT_DIR=${WINAND_FIPS_LAYOUT_DIR}"
-        ${aosp_patched_art_arguments}
+        ${aosp_art_override_arguments}
         -P "${aosp_script}"
     COMMAND "${CMAKE_COMMAND}" -E touch "${aosp_stamp}"
     DEPENDS winand_unpack_system winand_native_prep "${aosp_image_dependency}" "${aosp_script}" "${aosp_input}"
@@ -209,8 +217,9 @@ add_custom_command(
         "${CMAKE_CURRENT_LIST_DIR}/AospProcessRetry.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/RestoreBootVdexAliases.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/ValidatePatchedArt.cmake"
+        "${CMAKE_CURRENT_LIST_DIR}/ValidateUnpatchedArt.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/RemoveAospReparsePoints.ps1"
-        ${WINAND_AOSP_IMAGE_NOTICES} ${aosp_patched_art_dependencies} ${aosp_native_dependencies}
+        ${WINAND_AOSP_IMAGE_NOTICES} ${aosp_art_override_dependencies} ${aosp_native_dependencies}
         "${aosp_erofs_tools_SOURCE_DIR}/fsck.erofs.exe" "${aosp_tools}/7zr.exe" "${aosp_tools}/7z2606-x64.exe"
     COMMENT "Staging x86-64 AOSP framework libraries and ART APEX"
     USES_TERMINAL

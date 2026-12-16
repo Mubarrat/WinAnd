@@ -210,6 +210,20 @@ The patched ART build offers a separate opt-in app JIT path. Enabling JIT alone
 would not eliminate cold class-loading time because compilation is triggered
 after methods become hot.
 
+### Unpatched ART artifact input
+
+CMake accepts an optional WINAND_UNPATCHED_ART_DIR containing libart.so,
+the Linux-host dex2oat, checksums, notices, and BUILD-METADATA.txt.
+Metadata must identify the pinned ART base and AOSP manifest and declare
+art_source_state=unpatched. The validator rejects patch-hash metadata and
+checks both files' recorded SHA-256 values and x86-64 ELF headers. The staging
+step substitutes that libart.so and stages its matching host tool. The
+legacy WINAND_PATCHED_ART_DIR remains available and mutually exclusive.
+These hashes and metadata detect mismatches and accidental changes. They are
+not a publisher signature and do not prove the ART source was actually built
+without modifications. Unpatched ART JIT compatibility remains unverified and
+the patch build workflow and validation remain in place.
+
 ### ART source patch for direct TLS emission
 
 > **Deprecated transitional mechanism.** `art-winand.patch` is retained for
