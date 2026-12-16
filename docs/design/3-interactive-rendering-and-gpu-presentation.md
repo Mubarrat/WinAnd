@@ -334,10 +334,13 @@ target architecture.
 - [x] The Breezy DevTools click/hover gate launches `SearchActivity`, checks a
   changed software-frame fingerprint, and observes a newer Choreographer
   `doFrame`. The 8-test focused rendering/input/ANGLE set passes.
-- [ ] Pass full CTest. The latest full run excluding only
-  `art_jit_execution` passed 64/64 tests, including `winand.cli`; the JIT
-  execution gate still times out after dispatching input and opening
-  `SearchActivity` without observing a compiled-method marker.
+- [ ] Pass full CTest. The latest full run passed 71/76 tests. Software
+  interaction and ANGLE resize pass; ANGLE interaction fails before confirming
+  dispatch and the updated frame. JIT reaches compiled app methods and its
+  execution marker but faults in `libart.so` during Activity construction
+  before the first frame. The AOT test renders a frame and then sees an ART
+  access violation. `binder_services` fails the Android 17 WindowSession
+  out-parameter assertion; Binder source was not changed for this work.
 - [ ] Add remaining focused tests for input ordering/coalescing, pointer
   capture cancellation, wheel axes, key repeat/up state, UTF-16/IME commit,
   frame-request wakeups, and frame ownership across resize and shutdown.

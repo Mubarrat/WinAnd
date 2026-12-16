@@ -17,6 +17,8 @@
 #include "elf_bundle.h"
 #include "elf_image.h"
 #include "guest_fips.h"
+#include "prepared_syscall_plan.h"
+#include "prepared_tls_plan.h"
 #include "encoding.h"
 #include "package_file.h"
 #include "config.h"
@@ -276,56 +278,7 @@ struct OriginalElf {
     }
 };
 
-constexpr size_t tls_record_size_v2 = 115;
-// WATLS003 appends anchor_fixup (offset 115) and flags (offset 116).
-constexpr size_t tls_record_size_v3 = 117;
-constexpr size_t max_tls_records = 256 * 1024 * 1024 / 64;
-
-std::vector<winand::elf::Image::PreparedTlsPatch> ReadTlsRecords(std::span<const char> payload,
-                                                                  bool anchor_plan) {
-    const size_t tls_record_size = anchor_plan ? tls_record_size_v3 : tls_record_size_v2;
-    const auto count = payload.size() / tls_record_size;
-    std::vector<winand::elf::Image::PreparedTlsPatch> result;
-    result.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        const auto* record = reinterpret_cast<const unsigned char*>(payload.data() + i * tls_record_size);
-        const auto read64 = [](const unsigned char* p) {
-            uint64_t value = 0;
-            for (unsigned j = 0; j < 8; ++j) value |= uint64_t{p[j]} << (j * 8);
-            return value;
-        };
-        const auto length = record[17], thunk_size = record[18];
-        if (record[16] > 1 || length < 5 || length > 15 || thunk_size > 64)
-            throw std::runtime_error("Invalid prepared TLS template record");
-        winand::elf::Image::PreparedTlsPatch patch{};
-        patch.address = read64(record);
-        patch.thunk_address = read64(record + 8);
-        patch.fs = record[16] != 0;
-        patch.expected_size = length;
-        patch.replacement_size = length;
-        patch.thunk_size = thunk_size;
-        patch.index_offset = record[19];
-        patch.slot_offset = record[20];
-        if (anchor_plan) {
-            patch.anchor = (record[116] & 0x01) != 0;
-            patch.anchor_offset = record[115];
-            if (patch.anchor && !patch.anchor_offset)
-                throw std::runtime_error("Invalid prepared TLS anchor record");
-        }
-        std::memcpy(patch.expected.data(), record + 21, length);
-        std::memcpy(patch.replacement.data(), record + 36, length);
-        std::memcpy(patch.thunk.data(), record + 51, thunk_size);
-        result.push_back(std::move(patch));
-    }
-    return result;
-}
-
-struct PackedTlsPlan {
-    TranslationSites sites;
-    std::vector<winand::elf::Image::PreparedTlsPatch> patches;
-};
-
-std::optional<PackedTlsPlan> ReadPackedTls(const std::filesystem::path& path,
+std::optional<winand::runtime::PackedTlsPlan> ReadPackedTls(const std::filesystem::path& path,
     const OriginalElf& original) {
     auto sidecar = [&](const wchar_t* suffix) {
         auto result = path;
@@ -335,60 +288,19 @@ std::optional<PackedTlsPlan> ReadPackedTls(const std::filesystem::path& path,
     const auto binary = sidecar(L".winand-tls.bin");
     if (!std::filesystem::exists(binary)) return {};
     const MappedPlan file(binary);
-    const auto bytes = file.bytes();
-    constexpr size_t hash_offset = 16, hash_size = 32;
-    // WATLS002/WATLS003 are self-contained: source ELF digest, translated
-    // executable digest, and payload digest. No JSON planner manifests are
-    // needed. v3 records carry the TEB-anchor fields (see ReadTlsRecords).
-    constexpr size_t header_size = hash_offset + 3 * hash_size;
-    const bool anchor_plan = bytes.size() >= 8 && std::memcmp(bytes.data(), "WATLS003", 8) == 0;
-    if (bytes.size() < header_size ||
-        (!anchor_plan && std::memcmp(bytes.data(), "WATLS002", 8)))
-        throw std::runtime_error("Invalid packed guest TLS header");
-    const size_t tls_record_size = anchor_plan ? tls_record_size_v3 : tls_record_size_v2;
-    // A Windows x86-64 build is little endian. Copy unaligned fields explicitly.
-    uint32_t count{}, syscall_count{};
-    std::memcpy(&count, bytes.data() + 8, sizeof(count));
-    std::memcpy(&syscall_count, bytes.data() + 12, sizeof(syscall_count));
-    const auto payload = bytes.subspan(header_size);
-    const auto record_bytes = static_cast<size_t>(count) * tls_record_size;
-    if (count > max_tls_records || syscall_count > max_tls_records ||
-        record_bytes > payload.size() ||
-        payload.size() - record_bytes != static_cast<size_t>(syscall_count) * sizeof(uint64_t))
-        throw std::runtime_error("Invalid packed guest TLS payload size");
-    const auto expected_hash = [&](size_t index) {
-        constexpr wchar_t digits[] = L"0123456789abcdef";
-        std::wstring result;
-        result.reserve(hash_size * 2);
-        for (const unsigned char byte : bytes.subspan(hash_offset + index * hash_size, hash_size)) {
-            result += digits[byte >> 4];
-            result += digits[byte & 15];
-        }
-        return result;
-    };
-    if (original.Digest() != expected_hash(0) || TranslationDigest(payload) != expected_hash(2))
-        throw std::runtime_error("Packed guest TLS source or payload digest mismatch");
-    PackedTlsPlan result;
     const auto parse_started = plan_timings ? PlanClock::now() : PlanClock::time_point{};
-    result.patches = ReadTlsRecords(payload.first(record_bytes), anchor_plan);
-    if (plan_timings) plan_timings->parse += PlanClock::now() - parse_started;
-    for (const auto& patch : result.patches)
-        (patch.fs ? result.sites.fs : result.sites.gs).push_back(patch.address);
-    result.sites.syscalls.resize(syscall_count);
-    if (syscall_count)
-        std::memcpy(result.sites.syscalls.data(), payload.data() + record_bytes,
-                    static_cast<size_t>(syscall_count) * sizeof(uint64_t));
-    // Verify the separately prepared syscall image against the source and
-    // digest embedded in this binary plan. The binary carries its own list of
-    // patch addresses, so no JSON syscall manifest is consulted.
+    const auto hash_before = plan_timings ? plan_timings->hash : PlanClock::duration{};
     auto executable = sidecar(L".winand-syscalls.elf");
-    if (std::filesystem::exists(executable)) {
-        const MappedPlan image(executable);
-        if (image.bytes().size() != original.bytes.size() ||
-            TranslationDigest(image.bytes()) != expected_hash(1))
-            throw std::runtime_error("Packed AOT syscall image digest mismatch");
-    } else if (expected_hash(1) != original.Digest()) {
-        throw std::runtime_error("Packed AOT empty syscall image digest mismatch");
+    std::optional<MappedPlan> translated;
+    if (std::filesystem::exists(executable)) translated.emplace(executable);
+    auto result = winand::runtime::ParsePackedTlsPlan(
+        file.bytes(), original.bytes,
+        translated ? std::optional<std::span<const char>>(translated->bytes()) : std::nullopt,
+        plan_timings ? &plan_timings->hash : nullptr);
+    if (plan_timings) {
+        const auto elapsed = PlanClock::now() - parse_started;
+        const auto hashed = plan_timings->hash - hash_before;
+        if (elapsed >= hashed) plan_timings->parse += elapsed - hashed;
     }
     return result;
 }
@@ -400,7 +312,6 @@ winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
     std::optional<winand::PackageFile>& prepared, std::span<const char>& executable,
     std::vector<uint64_t>& sites, std::vector<winand::elf::Image::FusedSyscallSite>& fused) {
     using Encoding = winand::elf::Image::SyscallEncoding;
-    const auto original = source.bytes;
     auto plan_path = path;
     plan_path += L".winand-syscalls.bin";
     auto image_path = path;
@@ -411,107 +322,15 @@ winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
         return Encoding::original;
     }
     const MappedPlan plan(plan_path);
-    const auto bytes = plan.bytes();
-    constexpr size_t header_size = 120, record_size = 24;
-    if (bytes.size() < header_size || std::memcmp(bytes.data(), "WASYSP01", 8) != 0)
-        throw std::runtime_error("Invalid prepared guest syscall binary plan");
-    const auto read_u32 = [&](size_t offset) {
-        uint32_t value{};
-        std::memcpy(&value, bytes.data() + offset, sizeof(value));
-        return value;
-    };
-    const auto version = read_u32(8), flags = read_u32(12);
-    const auto standalone_count = read_u32(16), fused_count = read_u32(20);
-    const size_t total_records = static_cast<size_t>(standalone_count) + fused_count;
-    if (version != 1 || (flags & ~1u) || standalone_count > 1000000 || fused_count > 1000000 ||
-        total_records > (bytes.size() - header_size) / record_size ||
-        bytes.size() != header_size + total_records * record_size)
-        throw std::runtime_error("Invalid prepared guest syscall binary plan counts");
-    const auto hash_hex = [&](size_t offset) {
-        constexpr wchar_t digits[] = L"0123456789abcdef";
-        std::wstring result;
-        result.reserve(64);
-        for (const unsigned char byte : bytes.subspan(offset, 32)) {
-            result += digits[byte >> 4];
-            result += digits[byte & 15];
-        }
-        return result;
-    };
-    if (source.Digest() != hash_hex(24))
-        throw std::runtime_error("Prepared guest syscall plan does not match the original ELF");
-    const bool has_records = standalone_count || fused_count;
-    if (has_records) {
-        prepared.emplace(image_path);
-        executable = prepared->bytes();
-    } else {
-        if (std::filesystem::exists(image_path))
-            throw std::runtime_error("Unexpected prepared guest syscall image for an empty plan");
-        if (hash_hex(88) != source.Digest())
-            throw std::runtime_error("Prepared guest syscall image failed integrity verification");
-        return Encoding::prepared;
-    }
-    if (executable.size() != original.size() || TranslationDigest(executable) != hash_hex(88))
-        throw std::runtime_error("Prepared guest syscall image failed integrity verification");
-    std::vector<std::pair<size_t, size_t>> ranges;
-    ranges.reserve(static_cast<size_t>(standalone_count) + fused_count);
-    std::vector<uint64_t> parsed_standalone;
-    parsed_standalone.reserve(standalone_count);
-    fused.reserve(fused_count);
-    uint32_t parsed_fused_count = 0;
-    uint64_t previous_address = 0;
-    for (size_t i = 0; i < total_records; ++i) {
-        const size_t offset = header_size + i * record_size;
-        uint64_t address{}, file_offset{};
-        uint32_t number{};
-        uint8_t is_fused{}, size{};
-        std::memcpy(&address, bytes.data() + offset, 8);
-        std::memcpy(&file_offset, bytes.data() + offset + 8, 8);
-        std::memcpy(&number, bytes.data() + offset + 16, 4);
-        std::memcpy(&is_fused, bytes.data() + offset + 20, 1);
-        std::memcpy(&size, bytes.data() + offset + 21, 1);
-        uint16_t reserved{};
-        std::memcpy(&reserved, bytes.data() + offset + 22, 2);
-        const bool is_fused_record = is_fused != 0;
-        const size_t expected_size = is_fused_record ? 7 : 2;
-        if (is_fused > 1 || size != expected_size || reserved || (i && address <= previous_address) ||
-            file_offset > original.size() || expected_size > original.size() - static_cast<size_t>(file_offset))
-            throw std::runtime_error("Invalid prepared guest syscall record");
-        previous_address = address;
-        const auto at = static_cast<size_t>(file_offset);
-        const size_t instruction_offset = is_fused_record ? 5 : 0;
-        if ((is_fused_record && (static_cast<unsigned char>(original[at]) != 0xb8 ||
-                                static_cast<unsigned char>(executable[at]) != 0xb8 ||
-                                std::memcmp(original.data() + at, executable.data() + at, 5) != 0 ||
-                                std::memcmp(original.data() + at + 1, &number, sizeof(number)) != 0)) ||
-            (!is_fused_record && number != 0) ||
-            static_cast<unsigned char>(original[at + instruction_offset]) != 0x0f ||
-            static_cast<unsigned char>(original[at + instruction_offset + 1]) != 0x05 ||
-            static_cast<unsigned char>(executable[at + instruction_offset]) != 0x0f ||
-            static_cast<unsigned char>(executable[at + instruction_offset + 1]) != 0x0b)
-            throw std::runtime_error("Unexpected prepared guest syscall instruction change");
-        ranges.emplace_back(at, at + expected_size);
-        if (is_fused_record) {
-            fused.push_back({address, number});
-            ++parsed_fused_count;
-        }
-        else parsed_standalone.push_back(address);
-    }
-    if (parsed_standalone.size() != standalone_count || parsed_fused_count != fused_count)
-        throw std::runtime_error("Prepared guest syscall record counts disagree with the binary plan");
-    std::sort(ranges.begin(), ranges.end());
-    size_t previous = 0;
-    for (const auto [start, end] : ranges) {
-        if (start < previous || std::memcmp(original.data() + previous, executable.data() + previous, start - previous) != 0)
-            throw std::runtime_error("Unexpected prepared guest syscall image change");
-        previous = end;
-    }
-    if (std::memcmp(original.data() + previous, executable.data() + previous, original.size() - previous) != 0)
-        throw std::runtime_error("Unexpected prepared guest syscall image change");
-    std::sort(parsed_standalone.begin(), parsed_standalone.end());
-    if (!sites.empty() && sites != parsed_standalone)
-        throw std::runtime_error("Prepared guest syscall sites disagree with the translation plan");
-    sites = std::move(parsed_standalone);
-    return Encoding::prepared;
+    if (std::filesystem::exists(image_path)) prepared.emplace(image_path);
+    const auto translated = prepared
+        ? std::optional<std::span<const char>>(prepared->bytes()) : std::nullopt;
+    auto parsed = winand::runtime::ParsePreparedSyscallPlan(
+        plan.bytes(), source.bytes, translated, sites);
+    executable = prepared ? prepared->bytes() : source.bytes;
+    sites = std::move(parsed.sites);
+    fused = std::move(parsed.fused_sites);
+    return parsed.encoding;
 }
 
 std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
@@ -1736,7 +1555,9 @@ private:
             TranslationSites sites;
             std::vector<winand::elf::Image::PreparedTlsPatch> tls;
             if (auto packed = missing_ ? std::nullopt : ReadPackedTls(path, original)) {
-                sites = std::move(packed->sites);
+                sites.gs = std::move(packed->gs_sites);
+                sites.fs = std::move(packed->fs_sites);
+                sites.syscalls = std::move(packed->syscall_sites);
                 tls = std::move(packed->patches);
             } else if (!missing_) {
                 auto binary_plan = path;

@@ -12,10 +12,13 @@
 
 #include <Windows.h>
 #include <intrin.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
 #include <string_view>
 #include <thread>
@@ -1306,6 +1309,16 @@ int wuge_mprotect_jit_translator(void* executable_code, void* writable_alias, si
     return 0;
 }
 
+int wuge_instruction_prefix_jit_translator(void* executable_code, void* writable_alias,
+                                           size_t length) {
+    require(executable_code != nullptr && writable_alias != nullptr && length == 4096);
+    auto* source = static_cast<const unsigned char*>(executable_code);
+    auto* destination = static_cast<unsigned char*>(writable_alias);
+    require(source[0] == 0xcc && destination[0] == 0xcc);
+    destination[0] = 0x90;
+    return 0;
+}
+
 int wuge_mprotect_mutating_failure_jit_translator(void*, void* writable_alias, size_t length) {
     require(writable_alias != nullptr && length == 4096);
     static_cast<unsigned char*>(writable_alias)[0] = 0x55;
@@ -1322,10 +1335,13 @@ void wuge_jit_publication_invalidates_executable_aliases() {
         PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
     auto* executable_alias = static_cast<unsigned char*>(mmap(nullptr, length,
         PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    auto* unrelated_writable = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, static_cast<int64_t>(length * 2)));
     auto* unrelated = static_cast<unsigned char*>(mmap(nullptr, length,
         PROT_READ | PROT_EXEC, MAP_SHARED, fd, static_cast<int64_t>(length * 2)));
     require(writable != MAP_FAILED && executable != MAP_FAILED &&
-        executable_alias != MAP_FAILED && unrelated != MAP_FAILED);
+        executable_alias != MAP_FAILED && unrelated_writable != MAP_FAILED &&
+        unrelated != MAP_FAILED);
 
     winand_guest_code_identity executable_identity{};
     require(winand_guest_jit_query(executable, length, &executable_identity) == -1 &&
@@ -1363,6 +1379,12 @@ void wuge_jit_publication_invalidates_executable_aliases() {
     MEMORY_BASIC_INFORMATION write_view_protection{};
     require(VirtualQuery(writable, &write_view_protection, sizeof(write_view_protection)) != 0 &&
         write_view_protection.Protect == PAGE_READONLY);
+    MEMORY_BASIC_INFORMATION unrelated_write_protection{};
+    require(VirtualQuery(unrelated_writable, &unrelated_write_protection,
+        sizeof(unrelated_write_protection)) != 0 &&
+        unrelated_write_protection.Protect == PAGE_READWRITE);
+    unrelated_writable[0] = 0x6d;
+    require(unrelated[0] == 0x6d);
     const auto write_upgrade = mprotect(writable, length, PROT_READ | PROT_WRITE);
     if (write_upgrade != -1)
         std::fprintf(stderr, "published writable alias mprotect returned %d\n", write_upgrade);
@@ -1417,6 +1439,7 @@ void wuge_jit_publication_invalidates_executable_aliases() {
     require(munmap(writable, length) == 0);
     require(munmap(executable, length) == 0);
     require(munmap(executable_alias, length) == 0);
+    require(munmap(unrelated_writable, length) == 0);
     require(munmap(unrelated, length) == 0);
     require(close(fd) == 0);
     winand_guest_jit_set_translator(nullptr);
@@ -1432,6 +1455,198 @@ void wuge_jit_publication_requires_a_translator() {
     winand_guest_code_identity identity{};
     require(winand_guest_jit_query(code, length, &identity) == -1);
     require(munmap(code, length) == 0);
+}
+
+void wuge_jit_publication_translates_only_instruction_prefix() {
+    constexpr size_t instruction_length = 4096;
+    constexpr size_t allocation_length = 8192;
+    const int fd = memfd_create("wuge-code-and-literals", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, static_cast<int64_t>(allocation_length)) == 0);
+    auto* writable = static_cast<unsigned char*>(mmap(nullptr, allocation_length,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<unsigned char*>(mmap(nullptr, allocation_length,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && executable != MAP_FAILED);
+    std::memset(writable, 0x90, instruction_length);
+    writable[0] = 0xcc;
+    // Literal data is not an instruction stream and deliberately contains
+    // bytes that the x86 decoder rejects.
+    std::memset(writable + instruction_length, 0x0f, allocation_length - instruction_length);
+    winand_guest_jit_set_translator(wuge_instruction_prefix_jit_translator);
+    const auto generation = winand_guest_jit_publish_code(
+        executable, allocation_length, instruction_length);
+    require(generation != 0 && executable[0] == 0x90);
+    require(std::all_of(executable + instruction_length, executable + allocation_length,
+        [](unsigned char value) { return value == 0x0f; }));
+    winand_guest_code_identity identity{};
+    require(winand_guest_jit_query(executable, allocation_length, &identity) == 0 &&
+        identity.object_generation == generation);
+    require(winand_guest_jit_query(executable + instruction_length,
+        allocation_length - instruction_length, &identity) == 0 &&
+        identity.object_generation == generation);
+    require(winand_guest_jit_invalidate(executable + instruction_length, 1) != 0);
+    require(winand_guest_jit_query(executable, allocation_length, &identity) == -1);
+    require(munmap(writable, allocation_length) == 0);
+    require(munmap(executable, allocation_length) == 0);
+    require(close(fd) == 0);
+    winand_guest_jit_set_translator(nullptr);
+}
+
+void wuge_jit_execution_leases_drain_before_invalidation() {
+    constexpr size_t length = 4096;
+    constexpr size_t entry_offset = 16;
+    constexpr size_t function_size = 37;
+    const int fd = memfd_create("wuge-execution-lease", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, static_cast<int64_t>(length)) == 0);
+    auto* writable = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && executable != MAP_FAILED);
+    std::memset(writable, 0x90, length);
+    writable[0] = 0xcc;
+
+    // This published x64 function marks its entry, then waits on a flag in
+    // host test memory. Invalidation must stay blocked while the function is
+    // actually executing under its acquired code lease.
+    std::array<unsigned char, function_size> function{
+        0x48, 0xb8,                         // movabs rax, &entered
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0xc7, 0x00, 0x01, 0, 0, 0,         // mov dword ptr [rax], 1
+        0x48, 0xb8,                         // movabs rax, &continue_execution
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0x83, 0x38, 0x00,                   // wait: cmp dword ptr [rax], 0
+        0x74, 0xfb,                         // je wait
+        0xb8, 0x2a, 0x00, 0x00, 0x00,     // mov eax, 42
+        0xc3};                              // ret
+    std::atomic<uint32_t> entered = 0;
+    std::atomic<uint32_t> continue_execution = 0;
+    const auto store_pointer = [&function](size_t offset, const void* value) {
+        const auto pointer = reinterpret_cast<uintptr_t>(value);
+        std::memcpy(function.data() + offset, &pointer, sizeof(pointer));
+    };
+    store_pointer(2, &entered);
+    store_pointer(18, &continue_execution);
+    std::memcpy(writable + entry_offset, function.data(), function.size());
+
+    winand_guest_jit_set_translator(wuge_instruction_prefix_jit_translator);
+    require(winand_guest_jit_publish_code(executable, length, length) != 0);
+
+    winand_guest_code_identity identity{};
+    auto* entry = executable + entry_offset;
+    require(winand_guest_jit_query(entry, function_size, &identity) == 0);
+    const auto published_identity = identity;
+    std::atomic<int> execution_acquire_result = -1;
+    std::atomic<bool> execution_acquire_finished = false;
+    std::atomic<uint32_t> function_result = 0;
+    using WaitFunction = uint32_t (*)();
+    std::thread executor([&] {
+        winand_guest_code_lease execution_lease{};
+        const int result = winand_guest_jit_acquire(
+            entry, function_size, &published_identity, &execution_lease);
+        execution_acquire_result.store(result, std::memory_order_release);
+        execution_acquire_finished.store(true, std::memory_order_release);
+        if (result != 0) return;
+        const auto function_pointer = reinterpret_cast<WaitFunction>(entry);
+        function_result.store(function_pointer(), std::memory_order_release);
+        winand_guest_jit_release(&execution_lease);
+    });
+    while (entered.load(std::memory_order_acquire) == 0 &&
+           !(execution_acquire_finished.load(std::memory_order_acquire) &&
+             execution_acquire_result.load(std::memory_order_acquire) != 0))
+        std::this_thread::yield();
+    require(execution_acquire_result.load(std::memory_order_acquire) == 0 &&
+        entered.load(std::memory_order_acquire) == 1);
+
+    std::atomic<bool> invalidation_started = false;
+    std::atomic<bool> invalidation_finished = false;
+    uint64_t invalidation_generation = 0;
+    std::thread invalidator([&] {
+        invalidation_started.store(true, std::memory_order_release);
+        invalidation_generation = winand_guest_jit_invalidate(entry, function_size);
+        invalidation_finished.store(true, std::memory_order_release);
+    });
+    while (!invalidation_started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    require(!invalidation_finished.load(std::memory_order_acquire));
+
+    std::atomic<bool> acquisition_started = false;
+    std::atomic<bool> acquisition_finished = false;
+    int acquisition_result = 0;
+    winand_guest_code_lease racing_lease{};
+    std::thread acquirer([&] {
+        acquisition_started.store(true, std::memory_order_release);
+        do {
+            acquisition_result = winand_guest_jit_acquire(
+                entry, function_size, &published_identity, &racing_lease);
+            if (acquisition_result == 0) {
+                winand_guest_jit_release(&racing_lease);
+                std::this_thread::yield();
+            }
+        } while (acquisition_result == 0);
+        acquisition_finished.store(true, std::memory_order_release);
+    });
+    while (!acquisition_started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    require(!acquisition_finished.load(std::memory_order_acquire));
+
+    continue_execution.store(1, std::memory_order_release);
+    executor.join();
+    invalidator.join();
+    acquirer.join();
+    require(function_result.load(std::memory_order_acquire) == 42 &&
+        invalidation_finished.load(std::memory_order_acquire) &&
+        invalidation_generation != 0 && acquisition_finished.load(std::memory_order_acquire) &&
+        acquisition_result == -1 && racing_lease.opaque == nullptr);
+    require(winand_guest_jit_query(entry, function_size, &identity) == -1);
+    winand_guest_code_lease stale_lease{};
+    require(winand_guest_jit_acquire(executable, 16, &published_identity, &stale_lease) == -1 &&
+        stale_lease.opaque == nullptr);
+
+    winand_guest_jit_release(&racing_lease);
+
+    writable[0] = 0xcc;
+    require(winand_guest_jit_publish_code(executable, length, length) != 0);
+    winand_guest_code_identity replacement_identity{};
+    require(winand_guest_jit_query(executable, 16, &replacement_identity) == 0 &&
+        replacement_identity.object_generation != published_identity.object_generation);
+    require(winand_guest_jit_acquire(executable, 16, &published_identity, &stale_lease) == -1 &&
+        stale_lease.opaque == nullptr);
+    winand_guest_code_lease unmap_lease{};
+    require(winand_guest_jit_acquire(executable, 16, &replacement_identity, &unmap_lease) == 0);
+    std::atomic<bool> unmap_started = false;
+    std::atomic<bool> unmap_finished = false;
+    int unmap_result = -1;
+    std::thread unmapper([&] {
+        unmap_started.store(true, std::memory_order_release);
+        unmap_result = munmap(executable, length);
+        unmap_finished.store(true, std::memory_order_release);
+    });
+    while (!unmap_started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    require(!unmap_finished.load(std::memory_order_acquire));
+    winand_guest_jit_release(&unmap_lease);
+    unmapper.join();
+    require(unmap_finished.load(std::memory_order_acquire) && unmap_result == 0);
+
+    require(munmap(writable, length) == 0);
+    require(close(fd) == 0);
+    winand_guest_jit_set_translator(nullptr);
+}
+
+void wuge_map_32bit_returns_an_address_below_4gb() {
+    constexpr size_t length = 4096;
+    constexpr int map_32bit = 0x40;
+    auto* mapping = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | map_32bit, -1, 0));
+    require(mapping != MAP_FAILED && mapping != nullptr);
+    const auto begin = reinterpret_cast<uintptr_t>(mapping);
+    constexpr uintptr_t limit = uintptr_t{4} * 1024 * 1024 * 1024;
+    require(begin < limit && length <= limit - begin);
+    require(munmap(mapping, length) == 0);
 }
 
 void wuge_mprotect_publishes_translated_code() {
@@ -1563,16 +1778,19 @@ static void guest_pthread_guard_size_round_trips_without_rounding() {
 }
 
 int main(int argc, char** argv) {
+    _set_error_mode(_OUT_TO_STDERR);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     if (argc == 2 && std::string_view(argv[1]) == "--assert-child") __assert2(__FILE__, __LINE__, __func__, "intentional test failure");
     if (argc == 2 && std::string_view(argv[1]) == "--wuge-jit-identity") {
         wuge_fixed_mapping_transition_advances_generation();
         wuge_jit_publication_requires_a_translator();
         wuge_jit_publication_invalidates_executable_aliases();
+        wuge_jit_publication_translates_only_instruction_prefix();
+        wuge_jit_execution_leases_drain_before_invalidation();
+        wuge_map_32bit_returns_an_address_below_4gb();
         wuge_mprotect_publishes_translated_code();
         return 0;
     }
-    _set_error_mode(_OUT_TO_STDERR);
-    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #ifdef _DEBUG
     _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_DEBUG);
 #endif
@@ -1605,6 +1823,9 @@ int main(int argc, char** argv) {
     wuge_fixed_mapping_transition_advances_generation();
     wuge_jit_publication_requires_a_translator();
     wuge_jit_publication_invalidates_executable_aliases();
+    wuge_jit_publication_translates_only_instruction_prefix();
+    wuge_jit_execution_leases_drain_before_invalidation();
+    wuge_map_32bit_returns_an_address_below_4gb();
     wuge_mprotect_publishes_translated_code();
     wuge_shadow_pc_maps_thunk_to_guest_site();
     translated_gs_threads_start_with_an_independent_base();

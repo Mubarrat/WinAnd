@@ -858,6 +858,13 @@ void ArtStartup(const std::filesystem::path& adapter, const std::filesystem::pat
     }
     const auto threads = Items(session.Call(L"threads"),{L"threads"});
     Check(std::any_of(threads.begin(),threads.end(),[&](const auto& item) { return item.number({L"id"}) == java && item.string({L"name"}).value_or(L"").starts_with(L"Java: "); }),"Managed thread in same DAP endpoint");
+    const auto raw_threads = Items(session.Call(L"winand/javaThreads"), {L"threads"});
+    Check(!raw_threads.empty(), "LLDB backend exposes raw ART Java threads");
+    const auto main_thread = std::find_if(raw_threads.begin(), raw_threads.end(),
+        [](const auto& item) { return item.string({L"name"}) == L"main"; });
+    Check(main_thread != raw_threads.end(), "ART main thread is available through JDWP");
+    (void)Items(session.Call(L"winand/javaStack",
+        {{L"threadId", Text(String(*main_thread, {L"id"}))}}), {L"frames"});
     session.Call(L"stackTrace",Thread(java)); session.Call(L"continue",Thread(java)); session.Finish();
 }
 
@@ -958,7 +965,7 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
         const auto launch_started = std::chrono::steady_clock::now();
         Object launch_arguments{{L"program", Text(std::filesystem::absolute(program).wstring())},
             {L"noDebug", Value{!attach_debugger}}, {L"stopOnEntry", Value{false}},
-            {L"mixedDebug", Value{false}}};
+            {L"mixedDebug", Value{attach_debugger}}};
         Object launch_environment;
         wchar_t verbose_oat[2]{};
         if (::GetEnvironmentVariableW(L"WINAND_ART_VERBOSE_OAT", verbose_oat,
@@ -1014,18 +1021,71 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                 std::string detail = jit_execution
                     ? "Timed out waiting for a JIT-compiled app method and the first Activity frame."
                     : "Timed out waiting for runtime event 'app.frame.rendered'.";
+                const auto capture_path = std::filesystem::temp_directory_path() /
+                    (L"winand-dap-session-" + std::to_wstring(::GetCurrentProcessId()) + L"-" +
+                     std::to_wstring(::GetTickCount64()) + L".json");
+                try {
+                    const auto runtime_capture = session.Call(L"winand/diagnostics");
+                    const auto& runtime_events = Items(runtime_capture, {L"events"});
+                    const auto first_failure = std::find_if(runtime_events.begin(),
+                        runtime_events.end(), [](const Value& item) {
+                            return String(item, {L"severity"}) == L"error";
+                        });
+                    Object capture_fields{
+                        {L"protocolVersion", Value{1.0}},
+                        {L"processId", Value{pid}},
+                        {L"events", Field(runtime_capture, {L"events"})},
+                        {L"output", Text(output)},
+                    };
+                    if (first_failure != runtime_events.end())
+                        capture_fields.emplace(L"firstFailure", *first_failure);
+                    std::ofstream capture_file(capture_path, std::ios::binary | std::ios::trunc);
+                    if (!capture_file) throw std::runtime_error("could not create diagnostic capture");
+                    const auto serialized_capture = Value{std::move(capture_fields)}.serialize(0);
+                    capture_file << winand::encode_text(serialized_capture, winand::Encoding::Utf8);
+                    if (!capture_file) throw std::runtime_error("could not write diagnostic capture");
+                    detail += "\nSaved WinAnd diagnostic capture: " +
+                        winand::encode_text(capture_path.wstring(), winand::Encoding::Utf8);
+                } catch (const std::exception& failure) {
+                    detail += "\nCould not save WinAnd diagnostic capture: ";
+                    detail += failure.what();
+                }
                 if (attach_debugger || jit_execution) {
                     try {
-                        session.Call(L"pause");
-                        Value stop_event;
-                        for (;;) {
-                            stop_event = session.NextEvent(30s);
-                            const auto event_name = String(stop_event, {L"event"});
-                            if (event_name == L"stopped") break;
-                            if (event_name == L"exited" || event_name == L"terminated")
-                                throw std::runtime_error("Target exited while collecting startup stacks");
+                        bool java_stack_collected = false;
+                        if (attach_debugger) {
+                            const auto threads = Items(session.Call(L"winand/javaThreads"),
+                                {L"threads"});
+                            for (const auto& item : threads) {
+                                const auto name = String(item, {L"name"});
+                                if (name != L"main") continue;
+                                session.Call(L"winand/suspendJava");
+                                const auto frames = Items(session.Call(L"winand/javaStack",
+                                    {{L"threadId", Text(String(item, {L"id"}))}}), {L"frames"});
+                                detail += "\nART Java thread " +
+                                    winand::encode_text(name, winand::Encoding::Utf8) + ":";
+                                for (size_t index = 0;
+                                     index < (std::min)(frames.size(), size_t{64}); ++index) {
+                                    detail += "\n  " + winand::encode_text(
+                                        String(frames[index], {L"name"}), winand::Encoding::Utf8);
+                                }
+                                java_stack_collected = true;
+                                break;
+                            }
                         }
-                        const auto stopped_thread = Number(stop_event, {L"body", L"threadId"});
+                        double stopped_thread = 0;
+                        if (!java_stack_collected) {
+                            session.Call(L"pause");
+                            Value stop_event;
+                            for (;;) {
+                                stop_event = session.NextEvent(30s);
+                                const auto event_name = String(stop_event, {L"event"});
+                                if (event_name == L"stopped") break;
+                                if (event_name == L"exited" || event_name == L"terminated")
+                                    throw std::runtime_error("Target exited while collecting startup stacks");
+                            }
+                            stopped_thread = Number(stop_event, {L"body", L"threadId"});
+                        }
                         const auto diagnostics = Items(session.Call(L"winand/diagnostics"), {L"events"});
                         detail += "\nWinAnd diagnostics:";
                         for (const auto& diagnostic : diagnostics) {
@@ -1034,18 +1094,22 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                                 String(diagnostic, {L"stage"}) + L"] " +
                                 String(diagnostic, {L"message"}), winand::Encoding::Utf8);
                         }
-                        const auto threads = Items(session.Call(L"threads"), {L"threads"});
-                        for (const auto& item : threads) {
-                            const auto thread = Number(item, {L"id"});
-                            const auto frames = Items(session.Call(L"stackTrace",
-                                {{L"threadId", Value{thread}}}), {L"stackFrames"});
-                            detail += "\nthread " + std::to_string(static_cast<unsigned long long>(thread)) +
-                                (thread == stopped_thread ? " (paused)" : "") + ":";
-                            for (size_t index = 0; index < (std::min)(frames.size(), size_t{12}); ++index) {
-                                detail += "\n  " + winand::encode_text(String(frames[index], {L"name"}),
-                                    winand::Encoding::Utf8) + " @ " +
-                                    winand::encode_text(String(frames[index], {L"instructionPointerReference"}),
-                                    winand::Encoding::Utf8);
+                        if (!java_stack_collected) {
+                            const auto threads = Items(session.Call(L"threads"), {L"threads"});
+                            for (const auto& item : threads) {
+                                const auto thread = Number(item, {L"id"});
+                                const auto frames = Items(session.Call(L"stackTrace",
+                                    {{L"threadId", Value{thread}}}), {L"stackFrames"});
+                                detail += "\nthread " + std::to_string(static_cast<unsigned long long>(thread)) +
+                                    (thread == stopped_thread ? " (paused)" : "") +
+                                    ": " + winand::encode_text(String(item, {L"name"}),
+                                        winand::Encoding::Utf8);
+                                for (size_t index = 0; index < (std::min)(frames.size(), size_t{12}); ++index) {
+                                    detail += "\n  " + winand::encode_text(String(frames[index], {L"name"}),
+                                        winand::Encoding::Utf8) + " @ " +
+                                        winand::encode_text(String(frames[index], {L"instructionPointerReference"}),
+                                        winand::Encoding::Utf8);
+                                }
                             }
                         }
                     } catch (const std::exception& failure) {

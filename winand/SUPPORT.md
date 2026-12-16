@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | DevTools verifies Breezy Activity startup, the software fallback, the location-search interaction, and Android hover dispatch. With GPU mode and the pinned ANGLE package, HWUI renders directly into the host D3D11 composition swap-chain buffer. `art_first_frame`, `art_hwui_interaction` and `art_hwui_resize` pass, reporting zero pixel readbacks and checking the new frame dimensions. This host-backed EGL client-buffer surface is not the complete Android SurfaceControl/BLAST/BufferQueue path; native Android `InputChannel`, normal attached ViewRootImpl lifecycle, IME composition, and broad input remain incomplete. Patched ART can enable app JIT; compiled JIT method execution remains unverified end to end. |
+| Android compatibility | The ART startup debugger gate passes. Software and JIT first-frame runs are intermittent. The latest JIT run reaches compiled app methods and the execution marker, then faults in `libart.so` during Activity construction before its first frame. An AOT run rendered a first frame before a later ART access violation. The latest full CTest run passed 71/76: `binder_services`, `art_first_frame`, `art_jit_execution`, `art_aot_first_frame`, and `art_hwui_interaction` failed. The Binder failure is in the Android 17 WindowSession out-parameter assertion and was left untouched. Software interaction and ANGLE resize pass; the latest ANGLE interaction gate failed. The host-backed EGL client-buffer surface is not the complete Android SurfaceControl/BLAST/BufferQueue path; native Android `InputChannel`, normal attached ViewRootImpl lifecycle, IME composition, and broad input remain incomplete. Patched ART JIT is not verified end to end. |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. `app build` prepares and embeds supported x86-64 APK libraries; packaged startup verifies and loads them through the ELF loader. Direct `app run` does not prepare APK native plans on demand |
 
 ## Release CRT packaging
@@ -129,8 +129,10 @@ for parallel system typeface initialization. The ART source patch now reports
 after an app-loader
 method returns through the interpreter-to-compiled bridge, including
 managed-to-managed JIT dispatch. The DevTools gate requires that marker and
-confirmed Android input dispatch. The updated patched ART binary still needs
-to be rebuilt and tested end to end. `WINAND_ART_VERBOSE_JIT=1` requests ART's
+confirmed Android input dispatch. The patched ART binary matches the current
+source patch, but the latest JIT run faults in `libart.so` during Activity
+construction before first-frame and input verification complete.
+`WINAND_ART_VERBOSE_JIT=1` requests ART's
 verbose JIT logs; the current Windows log bridge did not expose compiler VLOG
 messages in the earlier run.
 
@@ -158,6 +160,13 @@ The runtime memory-maps and validates these binary records. It has no JSON
 translation-plan fallback. Old JSON-only staging trees must be re-prepared with
 `winand_native_prep.exe` before ART startup. The project CMake configuration
 fails if it finds Python source files in the repository source tree.
+
+The preparer writes each output through a unique same-directory temporary file,
+flushes it, and atomically replaces that individual sidecar. Concurrent runs
+therefore do not contend for one shared `.tmp` path. The TLS plan, syscall plan,
+and optional translated ELF are still published as separate files, not one
+atomic set; their source and image hashes make stale or mixed generations fail
+validation when the recorded inputs differ.
 
 The Debug build retains debug symbols. Packed TLS records use fixed-size inline
 buffers and ordered linear overlap validation. The loader still verifies hashes
@@ -197,7 +206,11 @@ receives a binary plan when present.
 After a failed build, staging reuses the completed extraction and libraries
 whose source and sidecar hashes match their build receipts. Changing the
 image, staging script, tools, notices, or FIPS layouts invalidates this cache.
-Successful publication removes the temporary cache.
+Successful publication removes the temporary cache. Native plan sidecars are
+also cached by each source ELF and preparation policy. A changed patched
+`libart.so` causes a new prepared system generation, while unchanged ELF plans
+are restored and only changed inputs are prepared again. Cache entries are
+hash-validated before their sidecars are restored.
 
 The build keeps a separate extracted image cache in
 `build/winand/winandsys/system.extraction-cache`. Changes to native preparation

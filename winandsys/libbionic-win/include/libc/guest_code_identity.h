@@ -10,16 +10,37 @@ typedef struct winand_guest_code_identity {
     uint64_t object_generation;
 } winand_guest_code_identity;
 
+// Opaque execution lease. Initialize to zero, acquire before entering a
+// published code range, and release after leaving it. Do not copy an acquired
+// lease or release it more than once.
+typedef struct winand_guest_code_lease {
+    void* opaque;
+} winand_guest_code_lease;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// Returns the backing identity and shared object generation for a published,
-// executable range contained in one WinAnd-managed mapping. Returns -1 and
+// Returns the backing identity and code-range generation for a published,
+// executable range contained in one WinAnd-managed mapping. The complete
+// range must belong to one published generation. Returns -1 and
 // sets errno when the range is invalid, unpublished, or crosses a mapping
 // boundary. The output is zeroed on failure.
 BIONIC_API int winand_guest_jit_query(const void* code, size_t length,
                                       winand_guest_code_identity* identity);
+
+// Hold an execution lease only if `expected_identity` still describes the
+// complete published range at `code`. Obtain it with winand_guest_jit_query
+// when building the dispatch entry. A mismatch (including republishing the
+// same address with a new generation) fails with -1 and sets errno. Invalidation
+// waits for acquired leases to drain and prevents new leases while it changes
+// publication state. Every dispatcher that may enter generated code must hold
+// the lease for the entire execution interval; direct calls that bypass this
+// API are not protected.
+BIONIC_API int winand_guest_jit_acquire(const void* code, size_t length,
+    const winand_guest_code_identity* expected_identity,
+    winand_guest_code_lease* lease);
+BIONIC_API void winand_guest_jit_release(winand_guest_code_lease* lease);
 
 #ifdef __cplusplus
 }

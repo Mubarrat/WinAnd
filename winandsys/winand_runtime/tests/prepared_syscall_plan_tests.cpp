@@ -1,0 +1,161 @@
+#include "prepared_syscall_plan.h"
+
+#include <Windows.h>
+#include <bcrypt.h>
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <source_location>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+void require(bool condition, std::source_location location = std::source_location::current()) {
+    if (!condition) {
+        std::fprintf(stderr, "%s:%u: check failed\n", location.file_name(), location.line());
+        std::_Exit(1);
+    }
+}
+
+void require_rejected(auto&& operation) {
+    try {
+        operation();
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    std::_Exit(1);
+}
+
+std::array<unsigned char, 32> digest(std::span<const char> bytes) {
+    std::array<unsigned char, 32> result{};
+    require(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
+                       reinterpret_cast<unsigned char*>(const_cast<char*>(bytes.data())),
+                       static_cast<ULONG>(bytes.size()), result.data(),
+                       static_cast<ULONG>(result.size())) >= 0);
+    return result;
+}
+
+void write_u32(std::span<char> bytes, size_t offset, uint32_t value) {
+    std::memcpy(bytes.data() + offset, &value, sizeof(value));
+}
+
+void write_u64(std::span<char> bytes, size_t offset, uint64_t value) {
+    std::memcpy(bytes.data() + offset, &value, sizeof(value));
+}
+
+void put_hash(std::span<char> bytes, size_t offset, std::span<const char> image) {
+    const auto value = digest(image);
+    std::memcpy(bytes.data() + offset, value.data(), value.size());
+}
+
+struct Fixture {
+    std::array<char, 8> original{char(0xb8), 39, 0, 0, 0, char(0x0f), char(0x05), char(0xc3)};
+    std::array<char, 8> translated{char(0xb8), 39, 0, 0, 0, char(0x0f), char(0x0b), char(0xc3)};
+    std::array<char, 144> plan{};
+
+    Fixture() {
+        std::memcpy(plan.data(), "WASYSP01", 8);
+        write_u32(plan, 8, 1);
+        write_u32(plan, 12, 0);
+        write_u32(plan, 16, 0);
+        write_u32(plan, 20, 1);
+        put_hash(plan, 24, original);
+        put_hash(plan, 88, translated);
+        write_u64(plan, 120, 0x1000);
+        write_u64(plan, 128, 0);
+        write_u32(plan, 136, 39);
+        plan[140] = 1;
+        plan[141] = 7;
+    }
+};
+
+void parses_real_fused_syscall_plan_and_binds_it_to_both_images() {
+    Fixture fixture;
+    const auto parsed = winand::runtime::ParsePreparedSyscallPlan(
+        fixture.plan, fixture.original, std::span<const char>(fixture.translated));
+    require(parsed.encoding == winand::elf::Image::SyscallEncoding::prepared);
+    require(parsed.sites.empty() && parsed.fused_sites.size() == 1);
+    require(parsed.fused_sites[0].address == 0x1000 && parsed.fused_sites[0].number == 39);
+}
+
+void rejects_plan_source_image_and_record_corruption() {
+    Fixture fixture;
+    auto bad_source_hash = fixture.plan;
+    bad_source_hash[24] ^= 1;
+    require_rejected([&] {
+        (void)winand::runtime::ParsePreparedSyscallPlan(
+            bad_source_hash, fixture.original, std::span<const char>(fixture.translated));
+    });
+
+    auto bad_translated = fixture.translated;
+    bad_translated[7] ^= 1;
+    require_rejected([&] {
+        (void)winand::runtime::ParsePreparedSyscallPlan(
+            fixture.plan, fixture.original, std::span<const char>(bad_translated));
+    });
+
+    auto changed_outside_record = fixture.translated;
+    changed_outside_record[7] ^= 1;
+    auto rehashed_plan = fixture.plan;
+    put_hash(rehashed_plan, 88, changed_outside_record);
+    require_rejected([&] {
+        (void)winand::runtime::ParsePreparedSyscallPlan(
+            rehashed_plan, fixture.original, std::span<const char>(changed_outside_record));
+    });
+
+    auto truncated = std::span<const char>(fixture.plan).first(fixture.plan.size() - 1);
+    require_rejected([&] {
+        (void)winand::runtime::ParsePreparedSyscallPlan(
+            truncated, fixture.original, std::span<const char>(fixture.translated));
+    });
+
+    auto invalid_record = fixture.plan;
+    invalid_record[141] = 2;
+    require_rejected([&] {
+        (void)winand::runtime::ParsePreparedSyscallPlan(
+            invalid_record, fixture.original, std::span<const char>(fixture.translated));
+    });
+
+    const std::array<uint64_t, 1> wrong_expected_site{0x1001};
+    require_rejected([&] {
+        (void)winand::runtime::ParsePreparedSyscallPlan(
+            fixture.plan, fixture.original, std::span<const char>(fixture.translated),
+            wrong_expected_site);
+    });
+}
+
+void accepts_empty_plan_only_when_no_image_change_is_claimed() {
+    std::array<char, 120> plan{};
+    constexpr std::array<char, 8> original{
+        char(0x90), char(0xc3), char(0x90), char(0x90),
+        char(0x90), char(0x90), char(0x90), char(0x90)};
+    std::memcpy(plan.data(), "WASYSP01", 8);
+    write_u32(plan, 8, 1);
+    put_hash(plan, 24, original);
+    put_hash(plan, 88, original);
+    const auto parsed = winand::runtime::ParsePreparedSyscallPlan(plan, original, std::nullopt);
+    require(parsed.encoding == winand::elf::Image::SyscallEncoding::prepared);
+    require(parsed.sites.empty() && parsed.fused_sites.empty());
+    require_rejected([&] {
+        (void)winand::runtime::ParsePreparedSyscallPlan(
+            plan, original, std::span<const char>(original));
+    });
+}
+
+} // namespace
+
+int main() {
+    try {
+        parses_real_fused_syscall_plan_and_binds_it_to_both_images();
+        rejects_plan_source_image_and_record_corruption();
+        accepts_empty_plan_only_when_no_image_change_is_claimed();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "unexpected parser exception: %s\n", error.what());
+        return 2;
+    }
+}

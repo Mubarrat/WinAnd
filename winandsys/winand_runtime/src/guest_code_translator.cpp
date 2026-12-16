@@ -4,7 +4,11 @@
 #include "libc/sys/mman.h"
 #include "libc/tls.h"
 
+#include <Windows.h>
+
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -14,6 +18,13 @@ namespace {
 
 uint32_t ResolveBionicFsSlot(uint32_t guest_offset) {
     return winand_guest_fs_slot_teb_displacement(guest_offset);
+}
+
+void ReportTranslationFailure(const char* reason) noexcept {
+    static std::atomic<unsigned> reports{0};
+    if (reports.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+    std::fprintf(stderr, "[WinAnd WUGE] Dynamic code translation failed: %s\n",
+                 reason ? reason : "unknown error");
 }
 
 } // namespace
@@ -98,8 +109,24 @@ int TranslatePublishedGuestCodeInPlace(void* executable_code, void* writable_ali
             return -1;
         if (!std::equal(translated.bytes.begin(), translated.bytes.end(), snapshot.begin()))
             std::memcpy(destination, translated.bytes.data(), length);
+        if (::GetEnvironmentVariableA("WINAND_WUGE_TRACE_PUBLICATION", nullptr, 0) != 0) {
+            static std::atomic<uint64_t> reports{0};
+            const auto sequence = reports.fetch_add(1, std::memory_order_relaxed);
+            if (sequence < 64) {
+                std::fprintf(stderr,
+                    "[WinAnd WUGE translation] seq=%llu code=%p bytes=%zu "
+                    "thread_accesses=%zu syscall_sites=%zu result=success\n",
+                    static_cast<unsigned long long>(sequence), executable_code,
+                    length, translated.translated_thread_accesses,
+                    translated.syscall_sites.size());
+            }
+        }
         return 0;
+    } catch (const std::exception& failure) {
+        ReportTranslationFailure(failure.what());
+        return -1;
     } catch (...) {
+        ReportTranslationFailure("unknown exception");
         return -1;
     }
 }

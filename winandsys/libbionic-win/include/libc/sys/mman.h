@@ -72,6 +72,12 @@ BIONIC_API uint64_t winand_guest_exec_range_generation(const void* address, size
 // aliases of shared file mappings are associated automatically. The query
 // API returns a stable process-local backing identity for executable ranges.
 BIONIC_API uint64_t winand_guest_jit_publish(void* code, size_t length);
+// Publishes a complete code allocation while translating only its executable
+// instruction prefix. `instruction_length` must be nonzero and no larger than
+// `allocation_length`; the remaining bytes stay immutable data in the same
+// published generation and are included in alias invalidation.
+BIONIC_API uint64_t winand_guest_jit_publish_code(
+    void* code, size_t allocation_length, size_t instruction_length);
 // Called only by the active translator callback. Records a syscall instruction
 // offset so the memory authority can register it with the shared guest syscall
 // gateway when this code generation is published.

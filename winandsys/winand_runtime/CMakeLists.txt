@@ -189,10 +189,29 @@ winand_apply_defaults(winand_runtime_art_guest_paths_tests)
 target_include_directories(winand_runtime_art_guest_paths_tests PRIVATE src)
 add_test(NAME winand_runtime.art_guest_oat_paths COMMAND winand_runtime_art_guest_paths_tests)
 
+add_executable(winand_runtime_prepared_syscall_plan_tests
+    tests/prepared_syscall_plan_tests.cpp src/prepared_syscall_plan.cpp)
+winand_apply_defaults(winand_runtime_prepared_syscall_plan_tests)
+target_include_directories(winand_runtime_prepared_syscall_plan_tests PRIVATE
+    include src "${PROJECT_SOURCE_DIR}/common/include")
+target_link_libraries(winand_runtime_prepared_syscall_plan_tests PRIVATE bcrypt)
+add_test(NAME winand_runtime.prepared_syscall_plan
+    COMMAND winand_runtime_prepared_syscall_plan_tests)
+
+add_executable(winand_runtime_prepared_tls_plan_tests
+    tests/prepared_tls_plan_tests.cpp src/prepared_tls_plan.cpp)
+winand_apply_defaults(winand_runtime_prepared_tls_plan_tests)
+target_include_directories(winand_runtime_prepared_tls_plan_tests PRIVATE
+    include src "${PROJECT_SOURCE_DIR}/common/include")
+target_link_libraries(winand_runtime_prepared_tls_plan_tests PRIVATE bcrypt)
+add_test(NAME winand_runtime.prepared_tls_plan
+    COMMAND winand_runtime_prepared_tls_plan_tests)
+
 add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_input_dispatcher.cpp
     src/art_software_renderer.cpp src/app_config.cpp src/app_oat_cache.cpp
     src/app_dex_file.cpp src/app_oat_inputs.cpp src/guest_process_start.cpp src/guest_fips.cpp
-    src/art_runtime_properties.cpp src/art_vm_startup.cpp src/angle_egl_bridge.cpp)
+    src/art_runtime_properties.cpp src/art_vm_startup.cpp src/angle_egl_bridge.cpp
+    src/prepared_syscall_plan.cpp src/prepared_tls_plan.cpp)
 winand_apply_defaults(winand_art_bridge)
 if(WINAND_PATCHED_ART_DIR)
     target_compile_definitions(winand_art_bridge PRIVATE WINAND_HAS_PATCHED_APP_OAT_ART=1)

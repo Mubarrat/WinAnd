@@ -104,6 +104,10 @@ if(WINAND_FETCH_AOSP_PREBUILTS)
     include(cmake/FetchAospPrebuilts.cmake)
     add_dependencies(winand_runtime aosp_prebuilts)
 endif()
+add_test(NAME winandsys.native_plan_cache
+    COMMAND "${CMAKE_COMMAND}"
+        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/native-plan-cache-test"
+        -P "${CMAKE_CURRENT_LIST_DIR}/tests/native_plan_cache_test.cmake")
 add_test(NAME winandsys.patched_art_validation
     COMMAND "${CMAKE_COMMAND}"
         "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/patched-art-validation-test"

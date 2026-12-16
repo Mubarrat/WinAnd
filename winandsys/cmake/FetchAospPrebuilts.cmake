@@ -271,7 +271,7 @@ set(aosp_framework_bundle "${aosp_stage}/framework-bundle.bin")
 add_custom_command(OUTPUT "${aosp_framework_bundle}"
     COMMAND "$<TARGET_FILE:winand_aot_worker>" --capture-bundle
         "${aosp_stage}" "${aosp_framework_bundle}"
-    DEPENDS "${aosp_stamp}" winand_aot_worker
+    DEPENDS "${aosp_stamp}" winand_aot_worker ${aosp_bin_files}
     COMMENT "Capturing canonical framework bundle from staged AOSP libraries"
     VERBATIM)
 list(APPEND aosp_bin_files "${aosp_framework_bundle}")

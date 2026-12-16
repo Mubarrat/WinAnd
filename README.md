@@ -73,10 +73,10 @@ test because there is no staged system tree in this configuration.
 | Area | Current result |
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
-| ART and app launch | ART creates the VM with app JIT enabled when configured, and the opt-in `runtime.optimization.mode: "aot"` path generates and caches app ODEX/VDEX artifacts after the first Activity frame. A cache-hit launch now selects the executable ODEX and enters a compiled Breezy Weather constructor. The DAP gate reaches the first Activity frame. Boot classes remain interpreted because the staged boot OAT read-barrier state differs from the Windows runtime. JIT startup is observed; the ART source patch now reports app methods executed through the interpreter-to-compiled bridge, but the rebuilt binary still needs end-to-end DevTools verification. |
-| Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. Idle mouse motion maps to Android hover enter/move/exit; Breezy click/hover gates pass through the detached DecorView fallback and advance Choreographer. GPU mode now renders Breezy HWUI through ANGLE/D3D11 directly into the DirectComposition swap-chain buffer; DevTools first-frame, hover, location-search click and resize tests pass with `readbacks=0`. Software mode remains supported. Normal attached ViewRootImpl input and the Android SurfaceControl/BLAST/BufferQueue path are still incomplete. |
+| ART and app launch | ART creates the VM with app JIT enabled when configured, and the opt-in `runtime.optimization.mode: "aot"` path generates and caches app ODEX/VDEX artifacts after the first Activity frame. A cache-hit launch selects executable ODEX and enters a compiled Breezy Weather constructor. Boot classes remain interpreted because the staged boot OAT read-barrier state differs from the Windows runtime. The pinned patched ART artifact was rebuilt with matching provenance. The latest JIT run reaches compiled app methods and the execution marker, then faults in `libart.so` during Activity construction before the first frame; end-to-end JIT remains unverified. An AOT run rendered a first frame before a later ART access violation, so startup stability also remains unverified. |
+| Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. The software Breezy interaction gate passes through the detached DecorView fallback and advances Choreographer. GPU mode renders Breezy HWUI through ANGLE/D3D11 directly into the DirectComposition swap-chain buffer; the resize gate passes with `readbacks=0`, while the latest GPU interaction gate fails before confirming Android input dispatch, location-search launch, and the next frame. Software mode remains supported. Normal attached ViewRootImpl input and the Android SurfaceControl/BLAST/BufferQueue path are still incomplete. |
 | Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. It also has a tested bounded desktop Section/Event channel and in-memory task/window state, but framework launch/window transactions do not yet use that state. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
-| GPU and JIT | ANGLE chromium_7258#3 can be staged beside the runtime. GPU mode initializes HWUI on ANGLE/D3D11 and presents directly to the host swap chain without CPU pixel readback; Breezy first-frame and resize DevTools gates pass. This uses a host-backed EGL client-buffer surface, not a complete Android native-window/BufferQueue implementation. The patched ART cache-hit test executes a compiled Breezy Weather constructor and reaches the first Activity frame. The JIT execution marker now covers ART's interpreter-to-compiled bridge; end-to-end verification awaits rebuilding the patched ART binary. |
+| GPU and JIT | ANGLE chromium_7258#3 can be staged beside the runtime. GPU mode initializes HWUI on ANGLE/D3D11 and presents directly to the host swap chain without CPU pixel readback; Breezy resize passes, while the latest GPU interaction gate fails. This uses a host-backed EGL client-buffer surface, not a complete Android native-window/BufferQueue implementation. The patched ART cache-hit test executes a compiled Breezy Weather constructor. The current pinned ART rebuild matches the source patch. The latest JIT run reaches compiled app methods and its execution marker, then faults in `libart.so` during Activity construction before the first Activity frame. |
 
 See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics), the
 [Binder design](docs/design/2-nt-namespace-binder.md),
@@ -131,12 +131,18 @@ current pinned ART build still requires it, and its revision and artifact
 provenance checks remain active until WUGE can translate and safely dispatch
 unmodified ART JIT code. WUGE provides WinAnd-managed mapping identities and
 explicit JIT publication/invalidation hooks for shared file aliases. Queries
-authorize only code ranges translated for the current generation. The
+authorize only ranges translated in one code-range generation; republishing a
+neighboring method preserves unaffected ranges and their generations. The
+published spans stay sorted and adjacent spans in the same generation are
+coalesced, so range queries and dynamic syscall trap validation use binary
+search instead of scanning every published method. The
 transitional ART runtime calls the hooks before code-cache reuse and after
 stack maps and roots are committed. When a translator is registered,
 `mprotect` gaining execute permission reuses an already translated backing
-range or translates and seals new code before making it executable; rejected
-translation restores the source bytes and leaves the mapping non-executable.
+range when contiguous published spans fully cover it, including adjacent
+methods with different generations, or translates and seals new code before
+making it executable; rejected translation restores the source bytes and
+leaves the mapping non-executable.
 Executable-to-writable transitions also invalidate the
 backing object. The ART bridge rewrites supported read-only absolute FS
 operations within Bionic TLS slots into same-length Windows TEB TLS accesses.
@@ -145,28 +151,27 @@ dispatcher. Indexed or RIP-relative FS accesses, stores, GS operations, and
 direct FS/GS-base instructions fail publication; offline native preparation
 also rejects direct base instructions. Range invalidation removes dynamic trap
 sites whose two-byte instruction overlaps the invalidated backing bytes and
-retags traps for unchanged
-published methods as the object generation advances. Executable aliases created
-after publication receive trap entries for already translated syscall sites in
+preserves traps for unchanged published methods under their range generations.
+Executable aliases created after publication receive trap entries for already
+translated syscall sites in
 the newly executable range.
-The handler reads a trap registration and its mapping/range generation in one
-consistent registry snapshot, avoiding a false stale-trap rejection during a
-concurrent generation retag. Dynamic syscall
+The handler reads a trap registration and its published range generation in
+one consistent registry snapshot. Dynamic syscall
 translation accepts only the unprefixed two-byte x86-64 encoding; other forms
 fail publication because the trap must resume at the exact following guest PC.
 Windows integration tests cover translation through shared mappings,
 publication and execution, plus the `mprotect` transition and failure rollback.
-The AOSP reference's production JIT writes each method through a separate
-writable code alias and does not change the executable alias's protection for
-each method. The mapping hooks alone therefore do not observe ART's publication
-boundary. The pinned ART source has an internal `JitCodeCache::Commit` point
-after code and metadata are committed but before the entrypoint is updated; it
-does not expose a public compiled-code publication listener. Its instrumentation
-listeners report method events but do not supply a code range suitable for
-publication. A runtime adapter or complete generic write and entry tracking is
-still required. This limited translation path does not support unmodified ART
-JIT or provide a
-generation-aware dispatcher. See
+The ART JIT adapter now supplies the x86-64 optimizing backend's instruction
+byte count separately from the full code allocation, which can include a
+constant area. Publication tracks the full allocation while translation
+decodes only the instruction range. This boundary currently comes from the
+transitional ART patch, not a generic runtime-neutral contract. The AOSP
+reference's production JIT writes each method through a separate writable code
+alias and does not change the executable alias's protection for each method.
+The pinned ART source has an internal `JitCodeCache::Commit` point after code
+and metadata are committed but before the entrypoint is updated. This limited
+adapter does not support unmodified ART JIT or provide a generation-aware
+dispatcher. See
 [the WUGE design](docs/design/6-Unified-Guest-Execution.md) for status and
 removal gates. The patch is pinned to the AOSP manifest and
 `platform/art` revisions recorded in [the ART design](docs/design/1-AOT-Translation.md). To build its

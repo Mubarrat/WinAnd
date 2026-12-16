@@ -85,6 +85,9 @@ std::wstring ManagedSession::Prepare(const Value& launch) {
 }
 
 void ManagedSession::Reset(bool can_dispose) noexcept {
+    if (java_ && !can_dispose && Suspended()) {
+        try { Resume(); } catch (...) {}
+    }
     if (java_ && can_dispose) try { java_->Dispose(); } catch (...) {}
     listener_.reset(); java_.reset(); threads_.clear(); cached_threads_.clear(); frames_.clear(); objects_.clear();
     jadx_.reset(); decompiled_sources_.clear();
@@ -309,7 +312,9 @@ Array ManagedSession::Expand(Array values) {
 }
 bool ManagedSession::IsRequest(const Value& request) {
     const auto command = request.string({L"command"}).value_or(L"");
-    if (command == L"winand/jdwpIdSizes") return true;
+    if (command == L"winand/jdwpIdSizes" || command == L"winand/javaThreads" ||
+        command == L"winand/javaStack" || command == L"winand/suspendJava" ||
+        command == L"winand/resumeJava") return true;
     const auto source_ref = request.number({L"arguments",L"sourceReference"}).value_or(request.number({L"arguments",L"source",L"sourceReference"}).value_or(0));
     if (SessionIds::IsManaged(source_ref) && (command == L"source" || command == L"setBreakpoints")) return true;
     if (command == L"setBreakpoints") {
@@ -363,6 +368,23 @@ Object ManagedSession::Request(const Value& request,bool native_stopped) {
     if (native_stopped) throw std::runtime_error("Native Windows stop freezes ART. Resume native execution before inspecting Java.");
     if (!java_) throw std::runtime_error("ART JDWP has not connected");
     if (command == L"winand/jdwpIdSizes") return java_->IdSizes();
+    if (command == L"winand/javaThreads")
+        return {{L"threads", Value{java_->Threads()}}};
+    if (command == L"winand/javaStack") {
+        const auto thread_id = request.string({L"arguments", L"threadId"}).value_or(L"");
+        return {{L"frames", Value{java_->Stack(thread_id)}}};
+    }
+    if (command == L"winand/suspendJava") {
+        if (!Suspended()) {
+            java_->Suspend();
+            holds_.emplace_back(2, 0);
+        }
+        return {{L"suspended", Value{true}}};
+    }
+    if (command == L"winand/resumeJava") {
+        if (Suspended()) Resume();
+        return {{L"suspended", Value{false}}};
+    }
     const auto thread = request.number({L"arguments",L"threadId"}).value_or(0);
     const auto frame = request.number({L"arguments",L"frameId"}).value_or(0);
     const auto ref = request.number({L"arguments",L"variablesReference"}).value_or(0);

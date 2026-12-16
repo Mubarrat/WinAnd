@@ -36,7 +36,13 @@ Prepared AOT reuse follows source and preparation inputs, so switching between
 Debug and Release does not by itself invalidate the staged tree. The persistent
 cache stores the complete prepared system tree with a per-file SHA-256
 manifest; clean builds validate and restore it without rerunning native
-preparation. Set
+preparation. A second content-addressed cache stores each native library's
+verified TLS, syscall, and FIPS plan sidecars. Its key includes the source ELF,
+relative staged path, preparation tools and policy, and relevant FIPS inputs.
+When a patched ART build changes, the prepared-tree key changes and staging
+publishes a new complete generation; unchanged library plans are restored from
+the per-ELF cache, while the changed `libart.so` is prepared again. Invalid or
+corrupt entries are ignored and regenerated. Set
 `WINAND_FETCH_AOSP_PREBUILTS=OFF` for offline builds. The AOSP
 staging target runs `winand_native_prep aot-plan` on each x86-64
 shared object in the private extracted tree. It emits packed FS/GS thunk
@@ -166,8 +172,12 @@ and byte verification remain unchanged.
 
 The ART bridge memory-maps and validates the binary header, counts, hashes,
 record sizes, source opcodes, syscall immediates, and allowed translated-byte
-changes. Fused records are passed to the ELF loader, which patches their
-prepared sites to direct calls through a register/stack-preserving bridge;
+changes through a standalone parser shared with its direct regression tests.
+Those tests cover valid fused and empty plans, mismatched source/output
+digests, truncated records, invalid record fields, mismatched expected sites,
+and changes outside the authorized syscall instruction ranges. Fused records
+are passed to the ELF loader, which patches their prepared sites to direct
+calls through a register/stack-preserving bridge;
 standalone records retain `ud2` and the VEH path. App-library artifact
 extraction and automatic APK FS/GS preparation remain incomplete.
 
@@ -292,9 +302,14 @@ Activity frame. The JIT startup diagnostic confirms configuration only. The ART 
 now emits its one-time execution marker after a method returns through
 `ArtInterpreterToCompiledCodeBridge`, covering app-loader methods reached by
 managed-to-managed calls. The DevTools `art_jit_execution` gate requires this
-marker plus confirmed Android input dispatch. The updated ART binary has not
-yet been rebuilt with this marker, so end-to-end JIT execution remains
-unverified. The patch does not change prebuilt ART runtime assembly.
+marker plus confirmed Android input dispatch. The pinned ART binary has been
+rebuilt from the current patch and its metadata hash matches the repository
+patch. The latest DevTools JIT run reaches compiled app methods and the
+execution marker, then faults in `libart.so` during Activity construction
+before its first frame. An AOT run rendered a first frame before a later ART
+access violation. These runs establish that compiled JIT execution begins, but
+neither launch path is stable end to end.
+The patch does not change prebuilt ART runtime assembly.
 
 App config may set `runtime.optimization.jit_threshold` to an integer from 0 to
 65535. WinAnd passes that value to ART as both the JIT warmup and optimize
@@ -672,10 +687,14 @@ can see `ud2` in the loaded image where the original symbol file shows
 `syscall`. The runtime handles only registered guest trap addresses; other
 illegal instructions must retain their normal exception behavior.
 
-The C++ prepared TLS fixture
-checks GS access and FS access after a simulated FS reset, and rejects an
-invalid fixup. The ELF execution
-fixture checks both the existing syscall rewriting path and prepared
+The runtime parses packed WATLS002 and WATLS003 plans through a standalone
+validated parser with direct CTest coverage for hashes, source/image binding,
+truncation, malformed anchor fields, and invalid thunk sizes. The C++ prepared
+TLS fixture checks GS access and FS access after a simulated FS reset, and
+rejects an invalid fixup. Prepared syscall sidecars use a similarly isolated
+parser with direct coverage for fused and empty plans, source/output hashes,
+record validation, truncation, and unauthorized changes outside syscall
+ranges. The ELF execution fixture checks both the existing syscall rewriting path and prepared
 `ud2` dispatch, including rejection of unmodified instructions in prepared
 mode. A Windows build, real staged AOSP preparation, and an adapter-owned
 ART launch are required to validate integration. No runtime speedup or
