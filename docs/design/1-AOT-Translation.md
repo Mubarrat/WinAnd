@@ -405,6 +405,14 @@ standard library for host architecture variants, and restores the prebuilt
 blueprint on exit.
 These are target-only build workarounds and known limitations of the sparse
 build; they do not alter the emitted ART library or host compiler binaries.
+To build explicitly unpatched ART, set WINAND_ART_SOURCE_STATE=unpatched before
+running the same script. It skips applying and reversing art-winand.patch and
+writes by default to build/art-prebuilts-unpatched. Its BUILD-METADATA.txt
+records art_source_state=unpatched and omits art_patch_sha256. The default
+source state remains patched and keeps the existing build/art-prebuilts path.
+The optional unpatched output can be selected with WINAND_UNPATCHED_ART_DIR in
+CMake. This mode only provides a build and provenance contract. It does not
+make unpatched ART JIT supported or change the default runtime artifact.
 To obtain the compiled files, run `scripts/build-art-wsl.sh` locally from WSL.
 If that build cannot run locally, download the
 `winand-art-prebuilts-<commit>` artifact from the latest successful

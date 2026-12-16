@@ -127,7 +127,21 @@ winand_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 source "${winand_root}/scripts/aosp-projects.sh"
 source "${winand_root}/scripts/aosp-build-workarounds.sh"
 aosp_root="${WINAND_AOSP_ROOT:-${HOME}/src/aosp-winand}"
-output_dir="${WINAND_ART_OUTPUT:-${winand_root}/build/art-prebuilts}"
+art_source_state="${WINAND_ART_SOURCE_STATE:-patched}"
+case "$art_source_state" in
+    patched)
+        default_output_dir="${winand_root}/build/art-prebuilts"
+        ;;
+    unpatched)
+        default_output_dir="${winand_root}/build/art-prebuilts-unpatched"
+        ;;
+    *)
+        printf 'error: WINAND_ART_SOURCE_STATE must be patched or unpatched (found %s)\n' \
+            "$art_source_state" >&2
+        exit 1
+        ;;
+esac
+output_dir="${WINAND_ART_OUTPUT:-$default_output_dir}"
 if [[ "$output_dir" != /* ]]; then
     output_dir="${winand_root}/${output_dir}"
 fi
@@ -264,10 +278,12 @@ git -C "${aosp_root}/art" diff --quiet || \
 [[ -z "$(git -C "${aosp_root}/art" status --porcelain --untracked-files=all)" ]] || \
     fail "platform/art has local or untracked files; use a clean AOSP checkout"
 
-git -C "${aosp_root}/art" apply --check "$patch_file" || \
-    fail "art-winand.patch does not apply to the pinned platform/art checkout"
-git -C "${aosp_root}/art" apply "$patch_file"
-patched_by_script=1
+if [[ "$art_source_state" == patched ]]; then
+    git -C "${aosp_root}/art" apply --check "$patch_file" || \
+        fail "art-winand.patch does not apply to the pinned platform/art checkout"
+    git -C "${aosp_root}/art" apply "$patch_file"
+    patched_by_script=1
+fi
 
 restore_patch() {
     if [[ -n "$product_backup" ]]; then
@@ -464,16 +480,21 @@ install -m 0644 "$libart" "${output_dir}/libart.so"
 install -m 0755 "$dex2oat" "${output_dir}/dex2oat"
 install -m 0644 "$art_notice" "${output_dir}/AOSP-ART-LICENSE"
 install -m 0644 "$art_notice" "${output_dir}/AOSP-ART-NOTICE"
-patch_sha256="$(sha256sum "$patch_file" | cut -d ' ' -f 1)"
-cat >"${output_dir}/BUILD-METADATA.txt" <<EOF
+{
+    cat <<EOF
 format=winand-art-prebuilts-v1
 aosp_manifest_revision=${manifest_revision}
 art_base_commit=${art_revision}
-art_patch_sha256=${patch_sha256}
+art_source_state=${art_source_state}
 target_product=${TARGET_PRODUCT}
 EOF
+    if [[ "$art_source_state" == patched ]]; then
+        patch_sha256="$(sha256sum "$patch_file" | cut -d ' ' -f 1)"
+        printf 'art_patch_sha256=%s\n' "$patch_sha256"
+    fi
+} >"${output_dir}/BUILD-METADATA.txt"
 (cd "$output_dir" && sha256sum libart.so dex2oat > SHA256SUMS)
 
-printf 'Patched ART artifacts written to %s\n' "$output_dir"
+printf '%s ART artifacts written to %s\n' "$art_source_state" "$output_dir"
 cat "${output_dir}/BUILD-METADATA.txt"
 cat "${output_dir}/SHA256SUMS"
