@@ -1319,6 +1319,12 @@ int wuge_instruction_prefix_jit_translator(void* executable_code, void* writable
     return 0;
 }
 
+int wuge_any_size_jit_translator(void* executable_code, void* writable_alias, size_t length) {
+    require(executable_code != nullptr && writable_alias != nullptr && length != 0);
+    require(std::memcmp(executable_code, writable_alias, length) == 0);
+    return 0;
+}
+
 int wuge_mprotect_mutating_failure_jit_translator(void*, void* writable_alias, size_t length) {
     require(writable_alias != nullptr && length == 4096);
     static_cast<unsigned char*>(writable_alias)[0] = 0x55;
@@ -1404,7 +1410,7 @@ void wuge_jit_publication_invalidates_executable_aliases() {
 
     // A write through an alias advances the shared object generation so no
     // executable view can keep using a cache entry from the prior version.
-    const auto invalidated = winand_guest_jit_invalidate(writable + 128, 16);
+    const auto invalidated = winand_guest_jit_invalidate(writable, length);
     require(invalidated != 0 && invalidated != published);
     require(VirtualQuery(writable, &write_view_protection, sizeof(write_view_protection)) != 0 &&
         write_view_protection.Protect == PAGE_READWRITE);
@@ -1484,12 +1490,56 @@ void wuge_jit_publication_translates_only_instruction_prefix() {
     require(winand_guest_jit_query(executable + instruction_length,
         allocation_length - instruction_length, &identity) == 0 &&
         identity.object_generation == generation);
-    require(winand_guest_jit_invalidate(executable + instruction_length, 1) != 0);
+    // Partial invalidation would reopen the writable alias on a page that
+    // still contains published instructions; reject without unsealing it.
+    require(winand_guest_jit_invalidate(executable + instruction_length, 1) == 0);
+    require(winand_guest_jit_query(executable, allocation_length, &identity) == 0);
+    require(winand_guest_jit_invalidate(executable, allocation_length) != 0);
     require(winand_guest_jit_query(executable, allocation_length, &identity) == -1);
     require(munmap(writable, allocation_length) == 0);
     require(munmap(executable, allocation_length) == 0);
     require(close(fd) == 0);
     winand_guest_jit_set_translator(nullptr);
+}
+
+void wuge_jit_invalidation_fails_closed_with_other_published_ranges() {
+    constexpr size_t page = 4096;
+    constexpr size_t length = page * 2;
+    const auto verify = [=](size_t second_offset) {
+        const int fd = memfd_create("wuge-alias-invalidation", MFD_CLOEXEC);
+        require(fd >= 0 && ftruncate(fd, length) == 0);
+        auto* writable = static_cast<unsigned char*>(mmap(nullptr, length,
+            PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+        auto* executable = static_cast<unsigned char*>(mmap(nullptr, length,
+            PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+        require(writable != MAP_FAILED && executable != MAP_FAILED);
+        std::memset(writable, 0x90, length);
+        winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+        require(winand_guest_jit_publish_code(executable, 16, 16) != 0);
+        require(winand_guest_jit_publish_code(executable + second_offset, 16, 16) != 0);
+
+        const auto first_generation = winand_guest_jit_invalidate(executable, 16);
+        require(first_generation == 0);
+        winand_guest_code_identity first_identity{};
+        winand_guest_code_identity second_identity{};
+        require(winand_guest_jit_query(executable, 16, &first_identity) == 0);
+        require(winand_guest_jit_query(executable + second_offset, 16,
+                                       &second_identity) == 0);
+
+        // A transaction covering all published bytes can safely reopen the
+        // object's aliases because no unrelated published code remains.
+        require(winand_guest_jit_invalidate(executable, length) != 0);
+        require(winand_guest_jit_query(executable, 16, &first_identity) == -1);
+        require(winand_guest_jit_query(executable + second_offset, 16,
+                                       &second_identity) == -1);
+        require(munmap(writable, length) == 0);
+        require(munmap(executable, length) == 0);
+        require(close(fd) == 0);
+        winand_guest_jit_set_translator(nullptr);
+    };
+
+    verify(64);       // distinct methods sharing one VirtualProtect page
+    verify(page + 64); // distinct pages in one shared backing object
 }
 
 void wuge_jit_execution_leases_drain_before_invalidation() {
@@ -1563,7 +1613,7 @@ void wuge_jit_execution_leases_drain_before_invalidation() {
     uint64_t invalidation_generation = 0;
     std::thread invalidator([&] {
         invalidation_started.store(true, std::memory_order_release);
-        invalidation_generation = winand_guest_jit_invalidate(entry, function_size);
+        invalidation_generation = winand_guest_jit_invalidate(executable, length);
         invalidation_finished.store(true, std::memory_order_release);
     });
     while (!invalidation_started.load(std::memory_order_acquire))
@@ -1786,6 +1836,7 @@ int main(int argc, char** argv) {
         wuge_jit_publication_requires_a_translator();
         wuge_jit_publication_invalidates_executable_aliases();
         wuge_jit_publication_translates_only_instruction_prefix();
+        wuge_jit_invalidation_fails_closed_with_other_published_ranges();
         wuge_jit_execution_leases_drain_before_invalidation();
         wuge_map_32bit_returns_an_address_below_4gb();
         wuge_mprotect_publishes_translated_code();
@@ -1824,6 +1875,7 @@ int main(int argc, char** argv) {
     wuge_jit_publication_requires_a_translator();
     wuge_jit_publication_invalidates_executable_aliases();
     wuge_jit_publication_translates_only_instruction_prefix();
+    wuge_jit_invalidation_fails_closed_with_other_published_ranges();
     wuge_jit_execution_leases_drain_before_invalidation();
     wuge_map_32bit_returns_an_address_below_4gb();
     wuge_mprotect_publishes_translated_code();

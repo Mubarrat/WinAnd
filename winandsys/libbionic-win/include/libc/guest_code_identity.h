@@ -42,6 +42,12 @@ BIONIC_API int winand_guest_jit_acquire(const void* code, size_t length,
     winand_guest_code_lease* lease);
 BIONIC_API void winand_guest_jit_release(winand_guest_code_lease* lease);
 
+// Invalidation (declared in libc/sys/mman.h) may reopen writable aliases for
+// the object's current implementation. Until writes are page-scoped, partial
+// invalidation returns 0/EBUSY while any published bytes in the same backing
+// object remain. Retire the complete published object range before asking the
+// producer to rewrite it; republish only after translation and alias sealing.
+
 #ifdef __cplusplus
 }
 #endif

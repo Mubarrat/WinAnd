@@ -562,6 +562,20 @@ bool object_range_is_fully_published(uint64_t object_id, uint64_t begin, uint64_
     return covered_until == end;
 }
 
+bool object_has_published_bytes_outside_range(uint64_t object_id, uint64_t begin,
+                                              uint64_t length) {
+    if (!object_id || !length || length >
+        (std::numeric_limits<uint64_t>::max)() - begin)
+        return true;
+    const auto ranges = published_code_ranges.find(object_id);
+    if (ranges == published_code_ranges.end()) return false;
+    const uint64_t end = begin + length;
+    return std::any_of(ranges->second.begin(), ranges->second.end(),
+        [begin, end](const PublishedCodeRange& range) {
+            return range.begin < begin || range.end > end;
+        });
+}
+
 uint64_t object_range_generation(uint64_t object_id, uint64_t begin, uint64_t length) {
     if (!object_id || !length || length > (std::numeric_limits<uint64_t>::max)() - begin)
         return 0;
@@ -2312,8 +2326,17 @@ extern "C" BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t le
     if (source->jit_backing_offset >
             (std::numeric_limits<uint64_t>::max)() - displacement)
         return fail(75), 0;
+    const uint64_t backing_begin = source->jit_backing_offset + displacement;
+    // VirtualProtect is page-granular and the current alias bookkeeping seals
+    // ranges for a complete backing object. Reopening those aliases while any
+    // other published range remains would expose unrelated code to writes.
+    // Until page-scoped alias transactions are available, fail closed unless
+    // this invalidation retires every published byte in the object.
+    if (object_has_published_bytes_outside_range(source->jit_backing_object,
+                                                  backing_begin, length))
+        return fail(16), 0;
     const auto generation = advance_object_generation_for_range(
-        source->jit_backing_object, source->jit_backing_offset + displacement, length);
+        source->jit_backing_object, backing_begin, length);
     if (!generation) return 0;
     if (!restore_object_writable_aliases(source->jit_backing_object)) {
         fail(13);
