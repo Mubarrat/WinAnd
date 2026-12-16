@@ -117,6 +117,11 @@ inline GuestFsPatch BuildGuestFsAnchorPatch(std::span<const unsigned char> instr
         throw std::runtime_error("Unsupported guest FS fixed-slot load");
     const unsigned reg = ((instruction[3] >> 3) & 7) | ((instruction[1] & 4) << 1);
     if (reg == 4) throw std::runtime_error("Guest FS load cannot use RSP as scratch");
+    // The absolute SIB disp32 is sign-extended in 64-bit mode. Anchor slots
+    // are positive offsets from the TEB base, so reject values that would
+    // encode a negative displacement instead of a valid slot.
+    if (anchor_disp > INT32_MAX)
+        throw std::runtime_error("Guest FS anchor displacement is outside positive TEB range");
     if (fs_base_ctx_off > INT32_MAX - kLastGuestFsOffset)
         throw std::runtime_error("Guest FS base context offset is outside thunk range");
     if (address > UINT64_MAX - 9 || thunk_address > UINT64_MAX - 32)

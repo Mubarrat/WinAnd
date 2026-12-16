@@ -99,6 +99,12 @@ int main() {
             throw std::runtime_error("Accepted invalid anchor FS patch");
         };
         reject_anchor(std::to_array(load), 0x1000, 0x2000, anchor_disp, UINT32_MAX);
+        // The absolute SIB disp32 is sign-extended in 64-bit mode. A value
+        // above INT32_MAX would address below the TEB base, not a positive
+        // inline TLS slot, and must be rejected before emitting the thunk.
+        reject_anchor(std::to_array(load), 0x1000, 0x2000,
+                      static_cast<uint32_t>(INT32_MAX) + 1u, 0);
+        reject_anchor(std::to_array(load), 0x1000, 0x2000, UINT32_MAX, 0);
         auto bad_reg = std::to_array(load);
         bad_reg[3] = 0x24;
         reject_anchor(bad_reg, 0x1000, 0x2000, anchor_disp, 0);

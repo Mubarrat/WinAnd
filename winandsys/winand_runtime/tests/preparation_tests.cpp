@@ -82,6 +82,39 @@ DWORD Run(const fs::path &executable, std::initializer_list<std::wstring> args) 
     return code;
 }
 
+PROCESS_INFORMATION Start(const fs::path &executable, std::initializer_list<std::wstring> args) {
+    std::wstring command = L"\"" + executable.wstring() + L"\"";
+    for (const auto &arg : args) {
+        Require(arg.find(L'"') == std::wstring::npos, "Invalid fixture argument");
+        command += L" \"" + arg + L"\"";
+    }
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION process{};
+    Require(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                           nullptr, &startup, &process) != 0,
+            "Could not start preparation tool");
+    return process;
+}
+
+DWORD Wait(PROCESS_INFORMATION process) {
+    CloseHandle(process.hThread);
+    const auto wait = WaitForSingleObject(process.hProcess, 30000);
+    DWORD code = 0;
+    const bool exited = wait == WAIT_OBJECT_0 && GetExitCodeProcess(process.hProcess, &code);
+    if (wait != WAIT_OBJECT_0) {
+        TerminateProcess(process.hProcess, 1);
+        WaitForSingleObject(process.hProcess, 5000);
+    }
+    CloseHandle(process.hProcess);
+    Require(exited, "Preparation tool exceeded its timeout");
+    return code;
+}
+
 std::string BuildElf(const fs::path &path, const fs::path &clang, const fs::path &linker, bool shared,
                      bool unsupported = false, bool nterp_boundary = false,
                      bool segment_base = false) {
@@ -263,6 +296,19 @@ void CheckPreparation(wchar_t **argv) {
                 !fs::exists(library.wstring()+L".winand-tls.json") &&
                 !fs::exists(library.wstring()+L".winand-syscalls.json"),
                 "Native preparation emitted missing binary records or a JSON plan");
+
+        const auto concurrent_a = Start(native_prep,
+            {L"aot-plan",library.wstring(),L"--objdump",decoder.wstring()});
+        const auto concurrent_b = Start(native_prep,
+            {L"aot-plan",library.wstring(),L"--objdump",decoder.wstring()});
+        Require(Wait(concurrent_a) == 0 && Wait(concurrent_b) == 0,
+                "Concurrent AOT preparation failed");
+        Require(Read(library.wstring()+L".winand-tls.bin") == tls &&
+                Read(library.wstring()+L".winand-syscalls.bin") == syscalls,
+                "Concurrent AOT preparation published inconsistent sidecars");
+        for (const auto &entry : fs::directory_iterator(root))
+            Require(entry.path().filename().wstring().find(L".tmp.") == std::wstring::npos,
+                    "Concurrent AOT preparation left temporary output behind");
 
         const auto nterp_boundary=root/"nterp-boundary.so";
         BuildElf(nterp_boundary,clang,linker,false,false,true);

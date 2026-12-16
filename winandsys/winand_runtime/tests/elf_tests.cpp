@@ -1068,6 +1068,35 @@ static void check_prepared_tls_execution(const winand::PackageFile& file) {
     }
     if (!rejected) throw std::runtime_error("Prepared TLS accepted an invalid fixup");
 
+    auto malformed_replacement = patches[0];
+    malformed_replacement.replacement[0] = 0x90;
+    rejected = false;
+    try {
+        const Image invalid(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+            {}, {}, {&gs, 1}, {}, {}, Image::SyscallEncoding::original,
+            {&malformed_replacement, 1});
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    if (!rejected) throw std::runtime_error("Prepared TLS accepted a replacement without a thunk jump");
+
+    auto out_of_range_replacement = patches[0];
+    out_of_range_replacement.address = UINT64_MAX - 3;
+    const auto wrapped_branch_end = out_of_range_replacement.address + 5;
+    const auto wrapped_displacement = static_cast<uint32_t>(end - wrapped_branch_end);
+    std::memcpy(out_of_range_replacement.replacement.data() + 1,
+                &wrapped_displacement, sizeof(wrapped_displacement));
+    const uint64_t out_of_range_site = out_of_range_replacement.address;
+    rejected = false;
+    try {
+        const Image invalid(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+            {}, {}, {&out_of_range_site, 1}, {}, {}, Image::SyscallEncoding::original,
+            {&out_of_range_replacement, 1});
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    if (!rejected) throw std::runtime_error("Prepared TLS accepted an overflowing rel32 site");
+
     auto repeated_site = patches[0];
     repeated_site.thunk_address = end + 64;
     const std::array duplicate_sites{gs, gs};
@@ -1139,20 +1168,52 @@ static void check_prepared_tls_anchor_execution(const winand::PackageFile& file)
         patch.thunk_size += 5;
         return patch;
     };
+    const auto make_anchor_call_patch = [&](uint64_t target) {
+        const auto function = original.FindFunction("elf_gs_call_fixture");
+        Image::AddressInfo location{};
+        if (!function || !original.DescribeAddress(function, location))
+            throw std::runtime_error("Missing anchor TLS call fixture");
+        Image::PreparedTlsPatch patch{};
+        patch.address = reinterpret_cast<uintptr_t>(function) -
+            reinterpret_cast<uintptr_t>(location.base);
+        patch.thunk_address = target;
+        patch.anchor = true;
+        patch.anchor_offset = 5;
+        patch.expected_size = 8;
+        patch.replacement_size = 8;
+        std::memcpy(patch.expected.data(), function, patch.expected_size);
+        patch.replacement = {0x90, 0x90, 0x90, 0xe8, 0, 0, 0, 0};
+        const auto displacement = static_cast<int32_t>(
+            static_cast<int64_t>(target) - static_cast<int64_t>(patch.address + 8));
+        std::memcpy(patch.replacement.data() + 4, &displacement, sizeof(displacement));
+        patch.thunk = {0x65, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0,
+                       0x4d, 0x8b, 0x9b, 8, 0, 0, 0,
+                       0x4d, 0x8b, 0x9b, 8, 0, 0, 0,
+                       0x41, 0xff, 0xe3};
+        patch.thunk_size = 26;
+        return patch;
+    };
     Image::PreparedTlsPatch patches[]{make_anchor_patch("elf_gs_load_fixture", false, end),
-                                     make_anchor_patch("elf_fs_guard_fixture", true, end + 64)};
-    const uint64_t gs = patches[0].address, fs = patches[1].address;
+        make_anchor_call_patch(end + 64),
+        make_anchor_patch("elf_fs_guard_fixture", true, end + 128)};
+    const uint64_t gs_sites[]{patches[0].address, patches[1].address};
+    const uint64_t fs = patches[2].address;
     const Image translated(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
-        {}, {}, {&gs, 1}, {}, {&fs, 1}, Image::SyscallEncoding::original, patches);
+        {}, {}, gs_sites, {}, {&fs, 1}, Image::SyscallEncoding::original, patches);
     const auto load = reinterpret_cast<Load>(translated.FindFunction("elf_gs_load_fixture"));
+    const auto call = reinterpret_cast<Load>(translated.FindFunction("elf_gs_call_fixture"));
+    const auto call_target = reinterpret_cast<uintptr_t>(
+        translated.FindFunction("elf_gs_call_target"));
     const auto guard = reinterpret_cast<Load>(translated.FindFunction("elf_fs_guard_fixture"));
     const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
     using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
     const auto syscall = reinterpret_cast<Syscall>(GetProcAddress(bionic, "syscall"));
     {
         const winand::GuestGsTranslationScope scope;
-        uintptr_t values[] = {0x1234, 0xabcd};
-        if (!load || !syscall || syscall(158, 0x1001, values) != 0 || load() != values[1])
+        uintptr_t values[] = {0x1234, call_target};
+        if (!load || !call || !call_target || !syscall ||
+            syscall(158, 0x1001, values) != 0 ||
+            call() != reinterpret_cast<uintptr_t>(call) + 8 || load() != call_target)
             throw std::runtime_error("Anchor GS template did not read guest TLS");
     }
     {

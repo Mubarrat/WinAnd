@@ -7,6 +7,10 @@ namespace winand::elf {
 
 FipsDigest BoringCryptoHmac(std::span<const char> image,
                                        const std::vector<FipsRange>& ranges) {
+    for (const auto range : ranges) {
+        if (!range.size || range.offset > image.size() || range.size > image.size() - range.offset)
+            throw std::runtime_error("Invalid BoringCrypto integrity range");
+    }
     struct Provider {
         BCRYPT_ALG_HANDLE handle{};
         ~Provider() { if (handle) BCryptCloseAlgorithmProvider(handle, 0); }

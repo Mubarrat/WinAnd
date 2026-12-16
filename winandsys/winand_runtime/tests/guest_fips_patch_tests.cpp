@@ -117,9 +117,16 @@ void TestFusedSyscallProjection() {
             "FIPS rebasing must select the direct-call transformed hash");
 }
 
+void TestRejectMalformedHmacRanges() {
+    const std::vector<char> image(8, 0);
+    Reject([&] { (void)BoringCryptoHmac(image, {{7, 2}}); });
+    Reject([&] { (void)BoringCryptoHmac(image, {{UINT64_MAX, 1}}); });
+}
+
 } // namespace
 
 void check_fips_integrity() {
     TestRebase();
     TestFusedSyscallProjection();
+    TestRejectMalformedHmacRanges();
 }

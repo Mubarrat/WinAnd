@@ -48,6 +48,37 @@ struct RestorePhaseTotals {
                   protect_us = 0, register_us = 0;
     std::uint64_t images = 0;
 };
+
+bool replacement_branches_to_thunk(const Image::PreparedTlsPatch& patch,
+                                   std::uint64_t address,
+                                   std::uint64_t target,
+                                   std::size_t length) noexcept {
+    if (length < 5 || length > patch.replacement.size()) return false;
+    std::size_t branch_offset = 0;
+    while (branch_offset < length && patch.replacement[branch_offset] == 0x90)
+        ++branch_offset;
+    if (branch_offset + 5 > length) return false;
+    const auto opcode = patch.replacement[branch_offset];
+    if (opcode != 0xe8 && opcode != 0xe9) return false;
+    if (opcode == 0xe8 && branch_offset + 5 != length) return false;
+    if (!std::all_of(patch.replacement.begin() + branch_offset + 5,
+                     patch.replacement.begin() + length,
+                     [](unsigned char byte) { return byte == 0x90; })) return false;
+
+    const auto branch_delta = branch_offset + 5;
+    if (address > UINT64_MAX - branch_delta) return false;
+    const auto branch_end = address + branch_delta;
+    std::int32_t displacement{};
+    std::memcpy(&displacement, patch.replacement.data() + branch_offset + 1,
+                sizeof(displacement));
+    if (displacement >= 0) {
+        const auto delta = static_cast<std::uint32_t>(displacement);
+        return branch_end <= UINT64_MAX - delta && branch_end + delta == target;
+    }
+    const auto delta = static_cast<std::uint64_t>(-static_cast<std::int64_t>(displacement));
+    return branch_end >= delta && branch_end - delta == target;
+}
+
 RestorePhaseTotals& PhaseTotals() {
     static RestorePhaseTotals totals;
     return totals;
@@ -785,8 +816,11 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 const auto address = fs ? fs_sites[i - gs_sites.size()] : gs_sites[i];
                 const auto length = patch.expected_size;
                 const auto target = end + i * thunk_stride;
+                const bool replacement_branches_to_expected_thunk =
+                    replacement_branches_to_thunk(patch, address, target, length);
                 if (patch.fs != fs || patch.address != address || patch.thunk_address != target ||
                     length < 5 || length > 15 || (fs && length != 9) ||
+                    !replacement_branches_to_expected_thunk ||
                     patch.expected[0] != (fs ? 0x64 : 0x65) ||
                     patch.replacement_size != length || patch.thunk_size < 8 ||
                     patch.thunk_size > thunk_stride ||
@@ -798,7 +832,8 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     !segment_at(address, length, 1) ||
                     std::memcmp(base + address, patch.expected.data(), length) != 0 ||
                     std::memcmp(file.At(address, length).data(), patch.expected.data(), length) != 0)
-                    throw std::runtime_error("Invalid prepared guest TLS patch");
+                    throw std::runtime_error("Invalid prepared guest TLS patch in " + path_ +
+                                             " at guest address " + std::to_string(address));
                 (fs ? previous_fs_end : previous_gs_end) = address + length;
                 // On supported Windows hosts, guest entry scopes bind Bionic's
                 // TLS block directly as FS. The recorded original bytes above

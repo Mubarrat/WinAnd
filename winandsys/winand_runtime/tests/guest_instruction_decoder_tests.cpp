@@ -79,12 +79,30 @@ void rejects_invalid_or_truncated_tail_after_valid_code() {
 
     constexpr std::array<uint8_t, 3> truncated_tail{0x90, 0x48, 0x8b};
     failed_at_tail = false;
+    bool reported_trailing_bytes = false;
     try {
         (void)winand::guest::DecodeGuestCode(truncated_tail, base);
     } catch (const winand::guest::DecodeError& error) {
-        failed_at_tail = std::string(error.what()).find("0x5001") != std::string::npos;
+        const std::string message(error.what());
+        failed_at_tail = message.find("0x5001") != std::string::npos;
+        reported_trailing_bytes = message.find("bytes=48 8b") != std::string::npos;
     }
     require(failed_at_tail, "truncated trailing instruction was not rejected at its guest address");
+    require(reported_trailing_bytes,
+            "truncated instruction error did not report the remaining bytes");
+}
+
+void reports_guest_address_when_stream_range_overflows() {
+    constexpr std::array<uint8_t, 2> code{0x90, 0x90};
+    bool identified_range_start = false;
+    try {
+        (void)winand::guest::DecodeGuestCode(code, UINT64_MAX);
+    } catch (const winand::guest::DecodeError& error) {
+        identified_range_start =
+            std::string(error.what()).find("0xffffffffffffffff") != std::string::npos;
+    }
+    require(identified_range_start,
+            "overflowing stream error did not identify its guest address");
 }
 
 void decodes_exactly_one_translation_site() {
@@ -126,6 +144,7 @@ int main() {
     decodes_instruction_boundaries_and_guest_sensitive_operations();
     rejects_invalid_and_truncated_streams();
     rejects_invalid_or_truncated_tail_after_valid_code();
+    reports_guest_address_when_stream_range_overflows();
     decodes_exactly_one_translation_site();
     identifies_host_segment_base_instructions();
     return 0;

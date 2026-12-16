@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <span>
@@ -1421,23 +1423,55 @@ static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view 
 }
 
 static void WriteAtomic(const fs::path &destination, std::span<const char> bytes) {
-    const fs::path temporary = destination.wstring() + L".tmp";
-    {
-        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-        if (!out) throw std::runtime_error("cannot open syscall preparation output: " + temporary.string());
-        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        out.flush();
-        if (!out) throw std::runtime_error("cannot write syscall preparation output: " + temporary.string() +
-                                           " (" + std::to_string(bytes.size()) + " bytes)");
-        out.close();
-        if (!out) throw std::runtime_error("cannot close syscall preparation output: " + temporary.string());
+    static std::atomic<uint64_t> sequence{};
+    fs::path temporary;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    for (unsigned attempt = 0; attempt < 128; ++attempt) {
+        temporary = destination.wstring() + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                    std::to_wstring(sequence.fetch_add(1, std::memory_order_relaxed));
+        file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_TEMPORARY, nullptr);
+        if (file != INVALID_HANDLE_VALUE) break;
+        const auto error = GetLastError();
+        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS)
+            throw std::system_error(static_cast<int>(error), std::system_category(),
+                                    "cannot create syscall preparation temporary output");
     }
+    if (file == INVALID_HANDLE_VALUE)
+        throw std::runtime_error("cannot reserve a unique syscall preparation output");
+    struct Cleanup {
+        fs::path path;
+        HANDLE file;
+        bool published = false;
+        ~Cleanup() {
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+            if (!published) { std::error_code ignored; fs::remove(path, ignored); }
+        }
+    } cleanup{temporary, file};
+
+    size_t written = 0;
+    while (written < bytes.size()) {
+        const DWORD chunk = static_cast<DWORD>((std::min)(bytes.size() - written,
+            static_cast<size_t>((std::numeric_limits<DWORD>::max)())));
+        DWORD count = 0;
+        if (!WriteFile(file, bytes.data() + written, chunk, &count, nullptr) || count == 0)
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
+                                    "cannot write syscall preparation output");
+        written += count;
+    }
+    if (!FlushFileBuffers(file))
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
+                                "cannot flush syscall preparation output");
+    if (!CloseHandle(file))
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
+                                "cannot close syscall preparation output");
+    cleanup.file = INVALID_HANDLE_VALUE;
     if (!MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const auto error = GetLastError();
-        fs::remove(temporary);
         throw std::system_error(static_cast<int>(error), std::system_category(),
                                 "cannot publish syscall preparation output");
     }
+    cleanup.published = true;
 }
 
 static bool ParseCount(const wchar_t* value, std::uint32_t maximum, std::uint32_t& result) {

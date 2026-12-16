@@ -28,10 +28,21 @@ bool is_segment_base_instruction(ZydisMnemonic mnemonic) {
     }
 }
 
-DecodeError make_decode_error(uint64_t address, ZyanStatus status) {
+DecodeError make_decode_error(uint64_t address, ZyanStatus status,
+                              std::span<const uint8_t> remaining = {}) {
     std::ostringstream message;
     message << "cannot decode x86-64 guest instruction at 0x" << std::hex << address
             << " (Zydis status 0x" << status << ')';
+    if (!remaining.empty()) {
+        message << " bytes=";
+        const auto count = (std::min)(remaining.size(), size_t{15});
+        for (size_t index = 0; index < count; ++index) {
+            if (index) message << ' ';
+            message.width(2);
+            message.fill('0');
+            message << std::hex << static_cast<unsigned>(remaining[index]);
+        }
+    }
     return DecodeError(message.str());
 }
 
@@ -39,8 +50,12 @@ DecodeError make_decode_error(uint64_t address, ZyanStatus status) {
 
 std::vector<DecodedInstruction> DecodeGuestCode(std::span<const uint8_t> bytes,
                                                 uint64_t guest_base) {
-    if (bytes.size() > std::numeric_limits<uint64_t>::max() - guest_base)
-        throw DecodeError("x86-64 guest code range overflows its address space");
+    if (bytes.size() > std::numeric_limits<uint64_t>::max() - guest_base) {
+        std::ostringstream message;
+        message << "x86-64 guest code range at 0x" << std::hex << guest_base
+                << " overflows its address space";
+        throw DecodeError(message.str());
+    }
 
     ZydisDecoder decoder{};
     const auto init_status = ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64,
@@ -57,7 +72,9 @@ std::vector<DecodedInstruction> DecodeGuestCode(std::span<const uint8_t> bytes,
         const auto status = ZydisDecoderDecodeFull(
             &decoder, bytes.data() + offset, bytes.size() - offset,
             &instruction, operands);
-        if (!ZYAN_SUCCESS(status)) throw make_decode_error(address, status);
+        if (!ZYAN_SUCCESS(status))
+            throw make_decode_error(address, status,
+                bytes.subspan(offset, (std::min)(bytes.size() - offset, size_t{15})));
         if (!instruction.length || instruction.length > decoded.bytes.size() ||
             instruction.length > bytes.size() - offset)
             throw DecodeError("x86-64 decoder returned an invalid instruction length");

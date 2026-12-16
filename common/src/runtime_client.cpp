@@ -79,6 +79,29 @@ private:
     HANDLE handle_{};
 };
 
+class PrivateNamespaceHandle {
+public:
+    explicit PrivateNamespaceHandle(HANDLE value = nullptr) noexcept : value_(value) {}
+    ~PrivateNamespaceHandle() { Reset(); }
+    PrivateNamespaceHandle(const PrivateNamespaceHandle&) = delete;
+    PrivateNamespaceHandle& operator=(const PrivateNamespaceHandle&) = delete;
+    PrivateNamespaceHandle(PrivateNamespaceHandle&& other) noexcept
+        : value_(std::exchange(other.value_, nullptr)) {}
+    PrivateNamespaceHandle& operator=(PrivateNamespaceHandle&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            value_ = std::exchange(other.value_, nullptr);
+        }
+        return *this;
+    }
+private:
+    void Reset() noexcept {
+        if (value_) ClosePrivateNamespace(value_, 0);
+        value_ = nullptr;
+    }
+    HANDLE value_{};
+};
+
 class UserSecurity {
 public:
     UserSecurity() {
@@ -158,7 +181,8 @@ std::wstring InvariantLowercase(std::wstring_view source) {
     if (!required) ThrowWindowsError("LCMapStringEx(size)");
     std::wstring lowered(static_cast<size_t>(required), L'\0');
     if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE,
-            source.data(), static_cast<DWORD>(source_length), nullptr, 0, nullptr, nullptr, 0) != required)
+            source.data(), static_cast<DWORD>(source_length), lowered.data(), required,
+            nullptr, nullptr, 0) != required)
         ThrowWindowsError("LCMapStringEx");
     return lowered;
 }
@@ -233,7 +257,7 @@ struct RuntimeInfoHeader {
     uint32_t reserved;
 };
 
-void EnsureRuntimeInfo(const Identity& identity) {
+PrivateNamespaceHandle EnsureRuntimeInfo(const Identity& identity) {
     BoundaryDescriptor boundary(identity.alias_prefix.c_str());
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
@@ -264,10 +288,7 @@ void EnsureRuntimeInfo(const Identity& identity) {
             std::to_string(create_error) + "; OpenPrivateNamespaceW failed with " +
             std::to_string(open_error ? open_error : create_error));
     }
-    struct NamespaceGuard {
-        HANDLE value;
-        ~NamespaceGuard() { if (value) ClosePrivateNamespace(value, 0); }
-    } namespace_guard{namespace_handle};
+    PrivateNamespaceHandle namespace_guard{namespace_handle};
 
     const size_t path_bytes = identity.canonical_path.size() * sizeof(wchar_t);
     if (path_bytes > SIZE_MAX - sizeof(RuntimeInfoHeader))
@@ -335,6 +356,7 @@ void EnsureRuntimeInfo(const Identity& identity) {
     const std::wstring_view stored(stored_path, header->path_characters);
     if (!SamePath(stored, identity.canonical_path))
         throw std::runtime_error("WinAndSys namespace hash does not match its canonical path");
+    return namespace_guard;
 }
 
 fs::path ServiceConfig(const fs::path& root, const std::wstring& name) {
@@ -480,7 +502,7 @@ bool ServiceRunning(const std::wstring& runtime_alias, const std::wstring& name)
 
 uint32_t EnsureBroker(const fs::path& runtime_directory, const fs::path& broker_executable) {
     const auto identity = ResolveIdentity(runtime_directory);
-    EnsureRuntimeInfo(identity);
+    auto namespace_handle = EnsureRuntimeInfo(identity);
 
     const std::wstring base = identity.alias_prefix + L"\\";
     const std::wstring section_name = base + L"BrokerControl";
@@ -532,9 +554,13 @@ uint32_t EnsureBroker(const fs::path& runtime_directory, const fs::path& broker_
         const HANDLE wait_handles[] = {ready_event.get(), process.get()};
         const DWORD wait = WaitForMultipleObjects(2, wait_handles, FALSE, broker_wait_ms);
         if (wait == WAIT_OBJECT_0 + 1) {
+            DWORD exit_code = STILL_ACTIVE;
+            if (!GetExitCodeProcess(process.get(), &exit_code))
+                exit_code = GetLastError();
             InterlockedExchange(&control->state, broker_failed);
             SetEvent(ready_event.get());
-            throw std::runtime_error("winandsys.exe exited before publishing readiness");
+            throw std::runtime_error("winandsys.exe exited before publishing readiness (exit code " +
+                std::to_string(exit_code) + ")");
         }
         if (wait == WAIT_TIMEOUT) {
             TerminateProcess(process.get(), ERROR_TIMEOUT);
