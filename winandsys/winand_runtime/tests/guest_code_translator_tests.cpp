@@ -1,4 +1,5 @@
 #include "winand/guest_code_translator.h"
+#include "winand/invoke_published_guest_code.h"
 #include "libc/sys/mman.h"
 #include "libc/tls.h"
 #include "libc/unistd.h"
@@ -14,6 +15,8 @@
 #include <source_location>
 #include <thread>
 #include <vector>
+#include <chrono>
+#include <cstring>
 
 namespace {
 
@@ -495,6 +498,117 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
     require(close(fd) == 0);
 }
 
+std::atomic<bool> lease_guest_entered{false};
+std::atomic<bool> lease_guest_return{false};
+
+int blocking_published_guest_target() {
+    lease_guest_entered.store(true, std::memory_order_release);
+    while (!lease_guest_return.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    return 73;
+}
+
+int throwing_published_guest_target() {
+    throw std::runtime_error("generated guest target exception");
+}
+
+void invoke_published_guest_code_holds_lease_until_return() {
+    constexpr size_t code_length = 12;
+    const int fd = memfd_create("wuge-dispatch-lease", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, code_length) == 0);
+    auto* writable = static_cast<uint8_t*>(mmap(nullptr, code_length,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<uint8_t*>(mmap(nullptr, code_length,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && executable != MAP_FAILED);
+
+    constexpr std::array<uint8_t, 12> jump_template{
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0};
+    std::copy(jump_template.begin(), jump_template.end(), writable);
+    const auto target = reinterpret_cast<uint64_t>(&blocking_published_guest_target);
+    std::memcpy(writable + 2, &target, sizeof(target));
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeInPlace);
+    require(winand_guest_jit_publish(executable, code_length) != 0);
+    winand_guest_jit_set_translator(nullptr);
+
+    winand_guest_code_identity identity{};
+    require(winand_guest_jit_query(executable, code_length, &identity) == 0);
+    lease_guest_return.store(true, std::memory_order_release);
+    using GuestFunction = int (*)();
+    require(winand::guest::InvokePublishedGuestCode(
+        executable, code_length,
+        reinterpret_cast<GuestFunction>(executable)) == 73);
+    lease_guest_return.store(false, std::memory_order_release);
+    lease_guest_entered.store(false, std::memory_order_release);
+    lease_guest_return.store(false, std::memory_order_release);
+    std::atomic<bool> invocation_finished{false};
+    int invocation_result = 0;
+    std::thread invocation([&] {
+        invocation_result = winand::guest::InvokePublishedGuestCode(
+            executable, code_length, identity,
+            reinterpret_cast<GuestFunction>(executable));
+        invocation_finished.store(true, std::memory_order_release);
+    });
+    while (!lease_guest_entered.load(std::memory_order_acquire))
+        std::this_thread::yield();
+
+    std::atomic<bool> invalidation_finished{false};
+    std::atomic<bool> invalidation_started{false};
+    uint64_t invalidation_generation = 0;
+    std::thread invalidation([&] {
+        invalidation_started.store(true, std::memory_order_release);
+        invalidation_generation = winand_guest_jit_invalidate(executable, code_length);
+        invalidation_finished.store(true, std::memory_order_release);
+    });
+    while (!invalidation_started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    require(!invalidation_finished.load(std::memory_order_acquire));
+    lease_guest_return.store(true, std::memory_order_release);
+    invocation.join();
+    invalidation.join();
+    require(invocation_finished.load(std::memory_order_acquire) &&
+        invocation_result == 73 && invalidation_generation != 0 &&
+        invalidation_finished.load(std::memory_order_acquire));
+
+    bool stale_identity_rejected = false;
+    try {
+        using GuestFunction = int (*)();
+        (void)winand::guest::InvokePublishedGuestCode(
+            executable, code_length, identity,
+            reinterpret_cast<GuestFunction>(executable));
+    } catch (const std::runtime_error&) {
+        stale_identity_rejected = true;
+    }
+    require(stale_identity_rejected);
+
+    std::copy(jump_template.begin(), jump_template.end(), writable);
+    const auto throwing_target = reinterpret_cast<uint64_t>(
+        &throwing_published_guest_target);
+    std::memcpy(writable + 2, &throwing_target, sizeof(throwing_target));
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeInPlace);
+    require(winand_guest_jit_publish(executable, code_length) != 0);
+    winand_guest_jit_set_translator(nullptr);
+    require(winand_guest_jit_query(executable, code_length, &identity) == 0);
+    bool guest_exception_observed = false;
+    try {
+        using GuestFunction = int (*)();
+        (void)winand::guest::InvokePublishedGuestCode(
+            executable, code_length, identity,
+            reinterpret_cast<GuestFunction>(executable));
+    } catch (const std::runtime_error&) {
+        guest_exception_observed = true;
+    }
+    require(guest_exception_observed &&
+        winand_guest_jit_invalidate(executable, code_length) != 0);
+
+    require(munmap(writable, code_length) == 0);
+    require(munmap(executable, code_length) == 0);
+    require(close(fd) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -505,5 +619,6 @@ int main() {
     translated_instruction_reads_current_windows_thread_slot();
     publication_translates_shared_alias_before_exposure();
     published_dynamic_syscall_uses_the_guest_syscall_gateway();
+    invoke_published_guest_code_holds_lease_until_return();
     return 0;
 }
