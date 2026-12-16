@@ -56,6 +56,13 @@ traps. Stock ART's dual-mapped JIT writes are not observed by WUGE, and no
 generation-aware ART dispatch or GC/stack-map integration exists. ART JIT
 requests fail explicitly; compiled ODEX execution is not verified, so the
 interpreter remains the available execution path.
+
+Guest executable mappings made through Bionic `mmap`/`mprotect` are
+non-executable in the Windows process. An execute transition requires the
+configured translator, and published source mappings remain non-executable;
+only the translated shadow is executable through the lease API. The custom
+static ELF loader and other mapping producers are not yet covered by this
+boundary, and general entrypoint dispatch remains incomplete.
 ## Offline native preparation
 
 The native C++ executable exposes `aot-plan` and `fips-plan`. AOSP staging runs

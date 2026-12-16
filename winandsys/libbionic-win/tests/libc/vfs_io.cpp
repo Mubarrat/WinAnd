@@ -1137,6 +1137,34 @@ void anonymous_mapping_can_unmap_a_prefix_and_keep_the_tail() {
     require(prefix == 0 && retained && protected_tail == 0 && tail == 0);
 }
 
+void anonymous_mapping_preserves_per_range_protections_when_trimmed_and_grown() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const auto page = static_cast<size_t>(info.dwPageSize);
+    auto* memory = static_cast<unsigned char*>(
+        mmap(nullptr, 3 * page, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(memory != MAP_FAILED);
+
+    memory[page] = 41;
+    require(mprotect(memory + page, page, PROT_READ) == 0);
+    require(munmap(memory, page) == 0);
+    auto* retained = memory + page;
+
+    auto* grown = static_cast<unsigned char*>(
+        mremap(retained, 2 * page, 3 * page, MREMAP_MAYMOVE));
+    require(grown != MAP_FAILED && grown[0] == 41);
+    MEMORY_BASIC_INFORMATION first_protection{};
+    require(VirtualQuery(grown, &first_protection, sizeof(first_protection)) != 0);
+    require(first_protection.Protect == PAGE_READONLY);
+    MEMORY_BASIC_INFORMATION tail_protection{};
+    require(VirtualQuery(grown + 2 * page, &tail_protection,
+                         sizeof(tail_protection)) != 0);
+    require(tail_protection.Protect == PAGE_READWRITE);
+    require(mprotect(grown + 2 * page, page, PROT_READ) == 0);
+    require(munmap(grown, 3 * page) == 0);
+}
+
 void private_file_mapping_survives_close_and_preserves_file_contents() {
     // Arrange
     const int fd = open("/proc/self/exe", O_RDONLY);
@@ -2762,15 +2790,15 @@ static void guest_memfd_supports_dual_writable_and_executable_views() {
     require(executable != MAP_FAILED);
     const bool aliases_share_data = executable[0] == 0xc3;
     MEMORY_BASIC_INFORMATION protection{};
-    const bool is_executable =
+    const bool source_is_non_executable =
         VirtualQuery(executable, &protection, sizeof(protection)) != 0 &&
-        protection.Protect == PAGE_EXECUTE_READ;
+        protection.Protect == PAGE_READONLY;
 
     const int executable_unmapped = munmap(executable, page);
     const int writable_unmapped = munmap(writable, page);
     const int closed = close(fd);
 
-    require(aliases_share_data && is_executable);
+    require(aliases_share_data && source_is_non_executable);
     require(executable_unmapped == 0 && writable_unmapped == 0 && closed == 0);
 }
 
@@ -2792,15 +2820,16 @@ static void guest_memfd_fixed_tail_remap_splits_shared_view() {
         MAP_SHARED | MAP_FIXED, fd, static_cast<int64_t>(granularity)));
     require(code_view == data_view + granularity);
     MEMORY_BASIC_INFORMATION protection{};
-    const bool is_executable = VirtualQuery(code_view, &protection, sizeof(protection)) != 0 &&
-                               protection.Protect == PAGE_EXECUTE_READ;
+    const bool source_is_non_executable =
+        VirtualQuery(code_view, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READONLY;
     const bool shares_written_code = code_view[0] == 0xc3;
 
     const int code_unmapped = munmap(code_view, granularity);
     const int data_unmapped = munmap(data_view, granularity);
     const int writer_unmapped = munmap(writable, granularity * 2);
     const int closed = close(fd);
-    require(is_executable && shares_written_code);
+    require(source_is_non_executable && shares_written_code);
     require(code_unmapped == 0 && data_unmapped == 0 && writer_unmapped == 0 && closed == 0);
 }
 
@@ -3193,6 +3222,7 @@ void run_vfs_io_tests() {
     disk_directory_lists_executable_with_file_identity();
     anonymous_mapping_tracks_guest_page_protections();
     anonymous_mapping_can_unmap_a_prefix_and_keep_the_tail();
+    anonymous_mapping_preserves_per_range_protections_when_trimmed_and_grown();
     mapping_residency_reports_locked_pages();
     memory_advice_zeroes_only_the_selected_anonymous_pages();
     guest_memfd_supports_dual_writable_and_executable_views();

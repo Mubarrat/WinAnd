@@ -110,16 +110,21 @@ then published executable. WinAnd tracks a mapping-level execution epoch and
 separate published code-range generations keyed by backing identity (not just
 virtual address, since JITs use writable/executable aliases of one section):
 
-- `mmap` establishing an executable mapping assigns a mapping epoch but leaves
-  the code unpublished. Explicit publication or a registered `mprotect`
-  transition snapshots source bytes, copies them to private shadow memory,
-  translates the shadow, changes it to RX, and only then makes the backing
-  range queryable. New aliases inherit the current mapping epoch, and their
-  code queries are checked against published backing ranges.
+- `mmap` establishing a guest-executable mapping assigns a mapping epoch but
+  leaves the host mapping non-executable. Explicit publication or a registered
+  `mprotect` transition snapshots source bytes, copies them to private shadow
+  memory, translates the shadow, changes it to RX, and only then makes the
+  backing range queryable. New aliases inherit the current mapping epoch, and
+  their code queries are checked against published backing ranges.
 - `mprotect` gaining `PROT_EXEC`, `mremap`, and `munmap` advance the mapping
   epoch when the mapping topology changes. Published range generations remain
   stable for unaffected bytes; changed or withdrawn bytes require a new
   publication generation.
+- Guest protections are stored per mapping range, including partial
+  `mprotect` changes. Prefix/suffix unmaps, remap shrink/growth, moved remaps,
+  fixed reservations, and same-file JIT tail splits retain those ranges. Source
+  host pages remain non-executable; a moved mapping reapplies each range's
+  readable/writable guest permissions while preserving the NX source boundary.
 - `MAP_FIXED` materialization inside a guest reservation and same-file
   executable-tail replacement also invalidate the prior generation before
   exposing the remapped view. These mapping paths remain transitional: they
@@ -157,11 +162,14 @@ it delegated later writes and invalidation to the producer without enforcing a
 WUGE mutation barrier. The remaining publication paths seal every page touched
 by the translated range. Stock ART has no active adapter that provides its
 publication, dispatch, metadata, invalidation, and reclamation contracts.
-The publication call snapshots the source code range, creates a private shadow
-copy, and invokes the translator with read-only guest source and writable
+The publication call seals writable aliases and removes host execute
+permission from the source range before snapshotting. It creates a private
+shadow copy and invokes the translator with read-only guest source and writable
 shadow output. A failed translation discards the unpublished shadow and leaves
-guest bytes unchanged. A successful shadow is changed to RX, instruction-cache
-flushed, and stored with its source identity and generation. `winand_guest_jit_query` returns the WinAnd-owned backing
+guest bytes unchanged; writable aliases are restored only for the unpublished
+range. A successful shadow is changed to RX, instruction-cache flushed, and
+stored with its source identity and generation. Invalidation never restores
+host execute permission to the source. `winand_guest_jit_query` returns the WinAnd-owned backing
 object ID, byte offset, and code-range generation only when the complete
 requested range belongs to one translated and published span. Executable
 aliases report the same range generation.
@@ -215,8 +223,11 @@ shadow dispatch, dynamic syscall handling, aliases, and fail-closed behavior.
 The shadow dispatcher currently serves callers using
 `InvokePublishedGuestCode` or the C lease-entry API. It does not intercept
 arbitrary function pointers, ART quick entrypoints, static ELF entrypoints, or
-direct branches from code outside the leased generation. The original guest
-mapping can still be executable. These are outstanding WUGE requirements.
+direct branches from code outside the leased generation. Guest mappings made
+through the Bionic `mmap`/`mprotect` layer are host non-executable, including
+before publication. The custom static ELF loader and other mappings outside
+that layer are not yet routed through WUGE, so universal source non-execution
+and entry dispatch remain outstanding requirements.
 
 The dynamic translator linearly decodes its instruction range. Stock ART does
 not supply WUGE with a validated instruction-only range. Other producers must
@@ -268,9 +279,9 @@ normative requirements in `docs/architectures/WUGE.md`.
 | WUGE-002 Guest FS/GS semantics use guest-owned state | Partial | `GuestThreadState`, TLS anchors, and selected AOT/runtime translations exist; unsupported forms and complete entry coverage remain. |
 | WUGE-003 Guest Linux syscalls never execute directly on the host | Partial | Prepared ELF syscall sites use bridges or registered traps; arbitrary dynamically generated code and every entry path are not covered. |
 | WUGE-004 All guest code sources use one translation architecture | Not implemented | Static ELF/AOT and dynamic-code processing still use distinct pipelines; no universal backend and dispatcher cover all sources. |
-| WUGE-005 Original guest executable bytes remain authoritative | Partial | Dynamic publication snapshots source bytes into RX shadows; static loading, inspection, and runtime-generated code are not all routed through this authority. |
+| WUGE-005 Original guest executable bytes remain authoritative | Partial | Dynamic publication snapshots immutable source bytes into RX shadows and Bionic guest mappings remain host non-executable; custom static loading and all runtime-generated code are not yet routed through this authority. |
 | WUGE-006 Shared aliases resolve to consistent backing identities | Partial | WinAnd identities cover selected mappings and shared file-backed views; not every memory object and mapping operation is covered. |
-| WUGE-007 Published code cannot be modified without invalidation | Partial | Known writable aliases are sealed by touched page and mutation requires invalidation, but write observation is not complete for every alias and runtime. |
+| WUGE-007 Published code cannot be modified without invalidation | Partial | Known writable aliases are sealed by touched page, source mappings stay host non-executable after invalidation, and mutation requires invalidation; write observation is not complete for every alias and runtime. |
 | WUGE-008 Publication is atomic and rejects incomplete translation | Partial | The generic publisher snapshots, translates, seals, and records supported ranges; validated reachability, all runtime metadata, failure atomicity across every producer, and the complete registry transaction remain incomplete. |
 | WUGE-009 All guest entrypoints use generation-aware dispatch | Not implemented | `InvokePublishedGuestCode` and lease APIs cover explicit callers only; ELF, ART, callbacks, indirect branches, and cross-generation paths bypass a universal dispatcher. |
 | WUGE-010 Stale generations cannot receive new leases | Partial | Identity and generation are checked by the lease API and covered by Windows tests; not every entry uses that API. |

@@ -36,6 +36,12 @@ struct SealedProtection {
     DWORD original;
 };
 
+struct GuestProtectionRange {
+    size_t begin;
+    size_t end;
+    int protection;
+};
+
 struct Mapping {
     void* base;
     size_t length;
@@ -63,6 +69,8 @@ struct Mapping {
     bionic::vfs::MappingRegion region;
     HANDLE truncate_file = INVALID_HANDLE_VALUE;
     std::shared_ptr<struct SectionView> shared_view;
+    // Host protections strip execute, so preserve guest permissions per range.
+    std::vector<GuestProtectionRange> guest_protections;
 };
 
 struct PublishedCodeRange {
@@ -393,15 +401,150 @@ bool protection_is_writable(DWORD protection) {
     }
 }
 
+DWORD page_protection(int protection, bool copy);
+
+bool guest_protection_at(const Mapping& mapping, size_t offset, int& protection) {
+    const auto found = std::upper_bound(mapping.guest_protections.begin(),
+        mapping.guest_protections.end(), offset,
+        [](size_t address, const GuestProtectionRange& range) {
+            return address < range.begin;
+        });
+    if (found == mapping.guest_protections.begin()) return false;
+    const auto& range = *std::prev(found);
+    if (offset >= range.end) return false;
+    protection = range.protection;
+    return true;
+}
+
+bool guest_range_has_execute(const Mapping& mapping, uintptr_t start, size_t length) {
+    if (!length || start < mapping.region.start ||
+        start - mapping.region.start > mapping.length ||
+        length > mapping.length - (start - mapping.region.start))
+        return false;
+    const size_t begin = static_cast<size_t>(start - mapping.region.start);
+    const size_t end = begin + length;
+    return std::any_of(mapping.guest_protections.begin(),
+        mapping.guest_protections.end(), [begin, end](const GuestProtectionRange& range) {
+            return range.begin < end && begin < range.end &&
+                (range.protection & PROT_EXEC) != 0;
+        });
+}
+
+bool guest_range_is_publishable(const Mapping& mapping, uintptr_t start, size_t length) {
+    if (!length || start < mapping.region.start ||
+        start - mapping.region.start > mapping.length ||
+        length > mapping.length - (start - mapping.region.start))
+        return false;
+    const size_t begin = static_cast<size_t>(start - mapping.region.start);
+    const size_t end = begin + length;
+    size_t covered = begin;
+    for (const auto& range : mapping.guest_protections) {
+        if (range.end <= covered) continue;
+        if (range.begin > covered || !(range.protection & PROT_EXEC) ||
+            (range.protection & PROT_WRITE))
+            return false;
+        covered = (std::min)(end, range.end);
+        if (covered == end) return true;
+    }
+    return false;
+}
+
+bool replace_guest_protection(const Mapping& mapping, uintptr_t start, size_t length,
+                              int protection,
+                              std::vector<GuestProtectionRange>& updated) {
+    if (!length || start < mapping.region.start ||
+        start - mapping.region.start > mapping.length ||
+        length > mapping.length - (start - mapping.region.start))
+        return false;
+    const size_t begin = static_cast<size_t>(start - mapping.region.start);
+    const size_t end = begin + length;
+    try {
+        updated.clear();
+        updated.reserve(mapping.guest_protections.size() + 2);
+        for (const auto& range : mapping.guest_protections) {
+            if (range.end <= begin || range.begin >= end) {
+                updated.push_back(range);
+                continue;
+            }
+            if (range.begin < begin)
+                updated.push_back({range.begin, begin, range.protection});
+            if (range.end > end)
+                updated.push_back({end, range.end, range.protection});
+        }
+        updated.push_back({begin, end, protection});
+        std::sort(updated.begin(), updated.end(),
+            [](const GuestProtectionRange& left, const GuestProtectionRange& right) {
+                return left.begin < right.begin;
+            });
+        std::vector<GuestProtectionRange> merged;
+        merged.reserve(updated.size());
+        for (const auto& range : updated) {
+            if (!merged.empty() && merged.back().end == range.begin &&
+                merged.back().protection == range.protection) {
+                merged.back().end = range.end;
+            } else {
+                merged.push_back(range);
+            }
+        }
+        updated = std::move(merged);
+    } catch (const std::bad_alloc&) {
+        updated.clear();
+        return false;
+    }
+    return true;
+}
+
+bool truncate_guest_protections(std::vector<GuestProtectionRange>& ranges,
+                                size_t old_length, size_t new_length,
+                                size_t removed_prefix = 0) {
+    if (removed_prefix > old_length || new_length > old_length - removed_prefix)
+        return false;
+    const size_t kept_end = removed_prefix + new_length;
+    for (auto it = ranges.begin(); it != ranges.end();) {
+        const auto overlap_begin = (std::max)(it->begin, removed_prefix);
+        const auto overlap_end = (std::min)(it->end, kept_end);
+        if (overlap_begin >= overlap_end) {
+            it = ranges.erase(it);
+        } else {
+            it->begin = overlap_begin - removed_prefix;
+            it->end = overlap_end - removed_prefix;
+            ++it;
+        }
+    }
+    return true;
+}
+
+bool extend_guest_protections(const Mapping& mapping, size_t new_length,
+                              std::vector<GuestProtectionRange>& extended) {
+    if (new_length < mapping.length || mapping.guest_protections.empty()) return false;
+    try {
+        extended = mapping.guest_protections;
+        if (new_length == mapping.length) return true;
+        const auto last_protection = mapping.guest_protections.back().protection;
+        if (extended.back().end != mapping.length) return false;
+        if (extended.back().protection == last_protection) {
+            extended.back().end = new_length;
+        } else {
+            extended.push_back({mapping.length, new_length, last_protection});
+        }
+    } catch (const std::bad_alloc&) {
+        extended.clear();
+        return false;
+    }
+    return true;
+}
+
 DWORD readonly_protection(DWORD protection) {
     DWORD result = protection & ~DWORD{0xff};
     switch (protection & 0xff) {
         case PAGE_READWRITE:
         case PAGE_WRITECOPY:
-            return result | PAGE_READONLY;
         case PAGE_EXECUTE_READWRITE:
         case PAGE_EXECUTE_WRITECOPY:
-            return result | PAGE_EXECUTE_READ;
+        case PAGE_EXECUTE_READ:
+            return result | PAGE_READONLY;
+        case PAGE_EXECUTE:
+            return result | PAGE_NOACCESS;
         default:
             return protection;
     }
@@ -411,8 +554,35 @@ bool restore_sealed_writes(Mapping& mapping) {
     bool restored = true;
     for (auto it = mapping.sealed_write_ranges.begin();
          it != mapping.sealed_write_ranges.end();) {
-        DWORD ignored = 0;
-        if (VirtualProtect(it->address, it->length, it->original, &ignored)) {
+        const auto sealed_begin = reinterpret_cast<uintptr_t>(it->address);
+        const auto sealed_end = sealed_begin + it->length;
+        auto cursor = sealed_begin;
+        bool range_restored = true;
+        while (cursor < sealed_end) {
+            const auto offset = static_cast<size_t>(cursor - mapping.region.start);
+            int guest_protection = PROT_NONE;
+            if (!guest_protection_at(mapping, offset, guest_protection)) {
+                range_restored = false;
+                break;
+            }
+            size_t segment_end = mapping.length;
+            for (const auto& range : mapping.guest_protections) {
+                if (range.begin <= offset && offset < range.end) {
+                    segment_end = range.end;
+                    break;
+                }
+            }
+            const auto next = (std::min)(sealed_end,
+                mapping.region.start + segment_end);
+            DWORD ignored = 0;
+            if (next <= cursor || !VirtualProtect(reinterpret_cast<void*>(cursor),
+                    next - cursor, page_protection(guest_protection, mapping.copy), &ignored)) {
+                range_restored = false;
+                break;
+            }
+            cursor = next;
+        }
+        if (range_restored) {
             it = mapping.sealed_write_ranges.erase(it);
         } else {
             restored = false;
@@ -859,9 +1029,13 @@ bool round_length(size_t length, size_t& rounded) {
 }
 
 DWORD page_protection(int protection, bool copy) {
+    // Guest executable mappings are source storage only. Guest instructions
+    // execute from immutable WUGE shadows, never from their original mapping.
+    // Execute-only guest pages cannot be translated because their source bytes
+    // are unreadable to the publication coordinator.
     if (protection & PROT_EXEC) {
-        if (protection & PROT_WRITE) return copy ? PAGE_EXECUTE_WRITECOPY : PAGE_EXECUTE_READWRITE;
-        return protection & PROT_READ ? PAGE_EXECUTE_READ : PAGE_EXECUTE;
+        if (protection & PROT_WRITE) return copy ? PAGE_WRITECOPY : PAGE_READWRITE;
+        return protection & PROT_READ ? PAGE_READONLY : PAGE_NOACCESS;
     }
     if (protection & PROT_WRITE) return copy ? PAGE_WRITECOPY : PAGE_READWRITE;
     return protection & PROT_READ ? PAGE_READONLY : PAGE_NOACCESS;
@@ -1080,8 +1254,7 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         }
         // A writable mapping object permits later mprotect calls even if the initial view is read-only.
         const int maximum = PROT_READ | (writable ? PROT_WRITE : 0) | (executable ? PROT_EXEC : 0);
-        const DWORD maximum_page = copy ? (executable ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY)
-                                        : page_protection(maximum, false);
+        const DWORD maximum_page = page_protection(maximum, copy);
         if (ashmem) {
             object.value = file.value;
             file.value = INVALID_HANDLE_VALUE;
@@ -1090,8 +1263,7 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
                 static_cast<DWORD>(object_size >> 32), static_cast<DWORD>(object_size), nullptr);
         }
         if (!object.value) return map_failure(memory_error(GetLastError()));
-        view_access = (copy ? FILE_MAP_COPY : writable ? FILE_MAP_WRITE : FILE_MAP_READ) |
-                      (executable ? FILE_MAP_EXECUTE : 0);
+        view_access = copy ? FILE_MAP_COPY : writable ? FILE_MAP_WRITE : FILE_MAP_READ;
     }
 
     std::lock_guard lock(mapping_mutex);
@@ -1130,6 +1302,10 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
     // writeback semantics and is deliberately not routed through this path.
     if (inside_private_reservation) {
         if (shared) return map_failure(95);
+        std::vector<GuestProtectionRange> updated_guest_protections;
+        if (!replace_guest_protection(*reservation, requested, rounded, protection,
+                                      updated_guest_protections))
+            return map_failure(12);
         for (auto cursor = requested; cursor < requested + rounded;) {
             MEMORY_BASIC_INFORMATION memory{};
             if (!VirtualQuery(reinterpret_cast<void*>(cursor), &memory, sizeof(memory)) ||
@@ -1172,6 +1348,8 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         }
         if ((protection & PROT_EXEC) && !FlushInstructionCache(GetCurrentProcess(), address, rounded))
             return map_failure(memory_error(GetLastError()));
+        const_cast<Mapping*>(reservation)->guest_protections =
+            std::move(updated_guest_protections);
         return address;
     }
 
@@ -1196,6 +1374,17 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
                 reservation->region.start || !executable)
             return map_failure(22);
 
+        std::vector<GuestProtectionRange> prefix_guest_protections;
+        try {
+            prefix_guest_protections = existing->second.guest_protections;
+        } catch (const std::bad_alloc&) {
+            return map_failure(12);
+        }
+        if (!truncate_guest_protections(prefix_guest_protections,
+                                        existing->second.length,
+                                        requested - reservation->region.start))
+            return map_failure(22);
+
         if (existing->second.jit_backing_object) {
             if (object_has_published_bytes_outside_range(
                     existing->second.jit_backing_object,
@@ -1214,7 +1403,8 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         }
 
         DWORD old_protection = 0;
-        if (!VirtualProtect(address, rounded, PAGE_EXECUTE_READ, &old_protection))
+        if (!VirtualProtect(address, rounded, page_protection(protection, copy),
+                            &old_protection))
             return map_failure(memory_error(GetLastError()));
         if (!FlushInstructionCache(GetCurrentProcess(), address, rounded)) {
             const DWORD error = GetLastError();
@@ -1227,6 +1417,13 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         tail.readable = (protection & PROT_READ) != 0;
         tail.writable = writable;
         tail.executable = true;
+        tail.guest_protections.clear();
+        try {
+            tail.guest_protections.push_back({0, rounded, protection});
+        } catch (const std::bad_alloc&) {
+            VirtualProtect(address, rounded, old_protection, &old_protection);
+            return map_failure(12);
+        }
         tail.region.start = requested;
         tail.region.end = requested + rounded;
         tail.region.offset = static_cast<uint64_t>(offset);
@@ -1257,6 +1454,8 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         }
         existing->second.length = requested - existing->second.region.start;
         existing->second.region.end = requested;
+        existing->second.guest_protections =
+            std::move(prefix_guest_protections);
         return address;
     }
 
@@ -1336,7 +1535,14 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
     const HANDLE truncate_file = !anonymous && !ashmem ? file.value : INVALID_HANDLE_VALUE;
     Mapping mapping{base, rounded, section, copy, readable, writable, executable,
                     !anonymous && !ashmem && shared, 0, false, 0, 0, {},
-                    std::move(region), truncate_file, {}};
+                    std::move(region), truncate_file, {}, {}};
+    try {
+        mapping.guest_protections.push_back({0, rounded, protection});
+    } catch (const std::bad_alloc&) {
+        release(mapping);
+        close_mapping_file(mapping);
+        return map_failure(12);
+    }
     assign_guest_memory_identity(mapping);
     if (section) {
         try {
@@ -1407,36 +1613,74 @@ void* mremap(void* address, size_t old_size, size_t new_size, int flags, ...) {
     if (mapping.section) return map_failure(95);
     auto* bytes = static_cast<unsigned char*>(address);
     if (new_length < old_length) {
+        std::vector<GuestProtectionRange> truncated_guest_protections;
+        try {
+            truncated_guest_protections = mapping.guest_protections;
+        } catch (const std::bad_alloc&) {
+            return map_failure(12);
+        }
+        if (!truncate_guest_protections(truncated_guest_protections, old_length, new_length))
+            return map_failure(22);
         if (!VirtualFree(bytes + new_length, old_length - new_length, MEM_DECOMMIT))
             return map_failure(memory_error(GetLastError()));
         retire_dynamic_syscall_traps(start + new_length, old_length - new_length);
+        mapping.guest_protections =
+            std::move(truncated_guest_protections);
         mapping.length = new_length;
         mapping.region.end = start + new_length;
-        if (mapping.executable && !mapping.jit_backing_object)
+        if (guest_range_has_execute(mapping, start, new_length) &&
+            !mapping.jit_backing_object)
             bump_exec_generation(mapping);
         return address;
     }
 
     MEMORY_BASIC_INFORMATION original{};
-    if (!VirtualQuery(address, &original, sizeof(original)) || original.RegionSize < old_length ||
-        original.State != MEM_COMMIT) return map_failure(95);
-    const auto protection = original.Protect;
-    if (protection != PAGE_READWRITE && protection != PAGE_EXECUTE_READWRITE &&
-        protection != PAGE_READONLY && protection != PAGE_EXECUTE_READ)
-        return map_failure(95);
+    for (uintptr_t cursor = start; cursor < start + old_length;) {
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &original, sizeof(original)) ||
+            original.State != MEM_COMMIT || original.AllocationBase != mapping.base)
+            return map_failure(95);
+        const auto protection = original.Protect & 0xff;
+        if (protection != PAGE_READWRITE && protection != PAGE_EXECUTE_READWRITE &&
+            protection != PAGE_READONLY && protection != PAGE_EXECUTE_READ)
+            return map_failure(95);
+        const auto region_end = reinterpret_cast<uintptr_t>(original.BaseAddress) +
+            original.RegionSize;
+        if (region_end <= cursor) return map_failure(95);
+        cursor = std::min(start + old_length, region_end);
+    }
+    std::vector<GuestProtectionRange> extended_guest_protections;
+    if (!extend_guest_protections(mapping, new_length, extended_guest_protections))
+        return map_failure(12);
     MEMORY_BASIC_INFORMATION tail{};
     if (VirtualQuery(bytes + old_length, &tail, sizeof(tail)) &&
         tail.AllocationBase == address && tail.State == MEM_RESERVE &&
         tail.RegionSize >= new_length - old_length &&
-        VirtualAlloc(bytes + old_length, new_length - old_length, MEM_COMMIT, protection)) {
-        if (mapping.executable && mapping.jit_backing_object &&
+        VirtualAlloc(bytes + old_length, new_length - old_length,
+                     MEM_COMMIT, PAGE_READWRITE)) {
+        const auto& extension = extended_guest_protections.back();
+        DWORD ignored = 0;
+        if (!VirtualProtect(bytes + old_length, new_length - old_length,
+                            page_protection(extension.protection, mapping.copy), &ignored)) {
+            const DWORD error = GetLastError();
+            VirtualFree(bytes + old_length, new_length - old_length, MEM_DECOMMIT);
+            return map_failure(memory_error(error));
+        }
+        if ((extension.protection & PROT_EXEC) &&
+            !FlushInstructionCache(GetCurrentProcess(), bytes + old_length,
+                                   new_length - old_length)) {
+            const DWORD error = GetLastError();
+            VirtualFree(bytes + old_length, new_length - old_length, MEM_DECOMMIT);
+            return map_failure(memory_error(error));
+        }
+        if (guest_range_has_execute(mapping, start, old_length) && mapping.jit_backing_object &&
             !advance_object_generation_for_range(mapping.jit_backing_object, 0, 0)) {
             VirtualFree(bytes + old_length, new_length - old_length, MEM_DECOMMIT);
             return map_failure(errno ? errno : 12);
         }
+        mapping.guest_protections = std::move(extended_guest_protections);
         mapping.length = new_length;
         mapping.region.end = start + new_length;
-        if (mapping.executable && !mapping.jit_backing_object)
+        if (guest_range_has_execute(mapping, start, old_length) && !mapping.jit_backing_object)
             bump_exec_generation(mapping);
         return address;
     }
@@ -1445,15 +1689,20 @@ void* mremap(void* address, size_t old_size, size_t new_size, int flags, ...) {
     void* replacement = VirtualAlloc(nullptr, new_length, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!replacement) return map_failure(memory_error(GetLastError()));
     std::memcpy(replacement, address, old_length);
-    DWORD previous;
-    if (!VirtualProtect(replacement, new_length, protection, &previous) ||
-        ((protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE) &&
-         !FlushInstructionCache(GetCurrentProcess(), replacement, new_length))) {
-        const auto error = GetLastError();
-        VirtualFree(replacement, 0, MEM_RELEASE);
-        return map_failure(memory_error(error));
+    for (const auto& range : extended_guest_protections) {
+        DWORD ignored = 0;
+        auto* range_start = static_cast<unsigned char*>(replacement) + range.begin;
+        const size_t range_length = range.end - range.begin;
+        if (!VirtualProtect(range_start, range_length,
+                            page_protection(range.protection, mapping.copy), &ignored) ||
+            ((range.protection & PROT_EXEC) &&
+             !FlushInstructionCache(GetCurrentProcess(), range_start, range_length))) {
+            const DWORD error = GetLastError();
+            VirtualFree(replacement, 0, MEM_RELEASE);
+            return map_failure(memory_error(error));
+        }
     }
-    if (mapping.executable && mapping.jit_backing_object &&
+    if (guest_range_has_execute(mapping, start, old_length) && mapping.jit_backing_object &&
         !advance_object_generation_for_range(mapping.jit_backing_object, 0, 0)) {
         const auto error = errno;
         VirtualFree(replacement, 0, MEM_RELEASE);
@@ -1467,10 +1716,12 @@ void* mremap(void* address, size_t old_size, size_t new_size, int flags, ...) {
     auto node = mappings.extract(entry);
     node.key() = reinterpret_cast<uintptr_t>(replacement);
     node.mapped().base = replacement;
+    node.mapped().guest_protections = std::move(extended_guest_protections);
     node.mapped().length = new_length;
     node.mapped().region.start = node.key();
     node.mapped().region.end = node.key() + new_length;
-    if (node.mapped().executable && !node.mapped().jit_backing_object)
+    if (guest_range_has_execute(node.mapped(), node.key(), old_length) &&
+        !node.mapped().jit_backing_object)
         bump_exec_generation(node.mapped());
     relocate_dynamic_syscall_traps(start, old_length, node.key(),
                                    node.mapped().jit_backing_object);
@@ -1501,7 +1752,17 @@ int munmap(void* address, size_t length) {
     }
     if (!offset && rounded < mapping.length) {
         if (mapping.section) return fail(95);
-        if (mapping.executable && mapping.jit_backing_object &&
+        std::vector<GuestProtectionRange> suffix_guest_protections;
+        try {
+            suffix_guest_protections = mapping.guest_protections;
+        } catch (const std::bad_alloc&) {
+            return fail(12);
+        }
+        const size_t suffix_length = mapping.length - rounded;
+        if (!truncate_guest_protections(suffix_guest_protections, mapping.length,
+                                        suffix_length, rounded))
+            return fail(22);
+        if (guest_range_has_execute(mapping, start, rounded) && mapping.jit_backing_object &&
             !advance_object_generation_for_range(mapping.jit_backing_object, 0, 0))
             return fail(errno ? errno : 12);
         if (!VirtualFree(address, rounded, MEM_DECOMMIT))
@@ -1513,6 +1774,8 @@ int munmap(void* address, size_t length) {
         node.mapped().region.start += rounded;
         node.mapped().region.offset += rounded;
         node.mapped().jit_backing_offset += rounded;
+        node.mapped().guest_protections =
+            std::move(suffix_guest_protections);
         if (node.mapped().executable && !node.mapped().jit_backing_object)
             bump_exec_generation(node.mapped());
         mappings.insert(std::move(node));
@@ -1520,7 +1783,15 @@ int munmap(void* address, size_t length) {
     }
     if (offset) {
         if (mapping.section) return fail(95);
-        if (mapping.executable && mapping.jit_backing_object &&
+        std::vector<GuestProtectionRange> prefix_guest_protections;
+        try {
+            prefix_guest_protections = mapping.guest_protections;
+        } catch (const std::bad_alloc&) {
+            return fail(12);
+        }
+        if (!truncate_guest_protections(prefix_guest_protections, mapping.length, offset))
+            return fail(22);
+        if (guest_range_has_execute(mapping, start, rounded) && mapping.jit_backing_object &&
             !advance_object_generation_for_range(mapping.jit_backing_object, 0, 0))
             return fail(errno ? errno : 12);
         if (!VirtualFree(address, rounded, MEM_DECOMMIT)) return fail(memory_error(GetLastError()));
@@ -1528,12 +1799,14 @@ int munmap(void* address, size_t length) {
         // The host reservation remains until the guest unmaps the surviving prefix.
         mapping.length = offset;
         mapping.region.end = start;
-        if (mapping.executable && !mapping.jit_backing_object)
+        mapping.guest_protections =
+            std::move(prefix_guest_protections);
+        if (guest_range_has_execute(mapping, mapping.region.start, mapping.length) &&
+            !mapping.jit_backing_object)
             bump_exec_generation(mapping);
         return 0;
     }
-    if (mapping.executable && currently_executable(start, rounded) &&
-        mapping.jit_backing_object &&
+    if (guest_range_has_execute(mapping, start, rounded) && mapping.jit_backing_object &&
         !advance_object_generation_for_range(mapping.jit_backing_object, 0, 0))
         return fail(errno ? errno : 12);
     if (!release(mapping)) return fail(memory_error(GetLastError()));
@@ -1560,17 +1833,19 @@ int mprotect(void* address, size_t length, int protection) {
     const auto* mapping = containing(start, rounded);
     if (!mapping) return protect_current_stack_reserve(address, rounded, protection) ? 0 : fail(12);
     const auto end = start + rounded;
+    std::vector<GuestProtectionRange> updated_guest_protections;
+    if (!replace_guest_protection(*mapping, start, rounded, protection,
+                                  updated_guest_protections))
+        return fail(12);
     const bool was_executable = currently_executable(start, rounded);
+    const bool was_guest_executable = guest_range_has_execute(*mapping, start, rounded);
     const bool will_be_executable = (protection & PROT_EXEC) != 0;
     bool generation_invalidated = false;
-    if ((protection & PROT_WRITE) && mapping->writable && mapping->executable &&
-        !(protection & PROT_EXEC) &&
-        was_executable &&
+    if (was_guest_executable && !(protection & PROT_EXEC) && mapping->executable &&
         object_is_published(mapping->jit_backing_object)) {
-        // A permission transition that removes execute and grants write is an
-        // explicit code-cache reuse boundary for this executable view. Withdraw
-        // every executable alias before restoring writes; a separate writable
-        // alias that remains non-executable still requires explicit invalidation.
+        // Removing guest execute permission withdraws the published generation
+        // before the requested host protection is applied. This also keeps a
+        // write upgrade from reopening aliases while stale code remains valid.
         if (mapping->jit_backing_object) {
             uint64_t backing_start = 0;
             if (!mapping_backing_range(*mapping, start, rounded, backing_start))
@@ -1603,7 +1878,8 @@ int mprotect(void* address, size_t length, int protection) {
         ((protection & PROT_WRITE) && !mapping->writable) ||
         ((protection & PROT_EXEC) && !mapping->executable)) return fail(13);
     const auto translator = guest_jit_translator.load(std::memory_order_acquire);
-    if (will_be_executable && !was_executable && translator) {
+    if (will_be_executable && !translator) return fail(95);
+    if (will_be_executable && translator) {
         if (protection & PROT_WRITE) return fail(13);
         if (mapping->jit_backing_object) {
             uint64_t backing_start = 0;
@@ -1613,7 +1889,7 @@ int mprotect(void* address, size_t length, int protection) {
                                                rounded)) {
                 DWORD old_protection = 0;
                 if (!VirtualProtect(address, rounded,
-                                    page_protection(protection, mapping->copy),
+                                    readonly_protection(page_protection(protection, mapping->copy)),
                                     &old_protection))
                     return fail(memory_error(GetLastError()));
                 if (!register_dynamic_syscall_aliases_locked(*mapping, start, rounded)) {
@@ -1621,6 +1897,8 @@ int mprotect(void* address, size_t length, int protection) {
                     VirtualProtect(address, rounded, old_protection, &ignored);
                     return fail(12);
                 }
+                const_cast<Mapping*>(mapping)->guest_protections =
+                    std::move(updated_guest_protections);
                 return 0;
             }
         }
@@ -1628,12 +1906,13 @@ int mprotect(void* address, size_t length, int protection) {
         if (!publish_guest_code_locked(*mutable_mapping, start, rounded, rounded, false, true,
                                        page_protection(protection, mapping->copy)))
             return -1;
+        mutable_mapping->guest_protections = std::move(updated_guest_protections);
         return 0;
     }
     if (will_be_executable && !was_executable &&
         !FlushInstructionCache(GetCurrentProcess(), address, rounded))
         return fail(memory_error(GetLastError()));
-    if (mapping->executable && was_executable != will_be_executable &&
+    if (mapping->executable && was_guest_executable != will_be_executable &&
         !generation_invalidated) {
         if (mapping->jit_backing_object) {
             uint64_t backing_start = 0;
@@ -1652,6 +1931,8 @@ int mprotect(void* address, size_t length, int protection) {
     if (!VirtualProtect(address, rounded, page_protection(protection, mapping->copy), &old)) {
         return fail(memory_error(GetLastError()));
     }
+    const_cast<Mapping*>(mapping)->guest_protections =
+        std::move(updated_guest_protections);
     return 0;
 }
 
@@ -1984,7 +2265,9 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
                                    bool apply_final_protection, DWORD final_protection) {
     if (!mapping.executable || !length || !instruction_length ||
         instruction_length > length ||
-        (require_executable && !currently_executable(start, length)))
+        (require_executable &&
+            (!guest_range_is_publishable(mapping, start, length) ||
+             !currently_readable(start, length))))
         return fail(13), 0;
 
     constexpr size_t max_publication_size = 16 * 1024 * 1024;
@@ -2002,6 +2285,23 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
     const size_t previously_translated_prefix = 0;
 
     if (!currently_readable(start, length)) return fail(13), 0;
+
+    // Remove host execution from every source alias before snapshotting. A
+    // producer's guest PROT_EXEC permission is represented by Mapping metadata;
+    // host execution is reserved for the immutable translated shadow.
+    if (mapping.jit_backing_object &&
+        !seal_object_writable_aliases(mapping.jit_backing_object, backing_start, length))
+        return fail(13), 0;
+    MEMORY_BASIC_INFORMATION source_info{};
+    if (!VirtualQuery(reinterpret_cast<void*>(start), &source_info, sizeof(source_info)) ||
+        source_info.State != MEM_COMMIT)
+        return fail(13), 0;
+    const DWORD source_protection = readonly_protection(source_info.Protect);
+    DWORD ignored_source_protection = 0;
+    if (source_protection != source_info.Protect &&
+        !VirtualProtect(reinterpret_cast<void*>(start), length, source_protection,
+                        &ignored_source_protection))
+        return fail(memory_error(GetLastError())), 0;
 
     uint64_t publication_generation = 0;
     if (mapping.jit_backing_object) {
@@ -2073,9 +2373,6 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
         const int translation_error = errno ? errno : 95;
         return rollback(translation_error);
     }
-    if (mapping.jit_backing_object &&
-        !seal_object_writable_aliases(mapping.jit_backing_object, backing_start, length))
-        return rollback(13);
     DWORD shadow_protection = 0;
     if (!VirtualProtect(shadow->address, shadow_length, PAGE_EXECUTE_READ, &shadow_protection))
         return rollback(memory_error(GetLastError()));
@@ -2084,7 +2381,8 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
 
     if (apply_final_protection) {
         DWORD ignored = 0;
-        if (!VirtualProtect(reinterpret_cast<void*>(start), length, final_protection, &ignored))
+        if (!VirtualProtect(reinterpret_cast<void*>(start), length,
+                            readonly_protection(final_protection), &ignored))
             return rollback(memory_error(GetLastError()));
     }
 
@@ -2189,7 +2487,8 @@ uint64_t publish_guest_jit_code(void* code, size_t length,
     auto* mapping = code ? mapping_for_code_range_locked(start, length) : nullptr;
     if (!mapping) return fail(22), 0;
     const auto displacement = static_cast<uint64_t>(start - mapping->region.start);
-    if (mapping->executable && currently_executable(start, length) &&
+    if (mapping->executable && mapping->jit_published &&
+        guest_range_is_publishable(*mapping, start, length) &&
         mapping->jit_backing_offset <=
         (std::numeric_limits<uint64_t>::max)() - displacement) {
         const auto backing_start = mapping->jit_backing_offset + displacement;
@@ -2201,7 +2500,8 @@ uint64_t publish_guest_jit_code(void* code, size_t length,
         }
     }
     const auto generation = publish_guest_code_locked(
-        *mapping, start, length, instruction_length, true, false, 0);
+        *mapping, start, length, instruction_length, true, true,
+        page_protection(PROT_READ | PROT_EXEC, mapping->copy));
     report_guest_jit_publication(code, length, instruction_length, generation,
                                  generation ? 0 : errno);
     return generation;
@@ -2271,7 +2571,7 @@ extern "C" BIONIC_API int winand_guest_jit_query(const void* code, size_t length
     const auto* mapping = mapping_for_code_range_locked(start, length);
     if (!mapping || !mapping->executable || !mapping->exec_generation ||
         !mapping->jit_published ||
-        !currently_executable(start, length) || !mapping->jit_backing_object)
+        !mapping->jit_backing_object)
         return fail(22);
 
     const auto displacement = static_cast<uint64_t>(start - mapping->region.start);
@@ -2298,7 +2598,7 @@ extern "C" BIONIC_API int winand_guest_jit_acquire(const void* code, size_t leng
     std::lock_guard lock(mapping_mutex);
     const auto* mapping = mapping_for_code_range_locked(start, length);
     if (!mapping || !mapping->executable || !mapping->exec_generation ||
-        !mapping->jit_published || !currently_executable(start, length) ||
+        !mapping->jit_published ||
         !mapping->jit_backing_object)
         return fail(22);
 

@@ -1186,8 +1186,12 @@ void wuge_teb_anchor_is_per_thread_and_tracks_guest_bases() {
     require(state->guest_gs_base == 0x12345000);
 }
 
+int wuge_any_size_jit_translator(void* executable_code, void* writable_alias,
+                                 size_t length);
+
 void wuge_exec_generation_tracks_executable_mappings() {
     constexpr size_t length = 8192;
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
     // Anonymous reservations may later gain execute permission through
     // mprotect; generation changes cover both the initial mapping and each
     // execute permission transition.
@@ -1201,7 +1205,7 @@ void wuge_exec_generation_tracks_executable_mappings() {
 
     // Dropping and regaining exec is a new generation.
     require(mprotect(code, length, PROT_READ | PROT_WRITE) == 0);
-    require(mprotect(code, length, PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+    require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
     const uint64_t gen2 = winand_guest_exec_generation(code);
     require(gen2 != 0 && gen2 != gen1);
 
@@ -1260,6 +1264,7 @@ void wuge_exec_generation_tracks_executable_mappings() {
         require(munmap(region, length / 2) == 0);
         require(winand_guest_exec_generation(region) == 0);
     }
+    winand_guest_jit_set_translator(nullptr);
     // `code` was consumed by the mremap sequence above.
 }
 
@@ -1277,8 +1282,26 @@ void wuge_fixed_mapping_transition_advances_generation() {
     const auto after = winand_guest_exec_generation(executable);
     require(after != 0 && after != before);
 
+    MEMORY_BASIC_INFORMATION protection{};
+    require(VirtualQuery(executable, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READONLY);
+
     winand_guest_code_identity identity{};
     require(winand_guest_jit_query(executable, length, &identity) == -1);
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+    require(mprotect(executable, length, PROT_READ | PROT_EXEC) == 0);
+    require(winand_guest_jit_query(executable, length, &identity) == 0);
+    const auto published_generation = identity.object_generation;
+    require(VirtualQuery(executable, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READONLY);
+    require(mprotect(executable, length, PROT_READ) == 0);
+    require(winand_guest_jit_query(executable, length, &identity) == -1);
+    require(mprotect(executable, length, PROT_READ | PROT_EXEC) == 0);
+    require(winand_guest_jit_query(executable, length, &identity) == 0 &&
+        identity.object_generation != published_generation);
+    require(VirtualQuery(executable, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READONLY);
+    winand_guest_jit_set_translator(nullptr);
     require(munmap(executable, length) == 0);
 }
 
@@ -1457,6 +1480,10 @@ void wuge_jit_publication_requires_a_translator() {
     void* code = mmap(nullptr, length, PROT_READ | PROT_WRITE | PROT_EXEC,
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     require(code != MAP_FAILED && code != nullptr);
+    require(mprotect(code, length, PROT_READ | PROT_EXEC) == -1 && errno == 95);
+    MEMORY_BASIC_INFORMATION protection{};
+    require(VirtualQuery(code, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READWRITE);
     require(winand_guest_jit_publish(code, length) == 0);
     winand_guest_code_identity identity{};
     require(winand_guest_jit_query(code, length, &identity) == -1);
@@ -1483,10 +1510,14 @@ void wuge_jit_publication_seals_partial_boundary_pages() {
     MEMORY_BASIC_INFORMATION protection{};
     require(VirtualQuery(writable, &protection, sizeof(protection)) != 0 &&
         protection.Protect == PAGE_READONLY);
+    require(VirtualQuery(executable, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READONLY);
     require(VirtualQuery(writable + 4096, &protection, sizeof(protection)) != 0 &&
         protection.Protect == PAGE_READWRITE);
 
     require(winand_guest_jit_invalidate(executable, published_length) != 0);
+    require(VirtualQuery(executable, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READONLY);
     require(VirtualQuery(writable, &protection, sizeof(protection)) != 0 &&
         protection.Protect == PAGE_READWRITE);
     require(munmap(writable, mapping_length) == 0);
@@ -1630,7 +1661,12 @@ void wuge_jit_execution_leases_drain_before_invalidation() {
         execution_acquire_result.store(result, std::memory_order_release);
         execution_acquire_finished.store(true, std::memory_order_release);
         if (result != 0) return;
-        const auto function_pointer = reinterpret_cast<WaitFunction>(entry);
+        auto* shadow_entry = winand_guest_jit_lease_entry(&execution_lease, entry);
+        if (!shadow_entry) {
+            winand_guest_jit_release(&execution_lease);
+            return;
+        }
+        const auto function_pointer = reinterpret_cast<WaitFunction>(shadow_entry);
         function_result.store(function_pointer(), std::memory_order_release);
         winand_guest_jit_release(&execution_lease);
     });
@@ -1758,18 +1794,31 @@ void wuge_mprotect_publishes_translated_code() {
     require(winand_guest_jit_query(code, length, &identity) == 0);
     require(identity.object_id != 0 && identity.object_generation != 0);
     require(VirtualQuery(code, &protection, sizeof(protection)) != 0 &&
-        protection.Protect == PAGE_EXECUTE_READ);
+        protection.Protect == PAGE_READONLY);
     const auto published_generation = identity.object_generation;
     require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
     require(jit_translation_hook_calls == calls_before + 1);
     require(winand_guest_jit_query(code, length, &identity) == 0 &&
         identity.object_generation == published_generation);
+    require(VirtualQuery(code, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READONLY);
     winand_guest_code_lease lease{};
     require(winand_guest_jit_acquire(code, length, &identity, &lease) == 0);
     auto* shadow_entry = winand_guest_jit_lease_entry(&lease, code);
     require(shadow_entry != nullptr && shadow_entry != code);
     reinterpret_cast<void (*)()>(shadow_entry)();
     winand_guest_jit_release(&lease);
+
+    require(winand_guest_jit_invalidate(code, length) != 0);
+    require(VirtualQuery(code, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READONLY);
+    require(winand_guest_jit_query(code, length, &identity) == -1);
+    require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
+    require(jit_translation_hook_calls == calls_before + 2);
+    require(winand_guest_jit_query(code, length, &identity) == 0 &&
+        identity.object_generation != published_generation);
+    require(VirtualQuery(code, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READONLY);
 
     winand_guest_jit_set_translator(nullptr);
     require(munmap(code, length) == 0);

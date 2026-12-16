@@ -247,6 +247,14 @@ ART quick entries, indirect guest calls, and all other guest entrypoints do not
 resolve through one generation-aware dispatcher. Writable aliases are not
 completely observed, and leases do not cover every execution or return path.
 
+The Bionic `mmap`/`mprotect` layer now keeps guest executable source mappings
+host non-executable, records guest-requested protection separately, and
+requires a translator before granting guest execute permission. Publication
+seals writable aliases before snapshotting; published source pages remain
+non-executable after invalidation. This boundary does not cover the custom
+static ELF loader or every other mapping producer, so it is not a universal
+execution guarantee.
+
 The experimental stock ART `JitMemoryRegion::CommitCode` detour has been
 removed. It returned an out-of-cache shadow entry without registering that
 code or its guest-PC/stack-map metadata with ART; ART's stack walker rejected
