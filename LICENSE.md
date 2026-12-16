@@ -24,7 +24,7 @@ SOFTWARE.
 
 ## Scope
 
-This MIT License applies to original WinAnd code and accepted original contributions, unless a particular file or component explicitly specifies otherwise.
+This MIT License applies to all original WinAnd materials in this repository, including source code, documentation, architecture specifications, diagrams, and accepted original contributions, unless a particular file or component explicitly specifies otherwise.
 
 Third-party components incorporated into WinAnd retain their respective copyrights and licenses. Their inclusion does not relicense them under MIT.
 
