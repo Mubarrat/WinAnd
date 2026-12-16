@@ -27,6 +27,10 @@ winand_apply_defaults(winand_guest_instruction_decoder)
 target_include_directories(winand_guest_instruction_decoder PUBLIC include)
 target_link_libraries(winand_guest_instruction_decoder PUBLIC Zydis)
 
+add_library(winand_guest_pc_map STATIC src/guest_pc_map.cpp)
+winand_apply_defaults(winand_guest_pc_map)
+target_include_directories(winand_guest_pc_map PUBLIC include)
+
 add_library(winand_guest_code_translator STATIC src/guest_code_translator.cpp)
 winand_apply_defaults(winand_guest_code_translator)
 target_include_directories(winand_guest_code_translator PUBLIC include)
@@ -41,6 +45,12 @@ target_link_libraries(winand_guest_instruction_decoder_tests PRIVATE
     winand_guest_instruction_decoder)
 add_test(NAME winand_runtime.guest_instruction_decoder
     COMMAND winand_guest_instruction_decoder_tests)
+
+add_executable(winand_guest_pc_map_tests tests/guest_pc_map_tests.cpp)
+winand_apply_defaults(winand_guest_pc_map_tests)
+target_include_directories(winand_guest_pc_map_tests PRIVATE include)
+target_link_libraries(winand_guest_pc_map_tests PRIVATE winand_guest_pc_map)
+add_test(NAME winand_runtime.guest_pc_map COMMAND winand_guest_pc_map_tests)
 
 add_executable(winand_guest_code_translator_tests tests/guest_code_translator_tests.cpp)
 winand_apply_defaults(winand_guest_code_translator_tests)

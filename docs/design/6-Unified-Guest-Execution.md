@@ -334,6 +334,7 @@ translation tests or a JIT startup check alone does not satisfy these gates.
 | 7 | Execution leases and stale-code retirement | Partial primitive: acquisition checks the expected backing identity and range generation, then protects execution only when the caller holds the lease. ART's direct compiled-method entries do not acquire the lease, and no generic dispatcher exists |
 | 8 | Integrity view / PC reconstruction | Implemented: original bytes remain the guest-visible baseline; every emitted thunk (prepared/runtime GS/FS, syscall stubs) registers a shadow-PC mapping (`winand_guest_pc_for_shadow`, `(thunk+0xN)` fault descriptions), persisted in framework bundles (format v3; v2 bundles read with an empty map) |
 | 9 | Hot-trace optimization | Planned |
+| 10 | Generic guest-PC translation map | Implemented as a tested value type for linear and expanded-instruction spans. It is not yet connected to dynamic JIT publication, ART `CodeInfo`, stack walking, GC, or deoptimization |
 
 ### Syscall gateway audit (phase 4)
 
