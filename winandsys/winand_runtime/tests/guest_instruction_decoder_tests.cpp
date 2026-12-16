@@ -35,7 +35,12 @@ void decodes_instruction_boundaries_and_guest_sensitive_operations() {
     require(decoded[2].guest_address == base + 18 && decoded[2].length == 2 &&
             decoded[2].is_syscall, "syscall decode mismatch");
     require(decoded[3].guest_address == base + 20 && decoded[3].length == 5 &&
-            decoded[3].direct_control_flow_target == base + 25,
+            decoded[3].direct_control_flow_target == base + 25 &&
+            decoded[3].pc_relative_references.size() == 1 &&
+            decoded[3].pc_relative_references[0].displacement_offset == 1 &&
+            decoded[3].pc_relative_references[0].displacement_size == 4 &&
+            decoded[3].pc_relative_references[0].target == base + 25 &&
+            decoded[3].pc_relative_references[0].control_flow,
             "relative call target mismatch");
     require(decoded[4].guest_address == base + 25 && decoded[4].length == 1 &&
             decoded[4].segment_accesses.empty(), "final instruction boundary mismatch");
@@ -44,6 +49,20 @@ void decodes_instruction_boundaries_and_guest_sensitive_operations() {
     const auto decoded_ud2 = winand::guest::DecodeGuestInstruction(ud2, base + 0x40);
     require(decoded_ud2.is_ud2 && !decoded_ud2.is_syscall,
             "prepared syscall trap decode mismatch");
+}
+
+void decodes_rip_relative_memory_targets() {
+    constexpr uint64_t base = 0x10000000;
+    constexpr std::array<uint8_t, 7> code{
+        0x8b, 0x05, 0x1a, 0x00, 0x00, 0x00, // mov eax, [rip+0x1a]
+        0xc3};
+    const auto decoded = winand::guest::DecodeGuestCode(code, base);
+    require(decoded.size() == 2 && decoded[0].pc_relative_references.size() == 1,
+            "RIP-relative memory reference was not decoded");
+    const auto& reference = decoded[0].pc_relative_references[0];
+    require(reference.displacement_offset == 2 && reference.displacement_size == 4 &&
+            reference.target == base + 32 && !reference.control_flow,
+            "RIP-relative memory target mismatch");
 }
 
 void rejects_invalid_and_truncated_streams() {
@@ -142,6 +161,7 @@ void identifies_host_segment_base_instructions() {
 
 int main() {
     decodes_instruction_boundaries_and_guest_sensitive_operations();
+    decodes_rip_relative_memory_targets();
     rejects_invalid_and_truncated_streams();
     rejects_invalid_or_truncated_tail_after_valid_code();
     reports_guest_address_when_stream_range_overflows();

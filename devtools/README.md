@@ -149,14 +149,14 @@ reports launch-to-first-HWUI-frame time. Set `WINAND_PROFILE_STARTUP=1` when
 running this CTest to also print the ART phase timings captured in the same run.
 The `winand_devtools.art_jit_execution` gate enables ART JIT at first use,
 waits for a frame, posts a Breezy click, confirms Android dispatches it, and
-requires an app-loader execution marker.
-The old ART-specific marker is not evidence that stock ART compiled code ran.
-The stock ART path has no pre-entrypoint WUGE publication hook, and the generic
-`mprotect` observer does not see method writes through ART's dual-mapped JIT
-cache. The translator also rejects ART GS operations. Stock compiled-method
-execution has not been verified. The last recorded JIT run reported an access
-violation in `FindMethodToCall` before a first frame; that run used an earlier
-ART artifact. On a timeout, the test writes
+requires an app-loader execution marker. ART JIT is currently rejected at
+startup because no adapter satisfies WUGE's ART entry dispatch, runtime
+metadata, invalidation, and reclamation requirements. The experimental
+`JitMemoryRegion::CommitCode` detour was removed: ART did not register its
+shadow range with `JitCodeCache`, and ART stack walking rejected shadow PCs.
+This test remains a failing integration gate until the full WUGE ART adapter
+exists. The old ART-specific marker is not evidence that stock ART compiled
+code ran. On a timeout, the test writes
 the captured WinAnd diagnostics and process output to a
 `winand-dap-session-*.json` file in the system temporary directory. Set
 `WINAND_ART_VERBOSE_JIT=1` to request ART's `-verbose:jit` diagnostics during

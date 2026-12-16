@@ -6,11 +6,12 @@ WUGE's external goal is universal execution and coherence for Android x86-64
 guest code, whether loaded from ELF or generated or modified at runtime. Static
 ELF preparation is implemented for documented instruction forms; dynamic-code
 translation, publication, invalidation, and execution protection are partial.
-The experimental ART publication hook is a separate runtime-only adapter. The
-ART metadata adapter needed to preserve guest PCs, stack maps, exceptions, GC
-safepoints, and deoptimization is planned. The current dynamic translator
-rejects ART GS operations; stock ART JIT execution and boot-image code execution
-are not yet verified, so neither is a supported capability.
+The experimental ART inline detour was removed because it returned an
+out-of-cache shadow without ART metadata or execution-lifetime integration. No
+ART publication adapter is active. ART JIT requests fail explicitly until
+WUGE's entry dispatch, metadata, invalidation, and reclamation requirements are
+implemented. Stock ART JIT and boot-image code execution are not supported or
+verified.
 
 WinAnd executes x86-64 Android ELF code in a native Windows process. The ELF
 loader resolves imports, performs relocations, and maps executable segments.
@@ -211,9 +212,9 @@ calls the WUGE publication API in the stock runtime. As a generic backstop,
 `mprotect` gaining execute permission routes the requested range through the
 registered WUGE translator before exposing it, but the ART dual-mapped JIT does
 not make that transition for each method. The translator supports selected FS
-loads and syscalls, and rejects GS operations emitted by ART. It does not
-dispatch code by generation or adapt ART runtime metadata. JIT remains opt-in
-and unsafe; compiled-method execution is unverified.
+and GS forms and syscalls, and rejects unsupported instructions. It does not
+dispatch code by generation or adapt ART runtime metadata. ART JIT requests
+fail before VM creation; compiled-method execution is unverified.
 Enabling JIT alone would not eliminate cold class-loading time because
 compilation is triggered after methods become hot.
 
@@ -240,7 +241,8 @@ loads and syscalls, while ART GS accesses fail closed. The stock ART dual-mapped
 JIT writes through writable aliases without a per-method `mprotect` transition;
 WinAnd does not yet observe those writes, dispatch entries by generation, or
 translate ART stack maps and GC metadata. Stock compiled-method execution is
-therefore unverified. App JIT remains opt-in for diagnostics only.
+therefore unverified. App JIT requests fail explicitly pending complete WUGE
+integration.
 ### Stock ART OAT loading status
 
 Stock ART's `DlOpenOatFile` calls `android_dlopen_ext` for executable OAT ELF

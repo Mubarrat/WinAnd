@@ -46,19 +46,25 @@ host/runtime caches; an immediate repeat took 8.648 seconds. In the cold run,
 framework ELF loading took 8.078 seconds, `JNI_CreateJavaVM` 4.328 seconds,
 and parallel system typeface initialization 5.500 seconds. These phase costs
 overlap and the instrumented values are diagnostic, not a speed claim. Both
-runs used earlier ART artifacts. The end-to-end gate still fails. The last
-recorded Windows checks on 2026-12-16: the full CTest run passed 71/76. `art_first_frame` timed
-out; `art_jit_execution` reached compiled app methods and the marker, then
-faulted in `libart.so` during Activity construction before its first frame;
-`art_aot_first_frame` rendered a frame after 22.054 seconds, then faulted in
-ART; and `art_hwui_interaction` failed before confirming input dispatch and
-the updated frame. `art_interaction` and `art_hwui_resize` passed. The
-`binder_services` failure remains in the Android 17 WindowSession
-out-parameter assertion; Binder was not modified. The ART x86-64 adapter now
+runs used earlier ART artifacts. The end-to-end gate still fails. The earlier
+Windows CTest run passed 71/76. The latest 2026-12-16 full run passed 73/78:
+`art_first_frame` timed out, `art_jit_execution` faulted in
+`art_quick_alloc_object_resolved_region_tlab+0x9`, `art_aot_first_frame`
+faulted before the first frame, and `art_hwui_interaction` faulted in stock
+ART before confirming the updated frame. `art_interaction` and
+`art_hwui_resize` passed. `binder_services` remains a separate Android 17
+WindowSession out-parameter assertion; Binder was not modified. The ART x86-64 adapter now
 provides an instruction-only byte count so the translator excludes the
 constant/jump-table tail from decoding. The baseline and JIT gates remain open.
 `WINAND_ART_VERBOSE_JIT=1` requests ART's verbose JIT logs, but the current
 Windows log bridge did not surface compiler VLOG messages in that run.
+The latest focused recheck on 2026-12-17 rebuilt the decoder, translator, and
+ART bridge after adding PC-relative relocation and correcting the copied
+quick-method header field offset. WUGE identity, decoder, and translator tests
+passed. The Breezy JIT gate reached publication of 37 methods, then ART's
+`GetOatQuickMethodHeader` aborted during stack walking because the shadow PC
+is not registered in `JitCodeCache`; the process exited with status 134 before
+its first frame. Compiled execution remains unverified.
 An opt-in `runtime.optimization.jit_threshold` config sets both ART JIT
 thresholds for profiling. The staged boot VDEX aliases
 are restored when filesystem extraction omits
@@ -231,138 +237,45 @@ for that GC mode.
 
 ### Universal dynamic-code execution (WUGE)
 
-The former ART source patch files, all files under `scripts/`, and ART-specific
-workflows have been removed. The DevTools Windows workflow is the only
-remaining workflow. WinAnd uses stock ART from the pinned system image; an
-optional `WINAND_UNPATCHED_ART_DIR` override validates provenance, hashes, and
-x86-64 ELF identity. A process-local runtime adapter resolves the local stock
-ART `JitMemoryRegion::CommitCode` symbol and publishes completed methods while
-ART holds its code-cache lock. This hook is active when app JIT is enabled,
-but the JIT execution gate still fails: the shared translator rejects common
-GS operations in ART's emitted methods (including `test gs:[0], 7` and a
-64-bit store to `gs:[0xb0]`). No untranslated method entrypoint is published.
-Guest-PC/ART metadata integration, later code modification observation,
-generation-aware dispatch, and safe reclamation remain open.
+WUGE is implemented only as a partial foundation. WinAnd assigns process-local
+identities to selected guest mappings, tracks code-range generations, snapshots
+code through its publication API, stores translated RX shadows, and exposes
+lease-based entry helpers. The decoder/translator supports selected x86-64
+instruction forms and fails closed on unsupported forms. These facilities do
+not yet form the architecture's universal execution path: static ELF entries,
+ART quick entries, indirect guest calls, and all other guest entrypoints do not
+resolve through one generation-aware dispatcher. Writable aliases are not
+completely observed, and leases do not cover every execution or return path.
 
-A bounded ELF `.symtab` helper resolves defined local functions omitted from
-`.dynsym`, including the pinned artifact's local `JitMemoryRegion::CommitCode`
-symbol. It is tested and used by the stock ART runtime adapter; the adapter
-connects publication but does not yet translate all generated instruction
-forms.
+The experimental stock ART `JitMemoryRegion::CommitCode` detour has been
+removed. It returned an out-of-cache shadow entry without registering that
+code or its guest-PC/stack-map metadata with ART; ART's stack walker rejected
+the shadow PC. A publication hook alone did not meet WUGE. No ART publication
+adapter is active. If ART JIT is requested, startup now fails explicitly until
+the required dispatcher, metadata, invalidation, and reclamation integrations
+exist. Compiled ART-method execution is not supported or verified.
 
-The generic publisher now also has a producer-serialized entrypoint for code
-committed under an external runtime's lock. It retranslates reused ranges and
-keeps the runtime's writable alias open. The ART adapter calls it under the
-ART code-cache lock. The existing ART JIT execution gate still fails on
-unsupported GS operations, so compiled Breezy Weather methods do not execute.
+The next implementation work follows WUGE's required invariants:
 
-WUGE now assigns WinAnd-managed identities to guest mappings, joins shared
-file-backed aliases by file identity and offset, exposes explicit code
-publication and invalidation notifications, and provides a validated query
-for an executable range's process-local backing ID, offset, and code-range
-generation. Queries authorize only a complete backing span that has passed
-through the translator; executable aliases share that span's generation.
-Explicit JIT invalidation advances the mapping-level execution epoch. Because
-the current writable-alias protector operates at backing-object scope,
-invalidation must cover all published spans in that object; a partial request
-fails closed with `EBUSY` while any span would remain published. Page-scoped
-alias transactions are required before method-sized invalidation can safely
-reopen writes. After whole-object invalidation, newly published spans receive
-a new generation. A query spanning multiple range generations fails. Other
-mapping transitions without an exact publication range advance the mapping
-epoch while preserving unchanged ranges when they only alter mapping topology;
-transitions that can change bytes still invalidate the affected range or whole
-object. Removing
-part of a mapping retires trap entries for the removed guest addresses while
-keeping unchanged backing bytes published; partial unmap and remap growth/move
-advance the mapping epoch, while shrink keeps it because the surviving bytes
-do not change. Whole-object invalidation also retires every dynamic syscall
-trap for that backing object.
-Fixed-address reservation
-materialization and same-file executable-tail replacement also withdraw the
-prior generation before exposing the remapped view. Publishing seals registered
-writable aliases read-only; invalidation withdraws the code from identity
-queries and restores write access until the next publish. When a translator is
-registered, gaining execute permission through `mprotect` reuses a backing
-range when it is fully covered by one or more contiguous published spans,
-even when adjacent methods have different generations, or translates and
-seals new code before applying executable protection. A rejected translation
-restores the original bytes and leaves the mapping non-executable. Without a
-registered translator, the legacy transition remains and does not provide that
-guarantee.
-The pinned Zydis decoder supplies the in-process x86-64 instruction frontend
-and validates static guest-sensitive instruction candidates by bytes. The
-No ART runtime hook notifies WUGE before reusing a code-cache range or after
-committing method roots and stack maps. `winand_guest_jit_publish` now
-requires a registered translation callback, passes the executable range and a
-tracked writable alias to it, and withholds publication if it is absent or
-rejects the code. `mprotect` uses the publication transaction for new code and
-reuses verified published bytes for a late executable alias, registering its
-existing syscall traps without retranslating them. Publication queries and
-explicit JIT invalidation are range-scoped while the mapping-level epoch
-advances across aliases. Dynamic syscall traps for unchanged published methods
-retain their range generations, and a late executable alias or executable
-subrange receives trap entries for the already translated syscall sites it
-covers with the source range generation. The ART
-bridge registers a decoder-backed translator that rewrites read-only absolute
-FS operations within mirrored Bionic TLS slots 0 through 88 into same-length
-accesses to validated per-thread TEB TLS slots. Indexed and RIP-relative FS operations,
-stores, GS accesses, direct FS/GS-base operations, and malformed code fail
-publication; dynamic `SYSCALL` instructions become registered UD2 traps routed
-through the shared Linux syscall gateway. Range invalidation removes trap
-sites in that range, and the handler rejects retained sites whose saved
-generation is no longer published. Only the unprefixed two-byte `SYSCALL`
-encoding is translated; other encodings fail closed because the current trap
-resume contract is two bytes. Alias generation tracking uses the published
-code-range generation; the legacy execution-generation API continues to report
-the mapping-level epoch. Offline native preparation also rejects direct base
-operations.
-Stock ART's dual-mapped release JIT writes through the writable alias, while the production
-`ScopedCodeCacheWrite` path does not change executable-view protection per
-method. The generic `mprotect` observer is not the ART publication signal, and
-stock ART has no active WUGE publication adapter.
-Windows tests publish a
-synthetic code range through the same callback, verify that code is rewritten
-before the generation becomes visible, execute the rewritten load, and confirm
-unsupported code is left unchanged and unpublished.
-
-This does not observe direct stores by other runtimes through writable aliases,
-translate unmodified ART's GS-based accesses, dispatch every guest entry
-through a current generation, adapt ART metadata, or safely reclaim
-invalidated translations. A per-object execution-lease API now closes admission
-and drains participating executions during invalidation and executable unmap;
-the ART and generic entry paths do not use it yet. ART JIT remains unsafe and
-opt-in. Stock ART JIT execution and boot-image code execution are not yet
-verified. ART-specific guest-PC, stack-walking, exception, GC, and deoptimization
-integration is a planned metadata adapter, not a capability supplied by the
-current publication hook. The remaining universal JIT work proceeds through
-these gates:
-
-1. Extend backing identity coverage to every supported shared memory object
-   and mapping operation; preserve identity through splits and remaps.
-2. Extend the publication boundary to every producer, snapshot or lock code
-   while translating it, and publish only after metadata validation.
-3. Route static ELF and runtime-generated code through one translator and
-   generation-aware dispatcher.
-4. Invalidate all affected aliases before writes and keep old generations
-   alive until no thread can enter or return into them.
-5. Add runtime metadata adapters and validate guest PCs, stack maps, exception
-   unwinding, GC safepoints, and deoptimization.
-6. Run repeated Windows ART JIT and `sizing_flood.ps1` mode `vary` tests,
-   including concurrent publication, modification, and execution.
-7. Keep ART source patching removed. Complete the stock ART JIT, translation,
-   dispatch, and metadata checks above; continue validating optional stock ART
-   artifacts by source revision, checksums, architecture, and compatibility.
-
-Static ELF translation, executable mapping counters, JIT startup, and an
-isolated compiled-method marker are not proof of universal JIT correctness.
-See [6-Unified-Guest-Execution.md](design/6-Unified-Guest-Execution.md) for the
-architecture, implementation status, and correctness gates.
-
-The following sections describe broader directions beyond the immediate
-first-frame and interaction work. Their design notes are not claims that these
-features are implemented.
-
+1. Make guest memory the authority for executable backing identity and every
+   write through every alias; invalidate affected generations before writes.
+2. Complete the common translator and route every guest-controlled entrypoint
+   through a current-generation dispatcher; never execute untranslated guest
+   bytes directly.
+3. Make publication atomic across stable snapshots, translations, metadata,
+   registry state, and dispatch visibility. Reject publication when any required
+   metadata or instruction boundary cannot be established.
+4. Extend execution leases across calls, returns, exceptions, callbacks,
+   cross-generation links, and invalidation so code is reclaimed only when no
+   path can reach it.
+5. Integrate ART only when its producer synchronization, quick-entry dispatch,
+   CodeInfo/stack maps, guest-PC reconstruction, exceptions, GC safepoints,
+   deoptimization, code reuse, and writable aliases all satisfy those same
+   WUGE contracts.
+6. Verify concurrent publication, alias writes, invalidation, address reuse,
+   cross-generation control flow, leases, exceptions, and ART metadata on
+   Windows. Do not treat translator unit tests or hook installation as proof
+   of JIT safety.
 ### Windows desktop integration
 
 WinAnd is intended to provide more than a Windows window containing an Android application. Its long-term desktop integration goal is to make Android applications behave naturally within the Windows environment while retaining their Android application semantics.

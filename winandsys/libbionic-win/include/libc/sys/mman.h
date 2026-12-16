@@ -78,24 +78,17 @@ BIONIC_API uint64_t winand_guest_jit_publish(void* code, size_t length);
 // published generation and are included in alias invalidation.
 BIONIC_API uint64_t winand_guest_jit_publish_code(
     void* code, size_t allocation_length, size_t instruction_length);
-// Runtime-adapter publication for a newly committed method. The producer
-// must serialize code-cache reuse, call this before exposing the method
-// entrypoint, and ensure code cannot enter while translation runs. The
-// producer retains responsibility for later code-cache invalidation; unlike
-// the general publication API this leaves writable aliases open for the
-// runtime's allocator.
-BIONIC_API uint64_t winand_guest_jit_publish_producer_code(
-    void* code, size_t allocation_length, size_t instruction_length);
 // Called only by the active translator callback. Records a syscall instruction
 // offset so the memory authority can register it with the shared guest syscall
 // gateway when this code generation is published.
 BIONIC_API int winand_guest_jit_record_syscall_site(size_t instruction_offset);
 // Installs the process's JIT translation callback. Publication fails closed
 // until one is registered. The callback runs under the mapping registry lock,
-// must not call mapping APIs, and must validate fully before writing its
-// result through writable_alias. Passing nullptr removes the callback.
+// must not call mapping APIs, and writes translated bytes to shadow_buffer;
+// guest source bytes are read-only and remain unchanged. Passing nullptr
+// removes the callback.
 BIONIC_API void winand_guest_jit_set_translator(
-    int (*translator)(void* executable_code, void* writable_alias, size_t length));
+    int (*translator)(void* guest_code, void* shadow_buffer, size_t length));
 BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t length);
 BIONIC_API uint64_t winand_guest_jit_generation(const void* code, size_t length);
 BIONIC_API uint64_t winand_guest_jit_track_alias(void* alias, size_t length,

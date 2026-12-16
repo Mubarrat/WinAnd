@@ -15,7 +15,7 @@ when you need a separate trust boundary.
 | App installation | Per-user, custom directory, and elevated system-wide paths are implemented. Live Settings, Explorer associations, and elevated flows need a clean-VM check |
 | Services | Registers trusted background executables for a selected WinAndSys installation. That installation's broker starts and supervises them. |
 | Signing | The package reader understands V1 overlays before an aligned PE certificate table. Real Authenticode signing and verification must be checked before a signed release |
-| Android compatibility | Android app startup and Breezy rendering remain in development. Stock ART has no active WUGE publication adapter; GS translation, ART metadata integration, and safe reclamation are incomplete, and compiled-method execution is not verified. The legacy patched-artifact override is rejected. Software interaction and ANGLE resize pass; the latest ANGLE interaction gate failed. The host-backed EGL client-buffer surface is not the complete Android SurfaceControl/BLAST/BufferQueue path; native Android `InputChannel`, normal attached ViewRootImpl lifecycle, IME composition, and broad input remain incomplete. |
+| Android compatibility | Android app startup and Breezy rendering remain in development. No ART WUGE publication adapter is active; ART entry dispatch, runtime metadata, GS integration, alias invalidation, and safe reclamation are incomplete. ART JIT requests fail explicitly, and compiled-method execution is not verified. The legacy patched-artifact override is rejected. Software interaction and ANGLE resize pass; the latest ANGLE interaction gate failed. The host-backed EGL client-buffer surface is not the complete Android SurfaceControl/BLAST/BufferQueue path; native Android `InputChannel`, normal attached ViewRootImpl lifecycle, IME composition, and broad input remain incomplete. |
 | Offline native translation | Optional staged ELF syscall images and FS/GS thunk templates. `app build` prepares and embeds supported x86-64 APK libraries; packaged startup verifies and loads them through the ELF loader. Direct `app run` does not prepare APK native plans on demand |
 
 ## Release CRT packaging
@@ -51,11 +51,11 @@ the Linux-host `dex2oat` for provenance and manual tooling; WinAnd's Windows
 first-launch ODEX path invokes Android's target `dex2oat64` from the staged
 system image.
 
-WUGE currently translates a limited set of dynamic FS accesses and syscall
-traps. Stock ART's dual-mapped JIT writes are not observed by the generic
-`mprotect` publication hook, GS translation is unsupported, and generation-
-aware dispatch plus ART GC/stack-map integration are incomplete. App JIT and
-compiled ODEX execution are not verified; interpreter mode remains the default.
+WUGE currently translates selected dynamic FS/GS instruction forms and syscall
+traps. Stock ART's dual-mapped JIT writes are not observed by WUGE, and no
+generation-aware ART dispatch or GC/stack-map integration exists. ART JIT
+requests fail explicitly; compiled ODEX execution is not verified, so the
+interpreter remains the available execution path.
 ## Offline native preparation
 
 The native C++ executable exposes `aot-plan` and `fips-plan`. AOSP staging runs

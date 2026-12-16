@@ -73,8 +73,8 @@ test because there is no staged system tree in this configuration.
 | Area | Current result |
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
-| ART and app launch | ART creates the VM. First-launch app ODEX/VDEX preparation is runtime-owned and can produce a cache, but compiled ODEX installation/execution is not currently verified with stock ART. App JIT can be requested, but the current dynamic translator rejects ART GS operations; no successful compiled-method execution is verified. Boot-image code execution is also unverified. |
-| Universal guest execution (WUGE) | The goal is coherent execution of static ELF and dynamically generated or modified guest code through shared translation, publication, invalidation, and generation-aware dispatch. Dynamic translation is partial; no ART publication adapter or generation-aware entry dispatcher is active. GS translation, ART metadata integration, and stock ART compiled-method execution are not verified. App JIT remains unsafe and opt-in. |
+| ART and app launch | ART creates the VM. First-launch app ODEX/VDEX preparation is runtime-owned and can produce a cache, but compiled ODEX installation/execution is not currently verified with stock ART. ART JIT is rejected at startup until WUGE provides ART entry dispatch, metadata integration, invalidation, and reclamation. Boot-image code execution is also unverified. |
+| Universal guest execution (WUGE) | Mapping identities, dynamic publication, an immutable RX shadow store, translation for tested instruction subsets, and opt-in lease APIs are implemented. Static ELF execution and arbitrary guest entrypoints do not yet use one generation-aware dispatcher. No ART publication adapter is active; ART JIT compiled-method execution, runtime metadata integration, complete alias write tracking, and safe reclamation are not implemented. |
 | Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. The software Breezy interaction gate passes through the detached DecorView fallback and advances Choreographer. GPU mode renders Breezy HWUI through ANGLE/D3D11 directly into the DirectComposition swap-chain buffer; the resize gate passes with `readbacks=0`, while the latest GPU interaction gate fails before confirming Android input dispatch, location-search launch, and the next frame. Software mode remains supported. Normal attached ViewRootImpl input and the Android SurfaceControl/BLAST/BufferQueue path are still incomplete. |
 | Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. It also has a tested bounded desktop Section/Event channel and in-memory task/window state, but framework launch/window transactions do not yet use that state. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
 | GPU and JIT | ANGLE chromium_7258#3 can be staged beside the runtime. GPU mode initializes HWUI on ANGLE/D3D11 and presents directly to the host swap chain without CPU pixel readback; Breezy resize passes, while the latest GPU interaction gate fails. This uses a host-backed EGL client-buffer surface, not a complete Android native-window/BufferQueue implementation. Stock ART JIT publication, GS translation, ART metadata integration, and safe invalidation remain incomplete. |
@@ -134,14 +134,16 @@ cache variable is rejected. An optional `WINAND_UNPATCHED_ART_DIR` can supply a
 separately built ART artifact set; CMake validates its pinned source revision,
 checksums, notices, and x86-64 ELF identity.
 
-WUGE currently tracks executable mapping identities and code-range generations,
-and translates a limited set of dynamic read-only absolute FS accesses and
-syscall traps. Unsupported GS operations fail publication. Stock ART's
-production JIT writes through a dual-mapped writable alias that the current
-`mprotect` publication path does not observe. Generation-aware dispatch,
-complete alias write tracking, ART stack-map/GC integration, and compiled ART
-method execution are not verified. App JIT remains disabled by default and is
-for diagnostics only.
+WUGE currently tracks selected executable mapping identities and code-range
+generations. Dynamic publication snapshots source bytes and emits an RX shadow;
+the leased call helper can resolve tested entries into that shadow. Translation
+supports selected instruction forms and rejects unsupported instructions.
+Static ELF preparation, general entrypoint dispatch, complete alias write
+tracking, runtime metadata integration, and safe reclamation are incomplete.
+The experimental ART `CommitCode` detour has been removed because it did not
+register shadow code with ART or satisfy ART's metadata and execution-lifetime
+contracts. A configured ART JIT request now fails explicitly until those WUGE
+requirements are implemented; no ART JIT execution capability is claimed.
 
 ## Build and test on Windows
 
@@ -266,9 +268,12 @@ Remaining work includes completing Android's InputChannel and
 WindowManager/Surface integration, including the native
 SurfaceControl/BLAST/BufferQueue path. Direct ANGLE/D3D11 presentation through
 the host swap-chain buffer is implemented, but it is not Android's native
-surface pipeline. WUGE uses unmodified ART; observing stock JIT publication,
-translating GS operations, supporting ART runtime metadata, and safely
-reclaiming invalidated code remain open. See the
+surface pipeline. WUGE uses unmodified ART and now hooks stock JIT publication
+to translate selected instructions into shadow code. Stock ART does not
+register WUGE shadows in its JIT code cache, so stack walking aborts before the
+first frame. ART runtime metadata, complete instruction relocation,
+generation-aware execution leases, and safe reclamation remain open.
+See the
 [roadmap](docs/ROADMAP.md) for current status and limitations.
 
 

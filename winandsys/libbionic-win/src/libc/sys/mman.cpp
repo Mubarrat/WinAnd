@@ -71,6 +71,14 @@ struct PublishedCodeRange {
     uint64_t generation;
     uint64_t translated_begin;
     uint64_t translated_end;
+    uint64_t shadow_offset;
+    std::shared_ptr<struct ShadowCode> shadow;
+};
+
+struct ShadowCode {
+    void* address = nullptr;
+    size_t length = 0;
+    ~ShadowCode() { if (address) VirtualFree(address, 0, MEM_RELEASE); }
 };
 
 class CodeExecutionGate {
@@ -116,11 +124,18 @@ private:
 };
 
 struct ActiveCodeExecution {
-    explicit ActiveCodeExecution(std::shared_ptr<CodeExecutionGate> value)
-        : gate(std::move(value)) {}
+    ActiveCodeExecution(std::shared_ptr<CodeExecutionGate> value,
+                        uintptr_t guest, size_t range_length,
+                        std::shared_ptr<ShadowCode> shadow_owner, void* shadow_entry)
+        : gate(std::move(value)), guest_begin(guest), length(range_length),
+          shadow(std::move(shadow_owner)), shadow_begin(shadow_entry) {}
     ~ActiveCodeExecution() { if (active) gate->release(); }
 
     std::shared_ptr<CodeExecutionGate> gate;
+    uintptr_t guest_begin;
+    size_t length;
+    std::shared_ptr<ShadowCode> shadow;
+    void* shadow_begin;
     bool active = false;
 };
 
@@ -166,6 +181,7 @@ std::shared_ptr<CodeExecutionGate> execution_gate_locked(uint64_t object_id) {
 
 struct DynamicSyscallTrap {
     uint64_t object_id;
+    uint64_t backing_offset;
     uint64_t generation;
 };
 std::mutex dynamic_syscall_traps_mutex;
@@ -178,6 +194,7 @@ struct DynamicTranslationContext {
     size_t instruction_length;
     uint64_t object_id;
     uint64_t backing_start;
+    uintptr_t shadow_start;
     std::vector<uintptr_t> syscall_sites;
 };
 thread_local DynamicTranslationContext* active_translation_context = nullptr;
@@ -188,7 +205,6 @@ bool mapping_backing_range(const Mapping& mapping, uintptr_t start, size_t lengt
                            uint64_t& backing_start);
 
 bool dynamic_syscall_trap_is_current(uintptr_t site) {
-    if (site > (std::numeric_limits<uintptr_t>::max)() - 2) return false;
     const std::lock_guard mapping_lock(mapping_mutex);
     // Publication and invalidation always take mapping_mutex before this lock.
     // Read the trap and its mapping generation under the same lock pair so a
@@ -197,23 +213,10 @@ bool dynamic_syscall_trap_is_current(uintptr_t site) {
     const auto trap_it = dynamic_syscall_traps.find(site);
     if (trap_it == dynamic_syscall_traps.end()) return false;
     const auto& trap = trap_it->second;
-    auto mapping_it = mappings.upper_bound(site);
-    if (mapping_it == mappings.begin()) return false;
-    --mapping_it;
-    const auto& mapping = mapping_it->second;
-    if (!mapping.executable || !mapping.jit_published || site < mapping.region.start ||
-        site - mapping.region.start > mapping.length ||
-        2 > mapping.length - (site - mapping.region.start) ||
-        mapping.jit_backing_object != trap.object_id)
-        return false;
-
-    const uint64_t displacement = static_cast<uint64_t>(site - mapping.region.start);
-    if (mapping.jit_backing_offset >
-        (std::numeric_limits<uint64_t>::max)() - displacement)
-        return false;
-    const uint64_t backing_site = mapping.jit_backing_offset + displacement;
-    if (backing_site > (std::numeric_limits<uint64_t>::max)() - 2) return false;
-    return object_range_is_published(trap.object_id, backing_site, 2, trap.generation);
+    return trap.object_id && trap.backing_offset <=
+        (std::numeric_limits<uint64_t>::max)() - 2 &&
+        object_range_is_published(trap.object_id, trap.backing_offset, 2,
+                                  trap.generation);
 }
 
 LONG CALLBACK HandleDynamicGuestSyscall(EXCEPTION_POINTERS* exception) {
@@ -261,23 +264,14 @@ void retire_dynamic_syscall_traps(uint64_t object_id, uint64_t backing_start,
         return;
     const uint64_t backing_end = backing_start + length;
     const std::lock_guard lock(dynamic_syscall_traps_mutex);
-    for (const auto& [base, mapping] : mappings) {
-        (void)base;
-        if (mapping.jit_backing_object != object_id ||
-            mapping.jit_backing_offset >
-                (std::numeric_limits<uint64_t>::max)() - mapping.length)
-            continue;
-        const uint64_t mapping_end = mapping.jit_backing_offset + mapping.length;
-        const uint64_t overlap_start = (std::max)(backing_start, mapping.jit_backing_offset);
-        const uint64_t overlap_end = (std::min)(backing_end, mapping_end);
-        if (overlap_start >= overlap_end) continue;
-        const uintptr_t guest_start = mapping.region.start +
-            static_cast<uintptr_t>(overlap_start - mapping.jit_backing_offset);
-        const uintptr_t guest_end = guest_start +
-            static_cast<uintptr_t>(overlap_end - overlap_start);
-        const uintptr_t first_overlapping_site = guest_start ? guest_start - 1 : guest_start;
-        dynamic_syscall_traps.erase(dynamic_syscall_traps.lower_bound(first_overlapping_site),
-                                    dynamic_syscall_traps.lower_bound(guest_end));
+    for (auto trap = dynamic_syscall_traps.begin(); trap != dynamic_syscall_traps.end();) {
+        const auto offset = trap->second.backing_offset;
+        if (trap->second.object_id == object_id &&
+            offset <= (std::numeric_limits<uint64_t>::max)() - 2 &&
+            offset < backing_end && backing_start < offset + 2)
+            trap = dynamic_syscall_traps.erase(trap);
+        else
+            ++trap;
     }
 }
 
@@ -316,15 +310,10 @@ void retag_dynamic_syscall_traps(uint64_t object_id, uint64_t backing_start,
     const uint64_t backing_end = backing_start + length;
     const std::lock_guard trap_lock(dynamic_syscall_traps_mutex);
     for (auto& [site, trap] : dynamic_syscall_traps) {
+        (void)site;
         if (trap.object_id != object_id) continue;
-        auto mapping_it = mappings.upper_bound(site);
-        if (mapping_it == mappings.begin()) continue;
-        --mapping_it;
-        const auto& mapping = mapping_it->second;
-        uint64_t site_backing = 0;
-        if (mapping.jit_backing_object == object_id &&
-            mapping_backing_range(mapping, site, 2, site_backing) &&
-            backing_start <= site_backing && site_backing <= backing_end &&
+        const auto site_backing = trap.backing_offset;
+        if (backing_start <= site_backing && site_backing <= backing_end &&
             2 <= backing_end - site_backing)
             trap.generation = generation;
     }
@@ -334,9 +323,7 @@ bool currently_executable(uintptr_t start, size_t length);
 int fail(int error);
 uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t length,
                                    size_t instruction_length, bool require_executable,
-                                   bool apply_final_protection, DWORD final_protection,
-                                   bool seal_writable_aliases = true,
-                                   bool force_retranslation = false);
+                                   bool apply_final_protection, DWORD final_protection);
 
 // WUGE: process-wide monotonic source for executable generations. Every
 // publish/unpublish takes the next value, so a stale translation can never
@@ -463,14 +450,17 @@ bool seal_object_writable_aliases(uint64_t object_id, uint64_t backing_start,
                 goto rollback;
             const auto raw_start = mapping_start + static_cast<uintptr_t>(relative_begin);
             const auto raw_end = mapping_start + static_cast<uintptr_t>(relative_end);
-            // VirtualProtect applies to complete pages. Keep partial boundary
-            // pages writable because unrelated allocator metadata may share
-            // them with a published method (ART's first code page does).
-            if (raw_start > (std::numeric_limits<uintptr_t>::max)() - (page_size - 1))
+            // VirtualProtect applies to complete pages. Conservatively track
+            // and seal every page touched by the published bytes, including
+            // boundary pages that also contain unrelated guest data.
+            if (raw_end > (std::numeric_limits<uintptr_t>::max)() -
+                    static_cast<uintptr_t>(page_size - 1))
                 goto rollback;
-            const auto start = (raw_start + static_cast<uintptr_t>(page_size - 1)) &
-                ~(static_cast<uintptr_t>(page_size) - 1);
-            const auto end = raw_end & ~(static_cast<uintptr_t>(page_size) - 1);
+            const auto page_mask = static_cast<uintptr_t>(page_size - 1);
+            const auto start = raw_start &
+                ~page_mask;
+            const auto end = std::min(mapping_start + mapping.length,
+                (raw_end + page_mask) & ~page_mask);
             if (start >= end) continue;
             for (auto cursor = start; cursor < end;) {
                 MEMORY_BASIC_INFORMATION info{};
@@ -507,10 +497,10 @@ rollback:
 }
 
 bool restore_object_writable_aliases(uint64_t object_id) {
-    // Writable protection is shared at the backing-object level by the
-    // current alias registry. Never reopen aliases while any translated code
-    // in the object remains published, even if a caller missed its range
-    // preflight. Page-scoped restoration can relax this whole-object guard.
+    // Never reopen writable aliases while any translated code in the object
+    // remains published, even if a caller missed its range preflight. A later
+    // range-scoped implementation must prove that no retained code shares any
+    // page whose write permission it restores.
     const auto published = published_code_ranges.find(object_id);
     if (published != published_code_ranges.end() && !published->second.empty())
         return false;
@@ -616,26 +606,6 @@ uint64_t object_range_generation_with_translated_prefix(
     const uint64_t instruction_end = begin + instruction_length;
     return end <= range.end && begin >= range.translated_begin &&
         instruction_end <= range.translated_end ? range.generation : 0;
-}
-
-size_t object_translated_prefix_length(uint64_t object_id, uint64_t begin,
-                                       size_t allocation_length) {
-    if (!object_id || !allocation_length ||
-        allocation_length > (std::numeric_limits<uint64_t>::max)() - begin)
-        return 0;
-    const auto ranges = published_code_ranges.find(object_id);
-    if (ranges == published_code_ranges.end()) return 0;
-    const auto after = std::upper_bound(ranges->second.begin(), ranges->second.end(), begin,
-        [](uint64_t address, const PublishedCodeRange& range) {
-            return address < range.begin;
-        });
-    if (after == ranges->second.begin()) return 0;
-    const auto& range = *std::prev(after);
-    if (range.begin > begin || begin + allocation_length > range.end ||
-        range.translated_begin != begin || range.translated_end < begin)
-        return 0;
-    return static_cast<size_t>((std::min)(range.translated_end,
-        begin + allocation_length) - begin);
 }
 
 bool published_ranges_overlap(const std::vector<PublishedCodeRange>& ranges,
@@ -745,11 +715,14 @@ uint64_t advance_object_generation_for_range(uint64_t object_id, uint64_t invali
                     if (range.begin < invalidated_begin)
                         updated_ranges.push_back({range.begin, invalidated_begin,
                             range.generation, std::min(range.translated_begin, invalidated_begin),
-                            std::min(range.translated_end, invalidated_begin)});
+                            std::min(range.translated_end, invalidated_begin),
+                            range.shadow_offset, range.shadow});
                     if (invalidated_end < range.end)
                         updated_ranges.push_back({invalidated_end, range.end,
                             range.generation, std::max(range.translated_begin, invalidated_end),
-                            std::max(range.translated_end, invalidated_end)});
+                            std::max(range.translated_end, invalidated_end),
+                            range.shadow_offset + invalidated_end - range.begin,
+                            range.shadow});
                 }
                 ranges = std::move(updated_ranges);
             }
@@ -783,27 +756,7 @@ uint64_t advance_object_generation_for_range(uint64_t object_id, uint64_t invali
                 ++trap_it;
                 continue;
             }
-            const uintptr_t site = trap_it->first;
-            auto mapping_it = mappings.upper_bound(site);
-            if (mapping_it == mappings.begin()) {
-                trap_it = dynamic_syscall_traps.erase(trap_it);
-                continue;
-            }
-            --mapping_it;
-            const auto& mapping = mapping_it->second;
-            if (mapping.jit_backing_object != object_id || site < mapping.region.start ||
-                site - mapping.region.start > mapping.length ||
-                2 > mapping.length - (site - mapping.region.start)) {
-                trap_it = dynamic_syscall_traps.erase(trap_it);
-                continue;
-            }
-            const uint64_t displacement = static_cast<uint64_t>(site - mapping.region.start);
-            if (mapping.jit_backing_offset >
-                (std::numeric_limits<uint64_t>::max)() - displacement) {
-                trap_it = dynamic_syscall_traps.erase(trap_it);
-                continue;
-            }
-            const uint64_t backing_site = mapping.jit_backing_offset + displacement;
+            const uint64_t backing_site = trap_it->second.backing_offset;
             const bool remains_published = backing_site <=
                 (std::numeric_limits<uint64_t>::max)() - 2 &&
                 object_range_is_published(object_id, backing_site, 2,
@@ -854,60 +807,11 @@ void initialize_exec_generation(Mapping& mapping) {
 bool register_dynamic_syscall_aliases_locked(const Mapping& new_mapping,
                                              uintptr_t executable_start,
                                              size_t executable_length) {
-    uint64_t executable_backing_start = 0;
-    if (!new_mapping.executable || !new_mapping.jit_backing_object ||
-        !mapping_backing_range(new_mapping, executable_start, executable_length,
-                               executable_backing_start) ||
-        !currently_executable(executable_start, executable_length))
-        return true;
-    const uint64_t executable_backing_end = executable_backing_start + executable_length;
-
-    const std::lock_guard trap_lock(dynamic_syscall_traps_mutex);
-    std::vector<uintptr_t> inserted_sites;
-    try {
-        inserted_sites.reserve(dynamic_syscall_traps.size());
-        const auto ranges = published_code_ranges.find(new_mapping.jit_backing_object);
-        if (ranges == published_code_ranges.end()) return true;
-        for (const auto& [source_site, trap] : dynamic_syscall_traps) {
-            if (trap.object_id != new_mapping.jit_backing_object) continue;
-            auto source_it = mappings.upper_bound(source_site);
-            if (source_it == mappings.begin()) continue;
-            --source_it;
-            const auto& source = source_it->second;
-            if (!source.executable || !source.jit_published ||
-                source.jit_backing_object != trap.object_id ||
-                source_site < source.region.start ||
-                source_site - source.region.start > source.length ||
-                2 > source.length - (source_site - source.region.start))
-                continue;
-            const uint64_t source_delta =
-                static_cast<uint64_t>(source_site - source.region.start);
-            if (source.jit_backing_offset >
-                (std::numeric_limits<uint64_t>::max)() - source_delta)
-                continue;
-            const uint64_t backing_site = source.jit_backing_offset + source_delta;
-            if (!std::ranges::any_of(ranges->second, [&](const PublishedCodeRange& range) {
-                    return range.generation == trap.generation &&
-                        range.begin <= backing_site && backing_site <=
-                            (std::numeric_limits<uint64_t>::max)() - 2 &&
-                        backing_site + 2 <= range.end;
-                }) || backing_site < executable_backing_start ||
-                backing_site > executable_backing_end ||
-                2 > executable_backing_end - backing_site)
-                continue;
-            const uintptr_t alias_site = executable_start +
-                static_cast<uintptr_t>(backing_site - executable_backing_start);
-            if (alias_site == source_site) continue;
-            const auto [entry, inserted] = dynamic_syscall_traps.emplace(
-                alias_site, DynamicSyscallTrap{new_mapping.jit_backing_object,
-                                               trap.generation});
-            (void)entry;
-            if (inserted) inserted_sites.push_back(alias_site);
-        }
-    } catch (const std::bad_alloc&) {
-        for (const auto site : inserted_sites) dynamic_syscall_traps.erase(site);
-        return false;
-    }
+    (void)new_mapping;
+    (void)executable_start;
+    (void)executable_length;
+    // Syscall traps belong to immutable shadow addresses. Guest aliases share
+    // one shadow generation and therefore need no alias-specific trap entries.
     return true;
 }
 
@@ -2026,52 +1930,17 @@ bool currently_readable(uintptr_t start, size_t length) {
     return true;
 }
 
-bool currently_writable(uintptr_t start, size_t length) {
-    const uintptr_t end = start + length;
-    for (uintptr_t cursor = start; cursor < end;) {
-        MEMORY_BASIC_INFORMATION info{};
-        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &info, sizeof(info)) ||
-            info.State != MEM_COMMIT || !protection_is_writable(info.Protect))
-            return false;
-        const uintptr_t region_end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
-        if (region_end <= cursor) return false;
-        cursor = std::min(region_end, end);
-    }
-    return true;
-}
-
-void* writable_code_alias_locked(const Mapping& source, uintptr_t code, size_t length) {
-    const auto code_relative = code - source.region.start;
-    if (source.jit_backing_offset > (std::numeric_limits<uint64_t>::max)() - code_relative)
-        return nullptr;
-    const auto backing_start = source.jit_backing_offset + code_relative;
-    if (!source.jit_backing_object)
-        return currently_writable(code, length) ? reinterpret_cast<void*>(code) : nullptr;
-    for (const auto& [base, candidate] : mappings) {
-        (void)base;
-        if (candidate.jit_backing_object != source.jit_backing_object ||
-            backing_start < candidate.jit_backing_offset)
-            continue;
-        const auto relative = backing_start - candidate.jit_backing_offset;
-        if (relative > candidate.length || length > candidate.length - relative)
-            continue;
-        const auto alias = candidate.region.start + static_cast<uintptr_t>(relative);
-        if (currently_writable(alias, length)) return reinterpret_cast<void*>(alias);
-    }
-    return nullptr;
-}
-
 bool translate_guest_code_locked(uintptr_t start, size_t instruction_length,
-                                 void* writable_alias,
+                                 void* shadow_buffer,
                                  DynamicTranslationContext& context) {
     const auto translator = guest_jit_translator.load(std::memory_order_acquire);
     if (!translator) return fail(95), false;
-    if (!writable_alias) return fail(13), false;
+    if (!shadow_buffer) return fail(13), false;
     if (active_translation_context) return fail(35), false;
     active_translation_context = &context;
     int result = -1;
     try {
-        result = translator(reinterpret_cast<void*>(start), writable_alias,
+        result = translator(reinterpret_cast<void*>(start), shadow_buffer,
                             instruction_length);
     } catch (...) {
         active_translation_context = nullptr;
@@ -2083,18 +1952,44 @@ bool translate_guest_code_locked(uintptr_t start, size_t instruction_length,
     return true;
 }
 
+void* allocate_shadow_near(uintptr_t source, size_t length) {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const uintptr_t granularity = info.dwAllocationGranularity;
+    const uintptr_t center = source & ~(granularity - 1);
+    constexpr uintptr_t max_distance = uintptr_t{0x7fff0000};
+    for (uintptr_t distance = granularity; distance <= max_distance;
+         distance += granularity) {
+        for (int direction : {1, -1}) {
+            uintptr_t candidate = 0;
+            if (direction > 0) {
+                if (center > (std::numeric_limits<uintptr_t>::max)() - distance)
+                    continue;
+                candidate = center + distance;
+            } else {
+                if (center < distance) continue;
+                candidate = center - distance;
+            }
+            void* allocation = VirtualAlloc(reinterpret_cast<void*>(candidate), length,
+                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!allocation) continue;
+            return allocation;
+        }
+    }
+    return VirtualAlloc(nullptr, length, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
 uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t length,
                                    size_t instruction_length, bool require_executable,
-                                   bool apply_final_protection, DWORD final_protection,
-                                   bool seal_writable_aliases,
-                                   bool force_retranslation) {
+                                   bool apply_final_protection, DWORD final_protection) {
     if (!mapping.executable || !length || !instruction_length ||
         instruction_length > length ||
         (require_executable && !currently_executable(start, length)))
         return fail(13), 0;
 
     constexpr size_t max_publication_size = 16 * 1024 * 1024;
-    if (length > max_publication_size) return fail(7), 0;
+    if (length > max_publication_size)
+        return fail(7), 0;
     const uint64_t displacement = static_cast<uint64_t>(start - mapping.region.start);
     if (mapping.jit_backing_offset >
             (std::numeric_limits<uint64_t>::max)() - displacement ||
@@ -2102,10 +1997,9 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
             (mapping.jit_backing_offset + displacement))
         return fail(75), 0;
     const uint64_t backing_start = mapping.jit_backing_offset + displacement;
-    const size_t previously_translated_prefix = mapping.jit_backing_object &&
-        !force_retranslation
-        ? object_translated_prefix_length(mapping.jit_backing_object, backing_start, length)
-        : 0;
+    // Source bytes are never rewritten, so every generation must be translated
+    // from its complete source instruction prefix.
+    const size_t previously_translated_prefix = 0;
 
     if (!currently_readable(start, length)) return fail(13), 0;
 
@@ -2120,9 +2014,6 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
         publication_generation = mapping.exec_generation;
     }
 
-    void* writable_alias = writable_code_alias_locked(mapping, start, length);
-    if (!writable_alias) return fail(13), 0;
-
     std::vector<unsigned char> original;
     try {
         original.resize(length);
@@ -2130,8 +2021,19 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
         return fail(12), 0;
     }
     std::memcpy(original.data(), reinterpret_cast<const void*>(start), length);
-    if (std::memcmp(writable_alias, original.data(), length) != 0)
-        return fail(13), 0;
+
+    std::shared_ptr<ShadowCode> shadow;
+    try {
+        shadow = std::make_shared<ShadowCode>();
+    } catch (const std::bad_alloc&) {
+        return fail(12), 0;
+    }
+    const size_t shadow_length = length;
+    shadow->address = allocate_shadow_near(start, shadow_length);
+    if (!shadow->address) return fail(memory_error(GetLastError())), 0;
+    shadow->length = shadow_length;
+    auto* shadow_code = static_cast<unsigned char*>(shadow->address);
+    std::memcpy(shadow_code, original.data(), length);
 
     if (mapping.jit_backing_object) {
         const auto translated_suffix_start = backing_start + previously_translated_prefix;
@@ -2149,36 +2051,35 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
     DynamicTranslationContext translation_context{
         start + previously_translated_prefix,
         instruction_length - (std::min)(instruction_length, previously_translated_prefix),
-        mapping.jit_backing_object, backing_start + previously_translated_prefix, {}};
+        mapping.jit_backing_object, backing_start + previously_translated_prefix,
+        reinterpret_cast<uintptr_t>(shadow_code) + previously_translated_prefix, {}};
 
     const auto rollback = [&](int error) -> uint64_t {
         for (const auto site : translation_context.syscall_sites)
             retire_dynamic_syscall_traps(site, 2);
         if (mapping.jit_backing_object)
             retire_dynamic_syscall_traps(mapping.jit_backing_object, backing_start, length);
-        if (seal_writable_aliases && mapping.jit_backing_object &&
+        if (mapping.jit_backing_object &&
             !restore_object_writable_aliases(mapping.jit_backing_object))
             return fail(13), 0;
-        if (!currently_writable(reinterpret_cast<uintptr_t>(writable_alias), length))
-            return fail(13), 0;
-        std::memcpy(writable_alias, original.data(), length);
-        if (!FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(start), length))
-            return fail(memory_error(GetLastError())), 0;
         return fail(error), 0;
     };
 
     if (translation_context.instruction_length &&
         !translate_guest_code_locked(translation_context.start,
             translation_context.instruction_length,
-            static_cast<unsigned char*>(writable_alias) + previously_translated_prefix,
+            reinterpret_cast<void*>(translation_context.shadow_start),
             translation_context)) {
         const int translation_error = errno ? errno : 95;
         return rollback(translation_error);
     }
-    if (seal_writable_aliases && mapping.jit_backing_object &&
+    if (mapping.jit_backing_object &&
         !seal_object_writable_aliases(mapping.jit_backing_object, backing_start, length))
         return rollback(13);
-    if (!FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(start), length))
+    DWORD shadow_protection = 0;
+    if (!VirtualProtect(shadow->address, shadow_length, PAGE_EXECUTE_READ, &shadow_protection))
+        return rollback(memory_error(GetLastError()));
+    if (!FlushInstructionCache(GetCurrentProcess(), shadow->address, shadow_length))
         return rollback(memory_error(GetLastError()));
 
     if (apply_final_protection) {
@@ -2195,7 +2096,7 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
             if (!insert_published_code_range(published_ranges->second,
                 {backing_start, backing_start + length, publication_generation,
                  backing_start, backing_start + (std::max)(instruction_length,
-                     previously_translated_prefix)}))
+                     previously_translated_prefix), 0, shadow}))
                 return rollback(22);
         } catch (const std::bad_alloc&) {
             return rollback(12);
@@ -2219,49 +2120,28 @@ extern "C" BIONIC_API int winand_guest_jit_record_syscall_site(size_t instructio
     auto* context = active_translation_context;
     if (!context || instruction_offset > context->instruction_length ||
         context->instruction_length - instruction_offset < 2 ||
-        instruction_offset > (std::numeric_limits<uintptr_t>::max)() - context->start)
+        instruction_offset > (std::numeric_limits<uintptr_t>::max)() - context->shadow_start ||
+        instruction_offset > (std::numeric_limits<uint64_t>::max)() - context->backing_start ||
+        !context->object_id)
         return fail(22);
     if (!ensure_dynamic_syscall_handler()) return fail(5);
-    const uintptr_t source_site = context->start + instruction_offset;
+    const uintptr_t shadow_site = context->shadow_start + instruction_offset;
+    const uint64_t backing_site = context->backing_start + instruction_offset;
     const size_t old_site_count = context->syscall_sites.size();
-    std::vector<uintptr_t> sites;
     try {
-        sites.push_back(source_site);
-        if (context->object_id) {
-            const uint64_t backing_site = context->backing_start + instruction_offset;
-            for (const auto& [base, mapping] : mappings) {
-                (void)base;
-                if (mapping.jit_backing_object != context->object_id ||
-                    mapping.jit_backing_offset >
-                        (std::numeric_limits<uint64_t>::max)() - mapping.length)
-                    continue;
-                const uint64_t mapping_end = mapping.jit_backing_offset + mapping.length;
-                if (backing_site < mapping.jit_backing_offset ||
-                    backing_site > mapping_end || 2 > mapping_end - backing_site)
-                    continue;
-                const uintptr_t alias_site = mapping.region.start +
-                    static_cast<uintptr_t>(backing_site - mapping.jit_backing_offset);
-                if (alias_site == source_site || !mapping.executable ||
-                    !currently_executable(alias_site, 2))
-                    continue;
-                sites.push_back(alias_site);
-            }
-        }
-        context->syscall_sites.reserve(old_site_count + sites.size());
+        context->syscall_sites.reserve(old_site_count + 1);
         const std::lock_guard lock(dynamic_syscall_traps_mutex);
-        for (const auto site : sites) {
-            const auto [entry, inserted] = dynamic_syscall_traps.emplace(
-                site, DynamicSyscallTrap{context->object_id, 0});
-            (void)entry;
-            if (!inserted) {
-                for (size_t index = old_site_count;
-                     index < context->syscall_sites.size(); ++index)
-                    dynamic_syscall_traps.erase(context->syscall_sites[index]);
-                context->syscall_sites.resize(old_site_count);
-                return fail(22);
-            }
-            context->syscall_sites.push_back(site);
+        const auto [entry, inserted] = dynamic_syscall_traps.emplace(
+            shadow_site, DynamicSyscallTrap{context->object_id, backing_site, 0});
+        (void)entry;
+        if (!inserted) {
+            for (size_t index = old_site_count;
+                 index < context->syscall_sites.size(); ++index)
+                dynamic_syscall_traps.erase(context->syscall_sites[index]);
+            context->syscall_sites.resize(old_site_count);
+            return fail(22);
         }
+        context->syscall_sites.push_back(shadow_site);
     } catch (const std::bad_alloc&) {
         const std::lock_guard lock(dynamic_syscall_traps_mutex);
         for (size_t index = old_site_count; index < context->syscall_sites.size(); ++index)
@@ -2338,24 +2218,6 @@ extern "C" BIONIC_API uint64_t winand_guest_jit_publish_code(
     return publish_guest_jit_code(code, allocation_length, instruction_length);
 }
 
-extern "C" BIONIC_API uint64_t winand_guest_jit_publish_producer_code(
-    void* code, size_t allocation_length, size_t instruction_length) {
-    constexpr size_t max_publication_size = 16 * 1024 * 1024;
-    if (!code || !allocation_length || allocation_length > max_publication_size ||
-        !instruction_length || instruction_length > allocation_length)
-        return fail(7), 0;
-    std::lock_guard lock(mapping_mutex);
-    const auto start = reinterpret_cast<uintptr_t>(code);
-    auto* mapping = mapping_for_code_range_locked(start, allocation_length);
-    if (!mapping || !mapping->executable || !currently_executable(start, allocation_length))
-        return fail(13), 0;
-    // The caller owns a runtime publication boundary: this range has not yet
-    // been exposed as a method entrypoint, and code-cache reuse is serialized
-    // by that runtime. Keep its writable alias available for future allocations.
-    return publish_guest_code_locked(*mapping, start, allocation_length,
-        instruction_length, true, false, 0, false, true);
-}
-
 extern "C" BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t length) {
     std::lock_guard lock(mapping_mutex);
     const auto start = reinterpret_cast<uintptr_t>(code);
@@ -2377,8 +2239,8 @@ extern "C" BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t le
     // VirtualProtect is page-granular and the current alias bookkeeping seals
     // ranges for a complete backing object. Reopening those aliases while any
     // other published range remains would expose unrelated code to writes.
-    // Until page-scoped alias transactions are available, fail closed unless
-    // this invalidation retires every published byte in the object.
+    // Until range-scoped invalidation can prove that reopened pages contain no
+    // retained published bytes, fail closed unless this retires the object.
     if (object_has_published_bytes_outside_range(source->jit_backing_object,
                                                   backing_begin, length))
         return fail(16), 0;
@@ -2455,8 +2317,25 @@ extern "C" BIONIC_API int winand_guest_jit_acquire(const void* code, size_t leng
 
     auto gate = execution_gate_locked(mapping->jit_backing_object);
     if (!gate) return fail(12);
-    std::unique_ptr<ActiveCodeExecution> active(
-        new (std::nothrow) ActiveCodeExecution(gate));
+    const auto ranges = published_code_ranges.find(mapping->jit_backing_object);
+    if (ranges == published_code_ranges.end()) return fail(22);
+    const auto after = std::upper_bound(ranges->second.begin(), ranges->second.end(),
+        backing_offset, [](uint64_t address, const PublishedCodeRange& range) {
+            return address < range.begin;
+        });
+    if (after == ranges->second.begin()) return fail(22);
+    const auto& published = *std::prev(after);
+    if (backing_offset < published.begin || backing_offset > published.end ||
+        length > published.end - backing_offset || !published.shadow ||
+        published.shadow_offset > published.shadow->length ||
+        backing_offset - published.begin > published.shadow->length - published.shadow_offset ||
+        length > published.shadow->length - published.shadow_offset -
+            (backing_offset - published.begin))
+        return fail(22);
+    auto* shadow_entry = static_cast<unsigned char*>(published.shadow->address) +
+        published.shadow_offset + (backing_offset - published.begin);
+    std::unique_ptr<ActiveCodeExecution> active(new (std::nothrow)
+        ActiveCodeExecution(gate, start, length, published.shadow, shadow_entry));
     if (!active) return fail(12);
     if (!gate->acquire()) return fail(11);
 
@@ -2470,6 +2349,17 @@ extern "C" BIONIC_API void winand_guest_jit_release(winand_guest_code_lease* lea
     auto* active = static_cast<ActiveCodeExecution*>(lease->opaque);
     lease->opaque = nullptr;
     delete active;
+}
+
+extern "C" BIONIC_API void* winand_guest_jit_lease_entry(
+        const winand_guest_code_lease* lease, const void* guest_entry) {
+    if (!lease || !lease->opaque || !guest_entry) return nullptr;
+    const auto* active = static_cast<const ActiveCodeExecution*>(lease->opaque);
+    const auto entry = reinterpret_cast<uintptr_t>(guest_entry);
+    if (entry < active->guest_begin || entry - active->guest_begin >= active->length)
+        return nullptr;
+    return static_cast<unsigned char*>(active->shadow_begin) +
+        (entry - active->guest_begin);
 }
 
 extern "C" BIONIC_API uint64_t winand_guest_jit_track_alias(void* code, size_t length,

@@ -19,7 +19,6 @@
 #include "guest_fips.h"
 #include "prepared_syscall_plan.h"
 #include "prepared_tls_plan.h"
-#include "winand/art_jit_publication_adapter.h"
 #include "encoding.h"
 #include "package_file.h"
 #include "config.h"
@@ -2692,7 +2691,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
         // Install WUGE's dynamic-code publication translator before ART is
         // loaded or any compiler thread can publish executable code.
         winand_guest_jit_set_translator(
-            winand::guest::TranslatePublishedGuestCodeInPlace);
+            winand::guest::TranslatePublishedGuestCodeToShadow);
         auto runtime = std::make_unique<ArtSession>();
         runtime->system = std::filesystem::path(guest->runtime_folder).parent_path() / L"system";
         std::wstring app_config_error;
@@ -2941,32 +2940,9 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             std::fprintf(stderr, "[WinAnd ART] ART ELF load: %llu ms\n",
                 static_cast<unsigned long long>(::GetTickCount64() - art_load_start));
             if (effective_jit) {
-                constexpr std::string_view commit_code_symbol =
-                    "_ZN3art3jit15JitMemoryRegion10CommitCodeENS_8ArrayRefIKhEES4_PS3_";
-                winand::PackageFile art_file(art, true);
-                void* commit_code = winand::elf::FindLocalElfFunction(
-                    art_file.bytes(), image.MappingBase(), commit_code_symbol);
-                std::string adapter_error;
-                if (!winand::runtime::InstallArtJitPublicationAdapter(
-                        commit_code, adapter_error)) {
-                    effective_jit = false;
-                    const auto detail = winand::decode_text(adapter_error);
-                    RecordDiagnostic(L"art.jit.publication_adapter.failed",
-                        L"art.initialization", L"warning",
-                        L"Disabled ART JIT because stock-code publication could not be connected: " +
-                            detail,
-                        art.filename().wstring(), std::wstring(commit_code_symbol.begin(),
-                            commit_code_symbol.end()));
-                    std::fprintf(stderr,
-                        "[WinAnd ART] ART JIT disabled: publication adapter unavailable: %s\n",
-                        adapter_error.c_str());
-                } else {
-                    RecordDiagnostic(L"art.jit.publication_adapter.installed",
-                        L"art.initialization", L"information",
-                        L"Connected stock ART CommitCode to WUGE before VM startup.",
-                        art.filename().wstring(), std::wstring(commit_code_symbol.begin(),
-                            commit_code_symbol.end()));
-                }
+                throw std::runtime_error(
+                    "ART JIT is unavailable: WUGE's ART adapter does not yet integrate "
+                    "entry dispatch, runtime metadata, invalidation, and reclamation");
             }
             RecordDiagnostic(L"art.initializers.completed", L"art.initialization", L"information",
                              L"ART ELF initializers returned", art.filename().wstring());

@@ -40,13 +40,18 @@ BIONIC_API int winand_guest_jit_query(const void* code, size_t length,
 BIONIC_API int winand_guest_jit_acquire(const void* code, size_t length,
     const winand_guest_code_identity* expected_identity,
     winand_guest_code_lease* lease);
+// Resolve a guest entrypoint within the leased range to its immutable host
+// executable shadow. The returned pointer is valid only until lease release.
+BIONIC_API void* winand_guest_jit_lease_entry(
+    const winand_guest_code_lease* lease, const void* guest_entry);
 BIONIC_API void winand_guest_jit_release(winand_guest_code_lease* lease);
 
 // Invalidation (declared in libc/sys/mman.h) may reopen writable aliases for
-// the object's current implementation. Until writes are page-scoped, partial
-// invalidation returns 0/EBUSY while any published bytes in the same backing
-// object remain. Retire the complete published object range before asking the
-// producer to rewrite it; republish only after translation and alias sealing.
+// the object's current implementation. Partial invalidation fails with
+// EBUSY while another published range remains in the backing object, because
+// reopening a shared page could make retained code writable. Retire the
+// complete published object range before rewriting it; republish only after
+// translation and alias sealing.
 
 #ifdef __cplusplus
 }

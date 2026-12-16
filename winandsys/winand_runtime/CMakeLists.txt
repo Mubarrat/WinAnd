@@ -97,7 +97,7 @@ add_dependencies(winand_runtime_tests winand_runtime_test_dependencies)
 add_test(NAME winand_runtime.framework_handoff
     COMMAND winand_runtime_tests "$<TARGET_FILE_DIR:winand_engine_fixture>")
 
-add_library(winand_elf STATIC src/elf_image.cpp src/elf_bundle.cpp src/elf_local_symbol.cpp)
+add_library(winand_elf STATIC src/elf_image.cpp src/elf_bundle.cpp)
 winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
@@ -108,12 +108,6 @@ add_executable(winand_elf_export_index_tests tests/elf_export_index_tests.cpp)
 winand_apply_defaults(winand_elf_export_index_tests)
 target_include_directories(winand_elf_export_index_tests PRIVATE include)
 add_test(NAME winand_runtime.elf_export_index COMMAND winand_elf_export_index_tests)
-
-add_executable(winand_elf_local_symbol_tests tests/elf_local_symbol_tests.cpp
-    src/elf_local_symbol.cpp)
-winand_apply_defaults(winand_elf_local_symbol_tests)
-target_include_directories(winand_elf_local_symbol_tests PRIVATE include)
-add_test(NAME winand_runtime.elf_local_symbol COMMAND winand_elf_local_symbol_tests)
 
 add_executable(winand_guest_fs_patch_tests tests/guest_fs_patch_tests.cpp)
 winand_apply_defaults(winand_guest_fs_patch_tests)
@@ -227,8 +221,7 @@ add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_input_dispatcher
     src/art_software_renderer.cpp src/app_config.cpp src/app_oat_cache.cpp
     src/app_dex_file.cpp src/app_oat_inputs.cpp src/guest_process_start.cpp src/guest_fips.cpp
     src/art_runtime_properties.cpp src/art_vm_startup.cpp src/angle_egl_bridge.cpp
-    src/prepared_syscall_plan.cpp src/prepared_tls_plan.cpp
-    src/art_jit_publication_adapter.cpp)
+    src/prepared_syscall_plan.cpp src/prepared_tls_plan.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common
     winandsys_ipc libbionic-win winand_guest_code_translator bcrypt version)

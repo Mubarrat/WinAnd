@@ -1284,7 +1284,7 @@ void wuge_fixed_mapping_transition_advances_generation() {
 
 int jit_translation_hook_calls = 0;
 int wuge_test_jit_translator(void* executable_code, void* writable_alias, size_t length) {
-    require(executable_code != nullptr && writable_alias != nullptr && length == 8192);
+    require(executable_code != nullptr && writable_alias != nullptr && length != 0);
     auto* source = static_cast<const unsigned char*>(executable_code);
     auto* destination = static_cast<unsigned char*>(writable_alias);
     require(source[0] == destination[0]);
@@ -1322,17 +1322,6 @@ int wuge_instruction_prefix_jit_translator(void* executable_code, void* writable
 int wuge_any_size_jit_translator(void* executable_code, void* writable_alias, size_t length) {
     require(executable_code != nullptr && writable_alias != nullptr && length != 0);
     require(std::memcmp(executable_code, writable_alias, length) == 0);
-    return 0;
-}
-
-int producer_translation_calls = 0;
-int wuge_producer_jit_translator(void* executable_code, void* writable_alias, size_t length) {
-    require(executable_code != nullptr && writable_alias != nullptr && length == 4096);
-    auto* source = static_cast<const unsigned char*>(executable_code);
-    auto* destination = static_cast<unsigned char*>(writable_alias);
-    require(source[0] == 0xcc && destination[0] == 0xcc);
-    destination[0] = 0x90;
-    ++producer_translation_calls;
     return 0;
 }
 
@@ -1378,7 +1367,7 @@ void wuge_jit_publication_invalidates_executable_aliases() {
     winand_guest_jit_set_translator(wuge_test_jit_translator);
     const auto published = winand_guest_jit_publish(executable, length);
     require(published != 0);
-    require(jit_translation_hook_calls == 1 && executable[0] == 0x90);
+    require(jit_translation_hook_calls == 1 && executable[0] == 0xcc);
     winand_guest_code_identity alias_identity{};
     winand_guest_code_identity unrelated_identity{};
     require(winand_guest_jit_query(executable, length, &executable_identity) == 0);
@@ -1474,38 +1463,37 @@ void wuge_jit_publication_requires_a_translator() {
     require(munmap(code, length) == 0);
 }
 
-void wuge_producer_publication_keeps_runtime_write_aliases_open() {
-    constexpr size_t length = 4096;
-    const int fd = memfd_create("wuge-producer-code", MFD_CLOEXEC);
-    require(fd >= 0 && ftruncate(fd, static_cast<int64_t>(length)) == 0);
-    auto* writable = static_cast<unsigned char*>(mmap(nullptr, length,
+void wuge_jit_publication_seals_partial_boundary_pages() {
+    constexpr size_t mapping_length = 8192;
+    constexpr size_t published_length = 16;
+    const int fd = memfd_create("wuge-boundary-page", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, static_cast<int64_t>(mapping_length)) == 0);
+    auto* writable = static_cast<unsigned char*>(mmap(nullptr, mapping_length,
         PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
-    auto* executable = static_cast<unsigned char*>(mmap(nullptr, length,
+    auto* executable = static_cast<unsigned char*>(mmap(nullptr, mapping_length,
         PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
     require(writable != MAP_FAILED && executable != MAP_FAILED);
-    std::memset(writable, 0x90, length);
-    writable[0] = 0xcc;
-    producer_translation_calls = 0;
-    winand_guest_jit_set_translator(wuge_producer_jit_translator);
-    const auto generation = winand_guest_jit_publish_producer_code(
-        executable, length, length);
-    require(generation != 0 && producer_translation_calls == 1 &&
-        executable[0] == 0x90 && writable[0] == 0x90);
+    std::memset(writable, 0x90, mapping_length);
+    jit_translation_hook_calls = 0;
+    winand_guest_jit_set_translator(wuge_test_jit_translator);
 
+    const auto generation = winand_guest_jit_publish_code(
+        executable, published_length, published_length);
+    require(generation != 0);
     MEMORY_BASIC_INFORMATION protection{};
     require(VirtualQuery(writable, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READONLY);
+    require(VirtualQuery(writable + 4096, &protection, sizeof(protection)) != 0 &&
         protection.Protect == PAGE_READWRITE);
-    winand_guest_code_identity identity{};
-    require(winand_guest_jit_query(executable, length, &identity) == 0 &&
-        identity.object_generation == generation);
-    require(winand_guest_jit_invalidate(executable, length) != 0);
-    require(winand_guest_jit_query(executable, length, &identity) == -1);
+
+    require(winand_guest_jit_invalidate(executable, published_length) != 0);
     require(VirtualQuery(writable, &protection, sizeof(protection)) != 0 &&
         protection.Protect == PAGE_READWRITE);
-    require(munmap(writable, length) == 0);
-    require(munmap(executable, length) == 0);
+    require(munmap(writable, mapping_length) == 0);
+    require(munmap(executable, mapping_length) == 0);
     require(close(fd) == 0);
     winand_guest_jit_set_translator(nullptr);
+    jit_translation_hook_calls = 0;
 }
 
 void wuge_jit_publication_translates_only_instruction_prefix() {
@@ -1526,7 +1514,7 @@ void wuge_jit_publication_translates_only_instruction_prefix() {
     winand_guest_jit_set_translator(wuge_instruction_prefix_jit_translator);
     const auto generation = winand_guest_jit_publish_code(
         executable, allocation_length, instruction_length);
-    require(generation != 0 && executable[0] == 0x90);
+    require(generation != 0 && executable[0] == 0xcc);
     require(std::all_of(executable + instruction_length, executable + allocation_length,
         [](unsigned char value) { return value == 0x0f; }));
     winand_guest_code_identity identity{};
@@ -1764,7 +1752,7 @@ void wuge_mprotect_publishes_translated_code() {
     require(mprotect(code, length, PROT_READ | PROT_WRITE | PROT_EXEC) == -1);
     require(jit_translation_hook_calls == calls_before && code[0] == 0xcc);
     require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
-    require(jit_translation_hook_calls == calls_before + 1 && code[0] == 0x90);
+    require(jit_translation_hook_calls == calls_before + 1 && code[0] == 0xcc);
 
     winand_guest_code_identity identity{};
     require(winand_guest_jit_query(code, length, &identity) == 0);
@@ -1776,7 +1764,12 @@ void wuge_mprotect_publishes_translated_code() {
     require(jit_translation_hook_calls == calls_before + 1);
     require(winand_guest_jit_query(code, length, &identity) == 0 &&
         identity.object_generation == published_generation);
-    reinterpret_cast<void (*)()>(code)();
+    winand_guest_code_lease lease{};
+    require(winand_guest_jit_acquire(code, length, &identity, &lease) == 0);
+    auto* shadow_entry = winand_guest_jit_lease_entry(&lease, code);
+    require(shadow_entry != nullptr && shadow_entry != code);
+    reinterpret_cast<void (*)()>(shadow_entry)();
+    winand_guest_jit_release(&lease);
 
     winand_guest_jit_set_translator(nullptr);
     require(munmap(code, length) == 0);
@@ -1879,7 +1872,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--wuge-jit-identity") {
         wuge_fixed_mapping_transition_advances_generation();
         wuge_jit_publication_requires_a_translator();
-        wuge_producer_publication_keeps_runtime_write_aliases_open();
+        wuge_jit_publication_seals_partial_boundary_pages();
         wuge_jit_publication_invalidates_executable_aliases();
         wuge_jit_publication_translates_only_instruction_prefix();
         wuge_jit_invalidation_fails_closed_with_other_published_ranges();
@@ -1919,7 +1912,7 @@ int main(int argc, char** argv) {
     wuge_exec_generation_tracks_executable_mappings();
     wuge_fixed_mapping_transition_advances_generation();
     wuge_jit_publication_requires_a_translator();
-    wuge_producer_publication_keeps_runtime_write_aliases_open();
+    wuge_jit_publication_seals_partial_boundary_pages();
     wuge_jit_publication_invalidates_executable_aliases();
     wuge_jit_publication_translates_only_instruction_prefix();
     wuge_jit_invalidation_fails_closed_with_other_published_ranges();

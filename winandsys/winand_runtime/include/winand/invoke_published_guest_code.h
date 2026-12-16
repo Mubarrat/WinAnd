@@ -30,6 +30,8 @@ void ValidatePublishedGuestEntry(const void* code, std::size_t length,
 class PublishedGuestCodeLease final {
 public:
     PublishedGuestCodeLease(const void* code, std::size_t length) {
+        guest_begin_ = code;
+        length_ = length;
         if (!code || !length ||
             winand_guest_jit_query(code, length, &identity_) != 0 ||
             winand_guest_jit_acquire(code, length, &identity_, &lease_) != 0) {
@@ -39,7 +41,7 @@ public:
 
     PublishedGuestCodeLease(const void* code, std::size_t length,
                             const winand_guest_code_identity& expected_identity)
-        : identity_(expected_identity) {
+        : identity_(expected_identity), guest_begin_(code), length_(length) {
         if (!code || !length ||
             winand_guest_jit_acquire(code, length, &identity_, &lease_) != 0) {
             throw std::runtime_error("Published guest-code identity is stale or unavailable");
@@ -51,12 +53,16 @@ public:
 
     PublishedGuestCodeLease(PublishedGuestCodeLease&& other) noexcept
         : identity_(other.identity_),
+          guest_begin_(std::exchange(other.guest_begin_, nullptr)),
+          length_(std::exchange(other.length_, 0)),
           lease_(std::exchange(other.lease_, winand_guest_code_lease{})) {}
 
     PublishedGuestCodeLease& operator=(PublishedGuestCodeLease&& other) noexcept {
         if (this != &other) {
             winand_guest_jit_release(&lease_);
             identity_ = other.identity_;
+            guest_begin_ = std::exchange(other.guest_begin_, nullptr);
+            length_ = std::exchange(other.length_, 0);
             lease_ = std::exchange(other.lease_, winand_guest_code_lease{});
         }
         return *this;
@@ -65,9 +71,22 @@ public:
     ~PublishedGuestCodeLease() { winand_guest_jit_release(&lease_); }
 
     const winand_guest_code_identity& identity() const noexcept { return identity_; }
+    template <typename Function>
+    Function Resolve(Function function) const {
+        const auto guest_begin = reinterpret_cast<std::uintptr_t>(guest_begin_);
+        const auto guest_entry = reinterpret_cast<std::uintptr_t>(function);
+        if (guest_entry < guest_begin || guest_entry - guest_begin >= length_)
+            throw std::invalid_argument("Guest entry is outside the leased source range");
+        void* shadow = winand_guest_jit_lease_entry(
+            &lease_, reinterpret_cast<const void*>(guest_entry));
+        if (!shadow) throw std::runtime_error("Published shadow entry is unavailable");
+        return reinterpret_cast<Function>(shadow);
+    }
 
 private:
     winand_guest_code_identity identity_{};
+    const void* guest_begin_ = nullptr;
+    std::size_t length_ = 0;
     winand_guest_code_lease lease_{};
 };
 
@@ -84,7 +103,7 @@ decltype(auto) InvokePublishedGuestCode(const void* code, std::size_t length,
                   "guest functions invoked under a lease cannot return references");
     detail::ValidatePublishedGuestEntry(code, length, function);
     PublishedGuestCodeLease lease(code, length);
-    return std::invoke(function, std::forward<Args>(args)...);
+    return std::invoke(lease.Resolve(function), std::forward<Args>(args)...);
 }
 
 template <typename Function, typename... Args>
@@ -98,7 +117,7 @@ decltype(auto) InvokePublishedGuestCode(const void* code, std::size_t length,
                   "guest functions invoked under a lease cannot return references");
     detail::ValidatePublishedGuestEntry(code, length, function);
     PublishedGuestCodeLease lease(code, length, expected_identity);
-    return std::invoke(function, std::forward<Args>(args)...);
+    return std::invoke(lease.Resolve(function), std::forward<Args>(args)...);
 }
 
 }  // namespace winand::guest
