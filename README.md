@@ -73,10 +73,10 @@ test because there is no staged system tree in this configuration.
 | Area | Current result |
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
-| ART and app launch | ART creates the VM with app JIT enabled when configured, and the opt-in `runtime.optimization.mode: "aot"` path generates and caches app ODEX/VDEX artifacts after the first Activity frame. A cache-hit launch selects executable ODEX and enters a compiled Breezy Weather constructor. Boot classes remain interpreted because the staged boot OAT read-barrier state differs from the Windows runtime. The pinned patched ART artifact was rebuilt with matching provenance. The latest JIT run reaches compiled app methods and the execution marker, then faults in `libart.so` during Activity construction before the first frame; end-to-end JIT remains unverified. An AOT run rendered a first frame before a later ART access violation, so startup stability also remains unverified. |
+| ART and app launch | ART creates the VM with app JIT enabled when configured, and the opt-in `runtime.optimization.mode: "aot"` path generates and caches app ODEX/VDEX artifacts after the first Activity frame. A cache-hit launch selects executable ODEX and enters a compiled Breezy Weather constructor. Boot classes remain interpreted because the staged boot OAT read-barrier state differs from the Windows runtime. The pinned patched ART artifact was rebuilt with matching provenance. The latest JIT run logs compiled app methods and presents a software frame, then faults in `NterpGetInstanceFieldOffset` with `r15 = 0`; the DevTools JIT gate fails and runtime stability remains unverified. An AOT run also rendered a frame before a later ART access violation. |
 | Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. The software Breezy interaction gate passes through the detached DecorView fallback and advances Choreographer. GPU mode renders Breezy HWUI through ANGLE/D3D11 directly into the DirectComposition swap-chain buffer; the resize gate passes with `readbacks=0`, while the latest GPU interaction gate fails before confirming Android input dispatch, location-search launch, and the next frame. Software mode remains supported. Normal attached ViewRootImpl input and the Android SurfaceControl/BLAST/BufferQueue path are still incomplete. |
 | Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. It also has a tested bounded desktop Section/Event channel and in-memory task/window state, but framework launch/window transactions do not yet use that state. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
-| GPU and JIT | ANGLE chromium_7258#3 can be staged beside the runtime. GPU mode initializes HWUI on ANGLE/D3D11 and presents directly to the host swap chain without CPU pixel readback; Breezy resize passes, while the latest GPU interaction gate fails. This uses a host-backed EGL client-buffer surface, not a complete Android native-window/BufferQueue implementation. The patched ART cache-hit test executes a compiled Breezy Weather constructor. The current pinned ART rebuild matches the source patch. The latest JIT run reaches compiled app methods and its execution marker, then faults in `libart.so` during Activity construction before the first Activity frame. |
+| GPU and JIT | ANGLE chromium_7258#3 can be staged beside the runtime. GPU mode initializes HWUI on ANGLE/D3D11 and presents directly to the host swap chain without CPU pixel readback; Breezy resize passes, while the latest GPU interaction gate fails. This uses a host-backed EGL client-buffer surface, not a complete Android native-window/BufferQueue implementation. The patched ART cache-hit test executes a compiled Breezy Weather constructor. The current pinned ART rebuild matches the source patch. The latest JIT run reaches compiled app methods and presents a software frame, then faults in `libart.so` with `r15 = 0`. |
 
 See [ART startup diagnostics](winand/SUPPORT.md#art-startup-diagnostics), the
 [Binder design](docs/design/2-nt-namespace-binder.md),
@@ -251,6 +251,27 @@ the normal packed WinAnd plans and caches. The Linux `dex2oat` executable is
 staged separately under `build/winand/winandsys/aosp-tools/linux-x86/` for use
 from WSL; Windows does not execute this Linux binary. By default, ART starts in interpreter mode.
 
+To build an unpatched ART artifact set for WUGE development, select the
+unpatched source mode in WSL. It writes to a separate directory and does not
+apply or hash `art-winand.patch`:
+
+```bash
+WINAND_ART_SOURCE_STATE=unpatched bash scripts/build-art-wsl.sh
+```
+
+Then configure Windows with the resulting artifact directory:
+
+```powershell
+$art = (Resolve-Path .\build\art-prebuilts-unpatched).Path
+cmake --preset ninja-clang-cl-debug "-DWINAND_UNPATCHED_ART_DIR=$art"
+cmake --build --preset build-ninja-clang-debug
+```
+
+The unpatched override is mutually exclusive with `WINAND_PATCHED_ART_DIR`.
+Its metadata and hashes validate artifact consistency but do not prove source
+cleanliness or unpatched JIT compatibility. Patched ART remains the default
+until the unmodified JIT path passes the WUGE execution and metadata gates.
+
 The patched runtime can opt into app JIT with `runtime.optimization.jit`.
 `runtime.optimization.jit_threshold` optionally sets ART's warmup and optimize
 thresholds together (an integer from 0 to 65535); when omitted, ART keeps its
@@ -259,9 +280,11 @@ the interpreter on first entry to a compilable method; nonzero thresholds use
 ART's asynchronous hotness path. Lower values increase compile work. JIT does
 not remove cold class-loading work. The ART patch now emits its JIT execution
 marker after app-loader code returns through `ArtInterpreterToCompiledCodeBridge`,
-covering direct managed calls; the rebuilt binary still needs end-to-end DevTools
-verification. The latest instrumented startup took 25.755 seconds with cold
-host/runtime caches and 8.648 seconds on immediate repeat. Framework ELF load,
+covering direct managed calls. The latest DevTools run logged compiled app code
+and a rendered frame, then faulted in `libart.so`; the CTest JIT gate failed, so
+this is not a stable runtime result. An earlier startup profile took 25.755
+seconds with cold host/runtime caches and 8.648 seconds on immediate repeat.
+Framework ELF load,
 ART VM initialization, and typeface initialization dominate these profiles;
 see [support diagnostics](winand/SUPPORT.md#art-startup-diagnostics). Native
 staging also rejects unsupported indexed `%fs` instruction forms rather than
