@@ -48,15 +48,14 @@ BIONIC_API int winand_guest_jit_acquire(const void* code, size_t length,
     const winand_guest_code_identity* expected_identity,
     winand_guest_code_lease* lease);
 // Resolve an arbitrary guest code address to the current published code
-// generation and acquire its execution lease atomically. `shadow_entry` is an
-// immutable translated instruction entry and remains valid while `lease` is
-// held. This operation fails for unpublished addresses, non-instruction
-// boundaries, and literal-data tails. It resolves to the current generation
+// generation and acquire its execution lease atomically. This operation fails
+// for unpublished addresses, non-instruction boundaries, and literal-data
+// tails. It resolves to the current generation
 // at the address; callers retaining a prior identity must compare it with the
-// returned identity before dispatch.
+// returned identity before dispatch. Use winand_guest_jit_lease_entry to
+// enter the shadow; acquisition alone does not install active execution state.
 BIONIC_API int winand_guest_jit_acquire_guest_entry(const void* guest_entry,
-    winand_guest_code_identity* identity, winand_guest_code_lease* lease,
-    void** shadow_entry);
+    winand_guest_code_identity* identity, winand_guest_code_lease* lease);
 // Resolve a guest entrypoint within the leased range to its immutable host
 // executable shadow. The returned pointer is valid only until lease release.
 BIONIC_API void* winand_guest_jit_lease_entry(

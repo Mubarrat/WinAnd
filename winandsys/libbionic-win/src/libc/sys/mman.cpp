@@ -109,11 +109,11 @@ struct SealedWritePage {
 struct ActiveCodeExecution {
     ActiveCodeExecution(std::shared_ptr<CodeExecutionGate> value,
                         uintptr_t guest, size_t range_length,
-                        std::shared_ptr<ShadowCode> shadow_owner, void* shadow_entry,
+                        std::shared_ptr<ShadowCode> shadow_owner,
                         uint64_t object, uint64_t backing_offset,
                         uint64_t source_generation, uint64_t gate_generation)
         : gate(std::move(value)), guest_begin(guest), length(range_length),
-          shadow(std::move(shadow_owner)), shadow_begin(shadow_entry),
+          shadow(std::move(shadow_owner)),
           source_object_id(object), source_backing_offset(backing_offset),
           source_generation(source_generation), gate_generation(gate_generation),
           owner_thread(::GetCurrentThreadId()) {}
@@ -123,7 +123,6 @@ struct ActiveCodeExecution {
     uintptr_t guest_begin;
     size_t length;
     std::shared_ptr<ShadowCode> shadow;
-    void* shadow_begin;
     uint64_t source_object_id;
     uint64_t source_backing_offset;
     uint64_t source_generation;
@@ -3035,12 +3034,10 @@ extern "C" BIONIC_API int winand_guest_jit_acquire(const void* code, size_t leng
             translated_entry_offset) ||
         translated_entry_offset >= published.shadow->length)
         return fail(22);
-    auto* shadow_entry = static_cast<unsigned char*>(published.shadow->address) +
-        translated_entry_offset;
     uint64_t gate_generation = 0;
     if (!gate->acquire(gate_generation)) return fail(11);
     std::unique_ptr<ActiveCodeExecution> active(new (std::nothrow)
-        ActiveCodeExecution(gate, start, length, published.shadow, shadow_entry,
+        ActiveCodeExecution(gate, start, length, published.shadow,
             mapping->jit_backing_object, backing_offset, range_generation,
             gate_generation));
     if (!active) {
@@ -3055,10 +3052,9 @@ extern "C" BIONIC_API int winand_guest_jit_acquire(const void* code, size_t leng
 
 extern "C" BIONIC_API int winand_guest_jit_acquire_guest_entry(
     const void* guest_entry, winand_guest_code_identity* identity,
-    winand_guest_code_lease* lease, void** shadow_entry) {
+    winand_guest_code_lease* lease) {
     if (identity) *identity = {};
-    if (shadow_entry) *shadow_entry = nullptr;
-    if (!guest_entry || !identity || !lease || !shadow_entry) return fail(22);
+    if (!guest_entry || !identity || !lease) return fail(22);
     if (lease->opaque) return fail(16);
 
     const auto start = reinterpret_cast<uintptr_t>(guest_entry);
@@ -3102,11 +3098,6 @@ extern "C" BIONIC_API int winand_guest_jit_acquire_guest_entry(
             published.shadow->instruction_entries.end(),
             static_cast<size_t>(backing_offset - published.shadow->source_backing_begin)))
         return fail(22);
-    size_t translated_entry_offset = 0;
-    if (!map_backing_offset_to_shadow(*published.shadow, backing_offset,
-            translated_entry_offset) ||
-        translated_entry_offset >= published.shadow->length)
-        return fail(22);
 
     auto gate = execution_gate_locked(mapping->jit_backing_object);
     if (!gate) return fail(12);
@@ -3114,8 +3105,6 @@ extern "C" BIONIC_API int winand_guest_jit_acquire_guest_entry(
     if (!gate->acquire(gate_generation)) return fail(11);
     std::unique_ptr<ActiveCodeExecution> active(new (std::nothrow)
         ActiveCodeExecution(gate, start, lease_length, published.shadow,
-            static_cast<unsigned char*>(published.shadow->address) +
-                translated_entry_offset,
             mapping->jit_backing_object, backing_offset, range_generation,
             gate_generation));
     if (!active) {
@@ -3127,7 +3116,6 @@ extern "C" BIONIC_API int winand_guest_jit_acquire_guest_entry(
     identity->object_id = mapping->jit_backing_object;
     identity->backing_offset = backing_offset;
     identity->object_generation = range_generation;
-    *shadow_entry = active->shadow_begin;
     lease->opaque = active.release();
     return 0;
 }

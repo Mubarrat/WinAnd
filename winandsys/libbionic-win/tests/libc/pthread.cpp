@@ -1656,11 +1656,12 @@ void wuge_jit_publication_invalidates_executable_aliases() {
     void* alias_shadow = nullptr;
     winand_guest_code_identity resolved_alias_identity{};
     require(winand_guest_jit_acquire_guest_entry(executable_alias,
-        &resolved_alias_identity, &alias_lease, &alias_shadow) == 0 &&
+        &resolved_alias_identity, &alias_lease) == 0 &&
         resolved_alias_identity.object_id == executable_identity.object_id &&
         resolved_alias_identity.backing_offset == executable_identity.backing_offset &&
-        resolved_alias_identity.object_generation == executable_identity.object_generation &&
-        alias_shadow == winand_guest_jit_lease_entry(&alias_lease, executable_alias));
+        resolved_alias_identity.object_generation == executable_identity.object_generation);
+    alias_shadow = winand_guest_jit_lease_entry(&alias_lease, executable_alias);
+    require(alias_shadow != nullptr);
     std::atomic<bool> cross_thread_lease_rejected{false};
     std::thread wrong_thread([&] {
         cross_thread_lease_rejected =
@@ -2042,24 +2043,21 @@ void wuge_jit_publication_translates_only_instruction_prefix() {
 
     winand_guest_code_identity resolved_identity{};
     winand_guest_code_lease resolved_lease{};
-    void* resolved_shadow = nullptr;
     const int resolve_entry_result = winand_guest_jit_acquire_guest_entry(executable + 1,
-        &resolved_identity, &resolved_lease, &resolved_shadow);
+        &resolved_identity, &resolved_lease);
     if (resolve_entry_result != 0)
         std::fprintf(stderr, "guest entry resolution failed: errno=%d\n", errno);
     require(resolve_entry_result == 0);
     require(resolved_identity.object_id == instruction_identity.object_id &&
         resolved_identity.backing_offset == instruction_identity.backing_offset + 1 &&
-        resolved_identity.object_generation == generation && resolved_shadow);
-    require(winand_guest_jit_lease_entry(&resolved_lease, executable + 1) ==
-        resolved_shadow);
+        resolved_identity.object_generation == generation);
+    require(winand_guest_jit_lease_entry(&resolved_lease, executable + 1) != nullptr);
     winand_guest_jit_release(&resolved_lease);
 
     winand_guest_code_lease literal_entry_lease{};
-    void* literal_shadow = nullptr;
     require(winand_guest_jit_acquire_guest_entry(executable + instruction_length,
-        &resolved_identity, &literal_entry_lease, &literal_shadow) == -1 &&
-        literal_entry_lease.opaque == nullptr && literal_shadow == nullptr);
+        &resolved_identity, &literal_entry_lease) == -1 &&
+        literal_entry_lease.opaque == nullptr);
     winand_guest_code_lease literal_lease{};
     require(winand_guest_jit_acquire(executable, allocation_length,
         &identity, &literal_lease) == -1 && literal_lease.opaque == nullptr);
@@ -2071,8 +2069,8 @@ void wuge_jit_publication_translates_only_instruction_prefix() {
     require(winand_guest_jit_invalidate(executable, allocation_length) != 0);
     require(winand_guest_jit_query(executable, allocation_length, &identity) == -1);
     require(winand_guest_jit_acquire_guest_entry(executable,
-        &resolved_identity, &resolved_lease, &resolved_shadow) == -1 &&
-        resolved_lease.opaque == nullptr && resolved_shadow == nullptr &&
+        &resolved_identity, &resolved_lease) == -1 &&
+        resolved_lease.opaque == nullptr &&
         resolved_identity.object_id == 0);
     require(munmap(writable, allocation_length) == 0);
     require(munmap(executable, allocation_length) == 0);
@@ -2208,10 +2206,9 @@ void wuge_jit_execution_leases_drain_before_invalidation() {
     std::thread executor([&] {
         winand_guest_code_lease execution_lease{};
         winand_guest_code_identity resolved_identity{};
-        void* resolved_entry = nullptr;
         int result = winand_guest_jit_acquire_guest_entry(
-            entry, &resolved_identity, &execution_lease, &resolved_entry);
-        if (result == 0 && (!resolved_entry ||
+            entry, &resolved_identity, &execution_lease);
+        if (result == 0 && (
                 resolved_identity.object_id != published_identity.object_id ||
                 resolved_identity.backing_offset != published_identity.backing_offset ||
                 resolved_identity.object_generation != published_identity.object_generation)) {
@@ -2222,7 +2219,7 @@ void wuge_jit_execution_leases_drain_before_invalidation() {
         execution_acquire_finished.store(true, std::memory_order_release);
         if (result != 0) return;
         auto* shadow_entry = winand_guest_jit_lease_entry(&execution_lease, entry);
-        if (!shadow_entry || shadow_entry != resolved_entry) {
+        if (!shadow_entry) {
             winand_guest_jit_release(&execution_lease);
             return;
         }
@@ -2258,12 +2255,10 @@ void wuge_jit_execution_leases_drain_before_invalidation() {
         acquisition_started.store(true, std::memory_order_release);
         do {
             winand_guest_code_identity racing_identity{};
-            void* racing_shadow = nullptr;
             acquisition_result = winand_guest_jit_acquire_guest_entry(
-                entry, &racing_identity, &racing_lease, &racing_shadow);
+                entry, &racing_identity, &racing_lease);
             if (acquisition_result == 0) {
-                if (!racing_shadow ||
-                    racing_identity.object_id != published_identity.object_id ||
+                if (racing_identity.object_id != published_identity.object_id ||
                     racing_identity.backing_offset != published_identity.backing_offset ||
                     racing_identity.object_generation != published_identity.object_generation)
                     acquisition_result = -1;
