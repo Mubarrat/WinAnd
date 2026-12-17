@@ -13,6 +13,7 @@
 #include "winand/guest_segment_base_thunk.h"
 
 #include <Windows.h>
+#include <immintrin.h>
 #include "winand/dl_backend.h"
 
 #include <algorithm>
@@ -32,6 +33,17 @@ static_assert(offsetof(android_dlextinfo, library_namespace) == 40);
 static_assert(sizeof(Elf64_Phdr) == 56);
 static_assert(sizeof(dl_phdr_info) == 64);
 static_assert(offsetof(dl_phdr_info, dlpi_adds) == 32);
+
+__attribute__((target("fsgsbase")))
+static bool try_read_host_segment_bases(uint64_t* fs_base, uint64_t* gs_base) noexcept {
+    __try {
+        *fs_base = _readfsbase_u64();
+        *gs_base = _readgsbase_u64();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 static int BIONIC_CALL inspect_program_headers(dl_phdr_info* info, size_t size, void* data) {
     if (std::string_view(info->dlpi_name) != static_cast<const char*>(data)) return 0;
@@ -639,7 +651,7 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
     {
         dependency.reset(new Image(dependency_file.bytes(), Image::ResolveFunction{},
             Image::LoadDependency{}, "/apex/fixture/lib64/elf_dependency.so", {},
-            Image::Initialization::deferred, {}, {}, {}, {}, {}, {}, {}, {}, false, true,
+            Image::Initialization::deferred, {}, {}, {}, {}, {}, {}, {}, {}, true,
             capture_base, &dependency_capture));
     }
     const Image module(main_file.bytes(),
@@ -650,7 +662,7 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
         }, "/apex/fixture/lib64/elf_fixture.so", {},
         Image::Initialization::deferred,
         [&](std::string_view name) { return dependency->FindTlsSymbol(name); },
-        {}, {}, {}, {}, {}, {}, {}, false, true,
+        {}, {}, {}, {}, {}, {}, {}, true,
         capture_base + slot, &main_capture);
 
     winand::elf::BundleData data;
@@ -742,7 +754,7 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
             throw std::runtime_error("Test bundle original hash mismatch");
         return std::make_unique<Image>(entry->guest_path, entry->capture, base,
             std::move(resolve), std::move(resolve_tls),
-            Image::Initialization::deferred, false, true,
+            Image::Initialization::deferred, true,
             entry->capture.tls_module_id, tls_delta);
     };
     restored_dependency = restore_one("elf_dependency.so", restore_base,
@@ -905,7 +917,7 @@ static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
     std::ranges::sort(sites);
     Image::SnapshotCapture capture;
     const Image rewritten(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
-        {}, {}, sites, {}, {}, Image::SyscallEncoding::original, {}, {}, false, true,
+        {}, {}, sites, {}, {}, Image::SyscallEncoding::original, {}, {}, true,
         std::nullopt, &capture);
     for (const auto site : sites) {
         const auto thunk = std::ranges::find(capture.thunk_sites, site,
@@ -1189,7 +1201,8 @@ static void check_prepared_tls_api_execution(const winand::PackageFile& file) {
         patch.address = reinterpret_cast<uintptr_t>(function) -
             reinterpret_cast<uintptr_t>(location.base) + instruction_offset;
         patch.thunk_address = target;
-        patch.fs = false;
+        patch.fs = operation == winand::guest::GuestSegmentBaseOperation::write_fs ||
+                   operation == winand::guest::GuestSegmentBaseOperation::read_fs;
         patch.api_lookup = true;
         patch.segment_base = true;
         patch.expected_size = patch.replacement_size = 5;
@@ -1210,15 +1223,19 @@ static void check_prepared_tls_api_execution(const winand::PackageFile& file) {
             winand::guest::GuestSegmentBaseOperation::write_gs, end),
         make_segment_base_patch("elf_segment_base_roundtrip_fixture", 15,
             winand::guest::GuestSegmentBaseOperation::read_gs, end + 256),
-        make_fs_patch("elf_fs_guard_fixture", end + 512)};
+        make_fs_patch("elf_fs_guard_fixture", end + 1024),
+        make_segment_base_patch("elf_fs_base_roundtrip_fixture", 10,
+            winand::guest::GuestSegmentBaseOperation::write_fs, end + 512),
+        make_segment_base_patch("elf_fs_base_roundtrip_fixture", 15,
+            winand::guest::GuestSegmentBaseOperation::read_fs, end + 768)};
     const uint64_t gs_sites[]{patches[0].address, patches[1].address};
-    const uint64_t fs = patches[2].address;
-    auto malformed_patches = std::array{patches[0], patches[1], patches[2]};
-    malformed_patches[2].expected_size = 16;
+    const uint64_t fs_sites[]{patches[2].address, patches[3].address, patches[4].address};
+    auto malformed_patches = std::array{patches[0], patches[1], patches[2], patches[3], patches[4]};
+    malformed_patches[4].expected_size = 16;
     bool malformed_length_rejected = false;
     try {
         const Image invalid(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
-            {}, {}, gs_sites, {}, {&fs, 1}, Image::SyscallEncoding::original,
+            {}, {}, gs_sites, {}, fs_sites, Image::SyscallEncoding::original,
             malformed_patches);
     } catch (const std::runtime_error&) {
         malformed_length_rejected = true;
@@ -1226,16 +1243,23 @@ static void check_prepared_tls_api_execution(const winand::PackageFile& file) {
     if (!malformed_length_rejected)
         throw std::runtime_error("ELF loader accepted an oversized prepared TLS instruction");
     const Image translated(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
-        {}, {}, gs_sites, {}, {&fs, 1}, Image::SyscallEncoding::original, patches);
+        {}, {}, gs_sites, {}, fs_sites, Image::SyscallEncoding::original, patches);
     const auto guard = reinterpret_cast<Load>(translated.FindFunction("elf_fs_guard_fixture"));
     const auto segment_base = reinterpret_cast<Load>(
         translated.FindFunction("elf_segment_base_roundtrip_fixture"));
+    const auto fs_segment_base = reinterpret_cast<Load>(
+        translated.FindFunction("elf_fs_base_roundtrip_fixture"));
     const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
     using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
     const auto syscall = reinterpret_cast<Syscall>(GetProcAddress(bionic, "syscall"));
     {
         const winand::GuestGsTranslationScope scope;
         if (!syscall) throw std::runtime_error("Guest arch_prctl bridge is unavailable");
+        uint64_t host_fs_before = 0, host_gs_before = 0;
+        const bool can_read_host_bases =
+            try_read_host_segment_bases(&host_fs_before, &host_gs_before);
+        const auto* host_teb = NtCurrentTeb();
+        const auto host_thread_id = GetCurrentThreadId();
         auto* guest_state = winand_guest_thread_state_current();
         const auto old_gs = guest_state->guest_gs_base;
         const auto old_generation = winand_guest_thread_state_gs_generation();
@@ -1244,6 +1268,21 @@ static void check_prepared_tls_api_execution(const winand::PackageFile& file) {
             guest_state->guest_gs_base != expected_base ||
             winand_guest_thread_state_gs_generation() != old_generation + 1)
             throw std::runtime_error("Prepared WRGSBASE/RDGSBASE did not use guest state");
+        if (NtCurrentTeb() != host_teb || GetCurrentThreadId() != host_thread_id)
+            throw std::runtime_error("Prepared guest code changed Windows thread state");
+        const auto old_fs = guest_state->guest_fs_base;
+        const auto old_fs_generation = guest_state->guest_fs_generation;
+        if (!fs_segment_base || fs_segment_base() != expected_base ||
+            guest_state->guest_fs_base != expected_base ||
+            guest_state->guest_fs_generation != old_fs_generation + 1)
+            throw std::runtime_error("Prepared WRFSBASE/RDFSBASE did not use guest state");
+        winand_set_guest_fs_base(old_fs);
+        if (can_read_host_bases) {
+            uint64_t host_fs_after = 0, host_gs_after = 0;
+            if (!try_read_host_segment_bases(&host_fs_after, &host_gs_after) ||
+                host_fs_after != host_fs_before || host_gs_after != host_gs_before)
+                throw std::runtime_error("Prepared WRGSBASE changed a host segment base");
+        }
         winand_set_guest_gs_base(old_gs);
     }
     {

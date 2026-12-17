@@ -134,7 +134,7 @@ public:
                    SyscallEncoding syscall_encoding = SyscallEncoding::original,
                    std::span<const PreparedTlsPatch> prepared_tls = {},
                    std::span<const FusedSyscallSite> fused_syscalls = {},
-                   bool fs_hardware = false, bool syscall_direct = true,
+                   bool syscall_direct = true,
                    std::optional<std::uint64_t> preferred_base = std::nullopt,
                    SnapshotCapture* capture = nullptr);
     // Restore an image from a SnapshotCapture taken by a prior load. The
@@ -149,7 +149,7 @@ public:
     Image(std::string_view guest_path, const SnapshotCapture& snapshot,
           std::uint64_t restore_base, ResolveFunction resolve,
           ResolveTls resolve_tls, Initialization initialization,
-          bool fs_hardware, bool syscall_direct, std::uint64_t recorded_tls_module,
+          bool syscall_direct, std::uint64_t recorded_tls_module,
           std::int64_t& tls_delta, ReportMissingImport report_missing = {},
           std::uint64_t preassigned_tls_module = 0, bool flush_immediate = true);
     ~Image();

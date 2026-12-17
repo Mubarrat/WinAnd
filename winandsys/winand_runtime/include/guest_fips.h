@@ -96,7 +96,7 @@ inline bool FipsOverlap(FipsRange a, FipsRange b) {
 template<class Patches, class Hmac>
 std::vector<char> RebaseFipsImage(std::span<const char> original, std::span<const char> executable,
     const FipsLayout& layout, const Patches& patches, const FipsDigest& before,
-    const FipsDigest& after, Hmac hmac, bool fs_hardware = false) {
+    const FipsDigest& after, Hmac hmac) {
     if (original.size() != executable.size() || layout.text_end <= layout.text_start)
         throw std::runtime_error("Invalid BoringCrypto integrity layout");
     std::vector<FipsRange> ranges{FipsFileRange(original, layout.text_start,
@@ -119,9 +119,6 @@ std::vector<char> RebaseFipsImage(std::span<const char> original, std::span<cons
     std::vector<FipsRange> changed;
     changed.reserve(patches.size());
     for (const auto& patch : patches) {
-        if constexpr (requires { patch.fs; }) {
-            if (fs_hardware && patch.fs) continue;
-        }
         const auto size = [&] {
             if constexpr (requires { patch.expected_size; }) return static_cast<size_t>(patch.expected_size);
             else return patch.expected.size();

@@ -333,7 +333,7 @@ std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
     const OriginalElf& source_elf, std::span<const char> executable,
     const TranslationSites& sites, const std::vector<winand::elf::Image::PreparedTlsPatch>& tls,
     std::span<const winand::elf::Image::FusedSyscallSite> fused,
-    winand::elf::Image::SyscallEncoding encoding, bool& fs_hardware, bool& syscall_direct) {
+    winand::elf::Image::SyscallEncoding encoding, bool& syscall_direct) {
     auto manifest_path = path;
     manifest_path += L".winand-fips.bin";
     if (!std::filesystem::exists(manifest_path)) return {};
@@ -374,10 +374,8 @@ std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
     if (flags & 1u) layout.rodata = std::pair{symbols[3], symbols[4]};
     winand::elf::FipsDigest original_digest{}, translated_digest{};
     std::memcpy(original_digest.data(), bytes.data() + original_digest_offset, original_digest.size());
-    if (legacy && fs_hardware && std::ranges::any_of(tls, [](const auto& patch) { return patch.fs; }))
-        fs_hardware = false;
-    const size_t selected_digest_offset = fs_hardware && current ? plan_size - 32 : translated_digest_offset;
-    std::memcpy(translated_digest.data(), bytes.data() + selected_digest_offset, translated_digest.size());
+    std::memcpy(translated_digest.data(), bytes.data() + translated_digest_offset,
+                translated_digest.size());
     if (legacy && !fused.empty()) syscall_direct = false;
     std::vector<char> direct_executable;
     if (syscall_direct) {
@@ -389,7 +387,7 @@ std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
             source_elf.bytes, executable, fused, syscall_area);
     } else direct_executable.assign(executable.begin(), executable.end());
     auto rebased = winand::elf::RebaseFipsImage(source_elf.bytes, direct_executable, layout, tls,
-        original_digest, translated_digest, winand::elf::BoringCryptoHmac, fs_hardware);
+        original_digest, translated_digest, winand::elf::BoringCryptoHmac);
     const auto expected = winand::elf::FipsFileRange(source_elf.bytes, layout.expected, original_digest.size());
     std::vector<char> result(executable.begin(), executable.end());
     std::memcpy(result.data() + expected.offset, rebased.data() + expected.offset, original_digest.size());
@@ -843,7 +841,7 @@ public:
         };
         std::unique_ptr<winand::elf::Image> image{new winand::elf::Image(
             entry_image.guest_path, entry_image.capture, canonical, resolve, resolve_tls,
-            winand::elf::Image::Initialization::deferred, false, true,
+            winand::elf::Image::Initialization::deferred, true,
             entry_image.capture.tls_module_id, tls_delta, {},
             preassigned_tls_module, flush_immediate)};
         if (!missing_ && ::IsDebuggerPresent()) {
@@ -1533,7 +1531,6 @@ private:
             const auto& path = node.path;
             bool uses_bionic = node.uses_bionic;
             // Snapshots must be portable to hosts without FS hardware.
-            bool fs_hardware = false;
             wchar_t profile_value[2]{};
             const bool profile = !missing_ && ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", profile_value, 2) == 1 && profile_value[0] == L'1';
             const auto file_start = node.file_start;
@@ -1566,7 +1563,7 @@ private:
                 executable, sites.syscalls, fused_syscalls);
             bool syscall_direct = true;
             const auto fips_image = ReadPreparedFips(path, original, executable, sites, tls,
-                fused_syscalls, syscall_encoding, fs_hardware, syscall_direct);
+                fused_syscalls, syscall_encoding, syscall_direct);
             if (!fips_image.empty()) {
                 executable = fips_image;
                 RecordDiagnostic(L"guest.fips.expected.prepared", L"elf.loading", L"information",
@@ -1653,7 +1650,7 @@ private:
                     }
                     return std::nullopt;
                 }, std::span<const winand::elf::Image::CodePatch>{}, sites.gs, sites.syscalls, sites.fs,
-                syscall_encoding, tls, fused_syscalls, fs_hardware, syscall_direct,
+                syscall_encoding, tls, fused_syscalls, syscall_direct,
                 preferred_base, capture_ptr);
             if (dependency_index != node.dependencies.size())
                 throw std::runtime_error("ELF dependency graph did not cover every DT_NEEDED entry");

@@ -361,10 +361,12 @@ void rejects_unsupported_guest_operations_before_publishing_bytes() {
             translated_fs_store.shadow_instructions[0].uses_guest_fs_base);
 
     constexpr std::array<uint8_t, 4> indexed_fs_load{0x64, 0x48, 0x8b, 0x00};
-    require_rejected([&] {
-        (void)winand::guest::TranslatePublishedGuestCode(
-            indexed_fs_load, test_teb_tls_displacement);
-    });
+    const auto translated_indexed_fs = winand::guest::TranslatePublishedGuestCode(
+        indexed_fs_load, test_teb_tls_displacement);
+    require(translated_indexed_fs.shadow_instructions.size() == 1 &&
+            translated_indexed_fs.shadow_instructions[0].uses_guest_fs_base &&
+            translated_indexed_fs.shadow_instructions[0].compute_effective_address &&
+            translated_indexed_fs.shadow_instructions[0].base_register == 0);
 
     constexpr std::array<uint8_t, 10> cross_slot_fs_load{
         0x64, 0x48, 0x8b, 0x04, 0x25, 0x5c, 0x00, 0x00, 0x00, 0xc3};
@@ -1025,15 +1027,19 @@ void published_expanded_code_maps_syscall_and_executes_from_lease() {
         0xb8, 39, 0, 0, 0,      // mov eax, getpid
         0x0f, 0x05,             // guest SYSCALL, relocated after expansion
         0xc3};
+    const int fd = memfd_create("wuge-expanded-publication", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, page_size) == 0);
+    auto* writable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
     auto* code = static_cast<uint8_t*>(mmap(nullptr, page_size,
-        PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    require(code != MAP_FAILED && code != nullptr);
-    std::memcpy(code, source.data(), source.size());
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && code != MAP_FAILED);
+    std::memcpy(writable, source.data(), source.size());
     alignas(8) uint16_t guest_word = 0;
     auto* const thread_state = winand_guest_thread_state_current();
     require(thread_state != nullptr);
     const auto previous_fs = thread_state->guest_fs_base;
-    winand_set_guest_fs_base(reinterpret_cast<uintptr_t>(&guest_word));
+    winand_set_guest_fs_base(0);
     winand_guest_jit_set_translator(
         winand::guest::TranslatePublishedGuestCodeToShadow);
     const auto generation = winand_guest_jit_publish_code(
@@ -1067,6 +1073,8 @@ void published_expanded_code_maps_syscall_and_executes_from_lease() {
     winand_set_guest_fs_base(previous_fs);
     require(winand_guest_jit_invalidate(code, page_size) != 0);
     require(munmap(code, page_size) == 0);
+    require(munmap(writable, page_size) == 0);
+    require(close(fd) == 0);
     winand_guest_jit_set_translator(nullptr);
 }
 
