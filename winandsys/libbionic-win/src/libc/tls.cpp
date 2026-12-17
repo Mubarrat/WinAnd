@@ -250,19 +250,18 @@ winand_guest_thread_state* winand_guest_thread_state_peek(void) {
 
 winand_guest_thread_state* winand_guest_thread_state_current(void) {
     if (auto* state = guest_anchor_read()) return state;
-    auto* state = new (std::nothrow) winand_guest_thread_state{};
-    if (!state) return nullptr;
-    state->host_tid = ::GetCurrentThreadId();
-    state->guest_fs_base = guest_slots[0]
+    // The state is owned by this host thread's C++ TLS lifetime. The Windows
+    // TLS anchor remains the lookup ABI used by generated guest thunks.
+    thread_local winand_guest_thread_state state;
+    state = {};
+    state.host_tid = ::GetCurrentThreadId();
+    state.guest_fs_base = guest_slots[0]
         ? guest_slots[0] : reinterpret_cast<uintptr_t>(guest_slots);
-    state->guest_gs_base = guest_slots[art_thread_base_slot];
-    state->bionic_tcb = reinterpret_cast<void*>(guest_slots[0]);
-    state->dtv = reinterpret_cast<void*>(guest_slots[8]);
-    if (!guest_anchor_write(state)) {
-        delete state;
-        return nullptr;
-    }
-    return state;
+    state.guest_gs_base = guest_slots[art_thread_base_slot];
+    state.bionic_tcb = reinterpret_cast<void*>(guest_slots[0]);
+    state.dtv = reinterpret_cast<void*>(guest_slots[8]);
+    if (!guest_anchor_write(&state)) return nullptr;
+    return &state;
 }
 
 winand_guest_thread_state* winand_guest_thread_state_current_ms_abi(void) {
@@ -433,12 +432,9 @@ namespace bionic { void cleanup_pthread_keys(); }
 void winand_cleanup_guest_thread() {
     bionic::finalize_thread_destructors();
     bionic::cleanup_pthread_keys();
-    // GuestThreadState is allocated lazily for every host thread and stored
-    // in a process-wide TlsAlloc slot. Windows clears the slot at thread exit,
-    // but does not own or free the pointed-to object. Clear the anchor before
-    // deleting so repeated cleanup and later peek calls remain safe.
-    if (auto* state = guest_anchor_read(); state && guest_anchor_write(nullptr))
-        delete state;
+    // Clear the lookup anchor before thread exit or reinitialization. The
+    // thread-local object itself is reclaimed with its owning host thread.
+    (void)guest_anchor_write(nullptr);
 }
 
 extern "C" BIONIC_API int __cxa_thread_atexit_impl(Destructor callback, void* argument, void* dso) {

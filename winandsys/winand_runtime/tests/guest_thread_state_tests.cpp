@@ -32,6 +32,20 @@ void run_thread(uintptr_t fs_base, uintptr_t gs_base) {
 
     winand_cleanup_guest_thread();
     require(winand_guest_thread_state_peek() == nullptr, "cleanup left a stale TEB anchor");
+
+    auto* reinitialized = winand_guest_thread_state_current();
+    require(reinitialized == state, "thread-local state storage changed unexpectedly");
+    require(reinitialized->host_tid == GetCurrentThreadId(),
+            "reinitialized state has the wrong host thread id");
+    require(reinitialized->guest_fs_base == fs_base &&
+            reinitialized->guest_gs_base == gs_base,
+            "reinitialized state did not recover the current guest segment bases");
+    require(reinitialized->guest_fs_generation == 0 &&
+            reinitialized->guest_gs_generation == 0,
+            "cleanup did not reset guest segment generations");
+    winand_cleanup_guest_thread();
+    require(winand_guest_thread_state_peek() == nullptr,
+            "second cleanup left a stale TEB anchor");
 }
 
 } // namespace

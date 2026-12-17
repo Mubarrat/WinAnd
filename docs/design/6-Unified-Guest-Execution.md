@@ -85,11 +85,12 @@ slot, slot 8 the DTV, slot 9 Bionic TLS state, slot 10 the native-bridge
 guest-state slot, slot 11 WinAnd's emulated ART GS base. Guest FS accesses
 resolve against `GuestThreadState::guest_fs_base`; guest GS accesses against
 `guest_gs_base` (mirrored into slot 11 while existing thunks still read it).
+`GuestThreadState` storage belongs to the host thread's C++ TLS lifetime, and
+the Windows `TlsAlloc` anchor points to that storage for generated-code lookup.
 Bionic-created pthreads invoke `winand_cleanup_guest_thread` after guest TLS
-and pthread-key destructors, clearing the per-thread anchor and releasing its
-`GuestThreadState`. The pthread lifecycle tests pass with this cleanup wired
-into the thread exit path; direct cleanup and anchor clearing are also covered
-by `winand_runtime.guest_thread_state`.
+and pthread-key destructors, clearing the anchor; explicit cleanup followed by
+reinitialization is covered by `winand_runtime.guest_thread_state`. Other host
+threads reclaim the state object with their C++ TLS storage when they exit.
 
 ## FS/GS virtualization
 
