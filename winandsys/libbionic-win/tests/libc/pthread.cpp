@@ -1652,12 +1652,15 @@ void wuge_jit_publication_invalidates_executable_aliases() {
 
     require(winand_guest_jit_query(executable + 1, length - 1, &alias_identity) == 0 &&
         alias_identity.backing_offset == executable_identity.backing_offset + 1);
-    require(winand_guest_jit_query(executable_alias, length, &alias_identity) == 0);
     winand_guest_code_lease alias_lease{};
-    require(winand_guest_jit_acquire(executable_alias, length, &alias_identity,
-                                     &alias_lease) == 0);
-    auto* alias_shadow = winand_guest_jit_lease_entry(&alias_lease, executable_alias);
-    require(alias_shadow != nullptr);
+    void* alias_shadow = nullptr;
+    winand_guest_code_identity resolved_alias_identity{};
+    require(winand_guest_jit_acquire_guest_entry(executable_alias,
+        &resolved_alias_identity, &alias_lease, &alias_shadow) == 0 &&
+        resolved_alias_identity.object_id == executable_identity.object_id &&
+        resolved_alias_identity.backing_offset == executable_identity.backing_offset &&
+        resolved_alias_identity.object_generation == executable_identity.object_generation &&
+        alias_shadow == winand_guest_jit_lease_entry(&alias_lease, executable_alias));
     std::atomic<bool> cross_thread_lease_rejected{false};
     std::thread wrong_thread([&] {
         cross_thread_lease_rejected =
