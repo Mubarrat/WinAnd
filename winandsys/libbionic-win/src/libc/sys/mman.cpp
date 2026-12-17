@@ -308,7 +308,10 @@ bool dynamic_syscall_trap_is_current(uintptr_t site) {
     const auto* active = active_guest_code_execution;
     if (!active || !active->entered || active->owner_thread != ::GetCurrentThreadId())
         return false;
-    const auto shadow_begin = reinterpret_cast<uintptr_t>(active->shadow_begin);
+    // PC maps are relative to the complete shadow allocation. `shadow_begin`
+    // is the entry address for this lease and may point into a later function
+    // in the same published allocation.
+    const auto shadow_begin = reinterpret_cast<uintptr_t>(active->shadow->address);
     if (site < shadow_begin ||
         site - shadow_begin >= active->shadow->registered_length)
         return false;

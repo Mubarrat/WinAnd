@@ -1566,7 +1566,8 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
     require(winand_guest_jit_query(executable, code.size(), &first_identity) == -1);
     require(winand_guest_jit_query(executable + second_method_offset,
                                    code.size(), &second_identity) == -1);
-    constexpr std::array<uint8_t, 6> replacement{0xb8, 42, 0, 0, 0, 0xc3};
+    constexpr std::array<uint8_t, 8> replacement{
+        0xb8, 42, 0, 0, 0, 0xc3, 0x90, 0x90};
     std::copy(replacement.begin(), replacement.end(), writable);
     std::copy(code.begin(), code.end(), writable + second_method_offset);
     winand_guest_jit_set_translator(
@@ -1694,9 +1695,9 @@ void invoke_published_guest_code_holds_lease_until_return() {
     require(winand_guest_jit_publish_code(executable, code_length,
         return_73.size()) != 0);
     winand_guest_jit_set_translator(nullptr);
-    require(winand_guest_jit_query(executable, code_length, &identity) == 0);
+    require(winand_guest_jit_query(executable, return_73.size(), &identity) == 0);
     require(winand::guest::InvokePublishedGuestCode(
-        executable, code_length, identity,
+        executable, return_73.size(), identity,
         reinterpret_cast<GuestFunction>(executable)) == 73);
     require(winand_guest_jit_invalidate(executable, code_length) != 0);
 
