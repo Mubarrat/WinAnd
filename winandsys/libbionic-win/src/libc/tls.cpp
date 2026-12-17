@@ -239,7 +239,8 @@ void winand_leave_guest_gs_translation() {
 }
 
 uintptr_t winand_guest_gs_base() {
-    return guest_slots[art_thread_base_slot];
+    const auto* state = winand_guest_thread_state_current();
+    return state ? state->guest_gs_base : 0;
 }
 
 // --- WUGE anchor exports ----------------------------------------------------

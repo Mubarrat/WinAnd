@@ -141,10 +141,12 @@ void guest_segment_base_operations_use_guest_thread_state() {
             state->guest_fs_generation == fs_generation + 3);
     write_gs(second_gs);
     require(state->guest_gs_base == second_gs &&
-            state->guest_gs_generation == gs_generation + 2);
+            state->guest_gs_generation == gs_generation + 2 &&
+            winand_guest_gs_base() == second_gs);
     write_gs32(uint64_t{0x12345678fedcba98});
     require(state->guest_gs_base == 0xfedcba98 &&
-            state->guest_gs_generation == gs_generation + 3);
+            state->guest_gs_generation == gs_generation + 3 &&
+            winand_guest_gs_base() == 0xfedcba98);
     const auto fs_generation_at_boundary = state->guest_fs_generation;
     const auto gs_generation_at_boundary = state->guest_gs_generation;
     {

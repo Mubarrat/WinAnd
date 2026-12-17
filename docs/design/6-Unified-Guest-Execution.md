@@ -84,7 +84,8 @@ slot 1 the thread ID, slot 5 the stack guard, slot 7 the ART thread pointer
 slot, slot 8 the DTV, slot 9 Bionic TLS state, slot 10 the native-bridge
 guest-state slot, slot 11 WinAnd's emulated ART GS base. Guest FS accesses
 resolve against `GuestThreadState::guest_fs_base`; guest GS accesses against
-`guest_gs_base` (mirrored into slot 11 while existing thunks still read it).
+`guest_gs_base`. Slot 11 remains a Bionic TLS compatibility mirror; WUGE's
+exported guest-GS accessor reads the canonical `GuestThreadState` value.
 `GuestThreadState` storage belongs to the host thread's C++ TLS lifetime, and
 the Windows `TlsAlloc` anchor points to that storage for generated-code lookup.
 Bionic-created pthreads invoke `winand_cleanup_guest_thread` after guest TLS
