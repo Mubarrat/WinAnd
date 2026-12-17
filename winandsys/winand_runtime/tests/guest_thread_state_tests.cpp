@@ -40,9 +40,9 @@ void run_thread(uintptr_t fs_base, uintptr_t gs_base) {
     require(reinitialized->guest_fs_base == fs_base &&
             reinitialized->guest_gs_base == gs_base,
             "reinitialized state did not recover the current guest segment bases");
-    require(reinitialized->guest_fs_generation == 0 &&
-            reinitialized->guest_gs_generation == 0,
-            "cleanup did not reset guest segment generations");
+    require(reinitialized->guest_fs_generation == 1 &&
+            reinitialized->guest_gs_generation == 1,
+            "anchor cleanup reset guest segment generations");
     winand_cleanup_guest_thread();
     require(winand_guest_thread_state_peek() == nullptr,
             "second cleanup left a stale TEB anchor");

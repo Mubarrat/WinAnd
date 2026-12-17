@@ -254,8 +254,12 @@ winand_guest_thread_state* winand_guest_thread_state_current(void) {
     // The state is owned by this host thread's C++ TLS lifetime. The Windows
     // TLS anchor remains the lookup ABI used by generated guest thunks.
     thread_local winand_guest_thread_state state;
+    const auto host_tid = ::GetCurrentThreadId();
+    if (state.host_tid == host_tid && host_tid != 0) {
+        return guest_anchor_write(&state) ? &state : nullptr;
+    }
     state = {};
-    state.host_tid = ::GetCurrentThreadId();
+    state.host_tid = host_tid;
     state.guest_fs_base = guest_slots[0]
         ? guest_slots[0] : reinterpret_cast<uintptr_t>(guest_slots);
     state.guest_gs_base = guest_slots[art_thread_base_slot];

@@ -89,9 +89,10 @@ exported guest-GS accessor reads the canonical `GuestThreadState` value.
 `GuestThreadState` storage belongs to the host thread's C++ TLS lifetime, and
 the Windows `TlsAlloc` anchor points to that storage for generated-code lookup.
 Bionic-created pthreads invoke `winand_cleanup_guest_thread` after guest TLS
-and pthread-key destructors, clearing the anchor; explicit cleanup followed by
-reinitialization is covered by `winand_runtime.guest_thread_state`. Other host
-threads reclaim the state object with their C++ TLS storage when they exit.
+and pthread-key destructors, clearing the anchor; reattaching it on the same
+host thread preserves guest bases and segment generations, as covered by
+`winand_runtime.guest_thread_state`. Other host threads reclaim the state
+object with their C++ TLS storage when they exit.
 
 ## FS/GS virtualization
 
