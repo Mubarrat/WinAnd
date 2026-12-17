@@ -261,10 +261,13 @@ ELF entrypoints or other callbacks through the universal dispatcher.
 
 Regular-file mutations through Bionic VFS now invalidate published code for
 matching mapped file objects before `write`, `pwrite`, `sendfile`,
-`ftruncate`, EOF-extending `fallocate`, or `open(O_TRUNC)`. The registry lock
-spans the mutation, and an active execution lease causes `EBUSY` rather than
-waiting on a possible self-write. Host-side writes and other producers remain
-outside this observation boundary, so WUGE-007 remains partial.
+`ftruncate`, EOF-extending `fallocate`, or `open(O_TRUNC)`. Invalidation closes
+new-entry admission before the mutation. A dormant lease cannot enter a
+retired generation, while an already admitted execution may finish on its
+immutable shadow. Windows regressions cover `pwrite`, `sendfile`, `write`, and
+`ftruncate` invalidation with a dormant lease. Host-side writes and other
+producers remain outside this observation boundary, so WUGE-007 remains
+partial.
 
 The Bionic `mmap`/`mprotect` layer now keeps guest executable source mappings
 host non-executable, records guest-requested protection separately, and

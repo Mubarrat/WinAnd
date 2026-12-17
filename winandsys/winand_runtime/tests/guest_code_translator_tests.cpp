@@ -1358,13 +1358,11 @@ void file_writes_invalidate_published_code_before_mutation() {
     publish();
     acquire();
     const uint8_t replacement = 0x90;
-    require(pwrite64(fd, &replacement, sizeof(replacement), 0) == -1 && errno == 16);
-    require(winand_guest_jit_query(executable, source.size(), &identity) == 0);
-    winand_guest_jit_release(&lease);
-
     require(pwrite64(fd, &replacement, sizeof(replacement), 0) == 1);
     require(writable[0] == replacement);
     require(winand_guest_jit_query(executable, source.size(), &identity) == -1);
+    require(winand_guest_jit_lease_entry(&lease, executable) == nullptr);
+    winand_guest_jit_release(&lease);
 
     const int source_fd = memfd_create("wuge-sendfile-source", MFD_CLOEXEC);
     require(source_fd >= 0 && ftruncate(source_fd, mapping_size) == 0);
@@ -1373,35 +1371,27 @@ void file_writes_invalidate_published_code_before_mutation() {
     publish();
     acquire();
     int64_t source_offset = 0;
-    require(sendfile64(fd, source_fd, &source_offset, source.size()) == -1 && errno == 16);
-    require(winand_guest_jit_query(executable, source.size(), &identity) == 0);
-    winand_guest_jit_release(&lease);
-
-    source_offset = 0;
     require(sendfile64(fd, source_fd, &source_offset, source.size()) ==
             static_cast<int64_t>(source.size()));
     require(winand_guest_jit_query(executable, source.size(), &identity) == -1);
+    require(winand_guest_jit_lease_entry(&lease, executable) == nullptr);
+    winand_guest_jit_release(&lease);
     require(close(source_fd) == 0);
 
     publish();
     acquire();
     require(lseek64(fd, 0, SEEK_SET) == 0);
-    require(write(fd, source.data(), source.size()) == -1 && errno == 16);
-    require(winand_guest_jit_query(executable, source.size(), &identity) == 0);
-    winand_guest_jit_release(&lease);
-
-    require(lseek64(fd, 0, SEEK_SET) == 0);
     require(write(fd, source.data(), source.size()) == 1);
     require(winand_guest_jit_query(executable, source.size(), &identity) == -1);
+    require(winand_guest_jit_lease_entry(&lease, executable) == nullptr);
+    winand_guest_jit_release(&lease);
 
     publish();
     acquire();
-    require(ftruncate(fd, 0) == -1 && errno == 16);
-    require(winand_guest_jit_query(executable, source.size(), &identity) == 0);
-    winand_guest_jit_release(&lease);
-
     require(ftruncate(fd, 0) == 0);
     require(winand_guest_jit_query(executable, source.size(), &identity) == -1);
+    require(winand_guest_jit_lease_entry(&lease, executable) == nullptr);
+    winand_guest_jit_release(&lease);
     require(munmap(executable, mapping_size) == 0);
     require(munmap(writable, mapping_size) == 0);
     require(close(fd) == 0);

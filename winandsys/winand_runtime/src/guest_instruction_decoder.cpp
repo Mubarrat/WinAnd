@@ -161,7 +161,8 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
                         ? SegmentRegister::fs : SegmentRegister::gs,
                     index,
                     (operand.actions & ZYDIS_OPERAND_ACTION_READ) != 0,
-                    (operand.actions & ZYDIS_OPERAND_ACTION_WRITE) != 0,
+                    (operand.actions & (ZYDIS_OPERAND_ACTION_WRITE |
+                        ZYDIS_OPERAND_ACTION_CONDWRITE)) != 0,
                     operand.size,
                     operand.mem.base == ZYDIS_REGISTER_NONE &&
                         operand.mem.index == ZYDIS_REGISTER_NONE &&

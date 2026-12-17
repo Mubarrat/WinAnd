@@ -149,7 +149,9 @@ tested entries into that shadow. Translation supports selected instruction
 forms, including shared dynamic/AOT guest-state thunks for the four x86-64
 FS/GS base instructions, and rejects unsupported instructions. Bionic VFS
 file writes and truncations invalidate published code for matching mapped
-objects before mutation and reject writes while an execution lease is active.
+objects before mutation, close admission for stale generations, and prevent a
+dormant lease from entering retired shadow code. Existing executions may
+finish on their immutable shadow.
 Shared disk/memfd aliases use file identity, and shared ashmem aliases use a
 per-object WinAnd identity. Host writes outside WinAnd and other mutation
 paths remain unobserved. The
