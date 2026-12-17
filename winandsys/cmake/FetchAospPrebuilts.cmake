@@ -178,6 +178,10 @@ if(WINAND_AOSP_PREPARE_NATIVE)
 endif()
 add_custom_command(
     OUTPUT "${aosp_stamp}"
+    BYPRODUCTS
+        "${aosp_stage}/.winand-aosp-system-image.sha256"
+        "${aosp_stage}/.winand-aosp-generation"
+        "${aosp_stage}/etc/NOTICE.xml.gz"
     COMMAND "${CMAKE_COMMAND}"
         "-DIMAGE=${aosp_image}"
         ${aosp_download_metadata_argument}
