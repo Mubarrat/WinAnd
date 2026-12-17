@@ -20,11 +20,6 @@
 #include "libc/errno.h"
 #include "libc/signal/thread_mask.h"
 
-namespace bionic {
-void cleanup_pthread_keys();
-void finalize_thread_destructors();
-}
-
 namespace {
 
 constexpr int kNoThread = 3;
@@ -95,8 +90,7 @@ std::shared_ptr<Thread> find_live_thread(pthread_t id) {
 }
 
 void finish_thread(void* result) {
-    bionic::finalize_thread_destructors();
-    bionic::cleanup_pthread_keys();
+    winand_cleanup_guest_thread();
     std::lock_guard lock(threads_mutex);
     auto* thread = current_thread;
     current_thread = nullptr;
