@@ -87,6 +87,13 @@ __attribute__((naked, visibility("default"))) unsigned long elf_fs_guard_fixture
     __asm__("movq %fs:0x28, %rax; retq");
 }
 
+__attribute__((naked, visibility("default"))) unsigned long elf_segment_base_roundtrip_fixture(void) {
+    __asm__("movabsq $0x123456789abcdef0, %rax; "
+            ".byte 0xf3, 0x48, 0x0f, 0xae, 0xd8; " // wrgsbase %rax
+            ".byte 0xf3, 0x48, 0x0f, 0xae, 0xc8; " // rdgsbase %rax
+            "retq");
+}
+
 __attribute__((naked, visibility("default"))) unsigned long elf_fs_self_fixture(void) {
     __asm__("movq %fs:0, %rax; retq");
 }

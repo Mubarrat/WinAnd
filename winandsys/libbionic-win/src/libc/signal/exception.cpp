@@ -1,6 +1,7 @@
 #include <Windows.h>
 
 #include "libc/sys/ucontext.h"
+#include "libc/link.h"
 #include "thread_mask.h"
 #include <bit>
 #include <algorithm>
@@ -10,7 +11,6 @@
 #include "libc/unistd.h"
 #include "libc/errno.h"
 
-LONG winand_recover_guest_tls_load(EXCEPTION_POINTERS* pointers);
 bool winand_is_guest_code(uintptr_t pc) noexcept;
 using StackCallback = void (BIONIC_CALL *)(void*);
 extern "C" BIONIC_CALL void winand_signal_on_stack(void* top, StackCallback callback, void* data);
@@ -164,35 +164,6 @@ int raise_software_signal(const bionic_siginfo_t& info) {
 }
 
 LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
-    // Guest SIGSEGV handlers are registered after TLS recovery and run first.
-    if (winand_recover_guest_tls_load(exception) == EXCEPTION_CONTINUE_EXECUTION)
-        return EXCEPTION_CONTINUE_EXECUTION;
-    // Diagnostic: an FS-prefixed fault that recovery did not claim leaks
-    // into the guest signal path below (ART sigchain), which can corrupt
-    // JIT execution state. Count and sample these pattern misses.
-    {
-        static std::atomic<unsigned long long> fs_misses{0};
-        const auto& record = *exception->ExceptionRecord;
-        auto& context = *exception->ContextRecord;
-        if (record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
-            winand_is_guest_code(context.Rip)) {
-            const auto* code = reinterpret_cast<const unsigned char*>(context.Rip);
-            __try {
-                if (code[0] == 0x64) {
-                    const auto hit = fs_misses.fetch_add(1, std::memory_order_relaxed) + 1;
-                    if (hit <= 8)
-                        std::fprintf(stderr,
-                            "[WinAnd FS] pattern-miss #%llu: rip=%#llx addr=%#llx "
-                            "bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                            hit, static_cast<unsigned long long>(context.Rip),
-                            record.NumberParameters >= 2
-                                ? static_cast<unsigned long long>(record.ExceptionInformation[1]) : 0ULL,
-                            code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7], code[8]);
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-            }
-        }
-    }
     const auto& record = *exception->ExceptionRecord;
     auto& context = *exception->ContextRecord;
     if (handling || (blocked & bit(BIONIC_SIGSEGV)) || record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
@@ -218,6 +189,9 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     guest.uc_stack = current_alt_stack();
     guest.uc_sigmask = blocked;
     auto& registers = guest.uc_mcontext.gregs;
+    const auto host_rip = static_cast<uintptr_t>(context.Rip);
+    uintptr_t guest_rip = 0;
+    const bool translated_rip = winand_guest_pc_for_shadow(host_rip, &guest_rip, nullptr);
     DWORD64* native[] = {
         &context.R8, &context.R9, &context.R10, &context.R11, &context.R12, &context.R13,
         &context.R14, &context.R15, &context.Rdi, &context.Rsi, &context.Rbp, &context.Rbx,
@@ -225,6 +199,7 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     };
     for (size_t index = 0; index <= REG_RIP; ++index)
         registers[index] = static_cast<int64_t>(*native[index]);
+    if (translated_rip) registers[REG_RIP] = static_cast<int64_t>(guest_rip);
     registers[REG_EFL] = context.EFlags;
     registers[REG_CSGSFS] = context.SegCs | (uint64_t{context.SegGs} << 16) |
         (uint64_t{context.SegFs} << 32) | (uint64_t{context.SegSs} << 48);
@@ -238,8 +213,16 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     call_action(BIONIC_SIGSEGV, action, info, &guest);
     handling = false;
 
+    // An unchanged guest PC means resume the precise translated instruction
+    // that faulted. Redirecting to an arbitrary guest PC requires the WUGE
+    // dispatcher and cannot be implemented by copying a source address into
+    // Windows RIP.
+    if (translated_rip && registers[REG_RIP] != static_cast<int64_t>(guest_rip))
+        return EXCEPTION_CONTINUE_SEARCH;
+
     for (size_t index = 0; index <= REG_RIP; ++index)
         *native[index] = static_cast<DWORD64>(registers[index]);
+    if (translated_rip) context.Rip = host_rip;
     context.EFlags = static_cast<DWORD>(registers[REG_EFL]);
     return EXCEPTION_CONTINUE_EXECUTION;
 }

@@ -766,18 +766,15 @@ int open_path(int dirfd, const char* path, int flags, uint32_t mode) {
     const bool directory_required = (flags & O_DIRECTORY) || trailing_slash;
     if (directory_required && (flags & O_CREAT)) return fail(22);
     DWORD disposition = OPEN_EXISTING;
-    const bool defer_truncate = no_follow && (flags & O_TRUNC) && !exclusive_create;
     if (exclusive_create) {
         disposition = CREATE_NEW;
     } else if (flags & O_CREAT) {
         disposition = OPEN_ALWAYS;
-    } else if ((flags & O_TRUNC) && !defer_truncate) {
-        disposition = TRUNCATE_EXISTING;
     }
     DWORD attributes = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS;
     if (flags & O_CREAT) attributes |= creation_attributes(mode);
     if (no_follow) attributes |= FILE_FLAG_OPEN_REPARSE_POINT;
-    const bool truncate_after_open = defer_truncate || ((flags & O_CREAT) && !exclusive_create && (flags & O_TRUNC));
+    const bool truncate_after_open = (flags & O_TRUNC) && !exclusive_create;
     if (truncate_after_open) desired |= GENERIC_WRITE;
     file->handle = CreateFileW(routed->host.c_str(), desired,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -799,6 +796,8 @@ int open_path(int dirfd, const char* path, int flags, uint32_t mode) {
     if (file->directory && access_mode != O_RDONLY) return fail(21);
     if (truncate_after_open) {
         if (file->directory) return fail(21);
+        bionic::vfs::MappedFileMutationGuard mutation(file->handle);
+        if (!mutation) return fail(mutation.error());
         FILE_END_OF_FILE_INFO end{};
         if (!SetFileInformationByHandle(file->handle, FileEndOfFileInfo, &end, sizeof(end)))
             return fail(windows_error(GetLastError()));
@@ -1179,9 +1178,20 @@ int64_t positioned_io(int fd, void* output, const void* input, size_t size, int6
         return fail(windows_error(GetLastError()));
     }
     DWORD transferred = 0;
-    const BOOL ok = writing ? WriteFile(file->handle, input, length, &transferred, nullptr) :
-                              ReadFile(file->handle, output, length, &transferred, nullptr);
-    const DWORD io_error = ok ? ERROR_SUCCESS : GetLastError();
+    BOOL ok = FALSE;
+    DWORD io_error = ERROR_SUCCESS;
+    if (writing) {
+        bionic::vfs::MappedFileMutationGuard mutation(file->handle);
+        if (!mutation) {
+            SetFilePointerEx(file->handle, saved, nullptr, FILE_BEGIN);
+            return fail(mutation.error());
+        }
+        ok = WriteFile(file->handle, input, length, &transferred, nullptr);
+        if (!ok) io_error = GetLastError();
+    } else {
+        ok = ReadFile(file->handle, output, length, &transferred, nullptr);
+        if (!ok) io_error = GetLastError();
+    }
     if (!SetFilePointerEx(file->handle, saved, nullptr, FILE_BEGIN)) {
         return fail(windows_error(GetLastError()));
     }
@@ -3913,6 +3923,8 @@ static int64_t write_description(const std::shared_ptr<FileDescription>& file, c
         }
     }
     DWORD written;
+    bionic::vfs::MappedFileMutationGuard mutation(file->handle);
+    if (!mutation) return fail(mutation.error());
     if (WriteFile(file->handle, buffer, length, &written, nullptr)) return written;
     return fail(windows_error(GetLastError()));
 }
@@ -4059,6 +4071,13 @@ int fallocate64(int fd, int mode, int64_t offset, int64_t length) {
             return fail(95);
 
         const auto end = offset + length;
+        const bool extends_file = !(mode & FALLOC_FL_KEEP_SIZE) &&
+                                  end > standard.EndOfFile.QuadPart;
+        std::unique_ptr<bionic::vfs::MappedFileMutationGuard> mutation;
+        if (extends_file) {
+            mutation = std::make_unique<bionic::vfs::MappedFileMutationGuard>(file->handle);
+            if (!*mutation) return fail(mutation->error());
+        }
         if (end > standard.AllocationSize.QuadPart) {
             FILE_ALLOCATION_INFO allocation{};
             allocation.AllocationSize.QuadPart = end;
@@ -4135,9 +4154,15 @@ int ftruncate64(int fd, int64_t length) {
         std::lock_guard lock(file->io);
         FILE_END_OF_FILE_INFO target{};
         target.EndOfFile.QuadPart = length;
-        if (SetFileInformationByHandle(file->handle, FileEndOfFileInfo, &target, sizeof(target)))
-            return 0;
-        const DWORD error = GetLastError();
+        DWORD error = ERROR_SUCCESS;
+        {
+            bionic::vfs::MappedFileMutationGuard mutation(file->handle);
+            if (!mutation) return fail(mutation.error());
+            if (SetFileInformationByHandle(file->handle, FileEndOfFileInfo,
+                                           &target, sizeof(target)))
+                return 0;
+            error = GetLastError();
+        }
         if (error == ERROR_USER_MAPPED_FILE &&
             bionic::vfs::defer_mapped_file_truncate(file->handle, length))
             return 0;

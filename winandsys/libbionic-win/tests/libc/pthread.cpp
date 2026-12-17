@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include "libc/pthread.h"
 #include "libc/signal.h"
+#include "libc/sys/ucontext.h"
 #include "libc/sched.h"
 #include "libc/sys/resource.h"
 #include "libc/sys/mman.h"
@@ -301,6 +302,47 @@ void pthread_exit_runs_key_destructors_before_join() {
     require(observation.calls == PTHREAD_DESTRUCTOR_ITERATIONS);
     require(pthread_getspecific(observation.key) == nullptr);
     require(pthread_key_delete(observation.key) == 0);
+}
+
+struct StaleDestructorObservation {
+    pthread_key_t key{};
+    HANDLE ready = nullptr;
+    HANDLE resume = nullptr;
+};
+
+void* BIONIC_CALL exit_after_stale_destructor_is_unmapped(void* argument) {
+    auto& observation = *static_cast<StaleDestructorObservation*>(argument);
+    require(pthread_setspecific(observation.key, &observation) == 0);
+    require(SetEvent(observation.ready));
+    require(WaitForSingleObject(observation.resume, INFINITE) == WAIT_OBJECT_0);
+    pthread_exit(nullptr);
+}
+
+void wuge_skips_unmapped_pthread_key_destructor() {
+    auto* stale_callback = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    require(stale_callback != nullptr);
+    require(winand_register_guest_jit_code_range(stale_callback, 4096) == 0);
+
+    StaleDestructorObservation observation{};
+    observation.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    observation.resume = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    require(observation.ready && observation.resume);
+    require(pthread_key_create(&observation.key,
+        reinterpret_cast<void (BIONIC_CALL *)(void*)>(stale_callback)) == 0);
+
+    pthread_t thread{};
+    require(pthread_create(&thread, nullptr,
+        exit_after_stale_destructor_is_unmapped, &observation) == 0);
+    require(WaitForSingleObject(observation.ready, INFINITE) == WAIT_OBJECT_0);
+
+    winand_unregister_guest_jit_code_range(stale_callback, 4096);
+    require(VirtualFree(stale_callback, 0, MEM_RELEASE));
+    require(SetEvent(observation.resume));
+    require(pthread_join(thread, nullptr) == 0);
+
+    require(pthread_key_delete(observation.key) == 0);
+    require(CloseHandle(observation.ready) && CloseHandle(observation.resume));
 }
 
 void recreated_pthread_key_does_not_reuse_the_old_value() {
@@ -1354,6 +1396,52 @@ int wuge_mprotect_mutating_failure_jit_translator(void*, void* writable_alias, s
     return -1;
 }
 
+uintptr_t shadow_signal_guest_pc = 0;
+int shadow_signal_value = 0;
+bool shadow_signal_pc_observed = false;
+
+void BIONIC_CALL handle_translated_shadow_fault(int signal, bionic_siginfo_t*, void* raw_context) {
+    auto* context = static_cast<bionic_ucontext_t*>(raw_context);
+    shadow_signal_pc_observed = signal == BIONIC_SIGSEGV && context &&
+        static_cast<uintptr_t>(context->uc_mcontext.gregs[REG_RIP]) ==
+            shadow_signal_guest_pc;
+    if (context)
+        context->uc_mcontext.gregs[REG_RAX] =
+            static_cast<int64_t>(reinterpret_cast<uintptr_t>(&shadow_signal_value));
+}
+
+void wuge_shadow_fault_reports_guest_pc_and_resumes_shadow() {
+    constexpr size_t length = 4096;
+    auto* code = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(code != MAP_FAILED && code != nullptr);
+    const unsigned char instructions[]{0x31, 0xc0, 0x8b, 0x00, 0xc3};
+    std::memcpy(code, instructions, sizeof(instructions));
+    shadow_signal_guest_pc = reinterpret_cast<uintptr_t>(code) + 2;
+    shadow_signal_value = 0x5a31;
+    shadow_signal_pc_observed = false;
+
+    bionic_sigaction action{}, previous{};
+    action.sa_flags = BIONIC_SA_SIGINFO;
+    action.sa_sigaction = handle_translated_shadow_fault;
+    require(sigaction(BIONIC_SIGSEGV, &action, &previous) == 0);
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+    require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
+    winand_guest_code_identity identity{};
+    require(winand_guest_jit_query(code, length, &identity) == 0);
+    winand_guest_code_lease lease{};
+    require(winand_guest_jit_acquire(code, length, &identity, &lease) == 0);
+    auto* entry = winand_guest_jit_lease_entry(&lease, code);
+    require(entry != nullptr);
+    const int result = reinterpret_cast<int (BIONIC_CALL *)()>(entry)();
+    require(result == shadow_signal_value && shadow_signal_pc_observed);
+    winand_guest_jit_release(&lease);
+    require(sigaction(BIONIC_SIGSEGV, &previous, nullptr) == 0);
+    require(winand_guest_jit_invalidate(code, length) != 0);
+    winand_guest_jit_set_translator(nullptr);
+    require(munmap(code, length) == 0);
+}
+
 void wuge_jit_publication_invalidates_executable_aliases() {
     constexpr size_t length = 8192;
     const int fd = memfd_create("wuge-code", MFD_CLOEXEC);
@@ -1405,6 +1493,35 @@ void wuge_jit_publication_invalidates_executable_aliases() {
         alias_identity.object_generation == winand_guest_jit_generation(executable_alias, length));
     require(winand_guest_jit_query(executable + 1, length - 1, &alias_identity) == 0 &&
         alias_identity.backing_offset == executable_identity.backing_offset + 1);
+    require(winand_guest_jit_query(executable_alias, length, &alias_identity) == 0);
+    winand_guest_code_lease alias_lease{};
+    require(winand_guest_jit_acquire(executable_alias, length, &alias_identity,
+                                     &alias_lease) == 0);
+    auto* alias_shadow = winand_guest_jit_lease_entry(&alias_lease, executable_alias);
+    require(alias_shadow != nullptr);
+    std::atomic<bool> cross_thread_lease_rejected{false};
+    std::thread wrong_thread([&] {
+        cross_thread_lease_rejected =
+            winand_guest_jit_lease_entry(&alias_lease, executable_alias) == nullptr;
+        winand_guest_jit_release(&alias_lease);
+    });
+    wrong_thread.join();
+    require(cross_thread_lease_rejected.load() && alias_lease.opaque != nullptr);
+    uintptr_t alias_guest_pc = 0;
+    uint64_t alias_source_object = 0;
+    uint64_t alias_backing_offset = 0;
+    uint64_t alias_source_generation = 0;
+    uintptr_t alias_shadow_offset = 0;
+    require(winand_guest_shadow_location_for_pc(
+        reinterpret_cast<uintptr_t>(alias_shadow) + 128, &alias_guest_pc,
+        &alias_source_object, &alias_backing_offset, &alias_source_generation,
+        &alias_shadow_offset));
+    require(alias_guest_pc == reinterpret_cast<uintptr_t>(executable_alias) + 128 &&
+        alias_source_object == executable_identity.object_id &&
+        alias_backing_offset == executable_identity.backing_offset + 128 &&
+        alias_source_generation == executable_identity.object_generation &&
+        alias_shadow_offset == 128);
+    winand_guest_jit_release(&alias_lease);
     MEMORY_BASIC_INFORMATION write_view_protection{};
     require(VirtualQuery(writable, &write_view_protection, sizeof(write_view_protection)) != 0 &&
         write_view_protection.Protect == PAGE_READONLY);
@@ -1554,10 +1671,11 @@ void wuge_jit_publication_translates_only_instruction_prefix() {
     require(winand_guest_jit_query(executable + instruction_length,
         allocation_length - instruction_length, &identity) == 0 &&
         identity.object_generation == generation);
-    // Partial invalidation would reopen the writable alias on a page that
-    // still contains published instructions; reject without unsealing it.
-    require(winand_guest_jit_invalidate(executable + instruction_length, 1) == 0);
-    require(winand_guest_jit_query(executable, allocation_length, &identity) == 0);
+    // The published generation covers both the translated instruction prefix
+    // and its associated literal data. Invalidating any byte retires that
+    // complete generation and safely reopens its now-unpublished page.
+    require(winand_guest_jit_invalidate(executable + instruction_length, 1) != 0);
+    require(winand_guest_jit_query(executable, allocation_length, &identity) == -1);
     require(winand_guest_jit_invalidate(executable, allocation_length) != 0);
     require(winand_guest_jit_query(executable, allocation_length, &identity) == -1);
     require(munmap(writable, allocation_length) == 0);
@@ -1566,7 +1684,7 @@ void wuge_jit_publication_translates_only_instruction_prefix() {
     winand_guest_jit_set_translator(nullptr);
 }
 
-void wuge_jit_invalidation_fails_closed_with_other_published_ranges() {
+void wuge_jit_partial_invalidation_preserves_unaffected_ranges() {
     constexpr size_t page = 4096;
     constexpr size_t length = page * 2;
     const auto verify = [=](size_t second_offset) {
@@ -1582,20 +1700,52 @@ void wuge_jit_invalidation_fails_closed_with_other_published_ranges() {
         require(winand_guest_jit_publish_code(executable, 16, 16) != 0);
         require(winand_guest_jit_publish_code(executable + second_offset, 16, 16) != 0);
 
-        const auto first_generation = winand_guest_jit_invalidate(executable, 16);
-        require(first_generation == 0);
         winand_guest_code_identity first_identity{};
         winand_guest_code_identity second_identity{};
         require(winand_guest_jit_query(executable, 16, &first_identity) == 0);
         require(winand_guest_jit_query(executable + second_offset, 16,
                                        &second_identity) == 0);
+        const auto original_first_generation = first_identity.object_generation;
+        const auto original_second_generation = second_identity.object_generation;
+        const auto first_generation = winand_guest_jit_invalidate(executable, 16);
+        require(first_generation != 0 && first_generation != original_first_generation);
+        require(winand_guest_jit_query(executable, 16, &first_identity) == -1);
+        winand_guest_code_identity retained_identity{};
+        require(winand_guest_jit_query(executable + second_offset, 16,
+                                       &retained_identity) == 0);
+        require(retained_identity.object_generation == original_second_generation);
 
-        // A transaction covering all published bytes can safely reopen the
-        // object's aliases because no unrelated published code remains.
-        require(winand_guest_jit_invalidate(executable, length) != 0);
+        MEMORY_BASIC_INFORMATION writable_protection{};
+        if (second_offset < page) {
+            require(VirtualQuery(writable, &writable_protection,
+                sizeof(writable_protection)) != 0);
+            require(writable_protection.Protect == PAGE_READONLY);
+        } else {
+            require(VirtualQuery(writable, &writable_protection,
+                sizeof(writable_protection)) != 0);
+            require(writable_protection.Protect == PAGE_READWRITE);
+            MEMORY_BASIC_INFORMATION retained_protection{};
+            require(VirtualQuery(writable + page, &retained_protection,
+                sizeof(retained_protection)) != 0 &&
+                retained_protection.Protect == PAGE_READONLY);
+            writable[0] = 0xcc;
+        }
+
+        // Retire the remaining range; the page becomes writable only after no
+        // published byte can be reached through any alias on it.
+        require(winand_guest_jit_invalidate(executable + second_offset, 16) != 0);
         require(winand_guest_jit_query(executable, 16, &first_identity) == -1);
         require(winand_guest_jit_query(executable + second_offset, 16,
                                        &second_identity) == -1);
+        require(VirtualQuery(writable, &writable_protection,
+            sizeof(writable_protection)) != 0 &&
+            writable_protection.Protect == PAGE_READWRITE);
+        if (second_offset >= page) {
+            MEMORY_BASIC_INFORMATION second_page_protection{};
+            require(VirtualQuery(writable + page, &second_page_protection,
+                sizeof(second_page_protection)) != 0 &&
+                second_page_protection.Protect == PAGE_READWRITE);
+        }
         require(munmap(writable, length) == 0);
         require(munmap(executable, length) == 0);
         require(close(fd) == 0);
@@ -1756,6 +1906,107 @@ void wuge_jit_execution_leases_drain_before_invalidation() {
     winand_guest_jit_set_translator(nullptr);
 }
 
+struct ReachableDestructorObservation {
+    pthread_key_t key{};
+    HANDLE ready = nullptr;
+    HANDLE resume = nullptr;
+};
+
+void* BIONIC_CALL exit_after_published_destructor_is_leased(void* argument) {
+    auto& observation = *static_cast<ReachableDestructorObservation*>(argument);
+    require(pthread_setspecific(observation.key, &observation) == 0);
+    require(SetEvent(observation.ready));
+    require(WaitForSingleObject(observation.resume, INFINITE) == WAIT_OBJECT_0);
+    pthread_exit(nullptr);
+}
+
+void wuge_jit_lease_lives_while_pthread_destructor_is_reachable() {
+    constexpr size_t length = 4096;
+    auto* code = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(code != MAP_FAILED && code != nullptr);
+
+    std::atomic<uint32_t> destructor_calls = 0;
+    std::array<unsigned char, 14> destructor_code{
+        0x48, 0xb8,                         // movabs rax, &destructor_calls
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0xf0, 0xff, 0x00,                   // lock inc dword ptr [rax]
+        0xc3};                               // ret
+    const auto counter_address = reinterpret_cast<uintptr_t>(&destructor_calls);
+    std::memcpy(destructor_code.data() + 2, &counter_address, sizeof(counter_address));
+    std::memcpy(code, destructor_code.data(), destructor_code.size());
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+    require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
+
+    ReachableDestructorObservation observation{};
+    observation.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    observation.resume = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    require(observation.ready && observation.resume);
+    require(pthread_key_create(&observation.key,
+        reinterpret_cast<void (BIONIC_CALL *)(void*)>(code)) == 0);
+    pthread_t thread{};
+    require(pthread_create(&thread, nullptr,
+        exit_after_published_destructor_is_leased, &observation) == 0);
+    require(WaitForSingleObject(observation.ready, INFINITE) == WAIT_OBJECT_0);
+
+    std::atomic<bool> invalidation_started = false;
+    std::atomic<bool> invalidation_finished = false;
+    uint64_t invalidation_generation = 0;
+    std::thread invalidator([&] {
+        invalidation_started.store(true, std::memory_order_release);
+        invalidation_generation = winand_guest_jit_invalidate(code, length);
+        invalidation_finished.store(true, std::memory_order_release);
+    });
+    while (!invalidation_started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    require(!invalidation_finished.load(std::memory_order_acquire));
+
+    require(SetEvent(observation.resume));
+    require(pthread_join(thread, nullptr) == 0);
+    invalidator.join();
+    require(invalidation_finished.load(std::memory_order_acquire) &&
+        invalidation_generation != 0 && destructor_calls.load(std::memory_order_acquire) == 1);
+    require(pthread_key_delete(observation.key) == 0);
+    require(CloseHandle(observation.ready) && CloseHandle(observation.resume));
+
+    require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
+    ReachableDestructorObservation deleted_key_observation{};
+    deleted_key_observation.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    deleted_key_observation.resume = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    require(deleted_key_observation.ready && deleted_key_observation.resume);
+    require(pthread_key_create(&deleted_key_observation.key,
+        reinterpret_cast<void (BIONIC_CALL *)(void*)>(code)) == 0);
+    pthread_t deleted_key_thread{};
+    require(pthread_create(&deleted_key_thread, nullptr,
+        exit_after_published_destructor_is_leased, &deleted_key_observation) == 0);
+    require(WaitForSingleObject(deleted_key_observation.ready, INFINITE) == WAIT_OBJECT_0);
+
+    std::atomic<bool> deleted_key_invalidation_started = false;
+    std::atomic<bool> deleted_key_invalidation_finished = false;
+    uint64_t deleted_key_invalidation_generation = 0;
+    std::thread deleted_key_invalidator([&] {
+        deleted_key_invalidation_started.store(true, std::memory_order_release);
+        deleted_key_invalidation_generation = winand_guest_jit_invalidate(code, length);
+        deleted_key_invalidation_finished.store(true, std::memory_order_release);
+    });
+    while (!deleted_key_invalidation_started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    require(!deleted_key_invalidation_finished.load(std::memory_order_acquire));
+    require(pthread_key_delete(deleted_key_observation.key) == 0);
+    deleted_key_invalidator.join();
+    require(deleted_key_invalidation_finished.load(std::memory_order_acquire) &&
+        deleted_key_invalidation_generation != 0);
+    require(SetEvent(deleted_key_observation.resume));
+    require(pthread_join(deleted_key_thread, nullptr) == 0);
+    require(destructor_calls.load(std::memory_order_acquire) == 1);
+    require(CloseHandle(deleted_key_observation.ready) &&
+        CloseHandle(deleted_key_observation.resume));
+    require(munmap(code, length) == 0);
+    winand_guest_jit_set_translator(nullptr);
+}
+
 void wuge_map_32bit_returns_an_address_below_4gb() {
     constexpr size_t length = 4096;
     constexpr int map_32bit = 0x40;
@@ -1806,6 +2057,25 @@ void wuge_mprotect_publishes_translated_code() {
     require(winand_guest_jit_acquire(code, length, &identity, &lease) == 0);
     auto* shadow_entry = winand_guest_jit_lease_entry(&lease, code);
     require(shadow_entry != nullptr && shadow_entry != code);
+    uintptr_t guest_pc = 0;
+    uintptr_t shadow_offset = 0;
+    uint64_t source_object = 0;
+    uint64_t source_offset = 0;
+    uint64_t source_generation = 0;
+    require(winand_guest_pc_for_shadow(reinterpret_cast<uintptr_t>(shadow_entry) + 1,
+                                       &guest_pc, &shadow_offset));
+    require(guest_pc == reinterpret_cast<uintptr_t>(code) + 1 && shadow_offset == 1);
+    require(winand_guest_shadow_location_for_pc(
+        reinterpret_cast<uintptr_t>(shadow_entry) + 1, &guest_pc, &source_object,
+        &source_offset, &source_generation, &shadow_offset));
+    require(guest_pc == reinterpret_cast<uintptr_t>(code) + 1 &&
+        source_object == identity.object_id && source_offset == identity.backing_offset + 1 &&
+        source_generation == identity.object_generation && shadow_offset == 1);
+    require(winand_is_guest_code_range(reinterpret_cast<uintptr_t>(shadow_entry) + 1, 1));
+    char shadow_description[256]{};
+    require(winand_describe_guest_address(reinterpret_cast<uintptr_t>(shadow_entry) + 1,
+                                          shadow_description, sizeof(shadow_description)) > 0);
+    require(std::string_view(shadow_description).find("shadow+0x1") != std::string_view::npos);
     reinterpret_cast<void (*)()>(shadow_entry)();
     winand_guest_jit_release(&lease);
 
@@ -1813,6 +2083,8 @@ void wuge_mprotect_publishes_translated_code() {
     require(VirtualQuery(code, &protection, sizeof(protection)) != 0 &&
         protection.Protect == PAGE_READONLY);
     require(winand_guest_jit_query(code, length, &identity) == -1);
+    require(!winand_guest_pc_for_shadow(reinterpret_cast<uintptr_t>(shadow_entry) + 1,
+                                        &guest_pc, &shadow_offset));
     require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
     require(jit_translation_hook_calls == calls_before + 2);
     require(winand_guest_jit_query(code, length, &identity) == 0 &&
@@ -1924,10 +2196,13 @@ int main(int argc, char** argv) {
         wuge_jit_publication_seals_partial_boundary_pages();
         wuge_jit_publication_invalidates_executable_aliases();
         wuge_jit_publication_translates_only_instruction_prefix();
-        wuge_jit_invalidation_fails_closed_with_other_published_ranges();
+        wuge_jit_partial_invalidation_preserves_unaffected_ranges();
         wuge_jit_execution_leases_drain_before_invalidation();
+        wuge_jit_lease_lives_while_pthread_destructor_is_reachable();
+        wuge_shadow_fault_reports_guest_pc_and_resumes_shadow();
         wuge_map_32bit_returns_an_address_below_4gb();
         wuge_mprotect_publishes_translated_code();
+        wuge_skips_unmapped_pthread_key_destructor();
         return 0;
     }
 #ifdef _DEBUG
@@ -1964,8 +2239,9 @@ int main(int argc, char** argv) {
     wuge_jit_publication_seals_partial_boundary_pages();
     wuge_jit_publication_invalidates_executable_aliases();
     wuge_jit_publication_translates_only_instruction_prefix();
-    wuge_jit_invalidation_fails_closed_with_other_published_ranges();
+    wuge_jit_partial_invalidation_preserves_unaffected_ranges();
     wuge_jit_execution_leases_drain_before_invalidation();
+    wuge_shadow_fault_reports_guest_pc_and_resumes_shadow();
     wuge_map_32bit_returns_an_address_below_4gb();
     wuge_mprotect_publishes_translated_code();
     wuge_shadow_pc_maps_thunk_to_guest_site();

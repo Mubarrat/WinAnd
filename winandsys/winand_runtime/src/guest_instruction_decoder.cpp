@@ -28,6 +28,28 @@ bool is_segment_base_instruction(ZydisMnemonic mnemonic) {
     }
 }
 
+std::optional<uint8_t> guest_gpr_index(ZydisRegister reg) {
+    switch (reg) {
+        case ZYDIS_REGISTER_RAX: case ZYDIS_REGISTER_EAX: return 0;
+        case ZYDIS_REGISTER_RCX: case ZYDIS_REGISTER_ECX: return 1;
+        case ZYDIS_REGISTER_RDX: case ZYDIS_REGISTER_EDX: return 2;
+        case ZYDIS_REGISTER_RBX: case ZYDIS_REGISTER_EBX: return 3;
+        case ZYDIS_REGISTER_RSP: case ZYDIS_REGISTER_ESP: return 4;
+        case ZYDIS_REGISTER_RBP: case ZYDIS_REGISTER_EBP: return 5;
+        case ZYDIS_REGISTER_RSI: case ZYDIS_REGISTER_ESI: return 6;
+        case ZYDIS_REGISTER_RDI: case ZYDIS_REGISTER_EDI: return 7;
+        case ZYDIS_REGISTER_R8: case ZYDIS_REGISTER_R8D: return 8;
+        case ZYDIS_REGISTER_R9: case ZYDIS_REGISTER_R9D: return 9;
+        case ZYDIS_REGISTER_R10: case ZYDIS_REGISTER_R10D: return 10;
+        case ZYDIS_REGISTER_R11: case ZYDIS_REGISTER_R11D: return 11;
+        case ZYDIS_REGISTER_R12: case ZYDIS_REGISTER_R12D: return 12;
+        case ZYDIS_REGISTER_R13: case ZYDIS_REGISTER_R13D: return 13;
+        case ZYDIS_REGISTER_R14: case ZYDIS_REGISTER_R14D: return 14;
+        case ZYDIS_REGISTER_R15: case ZYDIS_REGISTER_R15D: return 15;
+        default: return std::nullopt;
+    }
+}
+
 DecodeError make_decode_error(uint64_t address, ZyanStatus status,
                               std::span<const uint8_t> remaining = {}) {
     std::ostringstream message;
@@ -66,6 +88,36 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
     decoded.is_ud2 = instruction.mnemonic == ZYDIS_MNEMONIC_UD2;
     decoded.is_segment_base_instruction =
         is_segment_base_instruction(instruction.mnemonic);
+    switch (instruction.mnemonic) {
+        case ZYDIS_MNEMONIC_RDFSBASE:
+            decoded.segment_base_operation = GuestSegmentBaseOperation::read_fs;
+            break;
+        case ZYDIS_MNEMONIC_WRFSBASE:
+            decoded.segment_base_operation = GuestSegmentBaseOperation::write_fs;
+            break;
+        case ZYDIS_MNEMONIC_RDGSBASE:
+            decoded.segment_base_operation = GuestSegmentBaseOperation::read_gs;
+            break;
+        case ZYDIS_MNEMONIC_WRGSBASE:
+            decoded.segment_base_operation = GuestSegmentBaseOperation::write_gs;
+            break;
+        case ZYDIS_MNEMONIC_SWAPGS:
+            decoded.segment_base_operation = GuestSegmentBaseOperation::swap_gs;
+            break;
+        default:
+            break;
+    }
+    if (decoded.segment_base_operation != GuestSegmentBaseOperation::none &&
+        decoded.segment_base_operation != GuestSegmentBaseOperation::swap_gs) {
+        if (instruction.operand_count == 0 ||
+            operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER) {
+            throw DecodeError("invalid guest segment-base register operand");
+        }
+        const auto reg = guest_gpr_index(operands[0].reg.value);
+        if (!reg) throw DecodeError("unsupported guest segment-base register");
+        decoded.segment_base_register = *reg;
+        decoded.segment_base_width = static_cast<uint8_t>(operands[0].size);
+    }
     decoded.is_call = instruction.meta.category == ZYDIS_CATEGORY_CALL;
     decoded.is_conditional_branch = instruction.meta.category == ZYDIS_CATEGORY_COND_BR;
     decoded.is_unconditional_branch = instruction.meta.category == ZYDIS_CATEGORY_UNCOND_BR;
@@ -98,7 +150,7 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
                         segment_prefix_offset = prefix;
                     }
                 }
-                decoded.segment_accesses.push_back({
+                SegmentMemoryAccess access{
                     operand.mem.segment == ZYDIS_REGISTER_FS
                         ? SegmentRegister::fs : SegmentRegister::gs,
                     index,
@@ -111,7 +163,29 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
                     operand.mem.disp.value,
                     instruction.raw.disp.offset,
                     static_cast<uint8_t>(instruction.raw.disp.size / 8),
-                    segment_prefix_offset});
+                    segment_prefix_offset,
+                    static_cast<uint8_t>(instruction.address_width)};
+                if (const auto base = guest_gpr_index(operand.mem.base))
+                    access.base_register = *base;
+                access.instruction_pointer_relative =
+                    operand.mem.base == ZYDIS_REGISTER_RIP ||
+                    operand.mem.base == ZYDIS_REGISTER_EIP;
+                if (const auto index_register = guest_gpr_index(operand.mem.index))
+                    access.index_register = *index_register;
+                access.scale = static_cast<uint8_t>(operand.mem.scale);
+                if (instruction.mnemonic == ZYDIS_MNEMONIC_MOV &&
+                    instruction.operand_count >= 2) {
+                    const uint8_t data_index = index == 0 ? 1 : 0;
+                    const auto& data_operand = operands[data_index];
+                    if (data_operand.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                        if (const auto data_register = guest_gpr_index(data_operand.reg.value)) {
+                            access.data_register = *data_register;
+                            access.data_register_size_bits = data_operand.size;
+                            access.plain_move = true;
+                        }
+                    }
+                }
+                decoded.segment_accesses.push_back(access);
             }
         }
         if (!decoded.direct_control_flow_target && is_control_flow(instruction.meta.category) &&
@@ -162,6 +236,41 @@ std::vector<DecodedInstruction> DecodeGuestCode(std::span<const uint8_t> bytes,
         offset += result.back().length;
     }
     return result;
+}
+
+void ValidateGuestControlFlowTargets(
+        std::span<const DecodedInstruction> instructions, uint64_t guest_base,
+        size_t code_size) {
+    if (instructions.empty() || !code_size ||
+        code_size > std::numeric_limits<uint64_t>::max() - guest_base)
+        throw DecodeError("invalid decoded guest control-flow range");
+
+    const uint64_t range_end = guest_base + code_size;
+    uint64_t expected_address = guest_base;
+    std::vector<uint64_t> boundaries;
+    boundaries.reserve(instructions.size());
+    for (const auto& instruction : instructions) {
+        if (!instruction.length || instruction.guest_address != expected_address ||
+            instruction.length > range_end - expected_address)
+            throw DecodeError("decoded guest instructions do not cover one contiguous range");
+        boundaries.push_back(instruction.guest_address);
+        expected_address += instruction.length;
+    }
+    if (expected_address != range_end)
+        throw DecodeError("decoded guest instructions do not cover the complete range");
+
+    for (const auto& instruction : instructions) {
+        if (!instruction.direct_control_flow_target) continue;
+        const uint64_t target = *instruction.direct_control_flow_target;
+        if (target < guest_base || target >= range_end ||
+            !std::binary_search(boundaries.begin(), boundaries.end(), target)) {
+            std::ostringstream message;
+            message << "direct guest control-flow target 0x" << std::hex << target
+                    << " from 0x" << instruction.guest_address
+                    << " is outside the decoded range or not an instruction boundary";
+            throw DecodeError(message.str());
+        }
+    }
 }
 
 DecodedInstruction DecodeGuestInstruction(std::span<const uint8_t> bytes,

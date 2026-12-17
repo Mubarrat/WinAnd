@@ -2,6 +2,8 @@
 #include "elf_debug_mapping.h"
 #include "guest_fs_patch.h"
 #include "winand/guest_instruction_decoder.h"
+#include "winand/guest_segment_base_thunk.h"
+#include "winand/guest_code_translator.h"
 #include "winand/guest_syscall_fast_path.h"
 #include "libc/tls.h"
 #include "libc/link.h"
@@ -110,10 +112,6 @@ bool DisableProfiledImportCache() noexcept {
 std::mutex syscall_traps_mutex;
 std::set<uintptr_t> syscall_traps;
 
-// Provided by libbionic-win: reinstalls the guest FS base after a kernel
-// transition reset it (no-op when FS is intact or unavailable).
-extern "C" void winand_reinstall_guest_fs(void);
-
 LONG CALLBACK HandleGuestSyscall(EXCEPTION_POINTERS* exception) {
     if (exception->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION)
         return EXCEPTION_CONTINUE_SEARCH;
@@ -124,7 +122,6 @@ LONG CALLBACK HandleGuestSyscall(EXCEPTION_POINTERS* exception) {
     }
     const auto result = winand_guest_raw_syscall(
         cpu.Rax, cpu.Rdi, cpu.Rsi, cpu.Rdx, cpu.R10, cpu.R8, cpu.R9);
-    winand_reinstall_guest_fs();
     cpu.Rax = static_cast<uint64_t>(result);
     cpu.Rip += 2;
     cpu.Rcx = cpu.Rip;
@@ -145,7 +142,6 @@ extern "C" int64_t DispatchDirectGuestSyscall(uint64_t* registers) noexcept {
     const auto result = winand_guest_raw_syscall(
         static_cast<int64_t>(registers[14]), registers[8], registers[9], registers[12],
         registers[5], registers[7], registers[6]);
-    winand_reinstall_guest_fs();
     registers[4] = registers[15]; // SYSCALL clobbers R11 with the original flags.
     registers[13] = registers[16] + 2; // Resume after the two-byte syscall in the 7-byte site.
     return result;
@@ -436,6 +432,8 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
              std::span<const FusedSyscallSite> fused_syscalls, bool fs_hardware, bool syscall_direct,
              std::optional<std::uint64_t> preferred_base, SnapshotCapture* capture) :
     path_(guest_path) {
+    if (fs_hardware)
+        throw std::runtime_error("Hardware guest FS execution violates the WUGE thread-state model");
     const bool profile = !report_missing && ProfileElf();
     const bool cache_imports = !profile || !DisableProfiledImportCache();
     const auto start_time = profile ? ::GetTickCount64() : 0;
@@ -816,12 +814,40 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 const auto address = fs ? fs_sites[i - gs_sites.size()] : gs_sites[i];
                 const auto length = patch.expected_size;
                 const auto target = end + i * thunk_stride;
+                bool valid_segment_base = false;
+                if (patch.segment_base) {
+                    const auto decoded = winand::guest::DecodeGuestCode(
+                        std::span<const uint8_t>(patch.expected.data(), length), address);
+                    if (decoded.size() == 1 && decoded.front().length == length &&
+                        decoded.front().is_segment_base_instruction) {
+                        const auto operation = decoded.front().segment_base_operation;
+                        const bool operation_matches_group = patch.fs
+                            ? operation == winand::guest::GuestSegmentBaseOperation::read_fs ||
+                              operation == winand::guest::GuestSegmentBaseOperation::write_fs
+                            : operation == winand::guest::GuestSegmentBaseOperation::read_gs ||
+                              operation == winand::guest::GuestSegmentBaseOperation::write_gs;
+                        winand::guest::GuestSegmentBasePatch expected_patch{};
+                        valid_segment_base = operation_matches_group &&
+                            winand::guest::EmitGuestSegmentBasePatch(operation,
+                                decoded.front().segment_base_register,
+                                decoded.front().segment_base_width,
+                                static_cast<uint8_t>(length), address, target, 0,
+                                expected_patch) &&
+                            patch.anchor_offset == expected_patch.anchor_fixup &&
+                            patch.thunk_size == expected_patch.thunk_size &&
+                            std::memcmp(patch.replacement.data(),
+                                        expected_patch.replacement.data(), length) == 0 &&
+                            std::memcmp(patch.thunk.data(),
+                                        expected_patch.thunk.data(), patch.thunk_size) == 0;
+                    }
+                }
                 const bool replacement_branches_to_expected_thunk =
                     replacement_branches_to_thunk(patch, address, target, length);
                 if (patch.fs != fs || patch.address != address || patch.thunk_address != target ||
-                    length < 5 || length > 15 || (fs && length != 9) ||
+                    length < 5 || length > 15 || (fs && length != 9 && !patch.segment_base) ||
                     !replacement_branches_to_expected_thunk ||
-                    patch.expected[0] != (fs ? 0x64 : 0x65) ||
+                    (patch.segment_base && (!patch.anchor || !valid_segment_base)) ||
+                    (!patch.segment_base && patch.expected[0] != (fs ? 0x64 : 0x65)) ||
                     patch.replacement_size != length || patch.thunk_size < 8 ||
                     patch.thunk_size > thunk_stride ||
                     (!patch.anchor && (patch.index_offset > patch.thunk_size - 4 ||
@@ -835,10 +861,6 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     throw std::runtime_error("Invalid prepared guest TLS patch in " + path_ +
                                              " at guest address " + std::to_string(address));
                 (fs ? previous_fs_end : previous_gs_end) = address + length;
-                // On supported Windows hosts, guest entry scopes bind Bionic's
-                // TLS block directly as FS. The recorded original bytes above
-                // remain the integrity baseline; no thunk or code patch is needed.
-                if (fs && fs_hardware) continue;
                 auto* destination = base + target;
                 if (patch.anchor) {
                     // WATLS003: bind the TEB anchor displacement. Requires the
@@ -1298,6 +1320,13 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 static_cast<uint16_t>(file.headers.size() / 56), tls_module_, FindFunction("__cfi_check")) != 0)
             throw std::runtime_error("Cannot register ELF program headers");
         phdrs_registered_ = true;
+        for (const auto& symbol : functions_) {
+            if (!symbol.size) continue;
+            if (winand_register_guest_image_function(memory_, symbol.address,
+                    static_cast<size_t>(symbol.size),
+                    &winand::guest::DispatchStaticGuestCallback) != 0)
+                throw std::runtime_error("Cannot register WUGE ELF callback function");
+        }
         if (profile) {
             const auto done = ::GetTickCount64();
             std::fprintf(stderr, "[WinAnd ELF] %s: deps(inclusive)=%llu ms, map+reloc=%llu ms, "
@@ -1398,9 +1427,10 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
              ReportMissingImport report_missing, std::uint64_t preassigned_tls_module,
              bool flush_immediate) :
     path_(guest_path) {
+    if (fs_hardware)
+        throw std::runtime_error("Hardware guest FS execution violates the WUGE thread-state model");
     (void)resolve_tls;
     (void)report_missing;
-    (void)fs_hardware;
     (void)syscall_direct;
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
@@ -1650,6 +1680,13 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                     FindFunction("__cfi_check")) != 0)
                 throw std::runtime_error("Cannot register ELF program headers");
             phdrs_registered_ = true;
+            for (const auto& symbol : functions_) {
+                if (!symbol.size) continue;
+                if (winand_register_guest_image_function(memory_, symbol.address,
+                        static_cast<size_t>(symbol.size),
+                        &winand::guest::DispatchStaticGuestCallback) != 0)
+                    throw std::runtime_error("Cannot register WUGE ELF callback function");
+            }
         }
         // Register trap PCs only once the code is executable and flushed, so
         // a faulting trap site can never dispatch into unbound fixups.

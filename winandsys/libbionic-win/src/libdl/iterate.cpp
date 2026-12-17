@@ -10,8 +10,10 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -24,6 +26,12 @@ struct Image {
     uint64_t tls_module;
     void* cfi_check;
     bool owns_mapping = false;
+    struct GuestFunction {
+        uintptr_t begin;
+        size_t size;
+        winand_guest_image_callback_dispatcher dispatcher;
+    };
+    mutable std::vector<GuestFunction> guest_functions;
 
     ~Image() {
         if (!owns_mapping) return;
@@ -36,6 +44,7 @@ struct Image {
 
 std::recursive_mutex images_mutex;
 std::vector<std::shared_ptr<const Image>> images;
+std::unordered_map<const Image*, std::weak_ptr<const Image>> image_owners;
 struct GuestCodeRange {
     uintptr_t begin;
     size_t size;
@@ -52,6 +61,21 @@ struct GuestThunkRange {
     uintptr_t guest_pc;
 };
 std::vector<GuestThunkRange> guest_thunk_ranges;
+struct GuestShadowRange {
+    uintptr_t begin;
+    size_t size;
+    uintptr_t guest_begin;
+    uint64_t source_object_id;
+    uint64_t source_backing_offset;
+    uint64_t source_generation;
+};
+std::map<uintptr_t, GuestShadowRange>& guest_shadow_ranges() {
+    // Shadow owners live in another translation unit and unregister themselves
+    // during CRT teardown. Keep the registry alive until process termination
+    // so that their destructors never access a map that was already destroyed.
+    static auto* ranges = new std::map<uintptr_t, GuestShadowRange>();
+    return *ranges;
+}
 // O(1) duplicate guard for registration: framework restore registers
 // ~1e5 thunks; a linear duplicate scan per registration is O(n^2) and
 // dominated bundle construction (~50s). Begin addresses are unique per
@@ -61,6 +85,62 @@ unsigned long long loads = 0;
 unsigned long long unloads = 0;
 
 } // namespace
+
+extern "C" BIONIC_API int winand_register_guest_image_function(
+    const void* image_base, const void* guest_entry, size_t code_size,
+    winand_guest_image_callback_dispatcher dispatcher) {
+    const auto base = reinterpret_cast<uintptr_t>(image_base);
+    const auto begin = reinterpret_cast<uintptr_t>(guest_entry);
+    if (!base || !begin || !code_size || !dispatcher ||
+        code_size > UINTPTR_MAX - begin)
+        return -1;
+    try {
+        std::lock_guard lock(images_mutex);
+        const auto image = std::ranges::find_if(images, [&](const auto& item) {
+            return item->base == base;
+        });
+        if (image == images.end() || begin < base) return -1;
+        const auto offset = begin - base;
+        const bool executable = std::ranges::any_of((*image)->headers, [&](const auto& header) {
+            return header.p_type == 1 && (header.p_flags & 1) &&
+                offset >= header.p_vaddr && offset - header.p_vaddr < header.p_memsz &&
+                code_size <= header.p_memsz - (offset - header.p_vaddr);
+        });
+        if (!executable) return -1;
+        const auto duplicate = std::ranges::find_if((*image)->guest_functions,
+            [&](const auto& function) { return function.begin == begin; });
+        if (duplicate != (*image)->guest_functions.end())
+            return duplicate->size == code_size && duplicate->dispatcher == dispatcher ? 0 : -1;
+        (*image)->guest_functions.push_back({begin, code_size, dispatcher});
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return -1;
+    }
+}
+
+extern "C" BIONIC_API int winand_dispatch_guest_image_callback(
+    const void* image_owner, const void* guest_entry, void* argument) {
+    const auto begin = reinterpret_cast<uintptr_t>(guest_entry);
+    if (!image_owner || !begin) return -1;
+    std::shared_ptr<const Image> owner;
+    Image::GuestFunction function{};
+    {
+        std::lock_guard lock(images_mutex);
+        const auto registered_owner = image_owners.find(
+            static_cast<const Image*>(image_owner));
+        if (registered_owner == image_owners.end()) return -1;
+        owner = registered_owner->second.lock();
+        if (!owner) {
+            image_owners.erase(registered_owner);
+            return -1;
+        }
+        const auto entry = std::ranges::find_if(owner->guest_functions,
+            [&](const auto& item) { return item.begin == begin; });
+        if (entry == owner->guest_functions.end()) return -1;
+        function = *entry;
+    }
+    return function.dispatcher(guest_entry, function.size, argument);
+}
 
 std::shared_ptr<const void> bionic::pin_elf_image(uintptr_t address) {
     std::lock_guard lock(images_mutex);
@@ -122,6 +202,26 @@ extern "C" BIONIC_API int winand_describe_guest_address(uintptr_t pc, char* buff
             return written > 0 && static_cast<size_t>(written) < size ? written : -1;
         }
     }
+    const auto shadow_after = guest_shadow_ranges().upper_bound(pc);
+    if (shadow_after != guest_shadow_ranges().begin()) {
+        const auto& shadow = std::prev(shadow_after)->second;
+        if (pc >= shadow.begin && pc - shadow.begin < shadow.size) {
+            const auto offset = pc - shadow.begin;
+            const auto guest_pc = shadow.guest_begin + offset;
+            const int written = shadow.source_object_id
+                ? std::snprintf(buffer, size,
+                    "guest-shadow+0x%llx -> %#llx (object=%llu, backing=0x%llx, generation=%llu)",
+                    static_cast<unsigned long long>(offset),
+                    static_cast<unsigned long long>(guest_pc),
+                    static_cast<unsigned long long>(shadow.source_object_id),
+                    static_cast<unsigned long long>(shadow.source_backing_offset + offset),
+                    static_cast<unsigned long long>(shadow.source_generation))
+                : std::snprintf(buffer, size, "guest-shadow+0x%llx -> %#llx",
+                    static_cast<unsigned long long>(offset),
+                    static_cast<unsigned long long>(guest_pc));
+            return written > 0 && static_cast<size_t>(written) < size ? written : -1;
+        }
+    }
     for (const auto& range : guest_jit_ranges) {
         if (pc >= range.begin && pc - range.begin < range.size) {
             const int written = std::snprintf(buffer, size, "jit-cache+0x%llx",
@@ -147,6 +247,13 @@ extern "C" BIONIC_API int winand_describe_guest_address(uintptr_t pc, char* buff
 
 extern "C" BIONIC_API bool winand_is_guest_code_range(uintptr_t pc, size_t length) {
     std::lock_guard lock(images_mutex);
+    const auto shadow_after = guest_shadow_ranges().upper_bound(pc);
+    if (shadow_after != guest_shadow_ranges().begin()) {
+        const auto& shadow = std::prev(shadow_after)->second;
+        if (pc >= shadow.begin && pc - shadow.begin < shadow.size &&
+            length <= shadow.size - (pc - shadow.begin))
+            return true;
+    }
     for (const auto& range : guest_jit_ranges) {
         if (pc >= range.begin && pc - range.begin < range.size &&
             length <= range.size - (pc - range.begin))
@@ -196,8 +303,24 @@ extern "C" BIONIC_API int winand_register_guest_thunk_range(const void* begin, s
     if (!address || !size || size > UINTPTR_MAX - address) return -1;
     try {
         std::lock_guard lock(images_mutex);
-        if (!guest_thunk_begins.insert(address).second) return -1;
+        if (guest_thunk_begins.contains(address)) return -1;
+        if (std::ranges::any_of(guest_shadow_ranges(), [&](const auto& entry) {
+                const auto& shadow = entry.second;
+                return address < shadow.begin + shadow.size && shadow.begin < address + size;
+            })) return -1;
+        if (std::ranges::any_of(guest_thunk_ranges, [&](const auto& range) {
+                return address < range.begin + range.size && range.begin < address + size;
+            })) return -1;
         guest_thunk_ranges.push_back({address, size, guest_pc});
+        try {
+            if (!guest_thunk_begins.insert(address).second) {
+                guest_thunk_ranges.pop_back();
+                return -1;
+            }
+        } catch (...) {
+            guest_thunk_ranges.pop_back();
+            throw;
+        }
         return 0;
     } catch (const std::bad_alloc&) {
         return -1;
@@ -216,6 +339,74 @@ extern "C" BIONIC_API void winand_unregister_guest_thunk_range(const void* begin
     }
 }
 
+extern "C" BIONIC_API int winand_register_guest_shadow_range(
+        const void* translated_begin, size_t size, uintptr_t guest_begin,
+        uint64_t source_object_id, uint64_t source_backing_offset,
+        uint64_t source_generation) {
+    const auto begin = reinterpret_cast<uintptr_t>(translated_begin);
+    if (!begin || !size || size > UINTPTR_MAX - begin || !guest_begin ||
+        size > UINTPTR_MAX - guest_begin ||
+        ((source_object_id == 0) != (source_generation == 0)) ||
+        (source_object_id && size > UINT64_MAX - source_backing_offset) ||
+        (!source_object_id && source_backing_offset))
+        return -1;
+    try {
+        std::lock_guard lock(images_mutex);
+        const auto next = guest_shadow_ranges().lower_bound(begin);
+        if (next != guest_shadow_ranges().end() &&
+            next->first - begin < size)
+            return -1;
+        if (next != guest_shadow_ranges().begin()) {
+            const auto previous = std::prev(next);
+            if (begin - previous->first < previous->second.size)
+                return -1;
+        }
+        if (std::ranges::any_of(guest_thunk_ranges, [&](const auto& range) {
+                return begin < range.begin + range.size && range.begin < begin + size;
+            }))
+            return -1;
+        guest_shadow_ranges().emplace(begin, GuestShadowRange{begin, size, guest_begin,
+            source_object_id, source_backing_offset, source_generation});
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return -1;
+    }
+}
+
+extern "C" BIONIC_API void winand_unregister_guest_shadow_range(
+        const void* translated_begin, size_t size) {
+    const auto begin = reinterpret_cast<uintptr_t>(translated_begin);
+    std::lock_guard lock(images_mutex);
+    const auto found = guest_shadow_ranges().find(begin);
+    if (found != guest_shadow_ranges().end() && found->second.size == size)
+        guest_shadow_ranges().erase(found);
+}
+
+extern "C" BIONIC_API bool winand_guest_shadow_location_for_pc(
+        uintptr_t translated_pc, uintptr_t* guest_pc, uint64_t* source_object_id,
+        uint64_t* source_backing_offset, uint64_t* source_generation,
+        uintptr_t* translated_offset) {
+    if (winand_guest_jit_active_shadow_location(translated_pc, guest_pc,
+            source_object_id, source_backing_offset, source_generation,
+            translated_offset))
+        return true;
+    std::lock_guard lock(images_mutex);
+    const auto after = guest_shadow_ranges().upper_bound(translated_pc);
+    if (after == guest_shadow_ranges().begin()) return false;
+    const auto& range = std::prev(after)->second;
+    if (translated_pc < range.begin || translated_pc - range.begin >= range.size)
+        return false;
+    const auto offset = translated_pc - range.begin;
+    if (guest_pc) *guest_pc = range.guest_begin + offset;
+    if (source_object_id) *source_object_id = range.source_object_id;
+    if (source_backing_offset)
+        *source_backing_offset = range.source_object_id
+            ? range.source_backing_offset + offset : 0;
+    if (source_generation) *source_generation = range.source_generation;
+    if (translated_offset) *translated_offset = offset;
+    return true;
+}
+
 // Shadow-PC reconstruction: if `pc` lies in a registered thunk, returns true
 // and writes the guest-visible PC plus the offset inside the thunk. Used by
 // fault reporting and unwind consumers. `guest_pc`/`thunk_offset` may be null.
@@ -229,7 +420,8 @@ extern "C" BIONIC_API bool winand_guest_pc_for_shadow(uintptr_t pc, uintptr_t* g
             return true;
         }
     }
-    return false;
+    return winand_guest_shadow_location_for_pc(pc, guest_pc, nullptr, nullptr,
+                                                nullptr, thunk_offset);
 }
 
 bool winand_is_guest_code(uintptr_t pc) noexcept {
@@ -243,6 +435,10 @@ int winand_register_phdrs(const void* base, const char* path, const void* header
             std::vector<Elf64_Phdr>(count), tls_module, cfi_check);
         std::memcpy(image->headers.data(), headers, count * sizeof(Elf64_Phdr));
         std::lock_guard lock(images_mutex);
+        std::erase_if(image_owners, [](const auto& entry) {
+            return entry.second.expired();
+        });
+        if (!image_owners.emplace(image.get(), image).second) return -1;
         images.push_back(image);
         image->owns_mapping = true;
         ++loads;

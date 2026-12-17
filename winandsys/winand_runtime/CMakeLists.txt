@@ -31,11 +31,15 @@ add_library(winand_guest_pc_map STATIC src/guest_pc_map.cpp)
 winand_apply_defaults(winand_guest_pc_map)
 target_include_directories(winand_guest_pc_map PUBLIC include)
 
+add_library(winand_guest_segment_base_thunk STATIC src/guest_segment_base_thunk.cpp)
+winand_apply_defaults(winand_guest_segment_base_thunk)
+target_include_directories(winand_guest_segment_base_thunk PUBLIC include)
+
 add_library(winand_guest_code_translator STATIC src/guest_code_translator.cpp)
 winand_apply_defaults(winand_guest_code_translator)
 target_include_directories(winand_guest_code_translator PUBLIC include)
 target_link_libraries(winand_guest_code_translator PUBLIC
-    winand_guest_instruction_decoder libbionic-win)
+    winand_guest_instruction_decoder winand_guest_segment_base_thunk libbionic-win)
 
 add_executable(winand_guest_instruction_decoder_tests
     tests/guest_instruction_decoder_tests.cpp)
@@ -61,6 +65,15 @@ target_link_libraries(winand_guest_code_translator_tests PRIVATE
     winand_guest_code_translator libbionic-win)
 add_test(NAME winand_runtime.guest_code_translator
     COMMAND winand_guest_code_translator_tests)
+
+add_executable(winand_guest_segment_base_thunk_tests
+    tests/guest_segment_base_thunk_tests.cpp)
+winand_apply_defaults(winand_guest_segment_base_thunk_tests)
+target_include_directories(winand_guest_segment_base_thunk_tests PRIVATE include)
+target_link_libraries(winand_guest_segment_base_thunk_tests PRIVATE
+    winand_guest_segment_base_thunk)
+add_test(NAME winand_runtime.guest_segment_base_thunk
+    COMMAND winand_guest_segment_base_thunk_tests)
 
 add_library(winand_runtime SHARED src/runtime.cpp)
 winand_apply_defaults(winand_runtime)
@@ -101,7 +114,9 @@ add_library(winand_elf STATIC src/elf_image.cpp src/elf_bundle.cpp)
 winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
-target_link_libraries(winand_elf PRIVATE libbionic-win bcrypt winand_guest_instruction_decoder)
+target_link_libraries(winand_elf PRIVATE libbionic-win bcrypt
+    winand_guest_code_translator winand_guest_instruction_decoder
+    winand_guest_segment_base_thunk)
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
 
 add_executable(winand_elf_export_index_tests tests/elf_export_index_tests.cpp)
@@ -293,7 +308,7 @@ target_include_directories(winand_native_prep PRIVATE
     "${PROJECT_SOURCE_DIR}/winand/winand/include"
     "${PROJECT_SOURCE_DIR}/winand/winand/src")
 target_link_libraries(winand_native_prep PRIVATE winand_common
-    winand_guest_instruction_decoder bcrypt winhttp)
+    winand_guest_instruction_decoder winand_guest_segment_base_thunk bcrypt winhttp)
 add_custom_command(TARGET winand_native_prep POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${WINAND_BUNDLED_OBJDUMP}"
@@ -421,7 +436,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
         add_executable(winand_elf_tests tests/elf_tests.cpp tests/guest_fips_patch_tests.cpp
             tests/preparation_tests.cpp src/guest_fips.cpp)
         winand_apply_defaults(winand_elf_tests)
-        target_link_libraries(winand_elf_tests PRIVATE winand_elf winand_common libbionic-win bcrypt)
+        target_link_libraries(winand_elf_tests PRIVATE winand_elf winand_common
+            winand_guest_code_translator libbionic-win bcrypt)
         add_dependencies(winand_elf_tests winand_elf_fixture winand_elf_process_fixture)
         add_test(NAME winand_runtime.elf_execution COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}" "${elf_process_fixture}")
 

@@ -75,17 +75,14 @@ The loader binds Windows TLS displacements at load time. See the
 [staging guide](../../winand/SUPPORT.md#offline-native-preparation) for tool
 and layout configuration.
 
-At runtime, the Bionic TLS layer checks CPUID FSGSBASE support and performs a
-guarded WRFSBASE, `SwitchToThread()`, and RDFSBASE round-trip once. If the base
-survives, guest entry scopes bind the Bionic TLS block directly and the ELF
-loader leaves prepared FS instructions unchanged. Otherwise it installs the
-prepared FS thunk branches. `pthread_create` uses the same guest entry scope.
-GS always uses AOT thunks and VEH recovery; WinAnd never writes the Windows
-GS base. The translated guest GS base is stored per guest thread and survives
-entry-scope boundaries, while new threads start with a zero base. Fused
-syscalls use direct-call bridges and standalone sites retain `ud2` plus VEH
-dispatch. Startup diagnostics and `winand doctor --json` report
-`fs_mode=wrfsbase|aot_thunk` and `syscall_mode=fused_call+veh`.
+At runtime, the Bionic TLS layer keeps guest FS and GS bases in the per-thread
+`GuestThreadState`; guest entry scopes do not change Windows FS or GS. Prepared
+FS and GS sites use thunks, and `winand doctor --json` reports
+`fs_mode=guest_state_thunks`. The existing guest GS base is retained per guest
+thread. Fused syscalls use direct-call bridges and standalone sites retain
+`ud2` plus VEH dispatch. This is selected-site AOT translation, not complete
+WUGE coverage: indexed segment accesses outside supported templates and
+unmediated code entrypoints remain unsupported.
 
 ## Performance findings and proposed work
 
@@ -380,15 +377,17 @@ translator version, and source hash.
 ## Packed FS and GS TLS plans
 
 `winand_native_prep.exe aot-plan <elf> --objdump <path>` decodes the original
-x86-64 ELF and emits `.winand-tls.bin` (`WATLS002`). It records the source ELF
-hash, translated syscall-image hash, payload hash, and fixed-width records for
-supported FS and GS instructions. A record contains its virtual address,
-target thunk address, exact original and replacement bytes, a precompiled thunk,
-and the two host-dependent TLS displacement fixups. The 115-byte records use
-64-byte thunk slots in the image's reserved executable tail. The loader checks
-the hashes, sizes, source bytes, record order, patch bounds, and fixups, then
-binds the Windows TLS index and slot displacement. It does no instruction
-decoding or thunk synthesis at load time.
+x86-64 ELF and emits `.winand-tls.bin` (`WATLS003`; the loader also accepts
+legacy `WATLS002`). It records the source ELF hash, translated syscall-image
+hash, payload hash, and fixed-width records for supported FS/GS memory sites
+and direct guest segment-base instructions. A record contains its virtual
+address, target thunk address, exact original and replacement bytes, a
+precompiled thunk, and the TEB-anchor binding location. The 117-byte records
+use 64-byte thunk slots in the image's reserved executable tail. The loader
+checks hashes, sizes, source bytes, record order, and patch bounds. For
+segment-base records it re-decodes the original instruction and verifies the
+replacement and thunk against the shared emitter before binding the
+runtime-validated TEB anchor. It does no thunk synthesis at load time.
 
 The offline preparer disassembles a disposable ELF snapshot. If an ordinary
 symbol section index points beyond the section table, it changes that index to
@@ -410,23 +409,22 @@ SONAMEs routed to `libbionic-win.dll` (`libc.so`, `libm.so`, `libdl.so`,
 from native AOT preparation because the ART loader never maps them. This
 allows AOSP bootstrap `libc.so` to contain indexed FS operations without
 blocking staging. Such operations remain unsupported for other guest ELFs;
-WRFSBASE can execute original FS instructions only on hosts where its runtime
-probe succeeds, and a compatible AOT/VEH fallback for those forms remains
-unimplemented.
+Those indexed operations are currently rejected or excluded from preparation;
+the thunk implementation does not support them.
 Each TLS record is represented with inline fixed-size buffers. The loader
 validates the GS and FS address sequences and checks cross-plan overlaps in
 linear time. It memory-maps binary plans only; there is no JSON plan fallback.
 
-On hosts where the one-time FSGSBASE probe succeeds, every guest entry binds
-the thread's Bionic TLS block with WRFSBASE and prepared FS instructions remain
-unchanged. The entry scopes include the ART launch thread and the Bionic
-pthread_create wrapper. If the probe fails, the loader binds prepared FS
-thunks instead. GS always uses prepared thunks with the Windows TEB preserved
-in GS and Level 2 VEH recovery available. The runtime never executes WRGSBASE.
-
-Fused syscall sites use direct-call bridges and standalone sites retain `ud2`
-plus VEH dispatch. Startup diagnostics and `winand doctor --json` report
-`fs_mode=wrfsbase|aot_thunk` and `syscall_mode=fused_call+veh`.
+Guest entry scopes initialize Bionic TLS without changing Windows FS. Prepared
+FS and GS sites use thunks while Windows GS continues to address the TEB.
+Guest `RDFSBASE`, `WRFSBASE`, `RDGSBASE`, and `WRGSBASE` instructions are
+translated to guest-owned `GuestThreadState` access by the same thunk emitter
+used for dynamic publication. WATLS003 records identify these sites and the
+loader validates and binds their TEB anchor before applying the source branch.
+`SWAPGS` remains rejected because it has no user-mode guest semantics. Fused
+syscall sites use direct-call bridges and standalone
+sites retain `ud2` plus VEH dispatch. Startup diagnostics and `winand doctor
+--json` report `fs_mode=guest_state_thunks` and `syscall_mode=fused_call+veh`.
 
 ## APK native-library preparation
 
@@ -466,9 +464,9 @@ winand_native_prep.exe fips-plan <libcrypto.so> [--layout <layout.bin>]
 The original module must pass its embedded expected HMAC before
 `.winand-fips.bin` is published. Version 2 (`WAFIPS02`) binds the source ELF
 hash, exact linker symbol addresses, original HMAC, translated HMAC for the
-AOT FS path, and translated HMAC for the WRFSBASE path. Both translated
-hashes project only verified syscall and TLS instruction changes. No source
-file is modified. Runtime selects the expected hash matching its FS mode,
+AOT FS and legacy WRFSBASE paths. Both translated hashes project only verified
+syscall and TLS instruction changes. No source file is modified. Runtime
+selects the expected hash for the supported guest-state-thunk path,
 validates the original and translated HMAC with Windows CNG, and updates only
 the digest field in a private executable copy.
 

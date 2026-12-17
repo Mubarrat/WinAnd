@@ -1533,8 +1533,7 @@ private:
             const auto& path = node.path;
             bool uses_bionic = node.uses_bionic;
             // Snapshots must be portable to hosts without FS hardware.
-            bool fs_hardware = snapshot_sink_
-                ? false : winand_guest_fs_hardware_available();
+            bool fs_hardware = false;
             wchar_t profile_value[2]{};
             const bool profile = !missing_ && ::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", profile_value, 2) == 1 && profile_value[0] == L'1';
             const auto file_start = node.file_start;
@@ -2918,10 +2917,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                     // The synchronous path below retries and reports the error.
                 }
             });
-            const bool fs_hardware = winand_guest_fs_hardware_available();
             RecordDiagnostic(L"runtime.fast_paths.selected", L"art.vm.startup", L"information",
-                std::wstring(L"fs_mode=") + (fs_hardware ? L"wrfsbase" : L"aot_thunk") +
-                L"; syscall_mode=fused_call+veh");
+                L"fs_mode=guest_state_thunks; syscall_mode=fused_call+veh");
             libraries.LoadGuestUnwinder();
             SeedBuildProperties(system);
             std::wstring property_error;

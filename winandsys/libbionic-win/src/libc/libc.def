@@ -1,5 +1,7 @@
 EXPORTS
     __libc_init
+    winand_register_guest_image_function
+    winand_dispatch_guest_image_callback
     modf=bionic_modf PRIVATE
     modff=bionic_modff PRIVATE
     dprintf=bionic_dprintf PRIVATE
@@ -55,8 +57,6 @@ EXPORTS
     winand_register_guest_jit_code_range
     winand_unregister_guest_jit_code_range
     winand_is_guest_code_range
-    winand_guest_fs_recovery_count
-    winand_reinstall_guest_fs
     winand_guest_thread_state_peek
     winand_guest_thread_state_current
     winand_guest_thread_state_fs_generation
@@ -80,6 +80,10 @@ EXPORTS
     winand_register_guest_thunk_range
     winand_unregister_guest_thunk_range
     winand_guest_pc_for_shadow
+    winand_register_guest_shadow_range
+    winand_unregister_guest_shadow_range
+    winand_guest_shadow_location_for_pc
+    winand_guest_jit_active_shadow_location
     dup
     dup2
     dup3

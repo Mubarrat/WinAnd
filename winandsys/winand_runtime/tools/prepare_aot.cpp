@@ -4,6 +4,7 @@
 #include "guest_fs_patch.h"
 #include "winand/guest_syscall_fast_path.h"
 #include "winand/guest_instruction_decoder.h"
+#include "winand/guest_segment_base_thunk.h"
 #include "aosp_symbol_archive.h"
 
 #include <windows.h>
@@ -283,12 +284,14 @@ static Bytes DecoderSnapshot(std::span<const char> image) {
     return snapshot;
 }
 
-// WATLS003 record (116 bytes): v2's 115 bytes plus anchor_fixup/flags.
+// WATLS003 record (117 bytes): v2's 115 bytes plus anchor_fixup/flags.
 // flags bit 0: the thunk resolves its guest base through the TEB-anchored
 // GuestThreadState (anchor_fixup marks the GS-absolute placeholder that the
 // loader binds to 0x1480 + anchor_index*8); the ctx base-offset load and all
 // guest displacements are baked. v2 records (flags=0 semantics) keep the
-// Windows-TLS-vector binding for previously prepared bundles.
+// Windows-TLS-vector binding for previously prepared bundles. Flag bit 1
+// marks a direct RDFSBASE/WRFSBASE/RDGSBASE/WRGSBASE instruction and causes
+// the loader to verify the complete shared-emitter thunk.
 #pragma pack(push, 1)
 struct TlsRecord {
     uint64_t address, target;
@@ -300,6 +303,7 @@ struct TlsRecord {
 #pragma pack(pop)
 static_assert(sizeof(TlsRecord) == 117);
 inline constexpr uint8_t kTlsRecordAnchorFlag = 0x01;
+inline constexpr uint8_t kTlsRecordSegmentBaseFlag = 0x02;
 
 static void AppendRelativeJump(std::vector<unsigned char>& output, uint64_t from, uint64_t to,
                                unsigned char opcode = 0xe9) {
@@ -328,6 +332,25 @@ TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t 
         const auto* raw = reinterpret_cast<const unsigned char*>(&value);
         code.insert(code.end(), raw, raw + sizeof(value));
     };
+    const auto decoded = winand::guest::DecodeGuestCode(encoding, address);
+    Need(decoded.size() == 1 && decoded.front().length == encoding.size(),
+         "prepared TLS site is not exactly one decoded instruction");
+    if (decoded.front().is_segment_base_instruction) {
+        winand::guest::GuestSegmentBasePatch patch{};
+        Need(decoded.front().segment_base_operation !=
+                 winand::guest::GuestSegmentBaseOperation::swap_gs &&
+             winand::guest::EmitGuestSegmentBasePatch(
+                 decoded.front().segment_base_operation,
+                 decoded.front().segment_base_register,
+                 decoded.front().segment_base_width,
+                 static_cast<uint8_t>(encoding.size()), address, target, 0, patch),
+             "unsupported guest segment-base instruction");
+        replacement.assign(patch.replacement.begin(),
+                           patch.replacement.begin() + patch.replacement_size);
+        code.assign(patch.thunk.begin(), patch.thunk.begin() + patch.thunk_size);
+        anchor_fixup = patch.anchor_fixup;
+        return;
+    }
     auto memory = [&](unsigned scratch, unsigned operation, unsigned operand, uint32_t displacement,
                       bool wide = true, bool escaped = false, bool fix = false) {
         const unsigned low = scratch & 7, high = scratch >> 3;
@@ -503,66 +526,96 @@ static uint64_t MappedImageEnd(std::span<const char> image) {
 
 static std::vector<char> PackAotTls(std::span<const char> image, std::span<const Site> gs,
                                     std::span<const Site> fs_sites,
-                                    std::span<const char> translated,
-                                    bool ignore_non_tls_guest_segment_instructions = false) {
+                                    std::span<const char> translated) {
     const auto segments = ExecutableSegments(image);
     const uint64_t end = MappedImageEnd(image);
+    struct Candidate { const Site* site; bool fs; bool segment_base; };
+    std::vector<Candidate> candidates;
+    candidates.reserve(gs.size() + fs_sites.size());
+    auto append_candidates = [&](std::span<const Site> sites, bool default_fs) {
+        for (const auto& site : sites) {
+            const auto decoded = winand::guest::DecodeGuestCode(
+                std::span<const uint8_t>(site.bytes.data(), site.size), site.address);
+            Need(decoded.size() == 1 && decoded.front().length == site.size,
+                 "prepared guest segment site is not one decoded instruction");
+            const bool segment_base = decoded.front().is_segment_base_instruction;
+            const bool decoded_fs = segment_base &&
+                (decoded.front().segment_base_operation ==
+                     winand::guest::GuestSegmentBaseOperation::read_fs ||
+                 decoded.front().segment_base_operation ==
+                     winand::guest::GuestSegmentBaseOperation::write_fs);
+            candidates.push_back({&site, segment_base ? decoded_fs : default_fs,
+                                  segment_base});
+        }
+    };
+    append_candidates(gs, false);
+    append_candidates(fs_sites, true);
+    std::ranges::sort(candidates, [](const Candidate& left, const Candidate& right) {
+        if (left.fs != right.fs) return left.fs < right.fs;
+        return left.site->address < right.site->address;
+    });
     std::vector<TlsRecord> records;
     std::vector<std::pair<uint64_t,uint64_t>> ranges;
-    records.reserve(gs.size() + fs_sites.size());
-    ranges.reserve(gs.size() + fs_sites.size());
+    records.reserve(candidates.size());
+    ranges.reserve(candidates.size());
     std::vector<unsigned char> replacement, thunk;
     replacement.reserve(15);
     thunk.reserve(64);
-    for (const auto [is_fs, sites] : {std::pair{false, gs}, std::pair{true, fs_sites}}) {
-        uint64_t previous = 0;
-        for (const auto& site : sites) {
-            if (site.size < 5 || site.size > 15 || site.address < previous) {
-                std::ostringstream message;
-                message << "invalid or overlapping guest TLS site at 0x" << std::hex
-                        << site.address << " after 0x" << previous << " (size=" << std::dec
-                        << static_cast<unsigned>(site.size) << "): " << site.instruction;
-                throw std::runtime_error(message.str());
-            }
-            const bool mapped = std::ranges::any_of(segments, [&](const Segment& s) {
-                return s.begin <= site.address && site.address + site.size <= s.end &&
-                    site.offset == s.offset + site.address - s.begin;
-            });
-            Need(mapped && std::equal(site.bytes.begin(), site.bytes.begin() + site.size,
-                                      reinterpret_cast<const unsigned char*>(image.data() + site.offset)),
-                 "guest TLS source bytes do not match ELF");
-            const uint64_t target = end + records.size() * 64;
-            unsigned first = 0, second = 0, anchor = 0;
-            const auto source = std::span(site.bytes.data(), site.size);
-            try {
-                TlsTemplate(source, site.address, target, is_fs, replacement, thunk, first, second, anchor);
-            } catch (const std::exception& failure) {
-                if (ignore_non_tls_guest_segment_instructions && !is_fs &&
-                    std::string_view(failure.what()).starts_with("unsupported guest GS encoding"))
-                    continue;
-                std::ostringstream detail;
-                detail << failure.what() << " at 0x" << std::hex << site.address << ": "
-                       << site.instruction << " (bytes";
-                for (const auto byte : source)
-                    detail << ' ' << std::setw(2) << std::setfill('0')
-                           << static_cast<unsigned>(byte);
-                detail << ')';
-                throw std::runtime_error(detail.str());
-            }
-            TlsRecord record{};
-            record.address=site.address; record.target=target; record.is_fs=is_fs;
-            record.instruction_size=site.size;
-            record.thunk_size=static_cast<uint8_t>(thunk.size());
-            record.first_fixup=static_cast<uint8_t>(first); record.second_fixup=static_cast<uint8_t>(second);
-            record.anchor_fixup=static_cast<uint8_t>(anchor);
-            record.flags=static_cast<uint8_t>(kTlsRecordAnchorFlag);
-            std::copy(source.begin(),source.end(),record.original.begin());
-            std::copy(replacement.begin(),replacement.end(),record.replacement.begin());
-            std::copy(thunk.begin(),thunk.end(),record.thunk.begin());
-            records.push_back(record);
-            ranges.emplace_back(site.address,site.address+site.size);
-            previous=site.address+site.size;
+    bool current_fs = false;
+    uint64_t previous = 0;
+    for (const auto& candidate : candidates) {
+        const auto& site = *candidate.site;
+        const bool is_fs = candidate.fs;
+        if (is_fs != current_fs) {
+            current_fs = is_fs;
+            previous = 0;
         }
+        if (site.size < 5 || site.size > 15 || site.address < previous) {
+            std::ostringstream message;
+            message << "invalid or overlapping guest TLS site at 0x" << std::hex
+                    << site.address << " after 0x" << previous << " (size=" << std::dec
+                    << static_cast<unsigned>(site.size) << "): " << site.instruction;
+            throw std::runtime_error(message.str());
+        }
+        const bool mapped = std::ranges::any_of(segments, [&](const Segment& s) {
+            return s.begin <= site.address && site.address + site.size <= s.end &&
+                site.offset == s.offset + site.address - s.begin;
+        });
+        Need(mapped && std::equal(site.bytes.begin(), site.bytes.begin() + site.size,
+                                  reinterpret_cast<const unsigned char*>(image.data() + site.offset)),
+             "guest TLS source bytes do not match ELF");
+        const uint64_t target = end + records.size() * 64;
+        unsigned first = 0, second = 0, anchor = 0;
+        const auto source = std::span(site.bytes.data(), site.size);
+        try {
+            TlsTemplate(source, site.address, target, is_fs, replacement, thunk,
+                        first, second, anchor);
+        } catch (const std::exception& failure) {
+            std::ostringstream detail;
+            detail << failure.what() << " at 0x" << std::hex << site.address << ": "
+                   << site.instruction << " (bytes";
+            for (const auto byte : source)
+                detail << ' ' << std::setw(2) << std::setfill('0')
+                       << static_cast<unsigned>(byte);
+            detail << ')';
+            throw std::runtime_error(detail.str());
+        }
+        TlsRecord record{};
+        record.address=site.address; record.target=target; record.is_fs=is_fs;
+        record.instruction_size=site.size;
+        record.thunk_size=static_cast<uint8_t>(thunk.size());
+        record.first_fixup=static_cast<uint8_t>(first);
+        record.second_fixup=static_cast<uint8_t>(second);
+        record.anchor_fixup=static_cast<uint8_t>(anchor);
+        record.flags=static_cast<uint8_t>(kTlsRecordAnchorFlag);
+        if (candidate.segment_base)
+            record.flags |= kTlsRecordSegmentBaseFlag;
+        std::copy(source.begin(),source.end(),record.original.begin());
+        std::copy(replacement.begin(),replacement.end(),record.replacement.begin());
+        std::copy(thunk.begin(),thunk.end(),record.thunk.begin());
+        records.push_back(record);
+        ranges.emplace_back(site.address,site.address+site.size);
+        previous=site.address+site.size;
     }
     std::ranges::sort(ranges);
     for (size_t i=1;i<ranges.size();++i) Need(ranges[i-1].second<=ranges[i].first,"overlapping FS/GS sites");
@@ -746,7 +799,7 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder, const fs::path
     const auto syscall_result=winand::cli::PrepareApkSyscalls(image,{});
     const std::span<const char> translated=syscall_result.executable.empty() ?
         std::span<const char>(image) : std::span<const char>(syscall_result.executable);
-    const auto tls=PackAotTls(image,gs_sites,fs_sites,translated,oat_elf);
+    const auto tls=PackAotTls(image,gs_sites,fs_sites,translated);
     const fs::path syscalls_path=elf.wstring()+L".winand-syscalls.bin";
     const fs::path syscall_image=elf.wstring()+L".winand-syscalls.elf";
     const fs::path tls_path=elf.wstring()+L".winand-tls.bin";
@@ -1221,12 +1274,11 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
              "LLVM guest-sensitive candidate is not one decoded instruction");
         Need(decoded[0].is_syscall == syscall,
              "LLVM syscall text does not match decoded instruction bytes");
-        Need(!decoded[0].is_segment_base_instruction,
-             "guest FS/GS base instruction cannot execute on the Windows host");
         syscall = decoded[0].is_syscall;
+        const bool segment_base = decoded[0].is_segment_base_instruction;
         const bool gs_memory_access = std::ranges::any_of(decoded[0].segment_accesses,
             [](const auto& access) { return access.segment == winand::guest::SegmentRegister::gs; });
-        if (!syscall && !gs_memory_access) return;
+        if (!syscall && !gs_memory_access && !segment_base) return;
         std::optional<uint64_t> fileoff;
         for (const auto &s : segments)
             if (address >= s.begin && address <= s.end && code.size() <= s.end - address) {

@@ -25,6 +25,8 @@ void run_thread(uintptr_t fs_base, uintptr_t gs_base) {
     require(winand_guest_thread_state_current() == state, "current state changed unexpectedly");
     require(state->guest_fs_base == fs_base, "guest FS base did not update");
     require(state->guest_gs_base == gs_base, "guest GS base did not update");
+    require(state->bionic_tcb == reinterpret_cast<void*>(fs_base),
+            "Bionic TCB pointer did not follow guest FS base");
     require(winand_guest_thread_state_fs_generation() == 1, "guest FS generation mismatch");
     require(winand_guest_thread_state_gs_generation() == 1, "guest GS generation mismatch");
 

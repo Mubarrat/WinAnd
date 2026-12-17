@@ -3,6 +3,9 @@
 #include "libc/sys/mman.h"
 #include "libc/tls.h"
 #include "libc/unistd.h"
+#include "libc/errno.h"
+#include "libc/guest_code_identity.h"
+#include "libc/sys/sendfile.h"
 
 #include <Windows.h>
 #include <array>
@@ -42,6 +45,105 @@ void require_rejected(F&& operation) {
         return;
     }
     ::ExitProcess(3);
+}
+
+uint8_t* make_dynamic_executable_shadow(uint8_t* source, size_t length);
+
+void guest_segment_base_operations_use_guest_thread_state() {
+    auto* state = winand_guest_thread_state_current();
+    require(state != nullptr);
+    const auto original_fs = state->guest_fs_base;
+    const auto original_gs = state->guest_gs_base;
+    const auto fs_generation = state->guest_fs_generation;
+    const auto gs_generation = state->guest_gs_generation;
+    constexpr uintptr_t first_fs = 0x0000000123456000;
+    constexpr uintptr_t second_fs = 0x0000000234567000;
+    constexpr uintptr_t first_gs = 0x0000000345678000;
+    constexpr uintptr_t second_gs = 0x0000000456789000;
+    winand_set_guest_fs_base(first_fs);
+    winand_set_guest_gs_base(first_gs);
+
+    constexpr std::array<uint8_t, 6> read_fs_code{
+        0xf3, 0x48, 0x0f, 0xae, 0xc0, 0xc3};
+    constexpr std::array<uint8_t, 6> read_gs_code{
+        0xf3, 0x48, 0x0f, 0xae, 0xc8, 0xc3};
+    constexpr std::array<uint8_t, 9> read_fs32_code{
+        0xf3, 0x41, 0x0f, 0xae, 0xc0, 0x44, 0x89, 0xc0, 0xc3};
+    constexpr std::array<uint8_t, 9> read_gs32_code{
+        0xf3, 0x41, 0x0f, 0xae, 0xc8, 0x44, 0x89, 0xc0, 0xc3};
+    constexpr std::array<uint8_t, 9> write_fs_code{
+        0xf9, 0xf3, 0x48, 0x0f, 0xae, 0xd7, 0x9c, 0x58, 0xc3};
+    constexpr std::array<uint8_t, 9> write_fs32_code{
+        0x41, 0x89, 0xf8, 0xf3, 0x41, 0x0f, 0xae, 0xd0, 0xc3};
+    constexpr std::array<uint8_t, 9> write_gs32_code{
+        0x41, 0x89, 0xf8, 0xf3, 0x41, 0x0f, 0xae, 0xd8, 0xc3};
+    constexpr std::array<uint8_t, 6> write_gs_code{
+        0xf3, 0x48, 0x0f, 0xae, 0xdf, 0xc3};
+    const auto translate = [](const auto& code) {
+        auto* source = static_cast<uint8_t*>(::VirtualAlloc(nullptr, code.size(),
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        require(source != nullptr);
+        std::memcpy(source, code.data(), code.size());
+        return make_dynamic_executable_shadow(source, code.size());
+    };
+    using ReadBase = uintptr_t (__attribute__((sysv_abi)) *)();
+    using ReadBase32 = uint32_t (__attribute__((sysv_abi)) *)();
+    using WriteFsBase = uintptr_t (__attribute__((sysv_abi)) *)(uintptr_t);
+    using WriteBase32 = void (__attribute__((sysv_abi)) *)(uintptr_t);
+    using WriteGsBase = void (__attribute__((sysv_abi)) *)(uintptr_t);
+    auto* read_fs_shadow = translate(read_fs_code);
+    auto* read_gs_shadow = translate(read_gs_code);
+    auto* read_fs32_shadow = translate(read_fs32_code);
+    auto* read_gs32_shadow = translate(read_gs32_code);
+    auto* write_fs_shadow = translate(write_fs_code);
+    auto* write_fs32_shadow = translate(write_fs32_code);
+    auto* write_gs32_shadow = translate(write_gs32_code);
+    auto* write_gs_shadow = translate(write_gs_code);
+    const auto read_fs = reinterpret_cast<ReadBase>(read_fs_shadow);
+    const auto read_gs = reinterpret_cast<ReadBase>(read_gs_shadow);
+    const auto read_fs32 = reinterpret_cast<ReadBase32>(read_fs32_shadow);
+    const auto read_gs32 = reinterpret_cast<ReadBase32>(read_gs32_shadow);
+    const auto write_fs = reinterpret_cast<WriteFsBase>(write_fs_shadow);
+    const auto write_fs32 = reinterpret_cast<WriteBase32>(write_fs32_shadow);
+    const auto write_gs32 = reinterpret_cast<WriteBase32>(write_gs32_shadow);
+    const auto write_gs = reinterpret_cast<WriteGsBase>(write_gs_shadow);
+    const auto actual_fs = read_fs();
+    const auto actual_gs = read_gs();
+    const auto actual_fs32 = read_fs32();
+    const auto actual_gs32 = read_gs32();
+    if (actual_fs != first_fs || actual_gs != first_gs ||
+        actual_fs32 != static_cast<uint32_t>(first_fs) ||
+        actual_gs32 != static_cast<uint32_t>(first_gs)) {
+        std::fprintf(stderr, "guest base reads: FS=%llx GS=%llx FS32=%x GS32=%x\n",
+            static_cast<unsigned long long>(actual_fs),
+            static_cast<unsigned long long>(actual_gs), actual_fs32, actual_gs32);
+        require(false);
+    }
+    const auto flags = write_fs(second_fs);
+    require((flags & 1) != 0 && state->guest_fs_base == second_fs &&
+            state->guest_fs_generation == fs_generation + 2);
+    write_fs32(uint64_t{0x1234567889abcdef});
+    require(state->guest_fs_base == 0x89abcdef &&
+            state->guest_fs_generation == fs_generation + 3);
+    write_gs(second_gs);
+    require(state->guest_gs_base == second_gs &&
+            state->guest_gs_generation == gs_generation + 2);
+    write_gs32(uint64_t{0x12345678fedcba98});
+    require(state->guest_gs_base == 0xfedcba98 &&
+            state->guest_gs_generation == gs_generation + 3);
+    require(winand_guest_thread_state_peek() == state &&
+            GetCurrentThreadId() == state->host_tid);
+
+    winand_set_guest_fs_base(original_fs);
+    winand_set_guest_gs_base(original_gs);
+    ::VirtualFree(read_fs_shadow, 0, MEM_RELEASE);
+    ::VirtualFree(read_gs_shadow, 0, MEM_RELEASE);
+    ::VirtualFree(read_fs32_shadow, 0, MEM_RELEASE);
+    ::VirtualFree(read_gs32_shadow, 0, MEM_RELEASE);
+    ::VirtualFree(write_fs_shadow, 0, MEM_RELEASE);
+    ::VirtualFree(write_fs32_shadow, 0, MEM_RELEASE);
+    ::VirtualFree(write_gs32_shadow, 0, MEM_RELEASE);
+    ::VirtualFree(write_gs_shadow, 0, MEM_RELEASE);
 }
 
 uint8_t* make_dynamic_executable_shadow(uint8_t* source, size_t length) {
@@ -196,6 +298,20 @@ void translates_other_read_only_absolute_tls_operations_without_resizing() {
 }
 
 void rejects_unsupported_guest_operations_before_publishing_bytes() {
+    constexpr std::array<uint8_t, 6> branch_into_instruction{
+        0xeb, 0x01, 0x48, 0x89, 0xc0, 0xc3};
+    require_rejected([&] {
+        (void)winand::guest::TranslatePublishedGuestCode(
+            branch_into_instruction, test_teb_tls_displacement);
+    });
+
+    constexpr std::array<uint8_t, 5> cross_range_branch{
+        0xe9, 0x10, 0x00, 0x00, 0x00};
+    require_rejected([&] {
+        (void)winand::guest::TranslatePublishedGuestCode(
+            cross_range_branch, test_teb_tls_displacement);
+    });
+
     constexpr std::array<uint8_t, 9> unaligned_fs_slot{
         0x64, 0x48, 0x8b, 0x04, 0x25, 0x51, 0x00, 0x00, 0x00};
     require_rejected([&] {
@@ -205,10 +321,10 @@ void rejects_unsupported_guest_operations_before_publishing_bytes() {
 
     constexpr std::array<uint8_t, 5> indexed_gs_access{
         0x65, 0x48, 0x8b, 0x04, 0x08};
-    require_rejected([&] {
-        (void)winand::guest::TranslatePublishedGuestCode(
-            indexed_gs_access, test_teb_tls_displacement);
-    });
+    const auto translated_indexed_gs = winand::guest::TranslatePublishedGuestCode(
+        indexed_gs_access, test_teb_tls_displacement);
+    require(translated_indexed_gs.shadow_instructions.size() == 1 &&
+        translated_indexed_gs.shadow_instructions[0].compute_effective_address);
 
     constexpr std::array<uint8_t, 9> fs_store{
         0x64, 0x48, 0x89, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00};
@@ -230,9 +346,22 @@ void rejects_unsupported_guest_operations_before_publishing_bytes() {
     });
 
     constexpr std::array<uint8_t, 5> write_fs_base{0xf3, 0x48, 0x0f, 0xae, 0xd0};
+    const auto translated_write_fs_base = winand::guest::TranslatePublishedGuestCode(
+        write_fs_base, test_teb_tls_displacement);
+    require(translated_write_fs_base.shadow_instructions.size() == 1 &&
+            translated_write_fs_base.shadow_instructions[0].operation == 12 &&
+            translated_write_fs_base.bytes[0] == 0xe9);
+
+    constexpr std::array<uint8_t, 4> short_read_fs_base{0xf3, 0x0f, 0xae, 0xc0};
     require_rejected([&] {
         (void)winand::guest::TranslatePublishedGuestCode(
-            write_fs_base, test_teb_tls_displacement);
+            short_read_fs_base, test_teb_tls_displacement);
+    });
+
+    constexpr std::array<uint8_t, 5> write_fs_base_rsp{0xf3, 0x48, 0x0f, 0xae, 0xd4};
+    require_rejected([&] {
+        (void)winand::guest::TranslatePublishedGuestCode(
+            write_fs_base_rsp, test_teb_tls_displacement);
     });
 
     constexpr std::array<uint8_t, 3> swapgs{0x0f, 0x01, 0xf8};
@@ -282,6 +411,35 @@ void lowers_supported_guest_gs_operations_to_shadow_thunks() {
     require(stored.shadow_instructions.size() == 1 &&
         stored.shadow_instructions[0].operation == 3 &&
         stored.shadow_instructions[0].register_index == 0);
+
+    constexpr std::array<uint8_t, 7> gs_indexed_load{
+        0x65, 0x48, 0x8b, 0x44, 0x48, 0x08, 0xc3};
+    const auto indexed_load = winand::guest::TranslatePublishedGuestCode(
+        gs_indexed_load, test_teb_tls_displacement);
+    require(indexed_load.shadow_instructions.size() == 1 &&
+        indexed_load.shadow_instructions[0].operation == 2 &&
+        indexed_load.shadow_instructions[0].base_register == 0 &&
+        indexed_load.shadow_instructions[0].index_register == 1 &&
+        indexed_load.shadow_instructions[0].scale == 2 &&
+        indexed_load.shadow_instructions[0].displacement == 8 &&
+        indexed_load.shadow_instructions[0].compute_effective_address);
+
+    constexpr std::array<uint8_t, 7> gs_indexed_store{
+        0x65, 0x4c, 0x89, 0x44, 0x48, 0x08, 0xc3};
+    const auto indexed_store = winand::guest::TranslatePublishedGuestCode(
+        gs_indexed_store, test_teb_tls_displacement);
+    require(indexed_store.shadow_instructions.size() == 1 &&
+        indexed_store.shadow_instructions[0].operation == 3 &&
+        indexed_store.shadow_instructions[0].register_index == 8 &&
+        indexed_store.shadow_instructions[0].compute_effective_address);
+
+    constexpr std::array<uint8_t, 7> fs_indexed_load{
+        0x64, 0x48, 0x8b, 0x44, 0x48, 0x08, 0xc3};
+    const auto fs_indexed = winand::guest::TranslatePublishedGuestCode(
+        fs_indexed_load, test_teb_tls_displacement);
+    require(fs_indexed.shadow_instructions.size() == 1 &&
+        fs_indexed.shadow_instructions[0].uses_guest_fs_base &&
+        fs_indexed.shadow_instructions[0].compute_effective_address);
 
     constexpr std::array<uint8_t, 9> gs_load_dword{
         0x65, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0, 0xc3};
@@ -352,6 +510,97 @@ void lowers_supported_guest_gs_operations_to_shadow_thunks() {
 void executes_dynamic_guest_gs_shadow_thunks() {
     const auto previous_gs = winand_guest_gs_base();
     uint64_t guest_word = 5;
+    winand_set_guest_gs_base(reinterpret_cast<uintptr_t>(&guest_word));
+
+    std::array<uint64_t, 4> indexed_guest_words{0x11, 0x22, 0x33, 0x44};
+    winand_set_guest_gs_base(reinterpret_cast<uintptr_t>(indexed_guest_words.data()));
+    constexpr std::array<uint8_t, 13> indexed_load_code{
+        0x48, 0x89, 0xc8,             // mov rax, rcx (base offset)
+        0x48, 0x89, 0xd1,             // mov rcx, rdx (index)
+        0x65, 0x48, 0x8b, 0x44, 0x48, 0x08, // mov rax, gs:[rax+rcx*2+8]
+        0xc3};
+    auto* indexed_load_function = static_cast<uint8_t*>(::VirtualAlloc(nullptr,
+        indexed_load_code.size(), MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    require(indexed_load_function != nullptr);
+    std::memcpy(indexed_load_function, indexed_load_code.data(), indexed_load_code.size());
+    indexed_load_function = make_dynamic_executable_shadow(
+        indexed_load_function, indexed_load_code.size());
+    using IndexedLoadFunction = uint64_t (*)(uint64_t, uint64_t);
+    require(reinterpret_cast<IndexedLoadFunction>(indexed_load_function)(0, 4) ==
+            indexed_guest_words[2]);
+    ::VirtualFree(indexed_load_function, 0, MEM_RELEASE);
+
+    constexpr std::array<uint8_t, 20> indexed_load_flags_code{
+        0xf9,                         // stc
+        0x48, 0x89, 0xc8,             // mov rax, rcx (base offset)
+        0x48, 0x89, 0xd1,             // mov rcx, rdx (index)
+        0x65, 0x48, 0x8b, 0x44, 0x48, 0x08, // mov rax, gs:[rax+rcx*2+8]
+        0x0f, 0x92, 0xc0,             // setb al
+        0x0f, 0xb6, 0xc0,             // movzx eax, al
+        0xc3};
+    auto* indexed_load_flags_function = static_cast<uint8_t*>(::VirtualAlloc(nullptr,
+        indexed_load_flags_code.size(), MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    require(indexed_load_flags_function != nullptr);
+    std::memcpy(indexed_load_flags_function, indexed_load_flags_code.data(),
+                indexed_load_flags_code.size());
+    indexed_load_flags_function = make_dynamic_executable_shadow(
+        indexed_load_flags_function, indexed_load_flags_code.size());
+    require(reinterpret_cast<IndexedLoadFunction>(indexed_load_flags_function)(0, 4) == 1);
+    ::VirtualFree(indexed_load_flags_function, 0, MEM_RELEASE);
+
+    constexpr std::array<uint8_t, 13> indexed_store_code{
+        0x48, 0x89, 0xc8,             // mov rax, rcx (base offset)
+        0x48, 0x89, 0xd1,             // mov rcx, rdx (index)
+        0x65, 0x4c, 0x89, 0x44, 0x48, 0x08, // mov gs:[rax+rcx*2+8], r8
+        0xc3};
+    auto* indexed_store_function = static_cast<uint8_t*>(::VirtualAlloc(nullptr,
+        indexed_store_code.size(), MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    require(indexed_store_function != nullptr);
+    std::memcpy(indexed_store_function, indexed_store_code.data(), indexed_store_code.size());
+    indexed_store_function = make_dynamic_executable_shadow(
+        indexed_store_function, indexed_store_code.size());
+    using IndexedStoreFunction = void (*)(uint64_t, uint64_t, uint64_t);
+    reinterpret_cast<IndexedStoreFunction>(indexed_store_function)(
+        0, 4, 0x123456789abcdef0ull);
+    require(indexed_guest_words[2] == 0x123456789abcdef0ull);
+    ::VirtualFree(indexed_store_function, 0, MEM_RELEASE);
+
+    const auto previous_fs = winand_guest_thread_state_current()->guest_fs_base;
+    winand_set_guest_fs_base(reinterpret_cast<uintptr_t>(indexed_guest_words.data()));
+    constexpr std::array<uint8_t, 13> indexed_fs_load_code{
+        0x48, 0x89, 0xc8,             // mov rax, rcx (base offset)
+        0x48, 0x89, 0xd1,             // mov rcx, rdx (index)
+        0x64, 0x48, 0x8b, 0x44, 0x48, 0x08, // mov rax, fs:[rax+rcx*2+8]
+        0xc3};
+    auto* indexed_fs_load_function = static_cast<uint8_t*>(::VirtualAlloc(nullptr,
+        indexed_fs_load_code.size(), MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    require(indexed_fs_load_function != nullptr);
+    std::memcpy(indexed_fs_load_function, indexed_fs_load_code.data(),
+                indexed_fs_load_code.size());
+    indexed_fs_load_function = make_dynamic_executable_shadow(
+        indexed_fs_load_function, indexed_fs_load_code.size());
+    require(reinterpret_cast<IndexedLoadFunction>(indexed_fs_load_function)(0, 4) ==
+            indexed_guest_words[2]);
+    ::VirtualFree(indexed_fs_load_function, 0, MEM_RELEASE);
+
+    constexpr std::array<uint8_t, 13> indexed_fs_store_code{
+        0x48, 0x89, 0xc8,             // mov rax, rcx (base offset)
+        0x48, 0x89, 0xd1,             // mov rcx, rdx (index)
+        0x64, 0x4c, 0x89, 0x44, 0x48, 0x08, // mov fs:[rax+rcx*2+8], r8
+        0xc3};
+    auto* indexed_fs_store_function = static_cast<uint8_t*>(::VirtualAlloc(nullptr,
+        indexed_fs_store_code.size(), MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    require(indexed_fs_store_function != nullptr);
+    std::memcpy(indexed_fs_store_function, indexed_fs_store_code.data(),
+                indexed_fs_store_code.size());
+    indexed_fs_store_function = make_dynamic_executable_shadow(
+        indexed_fs_store_function, indexed_fs_store_code.size());
+    reinterpret_cast<IndexedStoreFunction>(indexed_fs_store_function)(
+        0, 4, 0xfeedfacecafebeefull);
+    require(indexed_guest_words[2] == 0xfeedfacecafebeefull);
+    ::VirtualFree(indexed_fs_store_function, 0, MEM_RELEASE);
+    winand_set_guest_fs_base(previous_fs);
+
     winand_set_guest_gs_base(reinterpret_cast<uintptr_t>(&guest_word));
 
     constexpr std::array<uint8_t, 16> test_code{
@@ -654,7 +903,7 @@ void publication_translates_shared_alias_before_exposure() {
 
     constexpr std::array<uint8_t, 19> unsupported_after_supported{
         0x64, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00,
-        0x65, 0x48, 0x8b, 0x04, 0x08, 0x90, 0x90, 0x90, 0x90, 0xc3};
+        0x65, 0x48, 0x8b, 0x24, 0x08, 0x90, 0x90, 0x90, 0x90, 0xc3};
     std::copy(unsupported_after_supported.begin(), unsupported_after_supported.end(), writable);
     winand_guest_jit_set_translator(
         winand::guest::TranslatePublishedGuestCodeToShadow);
@@ -663,18 +912,19 @@ void publication_translates_shared_alias_before_exposure() {
     require(executable[0] == 0x64 && executable[9] == 0x65);
     require(winand_guest_jit_query(executable, unsupported_after_supported.size(), &identity) == -1);
 
-    // A partial invalidation is rejected while any other range in the shared
-    // object remains published. After whole-object retirement, adjacent ranges
-    // can be republished with distinct generations.
+    // Invalidation is range-scoped: a non-overlapping range advances the
+    // mapping epoch without retiring the still-current published bytes.
     writable[1] = 0xc3;
     winand_guest_jit_set_translator(
         winand::guest::TranslatePublishedGuestCodeToShadow);
     require(winand_guest_jit_publish(executable + 1, 1) != 0);
-    require(winand_guest_jit_invalidate(executable, 1) == 0);
+    require(winand_guest_jit_invalidate(executable, 1) != 0);
     winand_guest_code_identity first_identity{};
     winand_guest_code_identity second_identity{};
     require(winand_guest_jit_query(executable, 1, &first_identity) == -1);
     require(winand_guest_jit_query(executable + 1, 1, &second_identity) == 0);
+    require(winand_guest_jit_invalidate(executable + 1, 1) != 0);
+    require(winand_guest_jit_query(executable + 1, 1, &second_identity) == -1);
     require(winand_guest_jit_invalidate(executable, 2) != 0);
     require(winand_guest_jit_query(executable, 1, &first_identity) == -1);
     require(winand_guest_jit_query(executable + 1, 1, &second_identity) == -1);
@@ -695,6 +945,84 @@ void publication_translates_shared_alias_before_exposure() {
     require(munmap(executable, mapping_size) == 0);
     require(close(fd) == 0);
     winand_set_guest_gs_base(previous_gs);
+}
+
+void file_writes_invalidate_published_code_before_mutation() {
+    constexpr size_t mapping_size = 4096;
+    constexpr std::array<uint8_t, 1> source{0xc3};
+    const int fd = memfd_create("wuge-file-write-invalidation", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, mapping_size) == 0);
+    auto* writable = static_cast<uint8_t*>(mmap(nullptr, mapping_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<uint8_t*>(mmap(nullptr, mapping_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && executable != MAP_FAILED);
+    writable[0] = source[0];
+
+    winand_guest_code_identity identity{};
+    winand_guest_code_lease lease{};
+    const auto publish = [&] {
+        winand_guest_jit_set_translator(
+            winand::guest::TranslatePublishedGuestCodeToShadow);
+        const auto generation = winand_guest_jit_publish(executable, source.size());
+        winand_guest_jit_set_translator(nullptr);
+        require(generation != 0);
+        require(winand_guest_jit_query(executable, source.size(), &identity) == 0);
+    };
+    const auto acquire = [&] {
+        require(winand_guest_jit_acquire(executable, source.size(), &identity, &lease) == 0);
+    };
+
+    publish();
+    acquire();
+    const uint8_t replacement = 0x90;
+    require(pwrite64(fd, &replacement, sizeof(replacement), 0) == -1 && errno == 16);
+    require(winand_guest_jit_query(executable, source.size(), &identity) == 0);
+    winand_guest_jit_release(&lease);
+
+    require(pwrite64(fd, &replacement, sizeof(replacement), 0) == 1);
+    require(writable[0] == replacement);
+    require(winand_guest_jit_query(executable, source.size(), &identity) == -1);
+
+    const int source_fd = memfd_create("wuge-sendfile-source", MFD_CLOEXEC);
+    require(source_fd >= 0 && ftruncate(source_fd, mapping_size) == 0);
+    require(pwrite64(source_fd, source.data(), source.size(), 0) ==
+            static_cast<int64_t>(source.size()));
+    publish();
+    acquire();
+    int64_t source_offset = 0;
+    require(sendfile64(fd, source_fd, &source_offset, source.size()) == -1 && errno == 16);
+    require(winand_guest_jit_query(executable, source.size(), &identity) == 0);
+    winand_guest_jit_release(&lease);
+
+    source_offset = 0;
+    require(sendfile64(fd, source_fd, &source_offset, source.size()) ==
+            static_cast<int64_t>(source.size()));
+    require(winand_guest_jit_query(executable, source.size(), &identity) == -1);
+    require(close(source_fd) == 0);
+
+    publish();
+    acquire();
+    require(lseek64(fd, 0, SEEK_SET) == 0);
+    require(write(fd, source.data(), source.size()) == -1 && errno == 16);
+    require(winand_guest_jit_query(executable, source.size(), &identity) == 0);
+    winand_guest_jit_release(&lease);
+
+    require(lseek64(fd, 0, SEEK_SET) == 0);
+    require(write(fd, source.data(), source.size()) == 1);
+    require(winand_guest_jit_query(executable, source.size(), &identity) == -1);
+
+    publish();
+    acquire();
+    require(ftruncate(fd, 0) == -1 && errno == 16);
+    require(winand_guest_jit_query(executable, source.size(), &identity) == 0);
+    winand_guest_jit_release(&lease);
+
+    require(ftruncate(fd, 0) == 0);
+    require(winand_guest_jit_query(executable, source.size(), &identity) == -1);
+    require(munmap(executable, mapping_size) == 0);
+    require(munmap(writable, mapping_size) == 0);
+    require(close(fd) == 0);
 }
 
 void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
@@ -749,19 +1077,19 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
         reinterpret_cast<GuestGetPid>(late_executable_alias)) == getpid());
     winand_guest_jit_set_translator(nullptr);
 
-    // The current alias protector reopens writable views at object scope.
-    // Reject a method-sized invalidation while other code in the same object
-    // remains published, then retire the complete published page.
-    require(winand_guest_jit_invalidate(executable + second_method_offset,
-                                       code.size()) == 0);
+    // Invalidate one method while preserving its neighbor in the same
+    // published allocation. The shared page remains sealed until the neighbor
+    // is retired as well.
     winand_guest_code_identity first_identity{};
     winand_guest_code_identity second_identity{};
     winand_guest_code_identity identity{};
     require(winand_guest_jit_query(executable, code.size(), &first_identity) == 0);
+    require(winand_guest_jit_invalidate(executable + second_method_offset,
+                                       code.size()) != 0);
+    require(winand_guest_jit_query(executable, code.size(), &first_identity) == 0);
     require(winand_guest_jit_query(executable + second_method_offset,
-                                   code.size(), &second_identity) == 0);
-    require(run_guest_getpid(executable) == getpid() &&
-            run_guest_getpid(executable + second_method_offset) == getpid());
+                                   code.size(), &second_identity) == -1);
+    require(run_guest_getpid(executable) == getpid());
     require(winand_guest_jit_invalidate(executable, page_size) != 0);
     require(winand_guest_jit_query(executable, code.size(), &first_identity) == -1);
     require(winand_guest_jit_query(executable + second_method_offset,
@@ -779,9 +1107,20 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
     require(winand_guest_jit_query(executable, code.size() * 2, &combined_identity) == 0 &&
             combined_identity.object_generation == second_generation);
 
-    // A one-byte invalidation may not reopen the writable alias while the
-    // rest of the translated page remains published.
-    require(winand_guest_jit_invalidate(executable + second_method_offset + 6, 1) == 0);
+    // A one-byte invalidation removes the method range containing that byte;
+    // the neighboring method remains dispatchable through its original shadow.
+    require(winand_guest_jit_invalidate(executable + second_method_offset + 6, 1) != 0);
+    require(winand_guest_jit_query(executable, code.size(), &first_identity) == 0);
+    require(winand_guest_jit_query(executable + second_method_offset,
+                                   code.size(), &second_identity) == -1);
+    require(run_guest_getpid(executable) == getpid());
+    require(winand_guest_jit_invalidate(executable, page_size) != 0);
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeToShadow);
+    second_generation = winand_guest_jit_publish(executable, page_size);
+    winand_guest_jit_set_translator(nullptr);
+    require(second_generation != 0);
+    require(winand_guest_jit_query(executable, code.size() * 2, &combined_identity) == 0);
     // A late executable view reuses the immutable shadow backing translation.
     winand_guest_jit_set_translator(
         winand::guest::TranslatePublishedGuestCodeToShadow);
@@ -844,11 +1183,13 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
     require(run_guest_getpid(mixed_generation_mprotect_alias +
                              second_method_offset) == getpid());
 
-    // A method-sized invalidation cannot expose a page that still contains
-    // another published method for writes.
-    require(winand_guest_jit_invalidate(executable, code.size()) == 0);
-    require(run_guest_getpid(executable) == getpid() &&
-            run_guest_getpid(executable + second_method_offset) == getpid());
+    // The first method is retired independently while the second remains
+    // valid, even though both occupy one backing object.
+    require(winand_guest_jit_invalidate(executable, code.size()) != 0);
+    require(winand_guest_jit_query(executable, code.size(), &first_identity) == -1);
+    require(winand_guest_jit_query(executable + second_method_offset,
+                                   code.size(), &second_identity) == 0);
+    require(run_guest_getpid(executable + second_method_offset) == getpid());
     require(winand_guest_jit_invalidate(executable, page_size) != 0);
     require(winand_guest_jit_query(executable, code.size(), &first_identity) == -1);
     require(winand_guest_jit_query(executable + second_method_offset,
@@ -873,9 +1214,11 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
     require(first_identity.object_generation == second_identity.object_generation);
 
     require(winand_guest_jit_invalidate(executable + second_method_offset,
-                                        code.size()) == 0);
+                                        code.size()) != 0);
     require(winand_guest_jit_query(executable + second_method_offset,
-                                   code.size(), &identity) == 0);
+                                   code.size(), &identity) == -1);
+    require(winand_guest_jit_query(executable, replacement.size(),
+                                   &first_identity) == 0);
     require(winand_guest_jit_invalidate(executable, page_size) != 0);
     require(winand_guest_jit_query(executable + second_method_offset,
                                    code.size(), &identity) == -1);
@@ -1013,6 +1356,7 @@ void invoke_published_guest_code_holds_lease_until_return() {
 int main() {
     try {
         publication_cache_tracks_translated_instruction_prefix();
+        guest_segment_base_operations_use_guest_thread_state();
         translates_exact_art_thread_load_without_shifting_code();
         relocates_pc_relative_data_references_for_shadow_code();
         translates_other_read_only_absolute_tls_operations_without_resizing();
@@ -1022,6 +1366,7 @@ int main() {
         dynamic_syscalls_are_rewritten_and_reported_to_the_publication_layer();
         translated_instruction_reads_current_windows_thread_slot();
         publication_translates_shared_alias_before_exposure();
+        file_writes_invalidate_published_code_before_mutation();
         published_dynamic_syscall_uses_the_guest_syscall_gateway();
         invoke_published_guest_code_holds_lease_until_return();
     } catch (const std::exception& error) {

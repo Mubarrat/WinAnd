@@ -49,6 +49,7 @@ public:
         // placeholder bound to 0x1480 + anchor_index*8 at load; index/slot
         // offsets are unused (0) for anchor patches.
         bool anchor = false;
+        bool segment_base = false;
         unsigned anchor_offset = 0;
         unsigned index_offset, slot_offset;
         std::array<unsigned char, 15> expected{};

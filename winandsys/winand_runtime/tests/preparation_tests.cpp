@@ -320,8 +320,24 @@ void CheckPreparation(wchar_t **argv) {
 
         const auto host_segment_base=root/"host-segment-base.so";
         BuildElf(host_segment_base,clang,linker,false,false,false,true);
-        Require(Run(native_prep,{L"aot-plan",host_segment_base.wstring(),L"--objdump",decoder.wstring()})!=0,
-                "Native AOT preparation accepted guest WRFSBASE code that can alter the Windows host FS base");
+        Require(Run(native_prep,{L"aot-plan",host_segment_base.wstring(),L"--objdump",decoder.wstring()})==0,
+                "Native AOT preparation failed to translate guest WRFSBASE into guest-owned state");
+        const auto segment_base_plan=Read(host_segment_base.wstring()+L".winand-tls.bin");
+        Require(segment_base_plan.starts_with("WATLS003") && segment_base_plan.size()>=112+117,
+                "Native AOT preparation omitted its segment-base translation record");
+        const auto segment_base_count=static_cast<uint32_t>(
+            static_cast<unsigned char>(segment_base_plan[8]) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(segment_base_plan[9]))<<8) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(segment_base_plan[10]))<<16) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(segment_base_plan[11]))<<24));
+        bool has_segment_base_record=false;
+        for(uint32_t index=0;index<segment_base_count;++index){
+            const auto flags=static_cast<unsigned char>(segment_base_plan[112+
+                static_cast<size_t>(index)*117+116]);
+            has_segment_base_record |= (flags&0x02)!=0;
+        }
+        Require(has_segment_base_record,
+                "Native AOT segment-base translation record was not tagged for load-time validation");
 
         Require(Run(native_prep,{L"fips-plan",library.wstring()})==0,
                 "Native binary FIPS preparation failed");

@@ -18,6 +18,7 @@
 #include "libc/vfs/mapping.h"
 #include "libc/errno.h"
 #include "libc/tls.h"
+#include "libc/link.h"
 #include "winand/mapped_image.h"
 #include "winand/guest_syscall.h"
 
@@ -86,7 +87,11 @@ struct PublishedCodeRange {
 struct ShadowCode {
     void* address = nullptr;
     size_t length = 0;
-    ~ShadowCode() { if (address) VirtualFree(address, 0, MEM_RELEASE); }
+    bool pc_registered = false;
+    ~ShadowCode() {
+        if (pc_registered) winand_unregister_guest_shadow_range(address, length);
+        if (address) VirtualFree(address, 0, MEM_RELEASE);
+    }
 };
 
 class CodeExecutionGate {
@@ -120,6 +125,12 @@ public:
         return owner;
     }
 
+    bool close_if_idle() noexcept {
+        uint64_t expected = 0;
+        return state_.compare_exchange_strong(expected, closed_bit,
+            std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+
     void reopen() noexcept {
         state_.store(0, std::memory_order_release);
         state_.notify_all();
@@ -134,9 +145,13 @@ private:
 struct ActiveCodeExecution {
     ActiveCodeExecution(std::shared_ptr<CodeExecutionGate> value,
                         uintptr_t guest, size_t range_length,
-                        std::shared_ptr<ShadowCode> shadow_owner, void* shadow_entry)
+                        std::shared_ptr<ShadowCode> shadow_owner, void* shadow_entry,
+                        uint64_t object, uint64_t backing_offset,
+                        uint64_t source_generation)
         : gate(std::move(value)), guest_begin(guest), length(range_length),
-          shadow(std::move(shadow_owner)), shadow_begin(shadow_entry) {}
+          shadow(std::move(shadow_owner)), shadow_begin(shadow_entry),
+          source_object_id(object), source_backing_offset(backing_offset),
+          source_generation(source_generation), owner_thread(::GetCurrentThreadId()) {}
     ~ActiveCodeExecution() { if (active) gate->release(); }
 
     std::shared_ptr<CodeExecutionGate> gate;
@@ -144,14 +159,25 @@ struct ActiveCodeExecution {
     size_t length;
     std::shared_ptr<ShadowCode> shadow;
     void* shadow_begin;
+    uint64_t source_object_id;
+    uint64_t source_backing_offset;
+    uint64_t source_generation;
+    DWORD owner_thread;
+    ActiveCodeExecution* previous_active = nullptr;
+    bool entered = false;
     bool active = false;
 };
 
+thread_local ActiveCodeExecution* active_guest_code_execution = nullptr;
+
 class CodeExecutionGatePause {
 public:
-    explicit CodeExecutionGatePause(std::shared_ptr<CodeExecutionGate> gate)
-        : gate_(std::move(gate)), owner_(gate_->close_and_wait()) {}
+    explicit CodeExecutionGatePause(std::shared_ptr<CodeExecutionGate> gate,
+                                    bool wait_for_executions = true)
+        : gate_(std::move(gate)), owner_(wait_for_executions
+              ? gate_->close_and_wait() : gate_->close_if_idle()) {}
     ~CodeExecutionGatePause() { if (owner_) gate_->reopen(); }
+    bool acquired() const noexcept { return owner_; }
 
     CodeExecutionGatePause(const CodeExecutionGatePause&) = delete;
     CodeExecutionGatePause& operator=(const CodeExecutionGatePause&) = delete;
@@ -237,7 +263,6 @@ LONG CALLBACK HandleDynamicGuestSyscall(EXCEPTION_POINTERS* exception) {
     const auto result = winand_guest_raw_syscall(
         static_cast<int64_t>(cpu.Rax), cpu.Rdi, cpu.Rsi, cpu.Rdx,
         cpu.R10, cpu.R8, cpu.R9);
-    winand_reinstall_guest_fs();
     cpu.Rax = static_cast<uint64_t>(result);
     cpu.Rip += 2;
     cpu.Rcx = cpu.Rip;
@@ -550,46 +575,31 @@ DWORD readonly_protection(DWORD protection) {
     }
 }
 
-bool restore_sealed_writes(Mapping& mapping) {
-    bool restored = true;
-    for (auto it = mapping.sealed_write_ranges.begin();
-         it != mapping.sealed_write_ranges.end();) {
-        const auto sealed_begin = reinterpret_cast<uintptr_t>(it->address);
-        const auto sealed_end = sealed_begin + it->length;
-        auto cursor = sealed_begin;
-        bool range_restored = true;
-        while (cursor < sealed_end) {
-            const auto offset = static_cast<size_t>(cursor - mapping.region.start);
-            int guest_protection = PROT_NONE;
-            if (!guest_protection_at(mapping, offset, guest_protection)) {
-                range_restored = false;
+bool restore_sealed_write_range(Mapping& mapping, const SealedProtection& sealed) {
+    const auto sealed_begin = reinterpret_cast<uintptr_t>(sealed.address);
+    if (sealed.length > UINTPTR_MAX - sealed_begin) return false;
+    const auto sealed_end = sealed_begin + sealed.length;
+    auto cursor = sealed_begin;
+    while (cursor < sealed_end) {
+        const auto offset = static_cast<size_t>(cursor - mapping.region.start);
+        int guest_protection = PROT_NONE;
+        if (!guest_protection_at(mapping, offset, guest_protection)) return false;
+        size_t segment_end = mapping.length;
+        for (const auto& range : mapping.guest_protections) {
+            if (range.begin <= offset && offset < range.end) {
+                segment_end = range.end;
                 break;
             }
-            size_t segment_end = mapping.length;
-            for (const auto& range : mapping.guest_protections) {
-                if (range.begin <= offset && offset < range.end) {
-                    segment_end = range.end;
-                    break;
-                }
-            }
-            const auto next = (std::min)(sealed_end,
-                mapping.region.start + segment_end);
-            DWORD ignored = 0;
-            if (next <= cursor || !VirtualProtect(reinterpret_cast<void*>(cursor),
-                    next - cursor, page_protection(guest_protection, mapping.copy), &ignored)) {
-                range_restored = false;
-                break;
-            }
-            cursor = next;
         }
-        if (range_restored) {
-            it = mapping.sealed_write_ranges.erase(it);
-        } else {
-            restored = false;
-            ++it;
-        }
+        const auto next = (std::min)(sealed_end,
+            mapping.region.start + segment_end);
+        DWORD ignored = 0;
+        if (next <= cursor || !VirtualProtect(reinterpret_cast<void*>(cursor),
+                next - cursor, page_protection(guest_protection, mapping.copy), &ignored))
+            return false;
+        cursor = next;
     }
-    return restored;
+    return true;
 }
 
 const SYSTEM_INFO& system_info();
@@ -601,7 +611,14 @@ bool seal_object_writable_aliases(uint64_t object_id, uint64_t backing_start,
         return false;
     const uint64_t backing_end = backing_start + backing_length;
     const uint64_t page_size = system_info().dwPageSize;
+    std::vector<std::pair<Mapping*, size_t>> prior_seal_counts;
     try {
+        prior_seal_counts.reserve(mappings.size());
+        for (auto& [base, mapping] : mappings) {
+            (void)base;
+            if (mapping.jit_backing_object == object_id)
+                prior_seal_counts.emplace_back(&mapping, mapping.sealed_write_ranges.size());
+        }
         for (auto& [base, mapping] : mappings) {
             (void)base;
             if (mapping.jit_backing_object != object_id) continue;
@@ -658,39 +675,75 @@ bool seal_object_writable_aliases(uint64_t object_id, uint64_t backing_start,
     }
 
 rollback:
-    for (auto& [base, mapping] : mappings) {
-        (void)base;
-        if (mapping.jit_backing_object == object_id)
-            (void)restore_sealed_writes(mapping);
+    for (const auto& [mapping, prior_count] : prior_seal_counts) {
+        while (mapping->sealed_write_ranges.size() > prior_count) {
+            if (!restore_sealed_write_range(
+                    *mapping, mapping->sealed_write_ranges.back()))
+                break;
+            mapping->sealed_write_ranges.pop_back();
+        }
     }
     return false;
 }
 
 bool restore_object_writable_aliases(uint64_t object_id) {
-    // Never reopen writable aliases while any translated code in the object
-    // remains published, even if a caller missed its range preflight. A later
-    // range-scoped implementation must prove that no retained code shares any
-    // page whose write permission it restores.
     const auto published = published_code_ranges.find(object_id);
-    if (published != published_code_ranges.end() && !published->second.empty())
-        return false;
     bool restored = true;
     for (auto& [base, mapping] : mappings) {
         (void)base;
-        if (mapping.jit_backing_object == object_id && !restore_sealed_writes(mapping))
-            restored = false;
+        if (mapping.jit_backing_object != object_id) continue;
+        for (auto it = mapping.sealed_write_ranges.begin();
+             it != mapping.sealed_write_ranges.end();) {
+            const auto address = reinterpret_cast<uintptr_t>(it->address);
+            if (address < mapping.region.start || address - mapping.region.start > mapping.length ||
+                it->length > mapping.length - (address - mapping.region.start)) {
+                restored = false;
+                ++it;
+                continue;
+            }
+            const uint64_t displacement = static_cast<uint64_t>(address - mapping.region.start);
+            if (mapping.jit_backing_offset > UINT64_MAX - displacement) {
+                restored = false;
+                ++it;
+                continue;
+            }
+            const uint64_t begin = mapping.jit_backing_offset + displacement;
+            if (it->length > UINT64_MAX - begin) {
+                restored = false;
+                ++it;
+                continue;
+            }
+            const uint64_t end = begin + it->length;
+            const bool retains_published_bytes = published != published_code_ranges.end() &&
+                std::ranges::any_of(published->second, [begin, end](
+                    const PublishedCodeRange& range) {
+                        return range.begin < end && begin < range.end;
+                    });
+            if (retains_published_bytes) {
+                ++it;
+                continue;
+            }
+            if (restore_sealed_write_range(mapping, *it))
+                it = mapping.sealed_write_ranges.erase(it);
+            else {
+                restored = false;
+                ++it;
+            }
+        }
     }
     return restored;
 }
 
-bool object_is_published(uint64_t object_id) {
-    for (const auto& [base, mapping] : mappings) {
-        (void)base;
-        if (mapping.jit_backing_object == object_id && mapping.executable &&
-            mapping.jit_published)
-            return true;
-    }
-    return false;
+bool object_range_overlaps_published(uint64_t object_id, uint64_t begin,
+                                     uint64_t length) {
+    if (!object_id || !length || length > UINT64_MAX - begin) return false;
+    const auto found = published_code_ranges.find(object_id);
+    if (found == published_code_ranges.end()) return false;
+    const uint64_t end = begin + length;
+    return std::ranges::any_of(found->second, [begin, end](
+        const PublishedCodeRange& range) {
+            return range.begin < end && begin < range.end;
+        });
 }
 
 bool object_range_is_published(uint64_t object_id, uint64_t begin, uint64_t length,
@@ -729,20 +782,6 @@ bool object_range_is_fully_published(uint64_t object_id, uint64_t begin, uint64_
         covered_until = (std::min)(end, range->end);
     }
     return covered_until == end;
-}
-
-bool object_has_published_bytes_outside_range(uint64_t object_id, uint64_t begin,
-                                              uint64_t length) {
-    if (!object_id || !length || length >
-        (std::numeric_limits<uint64_t>::max)() - begin)
-        return true;
-    const auto ranges = published_code_ranges.find(object_id);
-    if (ranges == published_code_ranges.end()) return false;
-    const uint64_t end = begin + length;
-    return std::any_of(ranges->second.begin(), ranges->second.end(),
-        [begin, end](const PublishedCodeRange& range) {
-            return range.begin < begin || range.end > end;
-        });
 }
 
 uint64_t object_range_generation(uint64_t object_id, uint64_t begin, uint64_t length) {
@@ -847,14 +886,16 @@ bool mapping_backing_range(const Mapping& mapping, uintptr_t start, size_t lengt
 }
 
 uint64_t advance_object_generation_for_range(uint64_t object_id, uint64_t invalidated_begin,
-                                             uint64_t invalidated_length) {
+                                             uint64_t invalidated_length,
+                                             bool wait_for_executions = true) {
     if (!object_id || invalidated_length >
         (std::numeric_limits<uint64_t>::max)() - invalidated_begin)
         return fail(22), 0;
 
     auto execution_gate = execution_gate_locked(object_id);
     if (!execution_gate) return fail(12), 0;
-    CodeExecutionGatePause execution_pause(std::move(execution_gate));
+    CodeExecutionGatePause execution_pause(std::move(execution_gate), wait_for_executions);
+    if (!execution_pause.acquired()) return fail(16), 0;
 
     auto ranges_it = published_code_ranges.find(object_id);
     if (ranges_it == published_code_ranges.end()) {
@@ -1386,10 +1427,6 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
             return map_failure(22);
 
         if (existing->second.jit_backing_object) {
-            if (object_has_published_bytes_outside_range(
-                    existing->second.jit_backing_object,
-                    static_cast<uint64_t>(offset), rounded))
-                return map_failure(16);
             if (!advance_object_generation_for_range(
                     existing->second.jit_backing_object,
                     static_cast<uint64_t>(offset), rounded))
@@ -1565,7 +1602,8 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         }
     }
     initialize_exec_generation(mapping);
-    if ((protection & PROT_WRITE) && object_is_published(mapping.jit_backing_object)) {
+    if ((protection & PROT_WRITE) && object_range_overlaps_published(
+            mapping.jit_backing_object, mapping.jit_backing_offset, mapping.length)) {
         release(mapping);
         close_mapping_file(mapping);
         return map_failure(13);
@@ -1841,8 +1879,7 @@ int mprotect(void* address, size_t length, int protection) {
     const bool was_guest_executable = guest_range_has_execute(*mapping, start, rounded);
     const bool will_be_executable = (protection & PROT_EXEC) != 0;
     bool generation_invalidated = false;
-    if (was_guest_executable && !(protection & PROT_EXEC) && mapping->executable &&
-        object_is_published(mapping->jit_backing_object)) {
+    if (was_guest_executable && !(protection & PROT_EXEC) && mapping->executable) {
         // Removing guest execute permission withdraws the published generation
         // before the requested host protection is applied. This also keeps a
         // write upgrade from reopening aliases while stale code remains valid.
@@ -1850,20 +1887,21 @@ int mprotect(void* address, size_t length, int protection) {
             uint64_t backing_start = 0;
             if (!mapping_backing_range(*mapping, start, rounded, backing_start))
                 return fail(75);
-            if (object_has_published_bytes_outside_range(
-                    mapping->jit_backing_object, backing_start, rounded))
-                return fail(16);
-            if (!advance_object_generation_for_range(mapping->jit_backing_object,
-                                                      backing_start, rounded))
-                return fail(errno ? errno : 75);
-            if (!restore_object_writable_aliases(mapping->jit_backing_object))
-                return fail(13);
+            if (object_range_overlaps_published(mapping->jit_backing_object,
+                                                backing_start, rounded)) {
+                if (!advance_object_generation_for_range(mapping->jit_backing_object,
+                                                          backing_start, rounded))
+                    return fail(errno ? errno : 75);
+                if (!restore_object_writable_aliases(mapping->jit_backing_object))
+                    return fail(13);
+                generation_invalidated = true;
+            }
         } else {
             auto* mutable_mapping = const_cast<Mapping*>(mapping);
             bump_exec_generation(*mutable_mapping);
             mutable_mapping->jit_published = false;
+            generation_invalidated = true;
         }
-        generation_invalidated = true;
     }
     if (protection & PROT_WRITE) {
         for (const auto& sealed : mapping->sealed_write_ranges) {
@@ -1872,8 +1910,20 @@ int mprotect(void* address, size_t length, int protection) {
             if (start < sealed_end && sealed_start < end) return fail(13);
         }
     }
-    if ((protection & PROT_WRITE) &&
-        object_is_published(mapping->jit_backing_object)) return fail(13);
+    if (protection & PROT_WRITE) {
+        uint64_t backing_start = 0;
+        if (!mapping_backing_range(*mapping, start, rounded, backing_start))
+            return fail(75);
+        const uint64_t page_size = system_info().dwPageSize;
+        const uint64_t page_mask = page_size - 1;
+        const uint64_t page_begin = backing_start & ~page_mask;
+        const uint64_t request_end = backing_start + rounded;
+        if (request_end > UINT64_MAX - page_mask) return fail(75);
+        const uint64_t page_end = (request_end + page_mask) & ~page_mask;
+        if (object_range_overlaps_published(mapping->jit_backing_object,
+                                            page_begin, page_end - page_begin))
+            return fail(13);
+    }
     if (((protection & PROT_READ) && !mapping->readable) ||
         ((protection & PROT_WRITE) && !mapping->writable) ||
         ((protection & PROT_EXEC) && !mapping->executable)) return fail(13);
@@ -1955,14 +2005,14 @@ int msync(void* address, size_t length, int flags) {
             uint64_t backing_start = 0;
             if (!mapping_backing_range(*mapping, start, rounded, backing_start))
                 return fail(75);
-            if (object_has_published_bytes_outside_range(
-                    mapping->jit_backing_object, backing_start, rounded))
-                return fail(16);
-            if (!advance_object_generation_for_range(mapping->jit_backing_object,
-                                                      backing_start, rounded))
-                return fail(errno ? errno : 75);
-            if (!restore_object_writable_aliases(mapping->jit_backing_object))
-                return fail(13);
+            if (object_range_overlaps_published(mapping->jit_backing_object,
+                                                backing_start, rounded)) {
+                if (!advance_object_generation_for_range(mapping->jit_backing_object,
+                                                          backing_start, rounded))
+                    return fail(errno ? errno : 75);
+                if (!restore_object_writable_aliases(mapping->jit_backing_object))
+                    return fail(13);
+            }
         } else {
             auto* mutable_mapping = const_cast<Mapping*>(mapping);
             bump_exec_generation(*mutable_mapping);
@@ -2014,14 +2064,14 @@ int madvise(void* address, size_t length, int advice) {
             uint64_t backing_start = 0;
             if (!mapping_backing_range(*mapping, start, rounded, backing_start))
                 return fail(75);
-            if (object_has_published_bytes_outside_range(
-                    mapping->jit_backing_object, backing_start, rounded))
-                return fail(16);
-            if (!advance_object_generation_for_range(mapping->jit_backing_object,
-                                                      backing_start, rounded))
-                return fail(errno ? errno : 75);
-            if (!restore_object_writable_aliases(mapping->jit_backing_object))
-                return fail(13);
+            if (object_range_overlaps_published(mapping->jit_backing_object,
+                                                backing_start, rounded)) {
+                if (!advance_object_generation_for_range(mapping->jit_backing_object,
+                                                          backing_start, rounded))
+                    return fail(errno ? errno : 75);
+                if (!restore_object_writable_aliases(mapping->jit_backing_object))
+                    return fail(13);
+            }
         } else {
             auto* mutable_mapping = const_cast<Mapping*>(mapping);
             bump_exec_generation(*mutable_mapping);
@@ -2067,6 +2117,67 @@ int set_residency_lock(const void* address, size_t length, bool lock_pages) {
 } // namespace
 
 namespace bionic::vfs {
+
+MappedFileMutationGuard::MappedFileMutationGuard(HANDLE file) noexcept {
+    try {
+        lock_ = std::unique_lock<std::mutex>(::mapping_mutex);
+        if (!file || file == INVALID_HANDLE_VALUE || GetFileType(file) != FILE_TYPE_DISK)
+            return;
+
+        BY_HANDLE_FILE_INFORMATION identity{};
+        if (!GetFileInformationByHandle(file, &identity)) {
+            error_ = ::memory_error(GetLastError());
+            return;
+        }
+        const uint64_t device = identity.dwVolumeSerialNumber;
+        const uint64_t inode = (static_cast<uint64_t>(identity.nFileIndexHigh) << 32) |
+                               identity.nFileIndexLow;
+        if (!device || !inode) {
+            error_ = 95;
+            return;
+        }
+
+        std::vector<uint64_t> objects;
+        for (const auto& [address, mapping] : ::mappings) {
+            static_cast<void>(address);
+            if (mapping.region.device != device || mapping.region.inode != inode ||
+                !mapping.jit_backing_object)
+                continue;
+            const auto ranges = ::published_code_ranges.find(mapping.jit_backing_object);
+            if (ranges == ::published_code_ranges.end() || ranges->second.empty()) continue;
+            if (std::ranges::find(objects, mapping.jit_backing_object) == objects.end())
+                objects.push_back(mapping.jit_backing_object);
+        }
+
+        for (const uint64_t object_id : objects) {
+            const auto ranges = ::published_code_ranges.find(object_id);
+            if (ranges == ::published_code_ranges.end() || ranges->second.empty()) continue;
+            const uint64_t begin = ranges->second.front().begin;
+            const uint64_t end = ranges->second.back().end;
+            if (end <= begin || !::advance_object_generation_for_range(
+                    object_id, begin, end - begin, false)) {
+                error_ = errno ? errno : 16;
+                return;
+            }
+            if (!::restore_object_writable_aliases(object_id)) {
+                error_ = 13;
+                return;
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        error_ = 12;
+    } catch (...) {
+        error_ = 5;
+    }
+}
+
+MappedFileMutationGuard::~MappedFileMutationGuard() = default;
+
+MappedFileMutationGuard::operator bool() const noexcept {
+    return lock_.owns_lock() && error_ == 0;
+}
+
+int MappedFileMutationGuard::error() const noexcept { return error_; }
 
 bool defer_mapped_file_truncate(HANDLE file, int64_t length) {
     if (!file || file == INVALID_HANDLE_VALUE || length < 0) return false;
@@ -2379,6 +2490,12 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
     if (!FlushInstructionCache(GetCurrentProcess(), shadow->address, shadow_length))
         return rollback(memory_error(GetLastError()));
 
+    if (winand_register_guest_shadow_range(shadow->address, shadow_length, start,
+            mapping.jit_backing_object, mapping.jit_backing_object ? backing_start : 0,
+            mapping.jit_backing_object ? publication_generation : 0) != 0)
+        return rollback(12);
+    shadow->pc_registered = true;
+
     if (apply_final_protection) {
         DWORD ignored = 0;
         if (!VirtualProtect(reinterpret_cast<void*>(start), length,
@@ -2536,14 +2653,6 @@ extern "C" BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t le
             (std::numeric_limits<uint64_t>::max)() - displacement)
         return fail(75), 0;
     const uint64_t backing_begin = source->jit_backing_offset + displacement;
-    // VirtualProtect is page-granular and the current alias bookkeeping seals
-    // ranges for a complete backing object. Reopening those aliases while any
-    // other published range remains would expose unrelated code to writes.
-    // Until range-scoped invalidation can prove that reopened pages contain no
-    // retained published bytes, fail closed unless this retires the object.
-    if (object_has_published_bytes_outside_range(source->jit_backing_object,
-                                                  backing_begin, length))
-        return fail(16), 0;
     const auto generation = advance_object_generation_for_range(
         source->jit_backing_object, backing_begin, length);
     if (!generation) return 0;
@@ -2635,7 +2744,8 @@ extern "C" BIONIC_API int winand_guest_jit_acquire(const void* code, size_t leng
     auto* shadow_entry = static_cast<unsigned char*>(published.shadow->address) +
         published.shadow_offset + (backing_offset - published.begin);
     std::unique_ptr<ActiveCodeExecution> active(new (std::nothrow)
-        ActiveCodeExecution(gate, start, length, published.shadow, shadow_entry));
+        ActiveCodeExecution(gate, start, length, published.shadow, shadow_entry,
+            mapping->jit_backing_object, backing_offset, range_generation));
     if (!active) return fail(12);
     if (!gate->acquire()) return fail(11);
 
@@ -2647,6 +2757,11 @@ extern "C" BIONIC_API int winand_guest_jit_acquire(const void* code, size_t leng
 extern "C" BIONIC_API void winand_guest_jit_release(winand_guest_code_lease* lease) {
     if (!lease || !lease->opaque) return;
     auto* active = static_cast<ActiveCodeExecution*>(lease->opaque);
+    if (active->entered &&
+        (active->owner_thread != ::GetCurrentThreadId() ||
+         active_guest_code_execution != active))
+        return;
+    if (active->entered) active_guest_code_execution = active->previous_active;
     lease->opaque = nullptr;
     delete active;
 }
@@ -2654,12 +2769,38 @@ extern "C" BIONIC_API void winand_guest_jit_release(winand_guest_code_lease* lea
 extern "C" BIONIC_API void* winand_guest_jit_lease_entry(
         const winand_guest_code_lease* lease, const void* guest_entry) {
     if (!lease || !lease->opaque || !guest_entry) return nullptr;
-    const auto* active = static_cast<const ActiveCodeExecution*>(lease->opaque);
+    auto* active = static_cast<ActiveCodeExecution*>(lease->opaque);
+    if (active->owner_thread != ::GetCurrentThreadId()) return nullptr;
     const auto entry = reinterpret_cast<uintptr_t>(guest_entry);
     if (entry < active->guest_begin || entry - active->guest_begin >= active->length)
         return nullptr;
+    if (active->entered && active_guest_code_execution != active) return nullptr;
+    if (!active->entered) {
+        active->previous_active = active_guest_code_execution;
+        active_guest_code_execution = active;
+        active->entered = true;
+    }
     return static_cast<unsigned char*>(active->shadow_begin) +
         (entry - active->guest_begin);
+}
+
+extern "C" BIONIC_API bool winand_guest_jit_active_shadow_location(
+        uintptr_t translated_pc, uintptr_t* guest_pc, uint64_t* source_object_id,
+        uint64_t* source_backing_offset, uint64_t* source_generation,
+        uintptr_t* translated_offset) {
+    const auto* active = active_guest_code_execution;
+    if (!active || !active->entered) return false;
+    const auto begin = reinterpret_cast<uintptr_t>(active->shadow_begin);
+    if (translated_pc < begin || translated_pc - begin >= active->length) return false;
+    const auto offset = translated_pc - begin;
+    if (guest_pc) *guest_pc = active->guest_begin + offset;
+    if (source_object_id) *source_object_id = active->source_object_id;
+    if (source_backing_offset)
+        *source_backing_offset = active->source_object_id
+            ? active->source_backing_offset + offset : 0;
+    if (source_generation) *source_generation = active->source_generation;
+    if (translated_offset) *translated_offset = offset;
+    return true;
 }
 
 extern "C" BIONIC_API uint64_t winand_guest_jit_track_alias(void* code, size_t length,

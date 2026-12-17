@@ -1165,6 +1165,26 @@ void anonymous_mapping_preserves_per_range_protections_when_trimmed_and_grown() 
     require(munmap(grown, 3 * page) == 0);
 }
 
+void anonymous_mremap_rejects_unreadable_source_ranges() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const auto page = static_cast<size_t>(info.dwPageSize);
+    auto* memory = static_cast<unsigned char*>(
+        mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(memory != MAP_FAILED);
+    require(mprotect(memory + page, page, PROT_NONE) == 0);
+
+    errno = 0;
+    const auto moved = mremap(memory, 2 * page, 3 * page, MREMAP_MAYMOVE);
+    const int remap_error = errno;
+    require(moved == MAP_FAILED && remap_error == 95);
+
+    require(mprotect(memory + page, page, PROT_READ | PROT_WRITE) == 0);
+    memory[0] = 19;
+    require(memory[0] == 19 && munmap(memory, 2 * page) == 0);
+}
+
 void private_file_mapping_survives_close_and_preserves_file_contents() {
     // Arrange
     const int fd = open("/proc/self/exe", O_RDONLY);
@@ -3223,6 +3243,7 @@ void run_vfs_io_tests() {
     anonymous_mapping_tracks_guest_page_protections();
     anonymous_mapping_can_unmap_a_prefix_and_keep_the_tail();
     anonymous_mapping_preserves_per_range_protections_when_trimmed_and_grown();
+    anonymous_mremap_rejects_unreadable_source_ranges();
     mapping_residency_reports_locked_pages();
     memory_advice_zeroes_only_the_selected_anonymous_pages();
     guest_memfd_supports_dual_writable_and_executable_views();

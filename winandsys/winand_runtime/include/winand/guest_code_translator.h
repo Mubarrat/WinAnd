@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <span>
 #include <vector>
+#include "export.h"
 
 namespace winand::guest {
 
@@ -16,6 +17,12 @@ struct DynamicShadowInstruction final {
     uint32_t immediate = 0;
     uint8_t operation = 0;
     uint8_t register_index = 0;
+    uint8_t operand_width = 0;
+    uint8_t base_register = 0xff;
+    uint8_t index_register = 0xff;
+    uint8_t scale = 1;
+    bool uses_guest_fs_base = false;
+    bool compute_effective_address = false;
 };
 
 struct DynamicTranslation final {
@@ -26,11 +33,15 @@ struct DynamicTranslation final {
 };
 
 // Translate read-only FS memory operations whose absolute displacement lies
-// within a mirrored Bionic TLS slot (0 through 88), and the currently supported
+// within a mirrored Bionic TLS slot (0 through 88), selected based/indexed FS
+// MOV operations through guest_fs_base, and the currently supported
 // absolute GS test/compare, immediate/register store, qword/dword load, locked
-// dword compare-exchange, and indirect-call forms through WUGE shadow thunks.
-// SYSCALL is replaced with UD2 and recorded for the shared guest syscall
-// gateway. Unsupported segment forms fail closed.
+// dword compare-exchange, and indirect-call forms. 32/64-bit GS MOV operations
+// with 64-bit base/index/scale addressing use the guest GS base through WUGE
+// shadow thunks.
+// The four RDFSBASE/WRFSBASE/RDGSBASE/WRGSBASE instructions use the shared
+// guest-state thunk emitter. SYSCALL is replaced with UD2 and recorded for
+// the shared guest syscall gateway. Unsupported segment forms fail closed.
 DynamicTranslation TranslatePublishedGuestCode(std::span<const uint8_t> code,
                                                 GuestFsSlotResolver resolve_slot,
                                                 uint64_t guest_base = 0,
@@ -41,5 +52,11 @@ DynamicTranslation TranslatePublishedGuestCode(std::span<const uint8_t> code,
 // a private shadow buffer. It never modifies guest source bytes.
 int TranslatePublishedGuestCodeToShadow(void* guest_code, void* shadow_buffer,
                                        size_t length) noexcept;
+
+// Execute a statically loaded ELF function through the same WUGE translator
+// used for published dynamic guest code. The caller holds the owning image.
+int BIONIC_CALL DispatchStaticGuestCallback(const void* guest_entry,
+                                           size_t code_size,
+                                           void* argument) noexcept;
 
 } // namespace winand::guest

@@ -51,11 +51,23 @@ the Linux-host `dex2oat` for provenance and manual tooling; WinAnd's Windows
 first-launch ODEX path invokes Android's target `dex2oat64` from the staged
 system image.
 
-WUGE currently translates selected dynamic FS/GS instruction forms and syscall
-traps. Stock ART's dual-mapped JIT writes are not observed by WUGE, and no
+WUGE currently translates selected dynamic FS/GS instruction forms, prepared
+ELF/OAT FS/GS sites, and syscall traps. Dynamic and AOT paths share the thunk
+emitter for guest `RDFSBASE`, `WRFSBASE`, `RDGSBASE`, and `WRGSBASE` operations.
+The dynamic translator handles 32-bit and 64-bit FS/GS `MOV` register loads and
+stores with base/index/scale addressing. Non-absolute FS forms use
+`guest_fs_base`; absolute mirrored Bionic TLS slots use their dedicated
+mapping. Supported absolute GS forms are also translated.
+Stock ART's dual-mapped JIT writes are not observed by WUGE, and no
 generation-aware ART dispatch or GC/stack-map integration exists. ART JIT
 requests fail explicitly; compiled ODEX execution is not verified, so the
 interpreter remains the available execution path.
+
+Regular-file writes through Bionic VFS (`write`, `pwrite`, `sendfile`,
+`ftruncate`, EOF-extending `fallocate`, and `open(O_TRUNC)`) retire matching
+published code before modifying the file. They fail with `EBUSY` while a code
+execution lease is active. Host writes outside WinAnd and other file mutation
+paths remain outside this boundary.
 
 Guest executable mappings made through Bionic `mmap`/`mprotect` are
 non-executable in the Windows process. An execute transition requires the
@@ -69,8 +81,9 @@ The native C++ executable exposes `aot-plan` and `fips-plan`. AOSP staging runs
 these operations for every x86-64 shared library before publishing the staged
 tree. They write packed binary sidecars only:
 
-- `.winand-tls.bin` (`WATLS002`) contains source, translated-image, and payload
-  hashes plus fixed-width FS/GS instruction and thunk records.
+- `.winand-tls.bin` (`WATLS003`; `WATLS002` remains readable) contains source,
+  translated-image, and payload hashes plus fixed-width FS/GS memory and
+  guest segment-base instruction records.
 - `.winand-syscalls.bin` (`WASYSP01`) contains source and translated-image
   hashes plus standalone and fused syscall records. A matching `.winand-syscalls.elf`
   is written only when syscall sites exist.
@@ -226,10 +239,10 @@ from GUI-subsystem packaged executables.
 
 Keep the generated sidecars beside their original libraries and regenerate
 them when the libraries change. Fused syscalls use direct-call bridges;
-standalone sites keep `ud2` and VEH dispatch. The runtime selects WRFSBASE only
-when CPUID and a guarded `SwitchToThread()` round-trip pass. Otherwise it binds
-the prepared FS thunks. GS always uses prepared AOT thunks with VEH recovery.
-`winand doctor --json` reports `fs_mode` and `syscall_mode` for each runtime.
+standalone sites keep `ud2` and VEH dispatch. Guest FS and GS accesses use
+prepared thunks backed by per-thread guest state while preserving Windows FS
+and GS. `winand doctor --json` reports `fs_mode=guest_state_thunks` and
+`syscall_mode` for each runtime.
 See the [design and limitations](../docs/design/1-AOT-Translation.md).
 
 Native AOT staging skips AOSP copies of `libc.so`, `libm.so`, `libdl.so`,
@@ -238,7 +251,7 @@ resolves these names through `libbionic-win.dll`, so it never maps those guest
 ELFs. This includes the AOSP bootstrap `libc.so` operations such as
 `movl %fs:0x4(%rbx), %eax`. Other unsupported indexed `%fs` operations still
 fail preparation with the library, ELF address, and instruction bytes. A
-non-WRFSBASE AOT/VEH fallback for those forms remains unimplemented.
+thunk translation for those indexed forms remains unimplemented.
 
 CTest registers the C++ native preparation suite when Clang, LLD, and LLVM
 objdump are available. The suite checks binary AOT and FIPS plans, rejects a

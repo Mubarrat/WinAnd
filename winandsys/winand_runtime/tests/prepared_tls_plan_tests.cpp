@@ -103,6 +103,16 @@ void parses_anchor_plan_and_binds_translated_syscall_image() {
     require(parsed.syscall_sites == std::vector<uint64_t>{0x3000});
 }
 
+void parses_segment_base_anchor_flag() {
+    Fixture<117> fixture;
+    fixture.plan[112 + 116] = 0x03;
+    put_hash(fixture.plan, 80, std::span<const char>(fixture.plan).subspan(112));
+    const auto parsed = winand::runtime::ParsePackedTlsPlan(
+        fixture.plan, fixture.original, fixture.translated);
+    require(parsed.patches.size() == 1 && parsed.patches[0].anchor &&
+            parsed.patches[0].segment_base && parsed.patches[0].fs);
+}
+
 void parses_legacy_tls_record_without_anchor_fields() {
     Fixture<115> fixture;
     const auto parsed = winand::runtime::ParsePackedTlsPlan(
@@ -176,6 +186,7 @@ void rejects_missing_or_unexpected_translated_syscall_images() {
 int main() {
     try {
         parses_anchor_plan_and_binds_translated_syscall_image();
+        parses_segment_base_anchor_flag();
         parses_legacy_tls_record_without_anchor_fields();
         rejects_stale_hashes_truncated_payload_and_malformed_anchor_records();
         rejects_missing_or_unexpected_translated_syscall_images();

@@ -19,9 +19,9 @@ struct winand_guest_thread_state {
     std::uintptr_t guest_fs_base = 0;
     std::uintptr_t guest_gs_base = 0;
 
-    // Bumped on every guest FS/GS base change (arch_prctl SET_FS/SET_GS,
-    // RDFSBASE/WRFSBASE/RDGSBASE/WRGSBASE paths). Translated traces cache a
-    // base together with its generation and must re-read on mismatch.
+    // Bumped by guest-base setters and translated guest RDFSBASE/WRFSBASE/
+    // RDGSBASE/WRGSBASE instructions. Any trace cache must re-read after a
+    // generation mismatch.
     std::uint64_t guest_fs_generation = 0;
     std::uint64_t guest_gs_generation = 0;
 

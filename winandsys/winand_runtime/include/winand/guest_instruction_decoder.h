@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -10,6 +11,14 @@
 namespace winand::guest {
 
 enum class SegmentRegister : uint8_t { fs, gs };
+enum class GuestSegmentBaseOperation : uint8_t {
+    none,
+    read_fs,
+    write_fs,
+    read_gs,
+    write_gs,
+    swap_gs
+};
 
 struct SegmentMemoryAccess {
     SegmentRegister segment;
@@ -22,6 +31,16 @@ struct SegmentMemoryAccess {
     uint8_t displacement_offset;
     uint8_t displacement_size;
     uint8_t segment_prefix_offset;
+    uint8_t address_width_bits = 64;
+    // Register operands for the common MOV r64/r32 <-> segment:[effective-address]
+    // form. 0xff means that the corresponding register is absent.
+    uint8_t base_register = 0xff;
+    uint8_t index_register = 0xff;
+    uint8_t scale = 1;
+    bool instruction_pointer_relative = false;
+    uint8_t data_register = 0xff;
+    uint16_t data_register_size_bits = 0;
+    bool plain_move = false;
 };
 
 struct PcRelativeReference {
@@ -47,6 +66,9 @@ struct DecodedInstruction {
     // Instructions that read or change the host FS/GS base directly must not
     // pass through as ordinary guest code on Windows.
     bool is_segment_base_instruction = false;
+    GuestSegmentBaseOperation segment_base_operation = GuestSegmentBaseOperation::none;
+    uint8_t segment_base_register = 0;
+    uint8_t segment_base_width = 0;
     std::vector<SegmentMemoryAccess> segment_accesses;
     std::vector<PcRelativeReference> pc_relative_references;
     std::optional<uint64_t> direct_control_flow_target;
@@ -62,6 +84,13 @@ public:
 // best-effort resynchronization is performed.
 std::vector<DecodedInstruction> DecodeGuestCode(std::span<const uint8_t> bytes,
                                                 uint64_t guest_base);
+
+// Validate that every direct control-flow target stays inside this decoded
+// range and lands on an instruction boundary. Cross-range targets require a
+// generation-aware dispatcher link and are rejected by this range validator.
+void ValidateGuestControlFlowTargets(
+    std::span<const DecodedInstruction> instructions, uint64_t guest_base,
+    size_t code_size);
 
 // Decode one complete instruction record. Rejects a byte span that contains
 // zero or multiple instructions; useful for validating externally supplied

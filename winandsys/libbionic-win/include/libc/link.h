@@ -46,13 +46,35 @@ BIONIC_API int winand_describe_guest_address(uintptr_t pc, char* buffer, size_t 
 // munmap/mremap, and MADV_DONTNEED zero-fill of executable pages.
 BIONIC_API uint64_t winand_guest_exec_generation(const void* address);
 BIONIC_API uint64_t winand_guest_exec_range_generation(const void* address, size_t length);
-// WUGE shadow-PC reconstruction: ELF-loader thunks implement one guest
-// instruction each at host addresses the guest never sees. Registering a
-// thunk range lets fault reporting/unwind map a shadow PC back to the guest
-// site. winand_guest_pc_for_shadow returns false outside registered thunks.
+// WUGE shadow-PC reconstruction. Thunks map to their single guest instruction;
+// immutable translated ranges map linearly to their guest source range.
+// winand_guest_pc_for_shadow resolves either kind of translated PC.
 BIONIC_API int winand_register_guest_thunk_range(const void* begin, size_t size,
                                                  uintptr_t guest_pc);
 BIONIC_API void winand_unregister_guest_thunk_range(const void* begin, size_t size);
+// Register an immutable translated-code range while its owning shadow is
+// alive. Guest PCs are reconstructed linearly; the source identity and
+// generation let runtime metadata consumers reject stale locations.
+BIONIC_API int winand_register_guest_shadow_range(const void* translated_begin,
+    size_t size, uintptr_t guest_begin, uint64_t source_object_id,
+    uint64_t source_backing_offset, uint64_t source_generation);
+BIONIC_API void winand_unregister_guest_shadow_range(const void* translated_begin,
+                                                       size_t size);
+BIONIC_API bool winand_guest_shadow_location_for_pc(uintptr_t translated_pc,
+    uintptr_t* guest_pc, uint64_t* source_object_id,
+    uint64_t* source_backing_offset, uint64_t* source_generation,
+    uintptr_t* translated_offset);
+BIONIC_API bool winand_guest_jit_active_shadow_location(uintptr_t translated_pc,
+    uintptr_t* guest_pc, uint64_t* source_object_id,
+    uint64_t* source_backing_offset, uint64_t* source_generation,
+    uintptr_t* translated_offset);
+typedef int (BIONIC_CALL *winand_guest_image_callback_dispatcher)(
+    const void* guest_entry, size_t code_size, void* argument);
+BIONIC_API int winand_register_guest_image_function(
+    const void* image_base, const void* guest_entry, size_t code_size,
+    winand_guest_image_callback_dispatcher dispatcher);
+BIONIC_API int winand_dispatch_guest_image_callback(
+    const void* image_owner, const void* guest_entry, void* argument);
 BIONIC_API bool winand_guest_pc_for_shadow(uintptr_t pc, uintptr_t* guest_pc,
                                            uintptr_t* thunk_offset);
 

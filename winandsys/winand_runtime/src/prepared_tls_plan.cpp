@@ -75,10 +75,12 @@ std::vector<winand::elf::Image::PreparedTlsPatch> read_records(
         if (anchor_plan) {
             const uint8_t anchor_flags = bytes[116];
             patch.anchor = (anchor_flags & 0x01) != 0;
+            patch.segment_base = (anchor_flags & 0x02) != 0;
             patch.anchor_offset = bytes[115];
-            if ((anchor_flags & ~0x01u) ||
+            if ((anchor_flags & ~0x03u) ||
                 (patch.anchor && !patch.anchor_offset) ||
-                (!patch.anchor && patch.anchor_offset))
+                (!patch.anchor && patch.anchor_offset) ||
+                (patch.segment_base && !patch.anchor))
                 throw std::runtime_error("Invalid prepared TLS anchor record");
         }
         std::memcpy(patch.expected.data(), bytes + 21, instruction_size);

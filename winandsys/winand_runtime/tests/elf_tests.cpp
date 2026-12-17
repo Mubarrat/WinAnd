@@ -9,6 +9,7 @@
 #include "libc/link.h"
 #include "libc/tls.h"
 #include "libc/sys/ucontext.h"
+#include "winand/guest_segment_base_thunk.h"
 
 #include <Windows.h>
 #include "winand/dl_backend.h"
@@ -360,6 +361,10 @@ static void check_pthread_destructor_pins_guest_image(const winand::PackageFile&
         {
             const winand::elf::Image image(dependency.bytes());
             address = image.FindFunction("fixture_tls_destructor");
+            if (!address) throw std::runtime_error("Guest pthread destructor symbol is missing");
+            DWORD previous = 0;
+            if (!VirtualProtect(address, 1, PAGE_READONLY, &previous))
+                throw std::runtime_error("Cannot disable execution of the guest callback source");
             registered = address && !create(&key, reinterpret_cast<Destructor>(address)) && !set(key, args);
         }
         MEMORY_BASIC_INFORMATION region{};
@@ -535,7 +540,7 @@ static void check_guest_cpp_unwind(const wchar_t* fixture_path, const wchar_t* l
     using Catch = int (BIONIC_CALL *)();
     const auto run = reinterpret_cast<Catch>(fixture.FindFunction("fixture_catch_exception"));
     const winand::GuestFsScope tls;
-    if (!tls.active()) throw std::runtime_error("Unable to install the guest FS base");
+    if (!tls.active()) throw std::runtime_error("Unable to initialize guest thread state");
     const int result = run ? run() : -1;
 
     // Assert
@@ -543,14 +548,15 @@ static void check_guest_cpp_unwind(const wchar_t* fixture_path, const wchar_t* l
 }
 
 static void BIONIC_CALL clear_fs_base() {
-    __asm__ volatile("wrfsbase %0" : : "r"(uintptr_t{0}) : "memory");
+    // Legacy fixture callback retained as a callback boundary. WUGE tests must
+    // never mutate the Windows FS base to simulate guest TLS behavior.
 }
 
 static void BIONIC_CALL unexpected_stack_guard_signal(int) {
     std::terminate();
 }
 
-static void check_stack_guard_after_kernel_transition(const winand::elf::Image& module) {
+static void check_stack_guard_after_guest_callback(const winand::elf::Image& module) {
     // Arrange
     using Probe = int (BIONIC_CALL *)(void (BIONIC_CALL *)());
     const auto probe = reinterpret_cast<Probe>(module.FindFunction("fixture_stack_guard"));
@@ -566,7 +572,53 @@ static void check_stack_guard_after_kernel_transition(const winand::elf::Image& 
     const int result = probe(clear_fs_base);
 
     if (sigaction(BIONIC_SIGSEGV, &previous, nullptr) != 0 || result != 1)
-        throw std::runtime_error("Guest stack guard recovery failed after FS was cleared");
+        throw std::runtime_error("Guest stack guard changed across a native callback");
+}
+
+static std::vector<uint64_t> fixture_fs_sites(const winand::PackageFile& file,
+                                              const winand::PackageFile& dependency_file) {
+    const winand::elf::Image dependency_symbols(dependency_file.bytes());
+    const winand::elf::Image symbols(file.bytes(),
+        [&](std::string_view name) { return dependency_symbols.FindSymbol(name); },
+        [](std::string_view name) {
+            if (name != "elf_dependency.so")
+                throw std::runtime_error("Unexpected ELF fixture dependency");
+        }, {}, {}, winand::elf::Image::Initialization::immediate,
+        [&](std::string_view name) { return dependency_symbols.FindTlsSymbol(name); });
+    std::vector<uint64_t> sites;
+    const auto* function = static_cast<const unsigned char*>(
+        symbols.FindFunction("fixture_stack_guard"));
+    if (!function) throw std::runtime_error("Missing FS fixture function");
+    const auto base = reinterpret_cast<uintptr_t>(symbols.MappingBase());
+    const auto collect = [&](const unsigned char* code, size_t length) {
+        for (size_t index = 0; index + 9 <= length; ++index) {
+            const auto* instruction = code + index;
+            if (instruction[0] == 0x64 && instruction[1] == 0x48 &&
+                instruction[2] == 0x8b && instruction[3] == 0x04 &&
+                instruction[4] == 0x25)
+                sites.push_back(reinterpret_cast<uintptr_t>(instruction) - base);
+        }
+    };
+    collect(function, 64);
+    // The fixture calls its hidden stack-guard reader directly. Follow that
+    // call target to include the reader's FS access in the load-time plan.
+    const unsigned char* reader = nullptr;
+    for (size_t index = 0; index + 5 <= 64; ++index) {
+        if (function[index] != 0xe8) continue;
+        int32_t relative = 0;
+        std::memcpy(&relative, function + index + 1, sizeof(relative));
+        const auto target = reinterpret_cast<uintptr_t>(function + index + 5) + relative;
+        if (target >= base && target - base < symbols.MappingSize()) {
+            reader = reinterpret_cast<const unsigned char*>(target);
+            break;
+        }
+    }
+    if (!reader) throw std::runtime_error("Missing hidden FS fixture target");
+    collect(reader, 16);
+    std::ranges::sort(sites);
+    sites.erase(std::unique(sites.begin(), sites.end()), sites.end());
+    if (sites.size() != 3) throw std::runtime_error("Unexpected FS fixture instruction count");
+    return sites;
 }
 
 static void check_imported_dynamic_tls(const winand::elf::Image& module);
@@ -1047,7 +1099,7 @@ static void check_prepared_tls_execution(const winand::PackageFile& file) {
         const auto expected = guard();
         clear_fs_base();
         if (guard() != expected)
-            throw std::runtime_error("Prepared FS template lost guest TLS after FS reset");
+            throw std::runtime_error("Prepared FS template lost guest TLS after a callback");
     }
     // Shadow-PC: the GS thunk at image+end must map back to the GS site.
     {
@@ -1193,11 +1245,44 @@ static void check_prepared_tls_anchor_execution(const winand::PackageFile& file)
         patch.thunk_size = 26;
         return patch;
     };
-    Image::PreparedTlsPatch patches[]{make_anchor_patch("elf_gs_load_fixture", false, end),
+    const auto make_segment_base_patch = [&](const char* name, uint64_t instruction_offset,
+                                             winand::guest::GuestSegmentBaseOperation operation,
+                                             uint64_t target) {
+        const auto function = original.FindFunction(name);
+        Image::AddressInfo location{};
+        if (!function || !original.DescribeAddress(function, location))
+            throw std::runtime_error("Missing segment-base fixture");
+        Image::PreparedTlsPatch patch{};
+        patch.address = reinterpret_cast<uintptr_t>(function) -
+            reinterpret_cast<uintptr_t>(location.base) + instruction_offset;
+        patch.thunk_address = target;
+        patch.fs = false;
+        patch.anchor = true;
+        patch.segment_base = true;
+        patch.expected_size = patch.replacement_size = 5;
+        std::memcpy(patch.expected.data(),
+                    static_cast<const unsigned char*>(function) + instruction_offset, 5);
+        winand::guest::GuestSegmentBasePatch emitted{};
+        if (!winand::guest::EmitGuestSegmentBasePatch(operation, 0, 64, 5,
+                patch.address, target, 0, emitted))
+            throw std::runtime_error("Could not emit segment-base execution fixture");
+        patch.replacement = emitted.replacement;
+        patch.thunk = emitted.thunk;
+        patch.thunk_size = emitted.thunk_size;
+        patch.anchor_offset = emitted.anchor_fixup;
+        return patch;
+    };
+    Image::PreparedTlsPatch patches[]{
+        make_anchor_patch("elf_gs_load_fixture", false, end),
         make_anchor_call_patch(end + 64),
-        make_anchor_patch("elf_fs_guard_fixture", true, end + 128)};
-    const uint64_t gs_sites[]{patches[0].address, patches[1].address};
-    const uint64_t fs = patches[2].address;
+        make_segment_base_patch("elf_segment_base_roundtrip_fixture", 10,
+            winand::guest::GuestSegmentBaseOperation::write_gs, end + 128),
+        make_segment_base_patch("elf_segment_base_roundtrip_fixture", 15,
+            winand::guest::GuestSegmentBaseOperation::read_gs, end + 192),
+        make_anchor_patch("elf_fs_guard_fixture", true, end + 256)};
+    const uint64_t gs_sites[]{patches[0].address, patches[1].address,
+                              patches[2].address, patches[3].address};
+    const uint64_t fs = patches[4].address;
     const Image translated(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
         {}, {}, gs_sites, {}, {&fs, 1}, Image::SyscallEncoding::original, patches);
     const auto load = reinterpret_cast<Load>(translated.FindFunction("elf_gs_load_fixture"));
@@ -1205,6 +1290,8 @@ static void check_prepared_tls_anchor_execution(const winand::PackageFile& file)
     const auto call_target = reinterpret_cast<uintptr_t>(
         translated.FindFunction("elf_gs_call_target"));
     const auto guard = reinterpret_cast<Load>(translated.FindFunction("elf_fs_guard_fixture"));
+    const auto segment_base = reinterpret_cast<Load>(
+        translated.FindFunction("elf_segment_base_roundtrip_fixture"));
     const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
     using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
     const auto syscall = reinterpret_cast<Syscall>(GetProcAddress(bionic, "syscall"));
@@ -1215,6 +1302,15 @@ static void check_prepared_tls_anchor_execution(const winand::PackageFile& file)
             syscall(158, 0x1001, values) != 0 ||
             call() != reinterpret_cast<uintptr_t>(call) + 8 || load() != call_target)
             throw std::runtime_error("Anchor GS template did not read guest TLS");
+        auto* guest_state = winand_guest_thread_state_current();
+        const auto old_gs = guest_state->guest_gs_base;
+        const auto old_generation = winand_guest_thread_state_gs_generation();
+        constexpr uintptr_t expected_base = 0x123456789abcdef0ULL;
+        if (!segment_base || segment_base() != expected_base ||
+            guest_state->guest_gs_base != expected_base ||
+            winand_guest_thread_state_gs_generation() != old_generation + 1)
+            throw std::runtime_error("Prepared WRGSBASE/RDGSBASE did not use guest state");
+        winand_set_guest_gs_base(old_gs);
     }
     {
         const winand::GuestFsScope scope;
@@ -1223,7 +1319,7 @@ static void check_prepared_tls_anchor_execution(const winand::PackageFile& file)
         const auto expected = guard();
         clear_fs_base();
         if (guard() != expected)
-            throw std::runtime_error("Anchor FS template lost guest TLS after FS reset");
+            throw std::runtime_error("Anchor FS template lost guest TLS after a callback");
     }
 }
 
@@ -1256,7 +1352,7 @@ static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
         const auto canary = guard();
         if (!expected || !canary || reinterpret_cast<const uintptr_t*>(expected)[5] != canary)
             return 0;
-        // Force the same condition as a Windows kernel transition resetting FS.
+        // Verify the guest TLS state survives a native callback boundary.
         clear_fs_base();
         if (self() != expected || guard() != canary || extended() != canary) return 0;
         return expected;
@@ -1271,23 +1367,15 @@ static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
     if (*reinterpret_cast<const unsigned char*>(translated.FindFunction("elf_fs_guard_fixture")) != 0xe9)
         throw std::runtime_error("Guest FS load was not rewritten");
 
-    const Image direct(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
-        {}, {}, {}, {}, sites, Image::SyscallEncoding::original, {}, {}, true);
-    const auto direct_guard = reinterpret_cast<Load>(direct.FindFunction("elf_fs_guard_fixture"));
-    const auto direct_self = reinterpret_cast<Load>(direct.FindFunction("elf_fs_self_fixture"));
-    if (!direct_guard || !direct_self ||
-        *reinterpret_cast<const unsigned char*>(direct.FindFunction("elf_fs_guard_fixture")) != 0x64)
-        throw std::runtime_error("FSGSBASE mode must leave guest FS instructions unchanged");
-    if (winand_guest_fs_hardware_available()) {
-        const winand::GuestFsScope scope;
-        if (!scope.active()) throw std::runtime_error("FSGSBASE mode could not bind guest FS");
-        const auto expected = direct_self();
-        if (!expected || !direct_guard() || reinterpret_cast<const uintptr_t*>(expected)[5] != direct_guard())
-            throw std::runtime_error("Direct guest FS execution did not read Bionic TLS");
-        clear_fs_base();
-        if (direct_self() != expected || !direct_guard())
-            throw std::runtime_error("Direct guest FS execution lost TLS after FS reset");
+    bool hardware_fs_rejected = false;
+    try {
+        const Image invalid(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+            {}, {}, {}, {}, sites, Image::SyscallEncoding::original, {}, {}, true);
+    } catch (const std::runtime_error&) {
+        hardware_fs_rejected = true;
     }
+    if (!hardware_fs_rejected)
+        throw std::runtime_error("WUGE accepted hardware guest FS execution");
 }
 
 void check_fips_integrity();
@@ -1329,6 +1417,7 @@ int wmain(int argc, wchar_t** argv) {
         check_deferred_initializers(dependency_file);
         check_parallel_image_mapping(dependency_file);
         std::unique_ptr<winand::elf::Image> dependency;
+        const auto fs_sites = fixture_fs_sites(file, dependency_file);
         const winand::elf::Image module(file.bytes(),
             [&](std::string_view name) { return dependency->FindSymbol(name); },
             [&](std::string_view name) {
@@ -1336,7 +1425,8 @@ int wmain(int argc, wchar_t** argv) {
                     throw std::runtime_error("Unexpected ELF dependency");
                 dependency = std::make_unique<winand::elf::Image>(dependency_file.bytes());
             }, {}, {}, winand::elf::Image::Initialization::immediate,
-            [&](std::string_view name) { return dependency->FindTlsSymbol(name); });
+            [&](std::string_view name) { return dependency->FindTlsSymbol(name); },
+            {}, {}, {}, fs_sites);
         using Answer = int (__attribute__((sysv_abi)) *)(int, int);
         const auto answer = reinterpret_cast<Answer>(module.FindFunction("fixture_answer"));
 
@@ -1357,7 +1447,7 @@ int wmain(int argc, wchar_t** argv) {
         check_imported_dynamic_tls(module);
         check_guest_exception_bridge(module);
         check_initializers(module);
-        check_stack_guard_after_kernel_transition(module);
+        check_stack_guard_after_guest_callback(module);
         check_bundle_round_trip(file, dependency_file);
         if (argc == 7) check_guest_cpp_unwind(argv[4], argv[5], argv[6]);
     } catch (const std::exception& error) {

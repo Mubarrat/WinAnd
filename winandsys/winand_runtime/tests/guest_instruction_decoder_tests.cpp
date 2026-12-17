@@ -65,6 +65,23 @@ void decodes_rip_relative_memory_targets() {
             "RIP-relative memory target mismatch");
 }
 
+void decodes_segmented_register_indexed_mov_operands() {
+    constexpr uint64_t base = 0x20000000;
+    constexpr std::array<uint8_t, 7> code{
+        0x65, 0x48, 0x8b, 0x44, 0x48, 0x08, 0xc3};
+    const auto decoded = winand::guest::DecodeGuestCode(code, base);
+    require(decoded.size() == 2 && decoded[0].segment_accesses.size() == 1,
+            "indexed GS memory operand was not decoded");
+    const auto& access = decoded[0].segment_accesses[0];
+    require(access.segment == winand::guest::SegmentRegister::gs &&
+            access.base_register == 0 && access.index_register == 1 &&
+            access.scale == 2 && access.displacement == 8 &&
+            access.address_width_bits == 64 && access.plain_move &&
+            access.data_register == 0 && access.data_register_size_bits == 64 &&
+            access.reads && !access.writes,
+            "indexed GS MOV semantics were decoded incorrectly");
+}
+
 void rejects_invalid_and_truncated_streams() {
     constexpr std::array<uint8_t, 2> truncated{0x48, 0x8b};
     bool failed = false;
@@ -140,6 +157,42 @@ void decodes_exactly_one_translation_site() {
     require(rejected, "multiple instructions were accepted as one translation site");
 }
 
+void validates_control_flow_targets_against_instruction_boundaries() {
+    constexpr uint64_t base = 0x8000;
+    constexpr std::array<uint8_t, 6> valid_call{
+        0xe8, 0, 0, 0, 0, // call the ret at the next instruction boundary
+        0xc3};
+    const auto valid = winand::guest::DecodeGuestCode(valid_call, base);
+    winand::guest::ValidateGuestControlFlowTargets(valid, base, valid_call.size());
+
+    constexpr std::array<uint8_t, 6> target_inside_instruction{
+        0xeb, 0x01,       // jmp to byte 3, inside the following instruction
+        0x48, 0x89, 0xc0, // mov rax, rax
+        0xc3};
+    bool rejected = false;
+    try {
+        const auto decoded = winand::guest::DecodeGuestCode(
+            target_inside_instruction, base);
+        winand::guest::ValidateGuestControlFlowTargets(
+            decoded, base, target_inside_instruction.size());
+    } catch (const winand::guest::DecodeError&) {
+        rejected = true;
+    }
+    require(rejected, "branch into the middle of an instruction was accepted");
+
+    constexpr std::array<uint8_t, 5> target_outside_range{
+        0xe9, 0x10, 0, 0, 0};
+    rejected = false;
+    try {
+        const auto decoded = winand::guest::DecodeGuestCode(target_outside_range, base);
+        winand::guest::ValidateGuestControlFlowTargets(
+            decoded, base, target_outside_range.size());
+    } catch (const winand::guest::DecodeError&) {
+        rejected = true;
+    }
+    require(rejected, "cross-range direct branch without a dispatcher link was accepted");
+}
+
 void identifies_host_segment_base_instructions() {
     constexpr std::array<uint8_t, 23> code{
         0xf3, 0x48, 0x0f, 0xae, 0xc0, // rdfsbase rax
@@ -149,11 +202,25 @@ void identifies_host_segment_base_instructions() {
         0x0f, 0x01, 0xf8};             // swapgs
     const auto decoded = winand::guest::DecodeGuestCode(code, 0x4000);
     require(decoded.size() == 5, "segment-base instruction count mismatch");
-    for (const auto& instruction : decoded) {
+    constexpr std::array operations{
+        winand::guest::GuestSegmentBaseOperation::read_fs,
+        winand::guest::GuestSegmentBaseOperation::read_gs,
+        winand::guest::GuestSegmentBaseOperation::write_fs,
+        winand::guest::GuestSegmentBaseOperation::write_gs,
+        winand::guest::GuestSegmentBaseOperation::swap_gs};
+    for (size_t index = 0; index < decoded.size(); ++index) {
+        const auto& instruction = decoded[index];
         require(instruction.is_segment_base_instruction,
                 "host segment-base instruction was not identified");
         require(instruction.segment_accesses.empty(),
                 "segment-base instruction unexpectedly reported a memory operand");
+        require(instruction.segment_base_operation == operations[index],
+                "segment-base operation kind mismatch");
+        if (index < 4) {
+            require(instruction.segment_base_register == 0 &&
+                    instruction.segment_base_width == 64,
+                    "segment-base register or width mismatch");
+        }
     }
 }
 
@@ -162,10 +229,12 @@ void identifies_host_segment_base_instructions() {
 int main() {
     decodes_instruction_boundaries_and_guest_sensitive_operations();
     decodes_rip_relative_memory_targets();
+    decodes_segmented_register_indexed_mov_operands();
     rejects_invalid_and_truncated_streams();
     rejects_invalid_or_truncated_tail_after_valid_code();
     reports_guest_address_when_stream_range_overflows();
     decodes_exactly_one_translation_site();
+    validates_control_flow_targets_against_instruction_boundaries();
     identifies_host_segment_base_instructions();
     return 0;
 }

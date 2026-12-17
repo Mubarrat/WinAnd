@@ -1,6 +1,7 @@
 #include "winand/guest_code_translator.h"
 
 #include "winand/guest_instruction_decoder.h"
+#include "winand/guest_segment_base_thunk.h"
 #include "guest_fs_patch.h"
 #include "libc/link.h"
 #include "libc/sys/mman.h"
@@ -9,7 +10,9 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -26,6 +29,71 @@ uint32_t ResolveBionicFsSlot(uint32_t guest_offset) {
     return winand_guest_fs_slot_teb_displacement(guest_offset);
 }
 
+void* AllocateShadowNear(uintptr_t guest_address, size_t size,
+                         size_t allocation_granularity) noexcept {
+    SYSTEM_INFO info{};
+    ::GetSystemInfo(&info);
+    const auto minimum = reinterpret_cast<uintptr_t>(info.lpMinimumApplicationAddress);
+    const auto maximum = reinterpret_cast<uintptr_t>(info.lpMaximumApplicationAddress);
+    const uintptr_t lower = guest_address > static_cast<uintptr_t>(INT32_MAX)
+        ? (std::max)(minimum, guest_address - static_cast<uintptr_t>(INT32_MAX))
+        : minimum;
+    const uintptr_t upper = guest_address <= maximum - static_cast<uintptr_t>(INT32_MAX)
+        ? (std::min)(maximum, guest_address + static_cast<uintptr_t>(INT32_MAX))
+        : maximum;
+
+    auto scan = [&](bool upward) -> void* {
+        uintptr_t cursor = guest_address & ~(static_cast<uintptr_t>(allocation_granularity) - 1);
+        for (;;) {
+            MEMORY_BASIC_INFORMATION region{};
+            if (::VirtualQuery(reinterpret_cast<const void*>(cursor), &region,
+                               sizeof(region)) != sizeof(region))
+                return nullptr;
+            const uintptr_t region_begin = reinterpret_cast<uintptr_t>(region.BaseAddress);
+            if (region.RegionSize > UINTPTR_MAX - region_begin) return nullptr;
+            const uintptr_t region_end = region_begin + region.RegionSize;
+            if (region.State == MEM_FREE && region_end >= size) {
+                uintptr_t candidate = 0;
+                if (upward) {
+                    const uintptr_t start = (std::max)(region_begin, lower);
+                    if (start <= UINTPTR_MAX - (allocation_granularity - 1)) {
+                        candidate = (start + allocation_granularity - 1) &
+                            ~(static_cast<uintptr_t>(allocation_granularity) - 1);
+                    }
+                    if (candidate && candidate <= upper && candidate <= region_end &&
+                        size <= region_end - candidate) {
+                        if (void* result = ::VirtualAlloc(reinterpret_cast<void*>(candidate),
+                                size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+                            return result;
+                    }
+                } else {
+                    const uintptr_t end = (std::min)(region_end, upper);
+                    if (end >= size) {
+                        candidate = (end - size) &
+                            ~(static_cast<uintptr_t>(allocation_granularity) - 1);
+                        if (candidate >= lower && candidate >= region_begin) {
+                            if (void* result = ::VirtualAlloc(
+                                    reinterpret_cast<void*>(candidate), size,
+                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+                                return result;
+                        }
+                    }
+                }
+            }
+            if (upward) {
+                if (region_end <= cursor || region_end > upper) return nullptr;
+                cursor = region_end;
+            } else {
+                if (region_begin >= cursor || region_begin <= lower) return nullptr;
+                cursor = region_begin - 1;
+            }
+        }
+    };
+
+    if (void* result = scan(true)) return result;
+    return scan(false);
+}
+
 enum class ShadowOperation : uint8_t {
     test_imm32 = 1,
     load_qword = 2,
@@ -36,7 +104,11 @@ enum class ShadowOperation : uint8_t {
     store_dword = 7,
     store_imm32 = 8,
     lock_cmpxchg_dword = 9,
-    store_imm64 = 10
+    store_imm64 = 10,
+    read_guest_fs_base = 11,
+    write_guest_fs_base = 12,
+    read_guest_gs_base = 13,
+    write_guest_gs_base = 14
 };
 
 struct ThunkBlock {
@@ -160,10 +232,38 @@ void emit32(std::vector<uint8_t>& code, uint32_t value) {
         code.push_back(static_cast<uint8_t>(value >> shift));
 }
 
-bool make_gs_thunk(const DynamicShadowInstruction& shadow, uintptr_t site,
-                   uintptr_t thunk, uint32_t anchor_displacement,
-                   std::vector<uint8_t>& code) {
+void emit_lea_sum(std::vector<uint8_t>& code, unsigned destination,
+                  unsigned index, unsigned scale) {
+    if (destination >= 16 || index >= 16 ||
+        (scale != 1 && scale != 2 && scale != 4 && scale != 8))
+        throw std::runtime_error("invalid guest effective-address registers");
+    const uint8_t rex = static_cast<uint8_t>(0x48 | ((destination >> 3) << 2) |
+        ((index >> 3) << 1) | (destination >> 3));
+    code.insert(code.end(), {rex, 0x8d,
+        static_cast<uint8_t>(((destination & 7) << 3) | 4),
+        static_cast<uint8_t>((std::countr_zero(scale) << 6) |
+            ((index & 7) << 3) | (destination & 7))});
+}
+
+void emit_lea_displacement(std::vector<uint8_t>& code, unsigned destination,
+                           int32_t displacement) {
+    if (!displacement) return;
+    const uint8_t rex = static_cast<uint8_t>(0x48 | ((destination >> 3) << 2) |
+        (destination >> 3));
+    code.insert(code.end(), {rex, 0x8d,
+        static_cast<uint8_t>(0x80 | ((destination & 7) << 3) | (destination & 7))});
+    emit32(code, static_cast<uint32_t>(displacement));
+}
+
+bool make_segment_memory_thunk(const DynamicShadowInstruction& shadow, uintptr_t site,
+                               uintptr_t thunk, uint32_t anchor_displacement,
+                               std::vector<uint8_t>& code) {
     const auto operation = static_cast<ShadowOperation>(shadow.operation);
+    if (operation == ShadowOperation::read_guest_fs_base ||
+        operation == ShadowOperation::write_guest_fs_base ||
+        operation == ShadowOperation::read_guest_gs_base ||
+        operation == ShadowOperation::write_guest_gs_base)
+        return false;
     if (operation == ShadowOperation::call_indirect) {
         // The original call leaves R11 untouched at callee entry, so preserve
         // it while resolving the target. Store the target below the return
@@ -193,14 +293,15 @@ bool make_gs_thunk(const DynamicShadowInstruction& shadow, uintptr_t site,
         std::memcpy(code.data() + immediate_offset, &return_pc, sizeof(return_pc));
         return code.size() <= kThunkSlotSize;
     }
-    unsigned scratch = 11;
-    if (operation == ShadowOperation::store_qword ||
-        operation == ShadowOperation::store_dword ||
-        operation == ShadowOperation::lock_cmpxchg_dword)
-        scratch = shadow.register_index == 10 ? 11 : 10;
-    else if (operation == ShadowOperation::load_qword ||
-             operation == ShadowOperation::load_dword)
-        scratch = shadow.register_index == 10 ? 11 : 10;
+    constexpr std::array<unsigned, 7> scratch_candidates{10, 11, 0, 1, 2, 8, 9};
+    unsigned scratch = 16;
+    for (const auto candidate : scratch_candidates) {
+        if (candidate == shadow.register_index || candidate == shadow.base_register ||
+            candidate == shadow.index_register) continue;
+        scratch = candidate;
+        break;
+    }
+    if (scratch == 16) return false;
     const unsigned low = scratch & 7;
     const unsigned high = scratch >> 3;
 
@@ -212,13 +313,31 @@ bool make_gs_thunk(const DynamicShadowInstruction& shadow, uintptr_t site,
     code.insert(code.end(), {0x65, static_cast<uint8_t>(0x48 | (high << 2)), 0x8b,
         static_cast<uint8_t>((low << 3) | 4), 0x25});
     emit32(code, anchor_displacement);
-    // GuestThreadState* -> guest_gs_base.
+    // GuestThreadState* -> the selected guest segment base.
     code.insert(code.end(), {static_cast<uint8_t>(0x48 | (high << 2) | high), 0x8b,
-        static_cast<uint8_t>(0x40 | (low << 3) | low), 0x08});
+        static_cast<uint8_t>(0x40 | (low << 3) | low),
+        static_cast<uint8_t>(shadow.uses_guest_fs_base ? 0 : 8)});
 
+    if (shadow.compute_effective_address) {
+        if (shadow.index_register != 0xff) {
+            if (shadow.index_register == 4) return false;
+            emit_lea_sum(code, scratch, shadow.index_register, shadow.scale);
+        }
+        if (shadow.base_register != 0xff) {
+            emit_lea_sum(code, scratch, shadow.base_register, 1);
+            // RSP was lowered by 128 bytes and the scratch register was pushed.
+            // Reconstruct its pre-thunk value when it participates in the EA.
+            if (shadow.base_register == 4)
+                emit_lea_displacement(code, scratch, 136);
+        }
+        emit_lea_displacement(code, scratch, shadow.displacement);
+    }
+
+    const int32_t memory_displacement = shadow.compute_effective_address
+        ? 0 : shadow.displacement;
     if (operation == ShadowOperation::test_imm32) {
         code.insert(code.end(), {0x41, 0xf7, static_cast<uint8_t>(0x80 | low)});
-        emit32(code, static_cast<uint32_t>(shadow.displacement));
+        emit32(code, static_cast<uint32_t>(memory_displacement));
         emit32(code, shadow.immediate);
     } else if (operation == ShadowOperation::compare_imm8) {
         code.insert(code.end(), {0x41, 0x83, static_cast<uint8_t>(0xb8 | low)});
@@ -228,7 +347,7 @@ bool make_gs_thunk(const DynamicShadowInstruction& shadow, uintptr_t site,
                operation == ShadowOperation::store_imm64) {
         const uint8_t rex = operation == ShadowOperation::store_imm64 ? 0x49 : 0x41;
         code.insert(code.end(), {rex, 0xc7, static_cast<uint8_t>(0x80 | low)});
-        emit32(code, static_cast<uint32_t>(shadow.displacement));
+        emit32(code, static_cast<uint32_t>(memory_displacement));
         emit32(code, shadow.immediate);
     } else if (operation == ShadowOperation::lock_cmpxchg_dword) {
         const unsigned source = shadow.register_index;
@@ -238,7 +357,7 @@ bool make_gs_thunk(const DynamicShadowInstruction& shadow, uintptr_t site,
             static_cast<uint8_t>(0x40 | (source_high << 2) | high),
             0x0f, 0xb1,
             static_cast<uint8_t>(0x80 | (source_low << 3) | low)});
-        emit32(code, static_cast<uint32_t>(shadow.displacement));
+        emit32(code, static_cast<uint32_t>(memory_displacement));
     } else if (operation == ShadowOperation::load_qword ||
                operation == ShadowOperation::load_dword) {
         const unsigned destination = shadow.register_index;
@@ -250,7 +369,7 @@ bool make_gs_thunk(const DynamicShadowInstruction& shadow, uintptr_t site,
         code.push_back(0x8b);
         code.push_back(static_cast<uint8_t>(0x80 | (destination_low << 3) | low));
         if (low == 4) code.push_back(0x24);
-        emit32(code, static_cast<uint32_t>(shadow.displacement));
+        emit32(code, static_cast<uint32_t>(memory_displacement));
     } else if (operation == ShadowOperation::store_qword ||
                operation == ShadowOperation::store_dword) {
         const unsigned source = shadow.register_index;
@@ -261,7 +380,7 @@ bool make_gs_thunk(const DynamicShadowInstruction& shadow, uintptr_t site,
         code.push_back(0x89);
         code.push_back(static_cast<uint8_t>(0x80 | (source_low << 3) | low));
         if (low == 4) code.push_back(0x24);
-        emit32(code, static_cast<uint32_t>(shadow.displacement));
+        emit32(code, static_cast<uint32_t>(memory_displacement));
     } else {
         return false;
     }
@@ -295,16 +414,48 @@ bool publish_shadow_thunk(const DynamicShadowInstruction& shadow,
     if (index >= 64 || anchor > INT32_MAX) return false;
 
     std::vector<uint8_t> code;
-    if (!make_gs_thunk(shadow, site, reinterpret_cast<uintptr_t>(slot->executable),
-                       static_cast<uint32_t>(anchor), code))
-        return false;
+    std::array<uint8_t, 15> replacement{};
+    size_t replacement_size = 0;
+    const auto operation = static_cast<ShadowOperation>(shadow.operation);
+    if (operation == ShadowOperation::read_guest_fs_base ||
+        operation == ShadowOperation::write_guest_fs_base ||
+        operation == ShadowOperation::read_guest_gs_base ||
+        operation == ShadowOperation::write_guest_gs_base) {
+        GuestSegmentBaseOperation guest_operation = GuestSegmentBaseOperation::none;
+        switch (operation) {
+            case ShadowOperation::read_guest_fs_base:
+                guest_operation = GuestSegmentBaseOperation::read_fs; break;
+            case ShadowOperation::write_guest_fs_base:
+                guest_operation = GuestSegmentBaseOperation::write_fs; break;
+            case ShadowOperation::read_guest_gs_base:
+                guest_operation = GuestSegmentBaseOperation::read_gs; break;
+            case ShadowOperation::write_guest_gs_base:
+                guest_operation = GuestSegmentBaseOperation::write_gs; break;
+            default: return false;
+        }
+        GuestSegmentBasePatch patch{};
+        if (!EmitGuestSegmentBasePatch(guest_operation, shadow.register_index,
+                shadow.operand_width, static_cast<uint8_t>(shadow.instruction_length),
+                site, reinterpret_cast<uintptr_t>(slot->executable),
+                static_cast<uint32_t>(anchor), patch))
+            return false;
+        code.assign(patch.thunk.begin(), patch.thunk.begin() + patch.thunk_size);
+        replacement = patch.replacement;
+        replacement_size = patch.replacement_size;
+    } else {
+        if (!make_segment_memory_thunk(shadow, site,
+                reinterpret_cast<uintptr_t>(slot->executable),
+                static_cast<uint32_t>(anchor), code))
+            return false;
+    }
     std::memset(slot->writable, 0x90, kThunkSlotSize);
     std::memcpy(slot->writable, code.data(), code.size());
     if (!::FlushInstructionCache(::GetCurrentProcess(), slot->executable, code.size()))
         return false;
 
     int32_t branch = 0;
-    if (!within_rel32(site + 5, reinterpret_cast<uintptr_t>(slot->executable), branch))
+    if (replacement_size == 0 &&
+        !within_rel32(site + 5, reinterpret_cast<uintptr_t>(slot->executable), branch))
         return false;
     if (!slot->registered) {
         if (winand_register_guest_thunk_range(
@@ -312,8 +463,13 @@ bool publish_shadow_thunk(const DynamicShadowInstruction& shadow,
             return false;
         slot->registered = true;
     }
-    output[shadow.site_offset] = 0xe9;
-    std::memcpy(output.data() + shadow.site_offset + 1, &branch, sizeof(branch));
+    if (replacement_size) {
+        std::copy_n(replacement.begin(), replacement_size,
+                    output.begin() + static_cast<std::ptrdiff_t>(shadow.site_offset));
+    } else {
+        output[shadow.site_offset] = 0xe9;
+        std::memcpy(output.data() + shadow.site_offset + 1, &branch, sizeof(branch));
+    }
     return true;
 }
 
@@ -392,16 +548,60 @@ static DynamicTranslation TranslatePublishedGuestCodeImpl(
     if (code.empty()) throw std::runtime_error("cannot translate an empty code range");
 
     const auto decoded = DecodeGuestCode(code, guest_base);
+    ValidateGuestControlFlowTargets(decoded, guest_base, code.size());
     DynamicTranslation result;
     result.bytes.assign(code.begin(), code.end());
     if (!RelocatePcRelativeReferences(result.bytes, decoded, guest_base, shadow_base))
         throw std::runtime_error("dynamic PC-relative reference is out of shadow range");
 
     for (const auto& instruction : decoded) {
-        if (instruction.is_segment_base_instruction)
-            throw std::runtime_error(
-                "dynamic guest segment-base instruction is unsupported");
         const size_t offset = static_cast<size_t>(instruction.guest_address - guest_base);
+        if (instruction.is_segment_base_instruction) {
+            if (instruction.segment_base_operation ==
+                GuestSegmentBaseOperation::swap_gs)
+                throw std::runtime_error("guest SWAPGS has no user-mode WUGE semantics");
+            if (instruction.length < 5)
+                throw std::runtime_error(
+                    "guest segment-base instruction is too short for a shadow branch");
+            if (instruction.segment_base_register == 4)
+                throw std::runtime_error(
+                    "guest segment-base instruction using RSP is unsupported");
+            if (instruction.segment_base_width != 32 &&
+                instruction.segment_base_width != 64)
+                throw std::runtime_error("invalid guest segment-base operand width");
+
+            DynamicShadowInstruction shadow{};
+            shadow.site_offset = offset;
+            shadow.instruction_length = instruction.length;
+            shadow.register_index = instruction.segment_base_register;
+            shadow.operand_width = instruction.segment_base_width;
+            switch (instruction.segment_base_operation) {
+                case GuestSegmentBaseOperation::read_fs:
+                    shadow.operation = static_cast<uint8_t>(
+                        ShadowOperation::read_guest_fs_base);
+                    break;
+                case GuestSegmentBaseOperation::write_fs:
+                    shadow.operation = static_cast<uint8_t>(
+                        ShadowOperation::write_guest_fs_base);
+                    break;
+                case GuestSegmentBaseOperation::read_gs:
+                    shadow.operation = static_cast<uint8_t>(
+                        ShadowOperation::read_guest_gs_base);
+                    break;
+                case GuestSegmentBaseOperation::write_gs:
+                    shadow.operation = static_cast<uint8_t>(
+                        ShadowOperation::write_guest_gs_base);
+                    break;
+                default:
+                    throw std::runtime_error(
+                        "unsupported dynamic guest segment-base instruction");
+            }
+            result.shadow_instructions.push_back(shadow);
+            result.bytes[offset] = 0xe9;
+            std::fill(result.bytes.begin() + offset + 1,
+                      result.bytes.begin() + offset + instruction.length, 0x90);
+            continue;
+        }
         if (instruction.is_syscall) {
             if (instruction.length != 2 || instruction.bytes[0] != 0x0f ||
                 instruction.bytes[1] != 0x05)
@@ -419,30 +619,62 @@ static DynamicTranslation TranslatePublishedGuestCodeImpl(
             DynamicShadowInstruction shadow{};
             shadow.site_offset = offset;
             shadow.instruction_length = instruction.length;
-            shadow.displacement = static_cast<int32_t>(access.displacement);
-            if (!access.absolute_address || access.displacement_size != sizeof(int32_t) ||
+            if (access.instruction_pointer_relative || access.address_width_bits != 64 ||
+                (access.displacement_size != 0 && access.displacement_size != 1 &&
+                 access.displacement_size != sizeof(int32_t)) ||
                 access.segment_prefix_offset != 0 || instruction.length < 5 ||
                 access.displacement < INT32_MIN || access.displacement > INT32_MAX)
                 throw std::runtime_error("unsupported dynamic guest GS address form");
 
-            if (instruction.length == 12 && bytes[0] == 0x65 && bytes[1] == 0xf7 &&
+            if (access.plain_move && access.data_register != 4 &&
+                access.data_register_size_bits == access.size_bits &&
+                (access.size_bits == 32 || access.size_bits == 64) &&
+                access.reads != access.writes &&
+                (access.index_register == 0xff || access.index_register != 4) &&
+                access.scale &&
+                (access.scale == 1 || access.scale == 2 || access.scale == 4 ||
+                 access.scale == 8)) {
+                shadow.operation = static_cast<uint8_t>(access.reads
+                    ? (access.size_bits == 64 ? ShadowOperation::load_qword
+                                              : ShadowOperation::load_dword)
+                    : (access.size_bits == 64 ? ShadowOperation::store_qword
+                                              : ShadowOperation::store_dword));
+                shadow.register_index = access.data_register;
+                shadow.base_register = access.base_register;
+                shadow.index_register = access.index_register;
+                shadow.scale = access.scale;
+                shadow.displacement = static_cast<int32_t>(access.displacement);
+                shadow.compute_effective_address = true;
+            } else if (instruction.length == 12 && bytes[0] == 0x65 && bytes[1] == 0xf7 &&
                 bytes[2] == 0x04 && bytes[3] == 0x25 && access.reads && !access.writes &&
                 access.size_bits == 32) {
+                if (!access.absolute_address || access.displacement_size != sizeof(int32_t))
+                    throw std::runtime_error("unsupported dynamic guest GS TEST address form");
+                shadow.displacement = static_cast<int32_t>(access.displacement);
                 shadow.operation = static_cast<uint8_t>(ShadowOperation::test_imm32);
                 std::memcpy(&shadow.immediate, bytes.data() + 8, sizeof(shadow.immediate));
             } else if (instruction.length == 12 && bytes[0] == 0x65 && bytes[1] == 0xc7 &&
                 bytes[2] == 0x04 && bytes[3] == 0x25 && !access.reads && access.writes &&
                 access.size_bits == 32) {
+                if (!access.absolute_address || access.displacement_size != sizeof(int32_t))
+                    throw std::runtime_error("unsupported dynamic guest GS store address form");
+                shadow.displacement = static_cast<int32_t>(access.displacement);
                 shadow.operation = static_cast<uint8_t>(ShadowOperation::store_imm32);
                 std::memcpy(&shadow.immediate, bytes.data() + 8, sizeof(shadow.immediate));
             } else if (instruction.length == 13 && bytes[0] == 0x65 && bytes[1] == 0x48 &&
                 bytes[2] == 0xc7 && bytes[3] == 0x04 && bytes[4] == 0x25 &&
                 !access.reads && access.writes && access.size_bits == 64) {
+                if (!access.absolute_address || access.displacement_size != sizeof(int32_t))
+                    throw std::runtime_error("unsupported dynamic guest GS store address form");
+                shadow.displacement = static_cast<int32_t>(access.displacement);
                 shadow.operation = static_cast<uint8_t>(ShadowOperation::store_imm64);
                 std::memcpy(&shadow.immediate, bytes.data() + 9, sizeof(shadow.immediate));
             } else if (instruction.length == 9 && bytes[0] == 0x65 && bytes[1] == 0x83 &&
                 bytes[2] == 0x3c && bytes[3] == 0x25 && access.reads && !access.writes &&
                 access.size_bits == 32) {
+                if (!access.absolute_address || access.displacement_size != sizeof(int32_t))
+                    throw std::runtime_error("unsupported dynamic guest GS compare address form");
+                shadow.displacement = static_cast<int32_t>(access.displacement);
                 shadow.operation = static_cast<uint8_t>(ShadowOperation::compare_imm8);
                 shadow.immediate = bytes[8];
             } else if ((instruction.length == 10 || instruction.length == 11) &&
@@ -457,12 +689,18 @@ static DynamicTranslation TranslatePublishedGuestCodeImpl(
                     (bytes[modrm_index] & 0xc7) != 0x04 || bytes[sib_index] != 0x25 ||
                     !access.reads || access.size_bits != 32)
                     goto unsupported_gs_form;
+                if (!access.absolute_address || access.displacement_size != sizeof(int32_t))
+                    goto unsupported_gs_form;
+                shadow.displacement = static_cast<int32_t>(access.displacement);
                 shadow.operation = static_cast<uint8_t>(ShadowOperation::lock_cmpxchg_dword);
                 shadow.register_index = static_cast<uint8_t>(
                     ((bytes[modrm_index] >> 3) & 7) | ((rex & 4) << 1));
             } else if (instruction.length == 8 && bytes[0] == 0x65 && bytes[1] == 0xff &&
                 bytes[2] == 0x14 && bytes[3] == 0x25 && access.reads && !access.writes &&
                 access.size_bits == 64) {
+                if (!access.absolute_address || access.displacement_size != sizeof(int32_t))
+                    throw std::runtime_error("unsupported dynamic guest GS call address form");
+                shadow.displacement = static_cast<int32_t>(access.displacement);
                 shadow.operation = static_cast<uint8_t>(ShadowOperation::call_indirect);
             } else if ((instruction.length == 8 || instruction.length == 9) &&
                 bytes[0] == 0x65 && access.reads != access.writes &&
@@ -481,6 +719,9 @@ static DynamicTranslation TranslatePublishedGuestCodeImpl(
                     bytes[sib_index] != 0x25 || disp_index + sizeof(int32_t) != instruction.length ||
                     (opcode == 0x8b) != access.reads)
                     goto unsupported_gs_form;
+                if (!access.absolute_address || access.displacement_size != sizeof(int32_t))
+                    goto unsupported_gs_form;
+                shadow.displacement = static_cast<int32_t>(access.displacement);
                 const unsigned reg = ((bytes[modrm_index] >> 3) & 7) |
                     ((rex & 4) << 1);
                 if (reg == 4)
@@ -510,6 +751,41 @@ unsupported_gs_form:
                 throw std::runtime_error(detail.str());
             }
 
+            result.shadow_instructions.push_back(shadow);
+            result.bytes[offset] = 0xe9;
+            std::fill(result.bytes.begin() + offset + 1,
+                      result.bytes.begin() + offset + instruction.length, 0x90);
+            continue;
+        }
+        if (access.segment == SegmentRegister::fs && !access.absolute_address &&
+            access.plain_move && access.segment_prefix_offset == 0 &&
+            instruction.length >= 5 && !access.instruction_pointer_relative &&
+            access.address_width_bits == 64 && access.data_register != 4 &&
+            access.data_register_size_bits == access.size_bits &&
+            (access.size_bits == 32 || access.size_bits == 64) &&
+            access.reads != access.writes &&
+            (access.index_register == 0xff || access.index_register != 4) &&
+            access.scale &&
+            (access.scale == 1 || access.scale == 2 || access.scale == 4 ||
+             access.scale == 8) &&
+            (access.displacement_size == 0 || access.displacement_size == 1 ||
+             access.displacement_size == sizeof(int32_t)) &&
+            access.displacement >= INT32_MIN && access.displacement <= INT32_MAX) {
+            DynamicShadowInstruction shadow{};
+            shadow.site_offset = offset;
+            shadow.instruction_length = instruction.length;
+            shadow.operation = static_cast<uint8_t>(access.reads
+                ? (access.size_bits == 64 ? ShadowOperation::load_qword
+                                          : ShadowOperation::load_dword)
+                : (access.size_bits == 64 ? ShadowOperation::store_qword
+                                          : ShadowOperation::store_dword));
+            shadow.register_index = access.data_register;
+            shadow.base_register = access.base_register;
+            shadow.index_register = access.index_register;
+            shadow.scale = access.scale;
+            shadow.displacement = static_cast<int32_t>(access.displacement);
+            shadow.uses_guest_fs_base = true;
+            shadow.compute_effective_address = true;
             result.shadow_instructions.push_back(shadow);
             result.bytes[offset] = 0xe9;
             std::fill(result.bytes.begin() + offset + 1,
@@ -633,6 +909,57 @@ static int translate_published_guest_code_to_shadow(void* guest_code, void* shad
 int TranslatePublishedGuestCodeToShadow(void* guest_code, void* shadow_buffer,
                                        size_t length) noexcept {
     return translate_published_guest_code_to_shadow(guest_code, shadow_buffer, length);
+}
+
+int BIONIC_CALL DispatchStaticGuestCallback(const void* guest_entry,
+                                           size_t code_size,
+                                           void* argument) noexcept {
+    if (!guest_entry || !code_size || code_size > 1024 * 1024) return -1;
+    const auto page_size = [] {
+        SYSTEM_INFO info{};
+        ::GetSystemInfo(&info);
+        return static_cast<size_t>(info.dwPageSize);
+    }();
+    if (!page_size || code_size > SIZE_MAX - (page_size - 1)) return -1;
+    const size_t allocation_size = (code_size + page_size - 1) / page_size * page_size;
+    SYSTEM_INFO allocation_info{};
+    ::GetSystemInfo(&allocation_info);
+    void* shadow = AllocateShadowNear(reinterpret_cast<uintptr_t>(guest_entry),
+        allocation_size, allocation_info.dwAllocationGranularity);
+    if (!shadow) return -1;
+    auto release_shadow = [&] {
+        winand_unregister_guest_thunk_range(shadow, code_size);
+        ::VirtualFree(shadow, 0, MEM_RELEASE);
+    };
+    const auto* source = static_cast<const uint8_t*>(guest_entry);
+    std::vector<uint8_t> bytes;
+    try {
+        bytes.assign(source, source + code_size);
+        auto translated = TranslatePublishedGuestCode(bytes, ResolveBionicFsSlot,
+            reinterpret_cast<uintptr_t>(guest_entry), reinterpret_cast<uintptr_t>(shadow));
+        // This adapter has no generation-aware cross-image branch resolver or
+        // syscall entry context. Reject those forms rather than executing them.
+        if (!translated.syscall_sites.empty() || !translated.shadow_instructions.empty()) {
+            release_shadow();
+            return -1;
+        }
+        std::memcpy(shadow, translated.bytes.data(), code_size);
+        DWORD previous = 0;
+        if (!::VirtualProtect(shadow, allocation_size, PAGE_EXECUTE_READ, &previous) ||
+            !::FlushInstructionCache(::GetCurrentProcess(), shadow, code_size) ||
+            winand_register_guest_thunk_range(shadow, code_size,
+                reinterpret_cast<uintptr_t>(guest_entry)) != 0) {
+            release_shadow();
+            return -1;
+        }
+        using Callback = void (BIONIC_CALL *)(void*);
+        reinterpret_cast<Callback>(shadow)(argument);
+        release_shadow();
+        return 0;
+    } catch (...) {
+        release_shadow();
+        return -1;
+    }
 }
 
 } // namespace winand::guest

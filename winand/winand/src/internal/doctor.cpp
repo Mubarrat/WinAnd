@@ -29,23 +29,6 @@ struct RuntimeInfo {
     bool legacy_abi = false;
 };
 
-bool ProbeFsHardware(const std::filesystem::path& runtime) noexcept {
-    const auto path = runtime / L"libbionic-win.dll";
-    const auto module = LoadLibraryExW(path.c_str(), nullptr,
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    if (!module) return false;
-    using Probe = bool (__attribute__((sysv_abi)) *)();
-    const auto probe = reinterpret_cast<Probe>(GetProcAddress(module, "winand_guest_fs_hardware_available"));
-    bool active = false;
-    try {
-        active = probe && probe();
-    } catch (...) {
-        active = false;
-    }
-    FreeLibrary(module);
-    return active;
-}
-
 RuntimeInfo Probe(Bytes bytes) {
     const size_t pe = Number(bytes, 60, 4);
     if (Number(bytes, 0, 2) != IMAGE_DOS_SIGNATURE || Number(bytes, pe, 4) != IMAGE_NT_SIGNATURE)
@@ -151,7 +134,6 @@ void Doctor(const std::string& folder, Output& output) {
         try {
             const PackageFile dll(runtime / L"winand_runtime.dll");
             const auto info = Probe(dll.bytes());
-            const bool fs_hardware = ProbeFsHardware(runtime);
             const bool matches = info.architecture == host;
             compatible |= matches && info.package_abi;
             if (json) {
@@ -159,13 +141,13 @@ void Doctor(const std::string& folder, Output& output) {
                 record.emplace(L"package_abi_v1", Value{info.package_abi});
                 record.emplace(L"legacy_abi", Value{info.legacy_abi});
                 record.emplace(L"architecture_matches", Value{matches});
-                record.emplace(L"fs_mode", Value{utf16(fs_hardware ? "wrfsbase" : "aot_thunk")});
+                record.emplace(L"fs_mode", Value{utf16("guest_state_thunks")});
                 record.emplace(L"syscall_mode", Value{utf16("fused_call+veh")});
             } else {
                 std::string line = std::string(Architecture(info.architecture)) + ", package ABI V1 " +
                     (info.package_abi ? "present" : "missing") + ", legacy ABI " +
-                    (info.legacy_abi ? "present" : "missing") + ", fs_mode=" +
-                    (fs_hardware ? "wrfsbase" : "aot_thunk") + ", syscall_mode=fused_call+veh";
+                    (info.legacy_abi ? "present" : "missing") +
+                    ", fs_mode=guest_state_thunks, syscall_mode=fused_call+veh";
                 if (!matches)
                     line += ", architecture mismatch";
                 output.WriteLine(line);

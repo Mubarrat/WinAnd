@@ -37,6 +37,11 @@ BIONIC_API int winand_guest_jit_query(const void* code, size_t length,
 // publication state. Every dispatcher that may enter generated code must hold
 // the lease for the entire execution interval; direct calls that bypass this
 // API are not protected.
+// Entered leases are thread-affine and must be released on their acquiring
+// thread after nested WUGE entries return in LIFO order. A wrong-thread or
+// out-of-order release of an entered lease leaves it active; a dormant lease
+// may be released by a different thread (for example, when its owner deletes
+// a pthread key).
 BIONIC_API int winand_guest_jit_acquire(const void* code, size_t length,
     const winand_guest_code_identity* expected_identity,
     winand_guest_code_lease* lease);
@@ -46,12 +51,10 @@ BIONIC_API void* winand_guest_jit_lease_entry(
     const winand_guest_code_lease* lease, const void* guest_entry);
 BIONIC_API void winand_guest_jit_release(winand_guest_code_lease* lease);
 
-// Invalidation (declared in libc/sys/mman.h) may reopen writable aliases for
-// the object's current implementation. Partial invalidation fails with
-// EBUSY while another published range remains in the backing object, because
-// reopening a shared page could make retained code writable. Retire the
-// complete published object range before rewriting it; republish only after
-// translation and alias sealing.
+// Invalidation (declared in libc/sys/mman.h) withdraws only overlapping
+// published ranges. It reopens a sealed alias page only when no retained
+// published bytes share that backing page. Pages containing retained code
+// remain read-only until their last published range is invalidated.
 
 #ifdef __cplusplus
 }

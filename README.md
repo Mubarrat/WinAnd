@@ -113,9 +113,10 @@ Release and preserved by CMake clean (`WINAND_AOSP_CACHE_DIR` changes it).
 The native C++ preparer writes packed binary syscall, FS/GS TLS, and
 BoringCrypto plans. There is no JSON plan fallback. Fused
 `mov eax, imm32; syscall` sites use direct-call bridges; standalone syscall
-sites keep the `ud2` VEH path. `%fs` uses WRFSBASE only after CPU and Windows
-thread-switch checks pass; otherwise the runtime binds AOT thunks. `%gs` uses
-AOT thunks with VEH recovery. Staging also captures the framework library
+sites keep the `ud2` VEH path. Guest `%fs` accesses use prepared thunks backed
+by per-thread guest state; Windows FS is never rebound for guest TLS. `%gs`
+guest accesses use prepared thunks while Windows GS remains the TEB base.
+Staging also captures the framework library
 graph into a canonical `framework-bundle.bin` snapshot (post-relocation,
 pre-initializer images at fixed guest arena bases with a recorded fixup
 table); launch memory-maps and restores it instead of re-running
@@ -139,9 +140,13 @@ generations. Guest mappings created through Bionic `mmap`/`mprotect` retain
 guest execute permission as metadata but are host non-executable; publication
 snapshots source bytes and emits an RX shadow, and the lease helper can resolve
 tested entries into that shadow. Translation supports selected instruction
-forms and rejects unsupported instructions. The custom static ELF loader,
-general entrypoint dispatch, complete alias write tracking, runtime metadata
-integration, and safe reclamation are incomplete.
+forms, including shared dynamic/AOT guest-state thunks for the four x86-64
+FS/GS base instructions, and rejects unsupported instructions. Bionic VFS
+file writes and truncations invalidate published code for matching mapped
+objects before mutation and reject writes while an execution lease is active.
+Host writes outside WinAnd and other mutation paths remain unobserved. The
+custom static ELF loader, general entrypoint dispatch, complete alias write
+tracking, runtime metadata integration, and safe reclamation are incomplete.
 The experimental ART `CommitCode` detour has been removed because it did not
 register shadow code with ART or satisfy ART's metadata and execution-lifetime
 contracts. A configured ART JIT request now fails explicitly until those WUGE
@@ -271,7 +276,8 @@ WindowManager/Surface integration, including the native
 SurfaceControl/BLAST/BufferQueue path. Direct ANGLE/D3D11 presentation through
 the host swap-chain buffer is implemented, but it is not Android's native
 surface pipeline. WUGE uses unmodified ART, but no ART publication adapter is
-active. The generic translator handles selected dynamic-code forms; it does
+active. The generic translator handles selected dynamic-code forms, including
+32-bit and 64-bit FS/GS `MOV` loads/stores with base/index/scale addressing; it does
 not route ART compiled entries through WUGE, register ART runtime metadata, or
 provide ART-safe invalidation and reclamation. ART JIT requests fail explicitly
 until those contracts are integrated.

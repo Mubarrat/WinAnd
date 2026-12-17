@@ -15,9 +15,9 @@ verified syscall images and supported FS/GS templates with the native C++ tool
 and packed binary plans, including plans for staged framework/APEX `.odex`
 ELF files. The persistent content-keyed cache under
 `%LOCALAPPDATA%/WinAnd/aosp-cache` survives CMake clean and is shared across
-Debug and Release; `WINAND_AOSP_CACHE_DIR` changes its location. Runtime `%fs`
-uses WRFSBASE only when CPU and Windows thread-switch checks pass, with AOT
-thunks as fallback. `%gs` uses AOT thunks and VEH recovery. Fused syscalls use
+Debug and Release; `WINAND_AOSP_CACHE_DIR` changes its location. Guest `%fs`
+accesses use prepared thunks backed by per-thread guest state; Windows FS is
+never rebound. `%gs` uses prepared AOT thunks with Windows GS preserved. Fused syscalls use
 direct-call bridges, while standalone sites retain VEH dispatch. BoringCrypto
 plans include mode-specific integrity hashes. Staging captures the framework
 library graph into a canonical `framework-bundle.bin` snapshot restored at a
@@ -246,6 +246,18 @@ not yet form the architecture's universal execution path: static ELF entries,
 ART quick entries, indirect guest calls, and all other guest entrypoints do not
 resolve through one generation-aware dispatcher. Writable aliases are not
 completely observed, and leases do not cover every execution or return path.
+Static ELF pthread-key destructors with registered function-symbol ranges now
+execute from temporary shadows through the common dynamic translator while
+their image is pinned; unsupported instructions and unregistered hidden
+callbacks fail closed. This narrow callback adapter does not route ordinary
+ELF entrypoints or other callbacks through the universal dispatcher.
+
+Regular-file mutations through Bionic VFS now invalidate published code for
+matching mapped file objects before `write`, `pwrite`, `sendfile`,
+`ftruncate`, EOF-extending `fallocate`, or `open(O_TRUNC)`. The registry lock
+spans the mutation, and an active execution lease causes `EBUSY` rather than
+waiting on a possible self-write. Host-side writes and other producers remain
+outside this observation boundary, so WUGE-007 remains partial.
 
 The Bionic `mmap`/`mprotect` layer now keeps guest executable source mappings
 host non-executable, records guest-requested protection separately, and
