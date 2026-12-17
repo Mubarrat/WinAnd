@@ -2207,13 +2207,22 @@ void wuge_jit_execution_leases_drain_before_invalidation() {
     using WaitFunction = uint32_t (*)();
     std::thread executor([&] {
         winand_guest_code_lease execution_lease{};
-        const int result = winand_guest_jit_acquire(
-            entry, function_size, &published_identity, &execution_lease);
+        winand_guest_code_identity resolved_identity{};
+        void* resolved_entry = nullptr;
+        int result = winand_guest_jit_acquire_guest_entry(
+            entry, &resolved_identity, &execution_lease, &resolved_entry);
+        if (result == 0 && (!resolved_entry ||
+                resolved_identity.object_id != published_identity.object_id ||
+                resolved_identity.backing_offset != published_identity.backing_offset ||
+                resolved_identity.object_generation != published_identity.object_generation)) {
+            winand_guest_jit_release(&execution_lease);
+            result = -1;
+        }
         execution_acquire_result.store(result, std::memory_order_release);
         execution_acquire_finished.store(true, std::memory_order_release);
         if (result != 0) return;
         auto* shadow_entry = winand_guest_jit_lease_entry(&execution_lease, entry);
-        if (!shadow_entry) {
+        if (!shadow_entry || shadow_entry != resolved_entry) {
             winand_guest_jit_release(&execution_lease);
             return;
         }
@@ -2248,10 +2257,18 @@ void wuge_jit_execution_leases_drain_before_invalidation() {
     std::thread acquirer([&] {
         acquisition_started.store(true, std::memory_order_release);
         do {
-            acquisition_result = winand_guest_jit_acquire(
-                entry, function_size, &published_identity, &racing_lease);
+            winand_guest_code_identity racing_identity{};
+            void* racing_shadow = nullptr;
+            acquisition_result = winand_guest_jit_acquire_guest_entry(
+                entry, &racing_identity, &racing_lease, &racing_shadow);
             if (acquisition_result == 0) {
+                if (!racing_shadow ||
+                    racing_identity.object_id != published_identity.object_id ||
+                    racing_identity.backing_offset != published_identity.backing_offset ||
+                    racing_identity.object_generation != published_identity.object_generation)
+                    acquisition_result = -1;
                 winand_guest_jit_release(&racing_lease);
+                if (acquisition_result != 0) break;
                 std::this_thread::yield();
             }
         } while (acquisition_result == 0);
