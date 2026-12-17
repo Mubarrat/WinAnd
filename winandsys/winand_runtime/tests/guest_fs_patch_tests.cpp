@@ -35,8 +35,15 @@ int main() {
         self_load[5] = 0;
         const auto self_patch = BuildGuestFsLookupPatch(
             self_load, 0x1000, 0x2000, helper, winand::elf::kGuestFsBaseCtxOffset);
-        Check(self_patch.thunk_size == translated.thunk_size,
-              "FS fixed-slot loads must use the same shared emitter");
+        Check(translated.thunk_size == self_patch.thunk_size + 7,
+              "FS zero-displacement load must omit the displacement LEA");
+        Check(self_patch.helper_fixup + sizeof(helper) <= self_patch.thunk_size,
+              "Zero-displacement FS helper fixup is outside the thunk");
+        std::memcpy(&emitted_helper,
+                    self_patch.thunk.data() + self_patch.helper_fixup,
+                    sizeof(emitted_helper));
+        Check(emitted_helper == helper,
+              "Zero-displacement FS thunk has the wrong helper address");
 
         for (unsigned reg = 0; reg < 16; ++reg) {
             if (reg == 4) continue;
