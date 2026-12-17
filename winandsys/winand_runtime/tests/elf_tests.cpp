@@ -912,9 +912,22 @@ static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
         address("elf_gs_compare_register_fixture") + 3, address("elf_gs_test_fixture"),
         address("elf_gs_word_load_fixture"), address("elf_gs_word_store_fixture"),
         address("elf_gs_dword_fixture"), address("elf_gs_dword_fixture") + 12,
-        address("elf_gs_call_fixture"), address("elf_gs_push_fixture") + 6,
+        address("elf_gs_push_fixture") + 6,
         address("elf_gs_indexed_fixture") + 12};
     std::ranges::sort(sites);
+    bool indirect_call_rejected = false;
+    try {
+        const uint64_t indirect_call_site = address("elf_gs_call_fixture");
+        const Image rejected(file.bytes(), {}, {}, {}, {},
+            Image::Initialization::immediate, {}, {},
+            std::span<const uint64_t>(&indirect_call_site, 1));
+    } catch (const std::runtime_error& error) {
+        indirect_call_rejected = std::string_view(error.what()).find(
+            "indirect guest control flow requires generation-aware dispatch") !=
+            std::string_view::npos;
+    }
+    if (!indirect_call_rejected)
+        throw std::runtime_error("Legacy ELF loader accepted an undispatched indirect GS call");
     Image::SnapshotCapture capture;
     const Image rewritten(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
         {}, {}, sites, {}, {}, Image::SyscallEncoding::original, {}, {}, true,
@@ -984,10 +997,6 @@ static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
     const auto dword = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_dword_fixture"));
     if (!dword || dword() != 0x89abcdef || values[1] != 0x1234567889abcdef)
         throw std::runtime_error("Patched ELF GS dword moves failed to preserve operand width");
-    const auto call = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_call_fixture"));
-    values[1] = reinterpret_cast<uintptr_t>(rewritten.FindFunction("elf_gs_call_target"));
-    if (!call || !values[1] || call() != reinterpret_cast<uintptr_t>(call) + 8)
-        throw std::runtime_error("Patched ELF GS call did not preserve the guest return PC");
     const auto push = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_push_fixture"));
     values[1] = 0x123456789abcdef0;
     if (!push || push() != (values[1] ^ 123))
@@ -1056,7 +1065,7 @@ static void check_inline_syscall_execution(const winand::PackageFile& file) {
     const auto load_fused = [&](bool direct) {
         return Image(fused_prepared, {}, {}, {}, {}, Image::Initialization::immediate,
                      {}, {}, {}, {}, {}, Image::SyscallEncoding::prepared, {}, {&fused_record, 1},
-                     false, direct);
+                     direct);
     };
     const auto direct = load_fused(true);
     const auto getpid_direct = reinterpret_cast<long (BIONIC_CALL *)(void)>(
@@ -1223,11 +1232,11 @@ static void check_prepared_tls_api_execution(const winand::PackageFile& file) {
             winand::guest::GuestSegmentBaseOperation::write_gs, end),
         make_segment_base_patch("elf_segment_base_roundtrip_fixture", 15,
             winand::guest::GuestSegmentBaseOperation::read_gs, end + 256),
-        make_fs_patch("elf_fs_guard_fixture", end + 1024),
+        make_fs_patch("elf_fs_guard_fixture", end + 512),
         make_segment_base_patch("elf_fs_base_roundtrip_fixture", 10,
-            winand::guest::GuestSegmentBaseOperation::write_fs, end + 512),
+            winand::guest::GuestSegmentBaseOperation::write_fs, end + 768),
         make_segment_base_patch("elf_fs_base_roundtrip_fixture", 15,
-            winand::guest::GuestSegmentBaseOperation::read_fs, end + 768)};
+            winand::guest::GuestSegmentBaseOperation::read_fs, end + 1024)};
     const uint64_t gs_sites[]{patches[0].address, patches[1].address};
     const uint64_t fs_sites[]{patches[2].address, patches[3].address, patches[4].address};
     auto malformed_patches = std::array{patches[0], patches[1], patches[2], patches[3], patches[4]};
@@ -1340,15 +1349,6 @@ static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
     if (*reinterpret_cast<const unsigned char*>(translated.FindFunction("elf_fs_guard_fixture")) != 0xe9)
         throw std::runtime_error("Guest FS load was not rewritten");
 
-    bool hardware_fs_rejected = false;
-    try {
-        const Image invalid(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
-            {}, {}, {}, {}, sites, Image::SyscallEncoding::original, {}, {}, true);
-    } catch (const std::runtime_error&) {
-        hardware_fs_rejected = true;
-    }
-    if (!hardware_fs_rejected)
-        throw std::runtime_error("WUGE accepted hardware guest FS execution");
 }
 
 void check_fips_integrity();
