@@ -33,14 +33,8 @@ set(receipt "${work}/receipts/${receipt_id}")
 
 execute_process(COMMAND "${NATIVE_PREP}" aot-plan "${library}" --objdump "${OBJDUMP}"
     RESULT_VARIABLE aot_result OUTPUT_VARIABLE aot_output ERROR_VARIABLE aot_error)
-# For libart.so, some unsupported instruction forms are expected to fail;
-# treat non-zero exit code as a warning rather than fatal error
 if(NOT "${aot_result}" STREQUAL "0")
-    if(name STREQUAL "libart.so")
-        message(STATUS "Native AOT preparation had expected failures for '${library}': ${aot_error}${aot_output}")
-    else()
-        message(FATAL_ERROR "Native AOT preparation failed for '${library}': ${aot_error}${aot_output}")
-    endif()
+    message(FATAL_ERROR "Native AOT preparation failed for '${library}': ${aot_error}${aot_output}")
 endif()
 if(name STREQUAL "libcrypto.so")
     set(fips_layout "")
