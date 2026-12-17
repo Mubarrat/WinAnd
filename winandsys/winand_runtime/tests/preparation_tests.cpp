@@ -294,6 +294,15 @@ void CheckPreparation(wchar_t **argv) {
         const auto root=scratch.path;
         const auto library=root/"native-aot.so";
         const auto original=BuildElf(library,clang,linker,false);
+        const auto empty_boot_oat=root/"empty-boot.oat";
+        BuildElf(empty_boot_oat,clang,linker,false);
+        const auto empty_oatdump=root/"empty-oatdump.json";
+        Write(empty_oatdump, "");
+        Require(Run(native_prep,{L"aot-plan",empty_boot_oat.wstring(),
+                    L"--objdump",decoder.wstring(),L"--oatdump",empty_oatdump.wstring()})!=0 &&
+                !fs::exists(empty_boot_oat.wstring()+L".winand-tls.bin") &&
+                !fs::exists(empty_boot_oat.wstring()+L".winand-syscalls.bin"),
+                "Native OAT preparation published plans without method code ranges");
         auto invalid_symbol_index_image=original;
         const auto read16=[&](size_t offset) {
             return static_cast<uint16_t>(static_cast<unsigned char>(invalid_symbol_index_image[offset])) |

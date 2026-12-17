@@ -627,7 +627,7 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder, const fs::path
         std::ifstream dump(oatdump, std::ios::binary);
         Need(static_cast<bool>(dump), "cannot open oatdump method-range output");
         const auto ranges = ReadOatdumpCodeRanges(dump, image, segments);
-        Need(!ranges.empty() || boot_oat, "oatdump did not report compiled method code ranges");
+        Need(!ranges.empty(), "oatdump did not report compiled method code ranges");
         size_t range_index = 0;
         if (!ranges.empty()) Run(decoder, {L"-D", L"-j", L".text", snapshot.wstring()},
             [&](std::string_view line) {
