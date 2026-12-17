@@ -33,6 +33,15 @@ extern "C" unsigned long long winand_test_host_fs_base() noexcept {
     }
 }
 
+__attribute__((target("fsgsbase")))
+extern "C" unsigned long long winand_test_host_gs_base() noexcept {
+    __try {
+        return _readgsbase_u64();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return UINT64_MAX;
+    }
+}
+
 std::uintptr_t ReadWord(const std::uintptr_t* stack, std::size_t index) {
     return stack[index];
 }
@@ -153,6 +162,8 @@ int RunGuestChild(const std::filesystem::path& executable,
                     return reinterpret_cast<void*>(&winand_test_host_thread_id);
                 if (name == "winand_test_host_fs_base")
                     return reinterpret_cast<void*>(&winand_test_host_fs_base);
+                if (name == "winand_test_host_gs_base")
+                    return reinterpret_cast<void*>(&winand_test_host_gs_base);
                 return nullptr;
             },
             [](std::string_view name) {
