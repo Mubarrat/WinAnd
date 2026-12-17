@@ -145,6 +145,20 @@ void guest_segment_base_operations_use_guest_thread_state() {
     write_gs32(uint64_t{0x12345678fedcba98});
     require(state->guest_gs_base == 0xfedcba98 &&
             state->guest_gs_generation == gs_generation + 3);
+    const auto fs_generation_at_boundary = state->guest_fs_generation;
+    const auto gs_generation_at_boundary = state->guest_gs_generation;
+    {
+        const winand::GuestFsScope host_callback_boundary;
+        require(host_callback_boundary.active());
+        require(state->guest_fs_base == 0x89abcdef &&
+                state->guest_gs_base == 0xfedcba98 &&
+                state->guest_fs_generation == fs_generation_at_boundary &&
+                state->guest_gs_generation == gs_generation_at_boundary);
+    }
+    require(state->guest_fs_base == 0x89abcdef &&
+            state->guest_gs_base == 0xfedcba98 &&
+            state->guest_fs_generation == fs_generation_at_boundary &&
+            state->guest_gs_generation == gs_generation_at_boundary);
     require(winand_guest_thread_state_peek() == state &&
             GetCurrentThreadId() == state->host_tid);
     require(NtCurrentTeb() == host_teb_before);

@@ -1431,8 +1431,10 @@ int wuge_execution_lease_syscall_translator(void* executable_code, void* writabl
     std::memcpy(destination, source, length);
     destination[0] = 0x90;
     destination[syscall_offset + 1] = 0x0b;
+    const winand_guest_pc_map_entry pc_map[] = {{0, length, 0, length, 1}};
     constexpr size_t entries[] = {0, 16, syscall_offset};
-    if (winand_guest_jit_record_instruction_entries(entries, 3) != 0) return -1;
+    if (winand_guest_jit_record_shadow_pc_map(pc_map, 1) != 0 ||
+        winand_guest_jit_record_instruction_entries(entries, 3) != 0) return -1;
     return winand_guest_jit_record_syscall_site(syscall_offset);
 }
 
@@ -1458,8 +1460,10 @@ int wuge_write_fault_syscall_translator(void* executable_code, void* writable_al
         return -1;
     std::memcpy(destination, source, length);
     destination[syscall_offset + 1] = 0x0b;
+    const winand_guest_pc_map_entry pc_map[] = {{0, length, 0, length, 1}};
     constexpr size_t entries[] = {0, syscall_offset};
-    if (winand_guest_jit_record_instruction_entries(entries, 2) != 0) return -1;
+    if (winand_guest_jit_record_shadow_pc_map(pc_map, 1) != 0 ||
+        winand_guest_jit_record_instruction_entries(entries, 2) != 0) return -1;
     return winand_guest_jit_record_syscall_site(syscall_offset);
 }
 
@@ -2330,8 +2334,10 @@ void wuge_jit_lease_lives_while_pthread_destructor_is_reachable() {
     require(SetEvent(observation.resume));
     require(pthread_join(thread, nullptr) == 0);
     invalidator.join();
+    // The key's lease kept the retired shadow alive while reachable, but
+    // invalidation closed first-entry admission before the destructor ran.
     require(invalidation_finished.load(std::memory_order_acquire) &&
-        invalidation_generation != 0 && destructor_calls.load(std::memory_order_acquire) == 1);
+        invalidation_generation != 0 && destructor_calls.load(std::memory_order_acquire) == 0);
     require(pthread_key_delete(observation.key) == 0);
     require(CloseHandle(observation.ready) && CloseHandle(observation.resume));
 
@@ -2365,7 +2371,7 @@ void wuge_jit_lease_lives_while_pthread_destructor_is_reachable() {
         deleted_key_invalidation_generation != 0);
     require(SetEvent(deleted_key_observation.resume));
     require(pthread_join(deleted_key_thread, nullptr) == 0);
-    require(destructor_calls.load(std::memory_order_acquire) == 1);
+    require(destructor_calls.load(std::memory_order_acquire) == 0);
     require(CloseHandle(deleted_key_observation.ready) &&
         CloseHandle(deleted_key_observation.resume));
     require(munmap(code, length) == 0);

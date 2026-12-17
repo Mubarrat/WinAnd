@@ -207,8 +207,6 @@ int winand_enter_guest_fs(uintptr_t* previous) {
         guest_tls_slot_write(0, guest_slots[0]);
     }
     sync_guest_tls_slots_to_teb();
-    state->guest_fs_base = guest_slots[0];
-    state->guest_gs_base = guest_slots[art_thread_base_slot];
     state->bionic_tcb = reinterpret_cast<void*>(guest_slots[0]);
     state->dtv = reinterpret_cast<void*>(guest_slots[8]);
     *previous = 0;
@@ -255,9 +253,11 @@ winand_guest_thread_state* winand_guest_thread_state_current(void) {
     auto* state = new (std::nothrow) winand_guest_thread_state{};
     if (!state) return nullptr;
     state->host_tid = ::GetCurrentThreadId();
-    state->guest_fs_base = reinterpret_cast<uintptr_t>(guest_slots);
+    state->guest_fs_base = guest_slots[0]
+        ? guest_slots[0] : reinterpret_cast<uintptr_t>(guest_slots);
     state->guest_gs_base = guest_slots[art_thread_base_slot];
-    state->bionic_tcb = guest_slots[0] ? guest_slots : nullptr;
+    state->bionic_tcb = reinterpret_cast<void*>(guest_slots[0]);
+    state->dtv = reinterpret_cast<void*>(guest_slots[8]);
     if (!guest_anchor_write(state)) {
         delete state;
         return nullptr;
