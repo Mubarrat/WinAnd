@@ -19,6 +19,7 @@
 #include "libc/errno.h"
 #include "libc/tls.h"
 #include "libc/link.h"
+#include "libc/guest_code_identity.h"
 #include "winand/mapped_image.h"
 #include "winand/guest_syscall.h"
 #include "libc/code_execution_gate.h"
@@ -3048,6 +3049,85 @@ extern "C" BIONIC_API int winand_guest_jit_acquire(const void* code, size_t leng
     }
 
     active->active = true;
+    lease->opaque = active.release();
+    return 0;
+}
+
+extern "C" BIONIC_API int winand_guest_jit_acquire_guest_entry(
+    const void* guest_entry, winand_guest_code_identity* identity,
+    winand_guest_code_lease* lease, void** shadow_entry) {
+    if (identity) *identity = {};
+    if (shadow_entry) *shadow_entry = nullptr;
+    if (!guest_entry || !identity || !lease || !shadow_entry) return fail(22);
+    if (lease->opaque) return fail(16);
+
+    const auto start = reinterpret_cast<uintptr_t>(guest_entry);
+    std::lock_guard lock(mapping_mutex);
+    const auto* mapping = mapping_for_code_range_locked(start, 1);
+    if (!mapping || !mapping->executable || !mapping->exec_generation ||
+        !mapping->jit_published || !mapping->jit_backing_object)
+        return fail(22);
+
+    const auto displacement = static_cast<uint64_t>(start - mapping->region.start);
+    if (mapping->jit_backing_offset >
+        (std::numeric_limits<uint64_t>::max)() - displacement)
+        return fail(75);
+    const uint64_t backing_offset = mapping->jit_backing_offset + displacement;
+    const auto ranges = published_code_ranges.find(mapping->jit_backing_object);
+    if (ranges == published_code_ranges.end()) return fail(22);
+    const auto after = std::upper_bound(ranges->second.begin(), ranges->second.end(),
+        backing_offset, [](uint64_t address, const PublishedCodeRange& range) {
+            return address < range.begin;
+        });
+    if (after == ranges->second.begin()) return fail(22);
+    const auto& published = *std::prev(after);
+    if (backing_offset < published.begin || backing_offset >= published.end ||
+        backing_offset < published.translated_begin ||
+        backing_offset >= published.translated_end || !published.shadow)
+        return fail(22);
+
+    const uint64_t mapping_remaining = static_cast<uint64_t>(mapping->length) - displacement;
+    const uint64_t translated_remaining = published.translated_end - backing_offset;
+    const uint64_t lease_length64 = (std::min)(mapping_remaining, translated_remaining);
+    if (!lease_length64 || lease_length64 > SIZE_MAX) return fail(75);
+    const size_t lease_length = static_cast<size_t>(lease_length64);
+    const auto range_generation = object_range_generation(
+        mapping->jit_backing_object, backing_offset, lease_length);
+    if (!range_generation || range_generation != published.generation)
+        return fail(11);
+
+    if (backing_offset < published.shadow->source_backing_begin ||
+        backing_offset - published.shadow->source_backing_begin > SIZE_MAX ||
+        !std::binary_search(published.shadow->instruction_entries.begin(),
+            published.shadow->instruction_entries.end(),
+            static_cast<size_t>(backing_offset - published.shadow->source_backing_begin)))
+        return fail(22);
+    size_t translated_entry_offset = 0;
+    if (!map_backing_offset_to_shadow(*published.shadow, backing_offset,
+            translated_entry_offset) ||
+        translated_entry_offset >= published.shadow->length)
+        return fail(22);
+
+    auto gate = execution_gate_locked(mapping->jit_backing_object);
+    if (!gate) return fail(12);
+    uint64_t gate_generation = 0;
+    if (!gate->acquire(gate_generation)) return fail(11);
+    std::unique_ptr<ActiveCodeExecution> active(new (std::nothrow)
+        ActiveCodeExecution(gate, start, lease_length, published.shadow,
+            static_cast<unsigned char*>(published.shadow->address) +
+                translated_entry_offset,
+            mapping->jit_backing_object, backing_offset, range_generation,
+            gate_generation));
+    if (!active) {
+        gate->release();
+        return fail(12);
+    }
+
+    active->active = true;
+    identity->object_id = mapping->jit_backing_object;
+    identity->backing_offset = backing_offset;
+    identity->object_generation = range_generation;
+    *shadow_entry = active->shadow_begin;
     lease->opaque = active.release();
     return 0;
 }

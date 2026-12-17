@@ -1413,8 +1413,13 @@ int wuge_instruction_prefix_jit_translator(void* executable_code, void* writable
     auto* destination = static_cast<unsigned char*>(writable_alias);
     require(source[0] == 0xcc && destination[0] == 0xcc);
     destination[0] = 0x90;
-    constexpr size_t entry[] = {0};
-    return winand_guest_jit_record_instruction_entries(entry, 1);
+    const auto entries = [] {
+        std::array<size_t, 4096> offsets{};
+        for (size_t index = 0; index < offsets.size(); ++index)
+            offsets[index] = index;
+        return offsets;
+    }();
+    return winand_guest_jit_record_instruction_entries(entries.data(), entries.size());
 }
 
 int wuge_execution_lease_syscall_translator(void* executable_code, void* writable_alias,
@@ -2031,6 +2036,27 @@ void wuge_jit_publication_translates_only_instruction_prefix() {
     require(winand_guest_jit_lease_entry(&instruction_lease,
         executable + instruction_length) == nullptr);
     winand_guest_jit_release(&instruction_lease);
+
+    winand_guest_code_identity resolved_identity{};
+    winand_guest_code_lease resolved_lease{};
+    void* resolved_shadow = nullptr;
+    const int resolve_entry_result = winand_guest_jit_acquire_guest_entry(executable + 1,
+        &resolved_identity, &resolved_lease, &resolved_shadow);
+    if (resolve_entry_result != 0)
+        std::fprintf(stderr, "guest entry resolution failed: errno=%d\n", errno);
+    require(resolve_entry_result == 0);
+    require(resolved_identity.object_id == instruction_identity.object_id &&
+        resolved_identity.backing_offset == instruction_identity.backing_offset + 1 &&
+        resolved_identity.object_generation == generation && resolved_shadow);
+    require(winand_guest_jit_lease_entry(&resolved_lease, executable + 1) ==
+        resolved_shadow);
+    winand_guest_jit_release(&resolved_lease);
+
+    winand_guest_code_lease literal_entry_lease{};
+    void* literal_shadow = nullptr;
+    require(winand_guest_jit_acquire_guest_entry(executable + instruction_length,
+        &resolved_identity, &literal_entry_lease, &literal_shadow) == -1 &&
+        literal_entry_lease.opaque == nullptr && literal_shadow == nullptr);
     winand_guest_code_lease literal_lease{};
     require(winand_guest_jit_acquire(executable, allocation_length,
         &identity, &literal_lease) == -1 && literal_lease.opaque == nullptr);
@@ -2041,6 +2067,10 @@ void wuge_jit_publication_translates_only_instruction_prefix() {
     require(winand_guest_jit_query(executable, allocation_length, &identity) == -1);
     require(winand_guest_jit_invalidate(executable, allocation_length) != 0);
     require(winand_guest_jit_query(executable, allocation_length, &identity) == -1);
+    require(winand_guest_jit_acquire_guest_entry(executable,
+        &resolved_identity, &resolved_lease, &resolved_shadow) == -1 &&
+        resolved_lease.opaque == nullptr && resolved_shadow == nullptr &&
+        resolved_identity.object_id == 0);
     require(munmap(writable, allocation_length) == 0);
     require(munmap(executable, allocation_length) == 0);
     require(close(fd) == 0);
