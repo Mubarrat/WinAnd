@@ -243,10 +243,44 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
         }
     }
     if ((decoded.is_call || decoded.is_unconditional_branch) &&
-        !decoded.direct_control_flow_target)
+        !decoded.direct_control_flow_target) {
         decoded.is_indirect_branch = true;
-    else if (decoded.direct_control_flow_target)
-        decoded.is_indirect_branch = false;
+        if (instruction.operand_count == 0)
+            throw DecodeError("indirect guest branch has no target operand");
+        const auto& target = operands[0];
+        IndirectControlFlowOperand decoded_target{};
+        decoded_target.operand_index = 0;
+        if (target.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto reg = guest_gpr_index(target.reg.value);
+            if (!reg) throw DecodeError("unsupported indirect guest branch register");
+            decoded_target.register_index = *reg;
+        } else if (target.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            decoded_target.is_memory = true;
+            decoded_target.address_width_bits =
+                static_cast<uint8_t>(instruction.address_width);
+            decoded_target.displacement = target.mem.disp.has_displacement
+                ? target.mem.disp.value : 0;
+            decoded_target.displacement_offset = instruction.raw.disp.offset;
+            decoded_target.displacement_size =
+                static_cast<uint8_t>(instruction.raw.disp.size / 8);
+            if (const auto base = guest_gpr_index(target.mem.base))
+                decoded_target.base_register = *base;
+            if (const auto index = guest_gpr_index(target.mem.index))
+                decoded_target.index_register = *index;
+            decoded_target.scale = decoded_target.index_register == 0xff
+                ? 1 : static_cast<uint8_t>(target.mem.scale);
+            decoded_target.instruction_pointer_relative =
+                target.mem.base == ZYDIS_REGISTER_RIP ||
+                target.mem.base == ZYDIS_REGISTER_EIP;
+            if (target.mem.segment == ZYDIS_REGISTER_FS)
+                decoded_target.segment_override = SegmentRegister::fs;
+            else if (target.mem.segment == ZYDIS_REGISTER_GS)
+                decoded_target.segment_override = SegmentRegister::gs;
+        } else {
+            throw DecodeError("unsupported indirect guest branch target operand");
+        }
+        decoded.indirect_control_flow_operand = decoded_target;
+    }
     return decoded;
 }
 

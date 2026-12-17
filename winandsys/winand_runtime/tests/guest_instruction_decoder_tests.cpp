@@ -105,9 +105,33 @@ void identifies_indirect_calls_and_jumps_without_targets() {
     const auto decoded = winand::guest::DecodeGuestCode(code, base);
     require(decoded.size() == 2 && decoded[0].is_call &&
             decoded[0].is_indirect_branch && !decoded[0].direct_control_flow_target &&
+            decoded[0].indirect_control_flow_operand &&
+            !decoded[0].indirect_control_flow_operand->is_memory &&
+            decoded[0].indirect_control_flow_operand->register_index == 0 &&
             decoded[1].is_unconditional_branch && decoded[1].is_indirect_branch &&
-            !decoded[1].direct_control_flow_target,
-            "indirect call/jump targets were not identified as unresolved");
+            !decoded[1].direct_control_flow_target &&
+            decoded[1].indirect_control_flow_operand &&
+            decoded[1].indirect_control_flow_operand->register_index == 0,
+            "indirect call/jump register targets were not decoded");
+}
+
+void decodes_indirect_memory_control_flow_targets() {
+    constexpr uint64_t base = 0x18000000;
+    constexpr std::array<uint8_t, 8> code{
+        0x65, 0xff, 0x14, 0x25, 0xd8, 0x01, 0x00, 0x00}; // call gs:[0x1d8]
+    const auto decoded = winand::guest::DecodeGuestCode(code, base);
+    require(decoded.size() == 1 && decoded[0].is_call &&
+            decoded[0].is_indirect_branch &&
+            decoded[0].indirect_control_flow_operand,
+            "GS indirect call target was not decoded");
+    const auto& target = *decoded[0].indirect_control_flow_operand;
+    require(target.is_memory && target.base_register == 0xff &&
+            target.index_register == 0xff && target.scale == 1 &&
+            target.address_width_bits == 64 &&
+            target.segment_override == winand::guest::SegmentRegister::gs &&
+            target.displacement == 0x1d8 && target.displacement_offset == 4 &&
+            target.displacement_size == 4 && !target.instruction_pointer_relative,
+            "GS indirect call effective address was decoded incorrectly");
 }
 
 void decodes_rip_relative_memory_targets() {
@@ -391,6 +415,7 @@ int main() {
     decodes_instruction_boundaries_and_guest_sensitive_operations();
     preserves_ignored_segment_override_prefixes();
     identifies_indirect_calls_and_jumps_without_targets();
+    decodes_indirect_memory_control_flow_targets();
     decodes_rip_relative_memory_targets();
     decodes_segmented_register_indexed_mov_operands();
     rejects_invalid_and_truncated_streams();

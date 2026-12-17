@@ -52,6 +52,21 @@ struct PcRelativeReference {
     bool control_flow = false;
 };
 
+struct IndirectControlFlowOperand {
+    uint8_t operand_index = 0;
+    bool is_memory = false;
+    uint8_t register_index = 0xff;
+    uint8_t base_register = 0xff;
+    uint8_t index_register = 0xff;
+    uint8_t scale = 1;
+    uint8_t address_width_bits = 64;
+    std::optional<SegmentRegister> segment_override;
+    int64_t displacement = 0;
+    uint8_t displacement_offset = 0;
+    uint8_t displacement_size = 0;
+    bool instruction_pointer_relative = false;
+};
+
 struct DecodedInstruction {
     static constexpr size_t kMaximumLength = 15;
 
@@ -83,6 +98,7 @@ struct DecodedInstruction {
     std::vector<SegmentMemoryAccess> segment_accesses;
     std::vector<PcRelativeReference> pc_relative_references;
     std::optional<uint64_t> direct_control_flow_target;
+    std::optional<IndirectControlFlowOperand> indirect_control_flow_operand;
 };
 
 class DecodeError final : public std::runtime_error {

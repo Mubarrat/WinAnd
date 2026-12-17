@@ -390,12 +390,14 @@ instruction boundaries, segment-memory operands, syscall instructions, and
 direct branch targets, and rejects invalid or truncated streams. Do not
 describe this subset as end-to-end or runtime-independent JIT support.
 
-The dynamic publisher identifies indirect `CALL` and `JMP` instructions and
-rejects the publication before exposing a shadow generation because it has no
-generation-aware target resolver. This includes indirect calls through GS;
-lowering such a call to a raw host call would bypass target identity, lease
-acquisition, and retirement checks. Direct branches within one decoded range
-remain valid; direct cross-range branches are rejected by target validation.
+The shared decoder records the target operand for indirect `CALL` and `JMP`
+instructions, including register, base/index/scale, displacement, RIP-relative,
+and FS/GS segment details. The dynamic translator still rejects publication
+before exposing a shadow generation because it has no generation-aware target
+resolver. This includes indirect calls through GS; lowering such a call to a
+raw host call would bypass target identity, lease acquisition, and retirement
+checks. Direct branches within one decoded range remain valid; direct
+cross-range branches are rejected by target validation.
 `RET` remains usable for a leased entry returning to its caller, while guest
 stack inspection, cross-generation returns, and complete unwind metadata remain
 unsupported.
