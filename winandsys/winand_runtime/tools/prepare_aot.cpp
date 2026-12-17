@@ -1294,13 +1294,34 @@ static std::pair<std::vector<Site>, std::vector<Site>> FinishAnalysis(
     return {std::move(a), std::move(b)};
 }
 
+static bool NeedsSoftwareInterruptFunctionRanges(std::string_view text) noexcept {
+    for (size_t start = 0; start < text.size(); ++start) {
+        if (start && text[start - 1] != ' ' && text[start - 1] != '\t' &&
+            text[start - 1] != '\r' && text[start - 1] != '\n') continue;
+        for (size_t end = start + 1; end <= text.size(); ++end) {
+            if (end < text.size() && text[end] != ' ' && text[end] != '\t' &&
+                text[end] != '\r' && text[end] != '\n') continue;
+            const auto token = text.substr(start, end - start);
+            const bool breakpoint = token.size() == 4 &&
+                winand::guest::LowerAscii(token[0]) == 'i' &&
+                winand::guest::LowerAscii(token[1]) == 'n' &&
+                winand::guest::LowerAscii(token[2]) == 't' &&
+                winand::guest::LowerAscii(token[3]) == '3';
+            if (!breakpoint &&
+                winand::guest::IsGuestSoftwareInterruptMnemonic(token)) return true;
+            break;
+        }
+    }
+    return false;
+}
+
 static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view text, std::span<const char> image,
                                                                const std::vector<Segment> &segments,
                                                                const std::wstring &decoder, const fs::path &snapshot,
                                                                bool recover_nterp) {
     SiteMap gs, syscalls;
     winand::cli::ElfFunctionRanges code_ranges;
-    if (winand::guest::ContainsGuestSoftwareInterruptMnemonic(text))
+    if (NeedsSoftwareInterruptFunctionRanges(text))
         code_ranges = winand::cli::ReadElfFunctionRanges(decoder, snapshot);
     size_t pos = 0;
     while (pos < text.size()) {
