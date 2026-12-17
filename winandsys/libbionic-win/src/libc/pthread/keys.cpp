@@ -219,12 +219,15 @@ int pthread_setspecific(pthread_key_t key, const void* value) {
         image = bionic::pin_elf_image(reinterpret_cast<uintptr_t>(destructor));
         const int saved_errno = errno;
         winand_guest_code_identity identity{};
-        const int query_result = winand_guest_jit_query(address, 1, &identity);
-        const int acquire_result = query_result == 0
-            ? winand_guest_jit_acquire(address, 1, &identity, &execution_lease) : 0;
+        void* shadow_entry = nullptr;
+        const int acquire_result = winand_guest_jit_acquire_guest_entry(
+            address, &identity, &execution_lease, &shadow_entry);
         errno = saved_errno;
-        if (query_result == 0 && acquire_result != 0) return 22;
-        if (query_result != 0 && winand_guest_jit_generation(address, 1) != 0)
+        if (acquire_result == 0 && !shadow_entry) {
+            winand_guest_jit_release(&execution_lease);
+            return 22;
+        }
+        if (acquire_result != 0 && winand_guest_jit_generation(address, 1) != 0)
             return 22;
     }
 
