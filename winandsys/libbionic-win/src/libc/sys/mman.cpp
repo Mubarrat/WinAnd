@@ -194,13 +194,27 @@ struct SectionView {
     void* base;
 };
 
+struct StaticImageCodeRange {
+    uintptr_t begin;
+    uintptr_t end;
+    uint64_t backing_begin;
+};
+
+struct StaticGuestImage {
+    uintptr_t base;
+    uint64_t object_id;
+    uint64_t generation;
+    std::vector<bionic::vfs::MappingRegion> regions;
+    std::vector<StaticImageCodeRange> code_ranges;
+};
+
 std::mutex mapping_mutex;
 std::map<uintptr_t, Mapping> mappings;
 std::map<uint64_t, std::vector<PublishedCodeRange>> published_code_ranges;
 std::map<uint64_t, std::shared_ptr<CodeExecutionGate>> code_execution_gates;
 std::mutex sealed_write_pages_mutex;
 std::map<uintptr_t, SealedWritePage> sealed_write_pages;
-std::map<const void*, std::vector<bionic::vfs::MappingRegion>> loaded_images;
+std::map<const void*, StaticGuestImage> loaded_images;
 std::map<std::pair<uint64_t, uint64_t>, int64_t> deferred_file_truncates;
 using GuestJitTranslator = winand_guest_jit_translator;
 std::atomic<GuestJitTranslator> guest_jit_translator{nullptr};
@@ -1265,8 +1279,10 @@ std::vector<bionic::vfs::MappingRegion> bionic::vfs::mapping_regions() {
     std::vector<MappingRegion> regions;
     regions.reserve(mappings.size());
     for (const auto& [address, mapping] : mappings) regions.push_back(mapping.region);
-    for (const auto& [base, image] : loaded_images)
-        regions.insert(regions.end(), image.begin(), image.end());
+    for (const auto& [base, image] : loaded_images) {
+        (void)base;
+        regions.insert(regions.end(), image.regions.begin(), image.regions.end());
+    }
     std::ranges::sort(regions, {}, &MappingRegion::start);
     return regions;
 }
@@ -1298,15 +1314,56 @@ int bionic::vfs::name_anonymous_mapping(uintptr_t start, size_t length, const ch
 
 int winand_register_image(const void* base, const char* path,
                           const winand_image_segment* segments, size_t count) {
+    if (!base || !path || (count && !segments)) return -1;
     try {
-        std::vector<bionic::vfs::MappingRegion> regions;
-        regions.reserve(count);
+        StaticGuestImage image{};
+        image.base = reinterpret_cast<uintptr_t>(base);
+        image.object_id = next_guest_memory_object.fetch_add(1, std::memory_order_relaxed);
+        image.generation = next_exec_generation.fetch_add(1, std::memory_order_relaxed);
+        image.regions.reserve(count);
         for (size_t index = 0; index < count; ++index) {
             const auto& segment = segments[index];
-            regions.push_back({segment.start, segment.end, segment.offset, 0, 0, false, path});
+            if (segment.start >= segment.end) return -1;
+            image.regions.push_back({segment.start, segment.end, segment.offset,
+                0, 0, false, path});
         }
         std::lock_guard lock(mapping_mutex);
-        return loaded_images.try_emplace(base, std::move(regions)).second ? 0 : -1;
+        return loaded_images.try_emplace(base, std::move(image)).second ? 0 : -1;
+    } catch (const std::bad_alloc&) {
+        return -1;
+    }
+}
+
+int winand_register_guest_image_code_range(const void* image_base,
+        const void* guest_entry, size_t code_size) {
+    const auto base = reinterpret_cast<uintptr_t>(image_base);
+    const auto begin = reinterpret_cast<uintptr_t>(guest_entry);
+    if (!base || !begin || !code_size || code_size > UINTPTR_MAX - begin || begin < base)
+        return -1;
+    try {
+        std::lock_guard lock(mapping_mutex);
+        const auto image = loaded_images.find(image_base);
+        if (image == loaded_images.end()) return -1;
+        const auto segment = std::ranges::find_if(image->second.regions,
+            [begin, code_size](const auto& region) {
+                return begin >= region.start && begin < region.end &&
+                    code_size <= region.end - begin;
+            });
+        if (segment == image->second.regions.end()) return -1;
+        const auto end = begin + code_size;
+        const auto duplicate = std::ranges::find_if(image->second.code_ranges,
+            [begin, end](const StaticImageCodeRange& range) {
+                return range.begin == begin && range.end == end;
+            });
+        if (duplicate != image->second.code_ranges.end()) return 0;
+        if (std::ranges::any_of(image->second.code_ranges,
+                [begin, end](const StaticImageCodeRange& range) {
+                    return range.begin < end && begin < range.end;
+                }))
+            return -1;
+        image->second.code_ranges.push_back({begin, end,
+            static_cast<uint64_t>(begin - base)});
+        return 0;
     } catch (const std::bad_alloc&) {
         return -1;
     }
@@ -1314,7 +1371,125 @@ int winand_register_image(const void* base, const char* path,
 
 void winand_unregister_image(const void* base) {
     std::lock_guard lock(mapping_mutex);
-    loaded_images.erase(base);
+    const auto image = loaded_images.find(base);
+    if (image == loaded_images.end()) return;
+    const auto gate = execution_gate_locked(image->second.object_id);
+    if (gate) {
+        CodeExecutionGatePause pause(gate);
+        if (!pause.acquired()) return;
+        published_code_ranges.erase(image->second.object_id);
+        code_execution_gates.erase(image->second.object_id);
+    }
+    loaded_images.erase(image);
+}
+
+extern "C" BIONIC_API int winand_guest_jit_publish_image_code(
+    const void* guest_entry, size_t source_size, void* shadow_address,
+    size_t shadow_allocation_size, size_t translated_size,
+    const winand_guest_pc_map_entry* pc_map, size_t pc_map_count,
+    const size_t* instruction_entries, size_t instruction_entry_count) {
+    const auto guest_begin = reinterpret_cast<uintptr_t>(guest_entry);
+    const auto shadow_begin = reinterpret_cast<uintptr_t>(shadow_address);
+    if (!guest_begin || !source_size || source_size > UINTPTR_MAX - guest_begin ||
+        !shadow_begin || !shadow_allocation_size ||
+        shadow_allocation_size > UINTPTR_MAX - shadow_begin ||
+        !translated_size || translated_size > shadow_allocation_size ||
+        !pc_map || !pc_map_count || !instruction_entries || !instruction_entry_count)
+        return -1;
+
+    MEMORY_BASIC_INFORMATION shadow_region{};
+    if (::VirtualQuery(shadow_address, &shadow_region, sizeof(shadow_region)) !=
+            sizeof(shadow_region) || shadow_region.State != MEM_COMMIT ||
+        shadow_region.AllocationBase != shadow_address ||
+        shadow_region.Protect != PAGE_EXECUTE_READ ||
+        shadow_allocation_size > shadow_region.RegionSize ||
+        !currently_executable(guest_begin, source_size))
+        return -1;
+
+    try {
+        std::vector<winand_guest_pc_map_entry> copied_pc_map(
+            pc_map, pc_map + pc_map_count);
+        size_t shadow_covered = 0;
+        size_t guest_covered = 0;
+        for (const auto& entry : copied_pc_map) {
+            if (!entry.shadow_length || !entry.guest_length ||
+                entry.shadow_offset != shadow_covered ||
+                entry.guest_offset != guest_covered ||
+                entry.shadow_length > translated_size - shadow_covered ||
+                entry.guest_length > source_size - guest_covered ||
+                entry.linear > 1 ||
+                (entry.linear && entry.shadow_length != entry.guest_length))
+                return -1;
+            shadow_covered += entry.shadow_length;
+            guest_covered += entry.guest_length;
+        }
+        if (shadow_covered != translated_size || guest_covered != source_size ||
+            instruction_entries[0] != 0)
+            return -1;
+        for (size_t index = 0; index < instruction_entry_count; ++index) {
+            if (instruction_entries[index] >= source_size ||
+                (index && instruction_entries[index - 1] >= instruction_entries[index]))
+                return -1;
+        }
+
+        auto shadow = std::make_shared<ShadowCode>();
+        shadow->length = shadow_allocation_size;
+        shadow->registered_length = translated_size;
+        shadow->source_instruction_length = source_size;
+        shadow->source_guest_begin = guest_begin;
+        shadow->pc_map = copied_pc_map;
+        shadow->instruction_entries.assign(
+            instruction_entries, instruction_entries + instruction_entry_count);
+
+        std::lock_guard lock(mapping_mutex);
+        const auto image = std::ranges::find_if(loaded_images,
+            [guest_begin, source_size](const auto& item) {
+                return std::ranges::any_of(item.second.code_ranges,
+                    [guest_begin, source_size](const StaticImageCodeRange& range) {
+                        return range.begin == guest_begin &&
+                            range.end - range.begin == source_size;
+                    });
+            });
+        if (image == loaded_images.end()) return -1;
+        const auto code_range = std::ranges::find_if(image->second.code_ranges,
+            [guest_begin, source_size](const StaticImageCodeRange& range) {
+                return range.begin == guest_begin && range.end - range.begin == source_size;
+            });
+        if (code_range == image->second.code_ranges.end()) return -1;
+
+        auto& ranges = published_code_ranges[image->second.object_id];
+        const auto existing = std::ranges::find_if(ranges,
+            [&](const PublishedCodeRange& range) {
+                return range.begin == code_range->backing_begin &&
+                    range.end == code_range->backing_begin + source_size;
+            });
+        if (existing != ranges.end()) return 1;
+        if (published_ranges_overlap(ranges, code_range->backing_begin,
+                code_range->backing_begin + source_size))
+            return -1;
+
+        shadow->source_backing_begin = code_range->backing_begin;
+        if (winand_register_guest_shadow_range_mapped(shadow_address,
+                translated_size, guest_begin, source_size,
+                image->second.object_id, code_range->backing_begin,
+                image->second.generation, copied_pc_map.data(), copied_pc_map.size()) != 0)
+            return -1;
+        if (!winand_activate_guest_shadow_range(shadow_address, translated_size)) {
+            winand_unregister_guest_shadow_range(shadow_address, translated_size);
+            return -1;
+        }
+        if (!insert_published_code_range(ranges,
+                {code_range->backing_begin, code_range->backing_begin + source_size,
+                 image->second.generation, code_range->backing_begin,
+                 code_range->backing_begin + source_size, shadow})) {
+            winand_unregister_guest_shadow_range(shadow_address, translated_size);
+            return -1;
+        }
+        shadow->address = shadow_address;
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return -1;
+    }
 }
 
 void* mmap64(void* address, size_t length, int protection, int flags, int fd, int64_t offset) {
@@ -3060,16 +3235,40 @@ extern "C" BIONIC_API int winand_guest_jit_acquire_guest_entry(
     const auto start = reinterpret_cast<uintptr_t>(guest_entry);
     std::lock_guard lock(mapping_mutex);
     const auto* mapping = mapping_for_code_range_locked(start, 1);
-    if (!mapping || !mapping->executable || !mapping->exec_generation ||
-        !mapping->jit_published || !mapping->jit_backing_object)
-        return fail(22);
+    uint64_t object_id = 0;
+    uint64_t backing_offset = 0;
+    uint64_t range_limit = 0;
+    if (mapping && mapping->executable && mapping->exec_generation &&
+        mapping->jit_published && mapping->jit_backing_object) {
+        const auto displacement = static_cast<uint64_t>(start - mapping->region.start);
+        if (mapping->jit_backing_offset >
+            (std::numeric_limits<uint64_t>::max)() - displacement)
+            return fail(75);
+        object_id = mapping->jit_backing_object;
+        backing_offset = mapping->jit_backing_offset + displacement;
+        range_limit = static_cast<uint64_t>(mapping->length) - displacement;
+    } else {
+        const auto image = std::ranges::find_if(loaded_images,
+            [start](const auto& item) {
+                return std::ranges::any_of(item.second.code_ranges,
+                    [start](const StaticImageCodeRange& range) {
+                        return start >= range.begin && start < range.end;
+                    });
+            });
+        if (image == loaded_images.end()) return fail(22);
+        const auto code = std::ranges::find_if(image->second.code_ranges,
+            [start](const StaticImageCodeRange& range) {
+                return start >= range.begin && start < range.end;
+            });
+        if (code == image->second.code_ranges.end()) return fail(22);
+        object_id = image->second.object_id;
+        const auto displacement = static_cast<uint64_t>(start - code->begin);
+        if (code->backing_begin > UINT64_MAX - displacement) return fail(75);
+        backing_offset = code->backing_begin + displacement;
+        range_limit = static_cast<uint64_t>(code->end - start);
+    }
 
-    const auto displacement = static_cast<uint64_t>(start - mapping->region.start);
-    if (mapping->jit_backing_offset >
-        (std::numeric_limits<uint64_t>::max)() - displacement)
-        return fail(75);
-    const uint64_t backing_offset = mapping->jit_backing_offset + displacement;
-    const auto ranges = published_code_ranges.find(mapping->jit_backing_object);
+    const auto ranges = published_code_ranges.find(object_id);
     if (ranges == published_code_ranges.end()) return fail(22);
     const auto after = std::upper_bound(ranges->second.begin(), ranges->second.end(),
         backing_offset, [](uint64_t address, const PublishedCodeRange& range) {
@@ -3082,13 +3281,12 @@ extern "C" BIONIC_API int winand_guest_jit_acquire_guest_entry(
         backing_offset >= published.translated_end || !published.shadow)
         return fail(22);
 
-    const uint64_t mapping_remaining = static_cast<uint64_t>(mapping->length) - displacement;
     const uint64_t translated_remaining = published.translated_end - backing_offset;
-    const uint64_t lease_length64 = (std::min)(mapping_remaining, translated_remaining);
+    const uint64_t lease_length64 = (std::min)(range_limit, translated_remaining);
     if (!lease_length64 || lease_length64 > SIZE_MAX) return fail(75);
     const size_t lease_length = static_cast<size_t>(lease_length64);
     const auto range_generation = object_range_generation(
-        mapping->jit_backing_object, backing_offset, lease_length);
+        object_id, backing_offset, lease_length);
     if (!range_generation || range_generation != published.generation)
         return fail(11);
 
@@ -3099,13 +3297,13 @@ extern "C" BIONIC_API int winand_guest_jit_acquire_guest_entry(
             static_cast<size_t>(backing_offset - published.shadow->source_backing_begin)))
         return fail(22);
 
-    auto gate = execution_gate_locked(mapping->jit_backing_object);
+    auto gate = execution_gate_locked(object_id);
     if (!gate) return fail(12);
     uint64_t gate_generation = 0;
     if (!gate->acquire(gate_generation)) return fail(11);
     std::unique_ptr<ActiveCodeExecution> active(new (std::nothrow)
         ActiveCodeExecution(gate, start, lease_length, published.shadow,
-            mapping->jit_backing_object, backing_offset, range_generation,
+            object_id, backing_offset, range_generation,
             gate_generation));
     if (!active) {
         gate->release();
@@ -3113,7 +3311,7 @@ extern "C" BIONIC_API int winand_guest_jit_acquire_guest_entry(
     }
 
     active->active = true;
-    identity->object_id = mapping->jit_backing_object;
+    identity->object_id = object_id;
     identity->backing_offset = backing_offset;
     identity->object_generation = range_generation;
     lease->opaque = active.release();

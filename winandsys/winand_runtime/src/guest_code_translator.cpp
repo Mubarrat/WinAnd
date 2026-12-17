@@ -540,6 +540,23 @@ int BIONIC_CALL DispatchStaticGuestCallback(const void* guest_entry,
                                            size_t code_size,
                                            void* argument) noexcept {
     if (!guest_entry || !code_size || code_size > 1024 * 1024) return -1;
+    using Callback = void (BIONIC_CALL *)(void*);
+    auto invoke_published = [&]() noexcept {
+        winand_guest_code_identity identity{};
+        winand_guest_code_lease lease{};
+        if (winand_guest_jit_acquire_guest_entry(guest_entry, &identity, &lease) != 0)
+            return false;
+        auto* entry = winand_guest_jit_lease_entry(&lease, guest_entry);
+        if (!entry) {
+            winand_guest_jit_release(&lease);
+            return false;
+        }
+        reinterpret_cast<Callback>(entry)(argument);
+        winand_guest_jit_release(&lease);
+        return true;
+    };
+    if (invoke_published()) return 0;
+
     const auto page_size = [] {
         SYSTEM_INFO info{};
         ::GetSystemInfo(&info);
@@ -553,8 +570,10 @@ int BIONIC_CALL DispatchStaticGuestCallback(const void* guest_entry,
         allocation_size, allocation_info.dwAllocationGranularity);
     if (!shadow) return -1;
     auto release_shadow = [&] {
-        winand_unregister_guest_thunk_range(shadow, code_size);
-        ::VirtualFree(shadow, 0, MEM_RELEASE);
+        if (shadow) {
+            ::VirtualFree(shadow, 0, MEM_RELEASE);
+            shadow = nullptr;
+        }
     };
     const auto* source = static_cast<const uint8_t*>(guest_entry);
     std::vector<uint8_t> bytes;
@@ -568,19 +587,32 @@ int BIONIC_CALL DispatchStaticGuestCallback(const void* guest_entry,
             release_shadow();
             return -1;
         }
-        std::memcpy(shadow, translated.bytes.data(), code_size);
+        std::memcpy(shadow, translated.bytes.data(), translated.bytes.size());
         DWORD previous = 0;
         if (!::VirtualProtect(shadow, allocation_size, PAGE_EXECUTE_READ, &previous) ||
-            !::FlushInstructionCache(::GetCurrentProcess(), shadow, code_size) ||
-            winand_register_guest_thunk_range(shadow, code_size,
-                reinterpret_cast<uintptr_t>(guest_entry)) != 0) {
+            !::FlushInstructionCache(::GetCurrentProcess(), shadow,
+                translated.bytes.size())) {
             release_shadow();
             return -1;
         }
-        using Callback = void (BIONIC_CALL *)(void*);
-        reinterpret_cast<Callback>(shadow)(argument);
+
+        std::vector<winand_guest_pc_map_entry> pc_map;
+        pc_map.reserve(translated.pc_map.size());
+        for (const auto& entry : translated.pc_map) {
+            pc_map.push_back({entry.shadow_offset, entry.shadow_length,
+                entry.guest_offset, entry.guest_length,
+                static_cast<uint8_t>(entry.linear)});
+        }
+        const int publication = winand_guest_jit_publish_image_code(guest_entry,
+            code_size, shadow, allocation_size, translated.bytes.size(),
+            pc_map.data(), pc_map.size(), translated.instruction_entries.data(),
+            translated.instruction_entries.size());
+        if (publication == 0) {
+            shadow = nullptr;
+            return invoke_published() ? 0 : -1;
+        }
         release_shadow();
-        return 0;
+        return publication == 1 && invoke_published() ? 0 : -1;
     } catch (...) {
         release_shadow();
         return -1;

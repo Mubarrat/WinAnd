@@ -12,6 +12,7 @@
 #include "libc/sys/ioctl.h"
 #include "libc/tls.h"
 #include "libc/link.h"
+#include "winand/mapped_image.h"
 #include "libc/sys/utsname.h"
 #include "libc/linux/futex.h"
 
@@ -2078,6 +2079,43 @@ void wuge_jit_publication_translates_only_instruction_prefix() {
     winand_guest_jit_set_translator(nullptr);
 }
 
+void wuge_static_image_code_uses_generation_leases() {
+    constexpr size_t code_size = 6;
+    auto* guest = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(guest != nullptr);
+    const unsigned char code[code_size] = {0xb8, 42, 0, 0, 0, 0xc3};
+    std::memcpy(guest, code, sizeof(code));
+    DWORD previous = 0;
+    require(VirtualProtect(guest, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    const winand_image_segment segment{
+        reinterpret_cast<uintptr_t>(guest),
+        reinterpret_cast<uintptr_t>(guest) + 4096, 0};
+    require(winand_register_image(guest, "wuge-static-test", &segment, 1) == 0);
+    require(winand_register_guest_image_code_range(guest, guest, code_size) == 0);
+
+    auto* shadow = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(shadow != nullptr);
+    std::memcpy(shadow, code, sizeof(code));
+    require(VirtualProtect(shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    const winand_guest_pc_map_entry pc_map{0, code_size, 0, code_size, 1};
+    const size_t instruction_entries[] = {0, 5};
+    require(winand_guest_jit_publish_image_code(guest, code_size, shadow, 4096,
+        code_size, &pc_map, 1, instruction_entries, 2) == 0);
+
+    winand_guest_code_identity identity{};
+    winand_guest_code_lease lease{};
+    require(winand_guest_jit_acquire_guest_entry(guest, &identity, &lease) == 0);
+    require(identity.object_id != 0 && identity.object_generation != 0);
+    auto* entry = winand_guest_jit_lease_entry(&lease, guest);
+    require(entry != nullptr);
+    require(reinterpret_cast<int (BIONIC_CALL *)()>(entry)() == 42);
+    winand_guest_jit_release(&lease);
+    winand_unregister_image(guest);
+    VirtualFree(guest, 0, MEM_RELEASE);
+}
+
 void wuge_jit_partial_invalidation_preserves_unaffected_ranges() {
     constexpr size_t page = 4096;
     constexpr size_t length = page * 2;
@@ -2680,6 +2718,7 @@ int main(int argc, char** argv) {
         wuge_ashmem_views_share_backing_identity();
         wuge_guest_write_fault_invalidates_and_resumes();
         wuge_jit_publication_translates_only_instruction_prefix();
+        wuge_static_image_code_uses_generation_leases();
         wuge_jit_partial_invalidation_preserves_unaffected_ranges();
         wuge_jit_execution_leases_drain_before_invalidation();
         wuge_jit_lease_lives_while_pthread_destructor_is_reachable();
@@ -2728,6 +2767,7 @@ int main(int argc, char** argv) {
     wuge_ashmem_views_share_backing_identity();
     wuge_guest_write_fault_invalidates_and_resumes();
     wuge_jit_publication_translates_only_instruction_prefix();
+    wuge_static_image_code_uses_generation_leases();
     wuge_jit_partial_invalidation_preserves_unaffected_ranges();
     wuge_jit_execution_leases_drain_before_invalidation();
     wuge_shadow_fault_reports_guest_pc_and_resumes_shadow();

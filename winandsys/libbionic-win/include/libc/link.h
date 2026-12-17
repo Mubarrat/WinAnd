@@ -81,6 +81,11 @@ BIONIC_API bool winand_activate_guest_shadow_range(const void* translated_begin,
                                                     size_t size);
 BIONIC_API void winand_unregister_guest_shadow_range(const void* translated_begin,
                                                        size_t size);
+BIONIC_API int winand_guest_jit_publish_image_code(
+    const void* guest_entry, size_t source_size, void* shadow_address,
+    size_t shadow_allocation_size, size_t translated_size,
+    const winand_guest_pc_map_entry* pc_map, size_t pc_map_count,
+    const size_t* instruction_entries, size_t instruction_entry_count);
 BIONIC_API bool winand_guest_shadow_location_for_pc(uintptr_t translated_pc,
     uintptr_t* guest_pc, uint64_t* source_object_id,
     uint64_t* source_backing_offset, uint64_t* source_generation,

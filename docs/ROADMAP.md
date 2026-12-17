@@ -253,11 +253,12 @@ not yet form the architecture's universal execution path: static ELF entries,
 ART quick entries, indirect guest calls, and all other guest entrypoints do not
 resolve through one generation-aware dispatcher. Writable aliases are not
 completely observed, and leases do not cover every execution or return path.
-Static ELF pthread-key destructors with registered function-symbol ranges now
-execute from temporary shadows through the common dynamic translator while
-their image is pinned; unsupported instructions and unregistered hidden
-callbacks fail closed. This narrow callback adapter does not route ordinary
-ELF entrypoints or other callbacks through the universal dispatcher.
+Registered static ELF callback functions are translated once into the common
+published-shadow registry and invoked under a generation-aware execution
+lease; the callback registry pins the owning image. Unsupported instructions
+and unregistered hidden callbacks fail closed. This narrow callback adapter
+does not route ordinary ELF entrypoints or other callbacks through the
+universal dispatcher.
 
 Regular-file mutations through Bionic VFS now invalidate published code for
 matching mapped file objects before `write`, `pwrite`, `sendfile`,

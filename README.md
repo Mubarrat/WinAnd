@@ -154,8 +154,9 @@ dormant lease from entering retired shadow code. Existing executions may
 finish on their immutable shadow.
 Shared disk/memfd aliases use file identity, and shared ashmem aliases use a
 per-object WinAnd identity. Host writes outside WinAnd and other mutation
-paths remain unobserved. The
-custom static ELF loader, general entrypoint dispatch, complete alias write
+paths remain unobserved. Registered static ELF callbacks now enter translated
+shadows under execution leases, but ordinary static ELF entrypoints and
+initializers still bypass generation-aware dispatch. Complete alias write
 tracking, runtime metadata integration, and safe reclamation are incomplete.
 The experimental ART `CommitCode` detour has been removed because it did not
 register shadow code with ART or satisfy ART's metadata and execution-lifetime

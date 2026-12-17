@@ -100,23 +100,41 @@ extern "C" BIONIC_API int winand_register_guest_image_function(
         code_size > UINTPTR_MAX - begin)
         return -1;
     try {
-        std::lock_guard lock(images_mutex);
-        const auto image = std::ranges::find_if(images, [&](const auto& item) {
-            return item->base == base;
-        });
-        if (image == images.end() || begin < base) return -1;
-        const auto offset = begin - base;
-        const bool executable = std::ranges::any_of((*image)->headers, [&](const auto& header) {
-            return header.p_type == 1 && (header.p_flags & 1) &&
-                offset >= header.p_vaddr && offset - header.p_vaddr < header.p_memsz &&
-                code_size <= header.p_memsz - (offset - header.p_vaddr);
-        });
-        if (!executable) return -1;
-        const auto duplicate = std::ranges::find_if((*image)->guest_functions,
-            [&](const auto& function) { return function.begin == begin; });
-        if (duplicate != (*image)->guest_functions.end())
-            return duplicate->size == code_size && duplicate->dispatcher == dispatcher ? 0 : -1;
-        (*image)->guest_functions.push_back({begin, code_size, dispatcher});
+        std::shared_ptr<const Image> owner;
+        {
+            std::lock_guard lock(images_mutex);
+            const auto image = std::ranges::find_if(images, [&](const auto& item) {
+                return item->base == base;
+            });
+            if (image == images.end() || begin < base) return -1;
+            owner = *image;
+            const auto offset = begin - base;
+            const bool executable = std::ranges::any_of(owner->headers,
+                [&](const auto& header) {
+                    return header.p_type == 1 && (header.p_flags & 1) &&
+                        offset >= header.p_vaddr &&
+                        offset - header.p_vaddr < header.p_memsz &&
+                        code_size <= header.p_memsz - (offset - header.p_vaddr);
+                });
+            if (!executable) return -1;
+            const auto duplicate = std::ranges::find_if(owner->guest_functions,
+                [&](const auto& function) { return function.begin == begin; });
+            if (duplicate != owner->guest_functions.end()) {
+                if (duplicate->size != code_size || duplicate->dispatcher != dispatcher)
+                    return -1;
+            } else {
+                owner->guest_functions.push_back({begin, code_size, dispatcher});
+            }
+        }
+        if (winand_register_guest_image_code_range(
+                image_base, guest_entry, code_size) != 0) {
+            std::lock_guard lock(images_mutex);
+            std::erase_if(owner->guest_functions, [&](const auto& function) {
+                return function.begin == begin && function.size == code_size &&
+                    function.dispatcher == dispatcher;
+            });
+            return -1;
+        }
         return 0;
     } catch (const std::bad_alloc&) {
         return -1;
