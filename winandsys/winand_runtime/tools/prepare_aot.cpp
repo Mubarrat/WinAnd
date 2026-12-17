@@ -4,8 +4,11 @@
 #include "guest_fs_patch.h"
 #include "winand/guest_syscall_fast_path.h"
 #include "winand/guest_instruction_decoder.h"
+#include "winand/guest_instruction_translation.h"
+#include "winand/guest_syscall_instruction.h"
 #include "winand/guest_segment_base_thunk.h"
 #include "aosp_symbol_archive.h"
+#include "native_preparation.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -67,11 +70,17 @@ static std::pair<std::vector<Site>, std::vector<Site>> Analyze(
 static void AnalyzeDecodedLine(std::string_view, std::span<const char>,
                                const std::vector<Segment>&, const std::wstring&,
                                const fs::path&, SiteMap&, SiteMap&,
+                               const std::vector<std::pair<uint64_t, uint64_t>>*,
                                std::vector<Site>* sequential_sites = nullptr);
 static std::pair<std::vector<Site>, std::vector<Site>> FinishAnalysis(
     SiteMap&&, SiteMap&&);
 
 static void Need(bool ok, const char *message) {
+    if (!ok)
+        throw std::runtime_error(message);
+}
+
+static void Need(bool ok, const std::string& message) {
     if (!ok)
         throw std::runtime_error(message);
 }
@@ -117,6 +126,16 @@ static bool HasSegmentBaseMnemonic(std::string_view line) {
         "rdfsbase", "rdgsbase", "wrfsbase", "wrgsbase", "swapgs"};
     return std::ranges::any_of(mnemonics,
         [line](std::string_view mnemonic) { return line.find(mnemonic) != line.npos; });
+}
+
+static bool HasSegmentSelectorOperandCandidate(std::string_view line) {
+    // llvm-objdump uses AT&T syntax for these ELF inputs. Keep both the
+    // percent-prefixed and standalone spellings so future disassembler syntax
+    // changes cannot silently bypass the shared instruction classifier.
+    constexpr std::array<std::string_view, 8> forms{
+        "%fs", "%gs", " fs", " gs", ",fs", ",gs", " fs,", " gs,"};
+    return std::ranges::any_of(forms,
+        [line](std::string_view form) { return line.find(form) != line.npos; });
 }
 
 static std::string Run(const std::wstring &exe, const std::vector<std::wstring> &args,
@@ -192,7 +211,10 @@ static std::string Run(const std::wstring &exe, const std::vector<std::wstring> 
     std::string line;
     while (std::getline(decoded, line)) {
         if (retain_all_lines || line.find("%gs:") != std::string::npos || line.find("%fs:") != std::string::npos ||
+            HasSegmentSelectorOperandCandidate(line) ||
             line.ends_with("syscall") || HasSegmentBaseMnemonic(line) ||
+            winand::guest::ContainsGuestSoftwareInterruptMnemonic(line) ||
+            winand::guest::ContainsGuestSystemTransitionMnemonic(line) ||
             (retain_nterp_candidates && (line.find("65 48") != std::string::npos ||
                                          line.find("65 4c") != std::string::npos))) {
             if (consume_line) {
@@ -284,218 +306,61 @@ static Bytes DecoderSnapshot(std::span<const char> image) {
     return snapshot;
 }
 
-// WATLS003 record (117 bytes): v2's 115 bytes plus anchor_fixup/flags.
-// flags bit 0: the thunk resolves its guest base through the TEB-anchored
-// GuestThreadState (anchor_fixup marks the GS-absolute placeholder that the
-// loader binds to 0x1480 + anchor_index*8); the ctx base-offset load and all
-// guest displacements are baked. v2 records (flags=0 semantics) keep the
-// Windows-TLS-vector binding for previously prepared bundles. Flag bit 1
-// marks a direct RDFSBASE/WRFSBASE/RDGSBASE/WRGSBASE instruction and causes
-// the loader to verify the complete shared-emitter thunk.
+// WATLS005 records carry a process-local API-helper fixup and flags. The
+// helper address is bound by the loader; guest displacements remain part of
+// the hashed plan. Flag bit 0 requires the documented GuestThreadState lookup
+// helper, and bit 1 marks a segment-base instruction whose complete thunk is
+// verified against the shared emitter.
 #pragma pack(push, 1)
 struct TlsRecord {
     uint64_t address, target;
     uint8_t is_fs, instruction_size, thunk_size, first_fixup, second_fixup;
     std::array<unsigned char, 15> original, replacement;
-    std::array<unsigned char, 64> thunk;
-    uint8_t anchor_fixup, flags;
+    std::array<unsigned char, winand::guest::kGuestTlsThunkStride> thunk;
+    uint8_t helper_fixup, flags;
 };
 #pragma pack(pop)
-static_assert(sizeof(TlsRecord) == 117);
-inline constexpr uint8_t kTlsRecordAnchorFlag = 0x01;
+static_assert(sizeof(TlsRecord) == 309);
+inline constexpr uint8_t kTlsRecordLookupFlag = 0x01;
 inline constexpr uint8_t kTlsRecordSegmentBaseFlag = 0x02;
-
-static void AppendRelativeJump(std::vector<unsigned char>& output, uint64_t from, uint64_t to,
-                               unsigned char opcode = 0xe9) {
-    Need(from <= UINT64_MAX - 5 && to <= INT64_MAX && from + 5 <= INT64_MAX, "TLS branch address overflow");
-    const auto distance = static_cast<int64_t>(to) - static_cast<int64_t>(from + 5);
-    Need(distance >= INT32_MIN && distance <= INT32_MAX, "TLS thunk is outside rel32 range");
-    output.push_back(opcode);
-    const auto disp = static_cast<int32_t>(distance);
-    const auto* raw = reinterpret_cast<const unsigned char*>(&disp);
-    output.insert(output.end(), raw, raw + sizeof(disp));
-}
 
 static void
 TlsTemplate(std::span<const unsigned char> encoding, uint64_t address, uint64_t target, bool fs,
             std::vector<unsigned char>& replacement, std::vector<unsigned char>& code,
-            unsigned& first_fixup, unsigned& second_fixup, unsigned& anchor_fixup) {
+            unsigned& first_fixup, unsigned& second_fixup, unsigned& helper_fixup) {
     replacement.clear();
     code.clear();
-    first_fixup = second_fixup = anchor_fixup = 0;
-    auto emit = [&](std::initializer_list<unsigned char> bytes) { code.insert(code.end(), bytes); };
-    auto disp = [&](uint32_t value, bool fix = false) {
-        if (fix) {
-            if (!first_fixup) first_fixup = static_cast<unsigned>(code.size());
-            else second_fixup = static_cast<unsigned>(code.size());
-        }
-        const auto* raw = reinterpret_cast<const unsigned char*>(&value);
-        code.insert(code.end(), raw, raw + sizeof(value));
-    };
+    first_fixup = second_fixup = helper_fixup = 0;
     const auto decoded = winand::guest::DecodeGuestCode(encoding, address);
     Need(decoded.size() == 1 && decoded.front().length == encoding.size(),
          "prepared TLS site is not exactly one decoded instruction");
-    if (decoded.front().is_segment_base_instruction) {
-        winand::guest::GuestSegmentBasePatch patch{};
-        Need(decoded.front().segment_base_operation !=
-                 winand::guest::GuestSegmentBaseOperation::swap_gs &&
-             winand::guest::EmitGuestSegmentBasePatch(
-                 decoded.front().segment_base_operation,
-                 decoded.front().segment_base_register,
-                 decoded.front().segment_base_width,
-                 static_cast<uint8_t>(encoding.size()), address, target, 0, patch),
-             "unsupported guest segment-base instruction");
-        replacement.assign(patch.replacement.begin(),
-                           patch.replacement.begin() + patch.replacement_size);
-        code.assign(patch.thunk.begin(), patch.thunk.begin() + patch.thunk_size);
-        anchor_fixup = patch.anchor_fixup;
-        return;
-    }
-    auto memory = [&](unsigned scratch, unsigned operation, unsigned operand, uint32_t displacement,
-                      bool wide = true, bool escaped = false, bool fix = false) {
-        const unsigned low = scratch & 7, high = scratch >> 3;
-        emit({static_cast<unsigned char>((wide ? 0x48 : 0x40) | ((operand >> 3) << 2) | high)});
-        if (escaped) emit({0x0f});
-        emit({static_cast<unsigned char>(operation), static_cast<unsigned char>(0x80 | ((operand & 7) << 3) | low)});
-        if (low == 4) emit({0x24});
-        disp(displacement, fix);
-    };
-    // WATLS003 anchor base load: mov scratch, gs:[anchor placeholder] ->
-    // GuestThreadState*; mov scratch, [scratch + ctx_base_off]. The loader
-    // binds the placeholder to 0x1480 + anchor_index*8 (probe-validated).
-    auto load_base = [&](unsigned scratch, uint32_t ctx_base_off) {
-        const unsigned low = scratch & 7, high = scratch >> 3;
-        emit({0x65, static_cast<unsigned char>(0x48 | (high << 2)), 0x8b,
-              static_cast<unsigned char>((low << 3) | 4), 0x25});
-        anchor_fixup = static_cast<unsigned>(code.size());
-        const uint32_t placeholder = 0;
-        const auto* raw = reinterpret_cast<const unsigned char*>(&placeholder);
-        code.insert(code.end(), raw, raw + sizeof(placeholder));
-        memory(scratch, 0x8b, scratch, ctx_base_off);
-    };
-    bool call = false;
-    if (fs) {
-        Need(encoding.size() == 9 && encoding[0] == 0x64 &&
-             (encoding[1] == 0x48 || encoding[1] == 0x4c) && encoding[2] == 0x8b &&
-             (encoding[3] & 0xc7) == 4 && encoding[4] == 0x25 &&
-             encoding[5] <= winand::elf::kLastGuestFsOffset &&
-             encoding[5] % 8 == 0 && !encoding[6] && !encoding[7] && !encoding[8],
-             "unsupported guest FS load");
-        const unsigned reg = ((encoding[3] >> 3) & 7) | ((encoding[1] & 4) << 1);
-        Need(reg != 4, "guest FS load cannot use RSP as scratch");
-        load_base(reg, winand::elf::kGuestFsBaseCtxOffset);
-        // fs:0 IS the guest FS base (TLS_SLOT_SELF): the final load is elided.
-        if (encoding[5] != 0) memory(reg, 0x8b, reg, encoding[5]);
-    } else if (encoding.size() == 5 && std::equal(encoding.begin(), encoding.end(),
-               std::array<unsigned char, 5>{0x65,0x67,0x4c,0x8b,0x30}.begin())) {
-        emit({0x48,0x8d,0x64,0x24,0x80,0x41,0x53});
-        load_base(14, winand::elf::kGuestGsBaseCtxOffset);
-        emit({0x41,0x89,0xc3,0x4f,0x8b,0x34,0x1e,0x41,0x5b,0x48,0x8d,0xa4,0x24,0x80,0,0,0});
-    } else if (!fs && (encoding.size() == 10 || encoding.size() == 11) &&
-               encoding[0] == 0x65 && encoding[1] == 0xf0) {
-        const bool has_rex = encoding.size() == 11 && (encoding[2] & 0xf0) == 0x40;
-        const size_t opcode_at = has_rex ? 3 : 2;
-        const size_t modrm_at = opcode_at + 2;
-        const size_t displacement_at = modrm_at + 2;
-        Need(encoding[opcode_at] == 0x0f && encoding[opcode_at + 1] == 0xb1 &&
-             (encoding[modrm_at] & 0xc7) == 0x04 && encoding[modrm_at + 1] == 0x25 &&
-             (!has_rex || (encoding[2] & 0x03) == 0), "unsupported guest GS atomic instruction");
-        // Preserve the lock cmpxchg semantics while replacing the GS absolute
-        // slot with [TLS-base + displacement]. Save the scratch register
-        // without changing flags; push/pop preserve cmpxchg's condition codes.
-        const unsigned source = ((encoding[modrm_at] >> 3) & 7) |
-            ((has_rex && (encoding[2] & 4)) ? 8 : 0);
-        const unsigned scratch = source == 10 ? 11 : 10;
-        emit({0x41, static_cast<unsigned char>(0x50 + (scratch & 7))});
-        load_base(scratch, winand::elf::kGuestGsBaseCtxOffset);
-        const unsigned char rex = static_cast<unsigned char>((has_rex ? encoding[2] : 0x40) | 0x01);
-        const unsigned char modrm = static_cast<unsigned char>(
-            0x80 | (encoding[modrm_at] & 0x38) | (scratch & 7));
-        emit({0xf0, rex, 0x0f, 0xb1, modrm});
-        uint32_t displacement{};
-        std::memcpy(&displacement, encoding.data() + displacement_at, sizeof(displacement));
-        disp(displacement);
-        emit({0x41, static_cast<unsigned char>(0x58 + (scratch & 7))});
-    } else {
-        Need(encoding.size() >= 8 && encoding[0] == 0x65, "unsupported guest GS encoding");
-        const unsigned char prefix = encoding[1];
-        const bool narrow_compare = prefix == 0x83,
-                   test = prefix == 0xf7 ||
-                       ((prefix == 0x48 || prefix == 0x4c) && encoding[2] == 0xf7),
-                   immediate = prefix == 0xc7 ||
-                       ((prefix == 0x48 || prefix == 0x4c) && encoding[2] == 0xc7),
-                   narrow_load = prefix == 0x8b, rex_narrow_load = prefix == 0x44,
-                   call_indirect = prefix == 0xff && encoding[2] == 0x14,
-                   push = prefix == 0xff && encoding[2] == 0x34;
-        call = call_indirect;
-        const bool no_rex = narrow_compare || (test && prefix == 0xf7) ||
-            (immediate && prefix == 0xc7) || narrow_load || call_indirect || push;
-        const bool zero_extend = prefix == 0x0f && encoding[2] == 0xb7;
-        const bool word_store = prefix == 0x66 && encoding[2] == 0x89;
-        const auto opcode_at = no_rex ? 1u : 2u;
-        Need(opcode_at < encoding.size(), "invalid guest GS encoding");
-        const auto opcode = encoding.subspan(opcode_at);
-        const bool compare = opcode[0] == 0x83, compare_register = opcode[0] == 0x39;
-        const bool store = opcode[0] == 0x89 || immediate, load = opcode[0] == 0x8b || zero_extend;
-        const bool rex_immediate = (prefix == 0x48 || prefix == 0x4c) && (test || immediate);
-        const size_t length = test || immediate ? (rex_immediate ? 13 : 12) :
-            (compare && !narrow_compare ? 10 :
-             (rex_narrow_load ? 9 : (narrow_load || call_indirect || push ? 8 : 9)));
-        const bool narrow_register = compare_register && prefix == 0x44;
-        Need(encoding.size() == length &&
-             (no_rex || zero_extend || word_store || narrow_register || rex_narrow_load ||
-              prefix == 0x48 || prefix == 0x4c) &&
-             (call_indirect || push || test || load || store || compare || compare_register) &&
-             (!(test || immediate) || opcode[1] == 4) && (opcode[1] & 0xc7) == 4 && opcode[2] == 0x25 &&
-             (!compare || (opcode[1] == 0x3c && (narrow_compare || prefix == 0x48))),
-             "unsupported guest GS encoding");
-        const unsigned reg = (opcode[1] >> 3) & 7;
-        const unsigned extension = no_rex || zero_extend || word_store ? 0 : (prefix >> 2) & 1;
-        const bool stack = reg == 4 && !extension;
-        Need(!load || !stack, "guest GS load cannot use RSP as scratch");
-        const unsigned source = reg + 8 * extension;
-        const unsigned scratch = load ? source : (source == 11 ? 10 : 11);
-        if (!load && !call_indirect) {
-            emit({0x48,0x8d,0x64,0x24,0x80,static_cast<unsigned char>(0x41),static_cast<unsigned char>(0x50 + (scratch & 7))});
-            if (stack) emit({0x41,0x52,0x4c,0x8d,0x94,0x24,0x90,0,0,0});
-        }
-        load_base(scratch, winand::elf::kGuestGsBaseCtxOffset);
-        uint32_t displacement{};
-        std::memcpy(&displacement, opcode.data() + 3, sizeof(displacement));
-        const unsigned operand = stack ? 10 : source;
-        if (call_indirect) { memory(scratch,0x8b,scratch,displacement); emit({0x41,0xff,0xe3}); }
-        else if (push) { memory(scratch,0x8b,scratch,displacement); emit({0x4c,0x89,0x9c,0x24,0x80,0,0,0}); }
-        else if (test || immediate) {
-            memory(scratch, opcode[0], 0, displacement, rex_immediate);
-            code.insert(code.end(), opcode.begin() + 7, opcode.begin() + 11);
-        }
-        else if (compare) { memory(scratch,0x83,7,displacement,!narrow_compare); emit({opcode[7]}); }
-        else if (compare_register) memory(scratch,0x39,operand,displacement,!narrow_register);
-        else if (zero_extend) memory(scratch,0xb7,source,displacement,false,true);
-        else if (word_store) { emit({0x66}); memory(scratch,0x89,operand,displacement,false); }
-        else memory(scratch,store ? 0x89 : 0x8b,operand,displacement,
-                    !(narrow_load || rex_narrow_load));
-        if (!load && !call_indirect) {
-            if (stack) emit({0x41,0x5a});
-            emit({static_cast<unsigned char>(0x41),static_cast<unsigned char>(0x58 + (scratch & 7)),
-                  0x48,0x8d,0xa4,0x24,static_cast<unsigned char>(push ? 0x78 : 0x80),0,0,0});
-        }
-    }
-    if (call) {
-        const size_t prefix = encoding.size() - 5;
-        replacement.assign(prefix, 0x90);
-        AppendRelativeJump(replacement, address + prefix, target, 0xe8);
-    } else {
-        AppendRelativeJump(replacement, address, target);
-        replacement.resize(encoding.size(), 0x90);
-        AppendRelativeJump(code, target + code.size(), address + encoding.size());
-    }
-    // WATLS003 anchor templates carry exactly the anchor fixup; the old
-    // vector index/slot fixups are gone (ctx offsets are baked constants).
-    Need(code.size() <= 64 && anchor_fixup && !first_fixup && !second_fixup,
+
+    winand::guest::GuestInstructionSemantics semantics{};
+    std::string error;
+    Need(winand::guest::ClassifyGuestInstruction(
+             decoded.front(), semantics, error) &&
+         semantics.kind == winand::guest::GuestInstructionKind::segment,
+         error.empty() ? "prepared TLS instruction is not a segment operation" : error);
+    const bool semantic_fs = decoded.front().is_segment_base_instruction
+        ? decoded.front().segment_base_operation ==
+              winand::guest::GuestSegmentBaseOperation::read_fs ||
+          decoded.front().segment_base_operation ==
+              winand::guest::GuestSegmentBaseOperation::write_fs
+        : decoded.front().segment_accesses.front().segment ==
+              winand::guest::SegmentRegister::fs;
+    Need(semantic_fs == fs, "prepared TLS segment disagrees with decoded instruction");
+
+    winand::guest::GuestSegmentTranslation translated;
+    Need(winand::guest::EmitGuestInstruction(
+             decoded.front(), semantics, static_cast<uintptr_t>(address),
+             static_cast<uintptr_t>(target), 0, translated, error), error);
+    replacement.assign(translated.replacement.begin(), translated.replacement.end());
+    code.assign(translated.thunk.begin(), translated.thunk.end());
+    helper_fixup = static_cast<unsigned>(translated.helper_fixup);
+    Need(code.size() <= UINT8_MAX && helper_fixup <= UINT8_MAX && helper_fixup &&
+         !first_fixup && !second_fixup,
          "guest TLS thunk exceeds slot");
 }
-
 static void WriteAtomic(const fs::path&, std::span<const char>);
 
 static std::array<unsigned char, 32> Sha256Bytes(std::span<const char> data) {
@@ -560,7 +425,7 @@ static std::vector<char> PackAotTls(std::span<const char> image, std::span<const
     ranges.reserve(candidates.size());
     std::vector<unsigned char> replacement, thunk;
     replacement.reserve(15);
-    thunk.reserve(64);
+    thunk.reserve(winand::guest::kGuestTlsThunkStride);
     bool current_fs = false;
     uint64_t previous = 0;
     for (const auto& candidate : candidates) {
@@ -584,12 +449,12 @@ static std::vector<char> PackAotTls(std::span<const char> image, std::span<const
         Need(mapped && std::equal(site.bytes.begin(), site.bytes.begin() + site.size,
                                   reinterpret_cast<const unsigned char*>(image.data() + site.offset)),
              "guest TLS source bytes do not match ELF");
-        const uint64_t target = end + records.size() * 64;
-        unsigned first = 0, second = 0, anchor = 0;
+        const uint64_t target = end + records.size() * winand::guest::kGuestTlsThunkStride;
+        unsigned first = 0, second = 0, helper = 0;
         const auto source = std::span(site.bytes.data(), site.size);
         try {
             TlsTemplate(source, site.address, target, is_fs, replacement, thunk,
-                        first, second, anchor);
+                        first, second, helper);
         } catch (const std::exception& failure) {
             std::ostringstream detail;
             detail << failure.what() << " at 0x" << std::hex << site.address << ": "
@@ -606,8 +471,8 @@ static std::vector<char> PackAotTls(std::span<const char> image, std::span<const
         record.thunk_size=static_cast<uint8_t>(thunk.size());
         record.first_fixup=static_cast<uint8_t>(first);
         record.second_fixup=static_cast<uint8_t>(second);
-        record.anchor_fixup=static_cast<uint8_t>(anchor);
-        record.flags=static_cast<uint8_t>(kTlsRecordAnchorFlag);
+        record.helper_fixup=static_cast<uint8_t>(helper);
+        record.flags=static_cast<uint8_t>(kTlsRecordLookupFlag);
         if (candidate.segment_base)
             record.flags |= kTlsRecordSegmentBaseFlag;
         std::copy(source.begin(),source.end(),record.original.begin());
@@ -623,7 +488,7 @@ static std::vector<char> PackAotTls(std::span<const char> image, std::span<const
     if (!payload.empty()) std::memcpy(payload.data(),records.data(),payload.size());
     const auto source_hash=Sha256Bytes(image), translated_hash=Sha256Bytes(translated), payload_hash=Sha256Bytes(payload);
     std::vector<char> output;
-    output.insert(output.end(),{'W','A','T','L','S','0','0','3'});
+    output.insert(output.end(),{'W','A','T','L','S','0','0','5'});
     const uint32_t count=static_cast<uint32_t>(records.size()), syscalls=0;
     output.insert(output.end(),reinterpret_cast<const char*>(&count),reinterpret_cast<const char*>(&count)+4);
     output.insert(output.end(),reinterpret_cast<const char*>(&syscalls),reinterpret_cast<const char*>(&syscalls)+4);
@@ -637,10 +502,10 @@ static Bytes ReadInstructionBytes(std::string_view line, size_t &cursor);
 
 static void AnalyzeFsDecodedLine(std::string_view line, std::span<const char> image,
                                  const std::vector<Segment>& segments, SiteMap& result,
-                                 bool ignore_unsupported = false,
                                  std::vector<Site>* sequential_sites = nullptr) {
         if (line.find("%fs:") == line.npos && line.find("fs:") == line.npos) return;
-        if (line.find("unknown") != line.npos) return;
+        if (line.find("unknown") != line.npos)
+            throw std::runtime_error("cannot decode guest FS instruction candidate");
         const size_t colon = line.find(':');
         if (colon == line.npos) throw std::runtime_error("cannot parse decoded FS instruction");
         const auto address_text = line.substr(0, colon);
@@ -652,27 +517,34 @@ static void AnalyzeFsDecodedLine(std::string_view line, std::span<const char> im
         Bytes code = ReadInstructionBytes(line, at);
         const auto decoded = winand::guest::DecodeGuestCode(
             {reinterpret_cast<const uint8_t*>(code.data()), code.size()}, address);
-        Need(decoded.size() == 1 && decoded[0].length == code.size() &&
-             std::ranges::any_of(decoded[0].segment_accesses, [](const auto& access) {
-                 return access.segment == winand::guest::SegmentRegister::fs;
-             }), "LLVM FS candidate is not one decoded FS-memory instruction");
         const auto encoding = std::span(reinterpret_cast<const unsigned char*>(code.data()),code.size());
-        // ART x86-64 code uses FS for TLS through ModRM-based loads. A moffs
-        // absolute operand has a 64-bit literal address and can appear in the
-        // compiler's inline literal pools; it is not an ART TLS slot reference.
-        if (ignore_unsupported && encoding.size() == 10 && encoding[0] == 0x64 &&
-            encoding[1] >= 0xa0 && encoding[1] <= 0xa3) return;
-        if (!(encoding.size()==9 && encoding[0]==0x64 &&
-              (encoding[1]==0x48 || encoding[1]==0x4c) && encoding[2]==0x8b &&
-              (encoding[3]&0xc7)==4 && encoding[4]==0x25 &&
-              encoding[5] <= winand::elf::kLastGuestFsOffset &&
-              encoding[5]%8==0 && !encoding[6] && !encoding[7] && !encoding[8])) {
-            if (ignore_unsupported) return;
+        winand::guest::GuestInstructionSemantics semantics{};
+        std::string semantic_error;
+        const bool shared_semantics = decoded.size() == 1 &&
+            decoded.front().length == code.size() &&
+            winand::guest::ClassifyGuestInstruction(
+                decoded.front(), semantics, semantic_error) &&
+            semantics.kind == winand::guest::GuestInstructionKind::segment;
+        const bool fixed_slot_fs_load = shared_semantics &&
+            decoded.front().segment_accesses.size() == 1 &&
+            encoding.size() == 9 && [&] {
+                const auto& access = decoded.front().segment_accesses.front();
+                return access.segment == winand::guest::SegmentRegister::fs &&
+                    access.absolute_address &&
+                    access.displacement_size == sizeof(int32_t) &&
+                    access.displacement >= 0 &&
+                    access.displacement <= winand::elf::kLastGuestFsOffset &&
+                    access.displacement % 8 == 0 && access.size_bits == 64 &&
+                    access.reads && !access.writes && access.plain_move &&
+                    access.data_register_size_bits == 64;
+            }();
+        if (!fixed_slot_fs_load) {
             std::ostringstream message;
             message << "unsupported guest FS instruction at ELF virtual address 0x" << std::hex
                     << address << ":";
             for (const unsigned char byte : encoding)
                 message << ' ' << std::setw(2) << std::setfill('0') << unsigned(byte);
+            if (!semantic_error.empty()) message << " (" << semantic_error << ')';
             if (at < line.size()) message << " (" << line.substr(at) << ')';
             throw std::runtime_error(message.str());
         }
@@ -778,8 +650,9 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder, const fs::path
                 if (range_index == ranges.size() || address < ranges[range_index].first ||
                     address >= ranges[range_index].second) return;
                 AnalyzeDecodedLine(line, image, segments, decoder, snapshot, fs_map, syscalls,
+                                   &ranges,
                                    &analysis.first);
-                AnalyzeFsDecodedLine(line, image, segments, fs_map, true, &oat_fs_sites);
+                AnalyzeFsDecodedLine(line, image, segments, fs_map, &oat_fs_sites);
             });
         analysis.second.reserve(syscalls.size());
         for (auto& [_, site] : syscalls) analysis.second.push_back(std::move(site));
@@ -803,12 +676,14 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder, const fs::path
     const fs::path syscalls_path=elf.wstring()+L".winand-syscalls.bin";
     const fs::path syscall_image=elf.wstring()+L".winand-syscalls.elf";
     const fs::path tls_path=elf.wstring()+L".winand-tls.bin";
-    if (syscall_result.plan.empty()) {
-        std::error_code ignored; fs::remove(syscalls_path,ignored); fs::remove(syscall_image,ignored);
+    if (syscall_result.plan.empty())
+        throw std::runtime_error("native preparation did not emit syscall coverage evidence");
+    if (std::ranges::equal(syscall_result.executable, image)) {
+        std::error_code ignored; fs::remove(syscall_image, ignored);
     } else {
-        WriteAtomic(syscall_image,syscall_result.executable);
-        WriteAtomic(syscalls_path,syscall_result.plan);
+        WriteAtomic(syscall_image, syscall_result.executable);
     }
+    WriteAtomic(syscalls_path, syscall_result.plan);
     WriteAtomic(tls_path,tls);
     for (const wchar_t* suffix : {L".winand-gs.json",L".winand-fs.json",L".winand-tls.json",
                                    L".winand-syscalls.json",L".winand-fips.json"}) {
@@ -952,13 +827,16 @@ static std::vector<FusedSite> ReadFusedSites(const fs::path& elf, std::span<cons
     winand::PackageFile plan_file(plan_path);
     const auto plan=plan_file.bytes();
     constexpr size_t header=120, record_size=24;
-    Need(plan.size()>=header && std::memcmp(plan.data(),"WASYSP01",8)==0,
+    Need(plan.size()>=header && std::memcmp(plan.data(),
+         winand::guest::kPreparedSyscallPlanMagic.data(),
+         winand::guest::kPreparedSyscallPlanMagic.size())==0,
          "invalid binary syscall plan for BoringCrypto");
     uint32_t version{}, flags{}, standalone{}, fused{};
     std::memcpy(&version,plan.data()+8,4); std::memcpy(&flags,plan.data()+12,4);
     std::memcpy(&standalone,plan.data()+16,4); std::memcpy(&fused,plan.data()+20,4);
     const size_t total=static_cast<size_t>(standalone)+fused;
-    Need(version==1 && (flags&~1u)==0 && standalone<=1000000 && fused<=1000000 &&
+    Need(version==winand::guest::kPreparedSyscallPlanVersion &&
+         (flags&~3u)==0 && (flags&2u) && standalone<=1000000 && fused<=1000000 &&
          plan.size()==header+total*record_size && translated.size()==image.size() &&
          std::memcmp(plan.data()+24,Sha256Bytes(image).data(),32)==0 &&
          std::memcmp(plan.data()+88,Sha256Bytes(translated).data(),32)==0,
@@ -1065,7 +943,7 @@ static void PrepareFips(const fs::path& elf, const fs::path &layout_path = {},
     fs::path tls_path=elf.wstring()+L".winand-tls.bin";
     winand::PackageFile tls_file(tls_path);
     const auto tls=tls_file.bytes();
-    Need(tls.size()>=112 && std::memcmp(tls.data(),"WATLS003",8)==0 &&
+    Need(tls.size()>=112 && std::memcmp(tls.data(),"WATLS005",8)==0 &&
          std::memcmp(tls.data()+16,Sha256Bytes(image).data(),32)==0,
          "missing or stale packed TLS plan for BoringCrypto");
     uint32_t count{}; std::memcpy(&count,tls.data()+8,4);
@@ -1222,10 +1100,17 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
                                const std::vector<Segment>& segments,
                                const std::wstring& decoder, const fs::path& snapshot,
                                SiteMap& gs, SiteMap& syscalls,
+                               const winand::cli::ElfFunctionRanges* code_ranges,
                                std::vector<Site>* sequential_sites) {
     const bool segment_base_candidate = HasSegmentBaseMnemonic(line);
+    const bool software_interrupt_candidate =
+        winand::guest::ContainsGuestSoftwareInterruptMnemonic(line);
+    const bool system_transition_candidate =
+        winand::guest::ContainsGuestSystemTransitionMnemonic(line);
     if (line.find("%gs:") == line.npos && line.find("gs:") == line.npos &&
-        !line.ends_with("syscall") && !segment_base_candidate) return;
+        !HasSegmentSelectorOperandCandidate(line) &&
+        !line.ends_with("syscall") && !segment_base_candidate &&
+        !software_interrupt_candidate && !system_transition_candidate) return;
         size_t c = line.find(':');
         if (c == line.npos) return;
         size_t p = c + 1;
@@ -1242,22 +1127,9 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
         bool syscall = instruction == "syscall";
         const bool segment_base_instruction = HasSegmentBaseMnemonic(instruction);
         if (!syscall && instruction.find("%gs:") == std::string::npos &&
-            instruction.find("gs:") == std::string::npos && !segment_base_instruction) return;
-        // ART's GS TLS operands are explicit absolute displacements. OAT
-        // methods may also end in inline relative-branch tables; starting a
-        // disassembly at one of those table entries can decode the byte pair
-        // 65 ad (or another GS-prefixed string opcode) as a short LODS/MOVS
-        // instruction. It is data, not a TLS access, and cannot be rewritten
-        // by the fixed-width TLS thunk format.
-        if (sequential_sites && !syscall && !segment_base_instruction && code.size() == 2 &&
-            static_cast<uint8_t>(code[0]) == 0x65 &&
-            static_cast<uint8_t>(code[1]) >= 0xa4 &&
-            static_cast<uint8_t>(code[1]) <= 0xaf) return;
-        // Method ranges can contain inline literal pools. A real ART GS slot
-        // encoding begins with the GS prefix; decoder output that reaches GS
-        // after an unrelated segment override is a data-byte interpretation.
-        if (sequential_sites && !syscall && !segment_base_instruction &&
-            (code.empty() || uint8_t(code[0]) != 0x65)) return;
+            !HasSegmentSelectorOperandCandidate(instruction) &&
+            instruction.find("gs:") == std::string::npos && !segment_base_instruction &&
+            !software_interrupt_candidate && !system_transition_candidate) return;
         if (syscall && (code.size() != 2 || uint8_t(code[0]) != 0x0f || uint8_t(code[1]) != 0x05))
             throw std::runtime_error("unsupported decoded syscall encoding");
         if (code.size() >= 5 && uint8_t(code[0]) == 0x67 && uint8_t(code[1]) == 0xf0 &&
@@ -1272,9 +1144,27 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
             {reinterpret_cast<const uint8_t*>(code.data()), code.size()}, address);
         Need(decoded.size() == 1 && decoded[0].length == code.size(),
              "LLVM guest-sensitive candidate is not one decoded instruction");
+        if (decoded[0].is_software_interrupt && decoded[0].bytes[0] != 0xcc) {
+            Need(code_ranges != nullptr,
+                 "cannot verify guest software interrupt without ELF function ranges");
+            if (!winand::cli::IsAddressInElfFunctionRange(*code_ranges, address)) return;
+        }
+        winand::guest::GuestInstructionSemantics semantics{};
+        std::string semantic_error;
+        if (!winand::guest::ClassifyGuestInstruction(
+                decoded[0], semantics, semantic_error)) {
+            std::ostringstream failure;
+            failure << semantic_error << " at ELF virtual address 0x" << std::hex
+                    << address << " (bytes";
+            for (size_t index = 0; index < code.size(); ++index)
+                failure << ' ' << std::setw(2) << std::setfill('0')
+                        << static_cast<unsigned>(static_cast<unsigned char>(code[index]));
+            failure << ')';
+            throw std::runtime_error(failure.str());
+        }
+        syscall = semantics.kind == winand::guest::GuestInstructionKind::syscall;
         Need(decoded[0].is_syscall == syscall,
-             "LLVM syscall text does not match decoded instruction bytes");
-        syscall = decoded[0].is_syscall;
+             "LLVM syscall text does not match shared WUGE instruction semantics");
         const bool segment_base = decoded[0].is_segment_base_instruction;
         const bool gs_memory_access = std::ranges::any_of(decoded[0].segment_accesses,
             [](const auto& access) { return access.segment == winand::guest::SegmentRegister::gs; });
@@ -1409,12 +1299,16 @@ static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view 
                                                                const std::wstring &decoder, const fs::path &snapshot,
                                                                bool recover_nterp) {
     SiteMap gs, syscalls;
+    winand::cli::ElfFunctionRanges code_ranges;
+    if (winand::guest::ContainsGuestSoftwareInterruptMnemonic(text))
+        code_ranges = winand::cli::ReadElfFunctionRanges(decoder, snapshot);
     size_t pos = 0;
     while (pos < text.size()) {
         const size_t e = text.find('\n', pos);
         const auto line = text.substr(pos, e == text.npos ? text.size() - pos : e - pos);
         pos = e == text.npos ? text.size() : e + 1;
-        AnalyzeDecodedLine(line, image, segments, decoder, snapshot, gs, syscalls);
+        AnalyzeDecodedLine(line, image, segments, decoder, snapshot, gs, syscalls,
+            code_ranges.empty() ? nullptr : &code_ranges);
     }
 
     // Recover GS loads whose prefix bytes are swallowed into a neighboring
@@ -1518,8 +1412,24 @@ static void WriteAtomic(const fs::path &destination, std::span<const char> bytes
         throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
                                 "cannot close syscall preparation output");
     cleanup.file = INVALID_HANDLE_VALUE;
-    if (!MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    const HANDLE publication_mutex = CreateMutexW(
+        nullptr, FALSE, L"Local\\WinAnd.NativePreparation.Publish");
+    if (!publication_mutex)
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
+                                "cannot create syscall preparation publisher mutex");
+    const DWORD wait = WaitForSingleObject(publication_mutex, INFINITE);
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
         const auto error = GetLastError();
+        CloseHandle(publication_mutex);
+        throw std::system_error(static_cast<int>(error), std::system_category(),
+                                "cannot acquire syscall preparation publisher mutex");
+    }
+    const BOOL published = MoveFileExW(temporary.c_str(), destination.c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    const auto error = published ? ERROR_SUCCESS : GetLastError();
+    ReleaseMutex(publication_mutex);
+    CloseHandle(publication_mutex);
+    if (!published) {
         throw std::system_error(static_cast<int>(error), std::system_category(),
                                 "cannot publish syscall preparation output");
     }

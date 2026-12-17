@@ -21,6 +21,7 @@
 #include "libc/link.h"
 #include "winand/mapped_image.h"
 #include "winand/guest_syscall.h"
+#include "libc/code_execution_gate.h"
 
 namespace {
 
@@ -80,66 +81,28 @@ struct PublishedCodeRange {
     uint64_t generation;
     uint64_t translated_begin;
     uint64_t translated_end;
-    uint64_t shadow_offset;
     std::shared_ptr<struct ShadowCode> shadow;
 };
 
 struct ShadowCode {
     void* address = nullptr;
     size_t length = 0;
-    bool pc_registered = false;
-    ~ShadowCode() {
-        if (pc_registered) winand_unregister_guest_shadow_range(address, length);
-        if (address) VirtualFree(address, 0, MEM_RELEASE);
-    }
+    size_t registered_length = 0;
+    size_t source_instruction_length = 0;
+    uintptr_t source_guest_begin = 0;
+    uint64_t source_backing_begin = 0;
+    std::vector<winand_guest_pc_map_entry> pc_map;
+    std::vector<size_t> instruction_entries;
+    std::vector<uintptr_t> syscall_sites;
+    ~ShadowCode();
 };
 
-class CodeExecutionGate {
-public:
-    bool acquire() noexcept {
-        auto observed = state_.load(std::memory_order_acquire);
-        for (;;) {
-            if (observed & closed_bit) return false;
-            if ((observed & count_mask) == count_mask) return false;
-            if (state_.compare_exchange_weak(observed, observed + 1,
-                    std::memory_order_acquire, std::memory_order_relaxed))
-                return true;
-        }
-    }
+using bionic::libc::CodeExecutionGate;
 
-    void release() noexcept {
-        const auto previous = state_.fetch_sub(1, std::memory_order_release);
-        if ((previous & count_mask) == 1 && (previous & closed_bit)) {
-            state_.notify_all();
-        }
-    }
-
-    bool close_and_wait() noexcept {
-        const auto previous = state_.fetch_or(closed_bit, std::memory_order_acq_rel);
-        const bool owner = !(previous & closed_bit);
-        auto observed = state_.load(std::memory_order_acquire);
-        while (observed & count_mask) {
-            state_.wait(observed, std::memory_order_acquire);
-            observed = state_.load(std::memory_order_acquire);
-        }
-        return owner;
-    }
-
-    bool close_if_idle() noexcept {
-        uint64_t expected = 0;
-        return state_.compare_exchange_strong(expected, closed_bit,
-            std::memory_order_acq_rel, std::memory_order_acquire);
-    }
-
-    void reopen() noexcept {
-        state_.store(0, std::memory_order_release);
-        state_.notify_all();
-    }
-
-private:
-    static constexpr uint64_t closed_bit = uint64_t{1} << 63;
-    static constexpr uint64_t count_mask = ~closed_bit;
-    std::atomic<uint64_t> state_{0};
+struct SealedWritePage {
+    uint64_t object_id = 0;
+    DWORD writable_protection = 0;
+    std::shared_ptr<CodeExecutionGate> gate;
 };
 
 struct ActiveCodeExecution {
@@ -147,11 +110,12 @@ struct ActiveCodeExecution {
                         uintptr_t guest, size_t range_length,
                         std::shared_ptr<ShadowCode> shadow_owner, void* shadow_entry,
                         uint64_t object, uint64_t backing_offset,
-                        uint64_t source_generation)
+                        uint64_t source_generation, uint64_t gate_generation)
         : gate(std::move(value)), guest_begin(guest), length(range_length),
           shadow(std::move(shadow_owner)), shadow_begin(shadow_entry),
           source_object_id(object), source_backing_offset(backing_offset),
-          source_generation(source_generation), owner_thread(::GetCurrentThreadId()) {}
+          source_generation(source_generation), gate_generation(gate_generation),
+          owner_thread(::GetCurrentThreadId()) {}
     ~ActiveCodeExecution() { if (active) gate->release(); }
 
     std::shared_ptr<CodeExecutionGate> gate;
@@ -162,11 +126,48 @@ struct ActiveCodeExecution {
     uint64_t source_object_id;
     uint64_t source_backing_offset;
     uint64_t source_generation;
+    uint64_t gate_generation;
     DWORD owner_thread;
     ActiveCodeExecution* previous_active = nullptr;
     bool entered = false;
     bool active = false;
 };
+
+bool map_guest_offset_to_shadow(const std::vector<winand_guest_pc_map_entry>& pc_map,
+                                size_t guest_offset, size_t& shadow_offset) noexcept {
+    for (const auto& entry : pc_map) {
+        if (guest_offset < entry.guest_offset ||
+            guest_offset - entry.guest_offset >= entry.guest_length)
+            continue;
+        const size_t within = guest_offset - entry.guest_offset;
+        if (within && !entry.linear) return false;
+        shadow_offset = entry.shadow_offset + (entry.linear ? within : 0);
+        return true;
+    }
+    return false;
+}
+
+bool map_shadow_offset_to_guest(const std::vector<winand_guest_pc_map_entry>& pc_map,
+                                size_t shadow_offset, size_t& guest_offset) noexcept {
+    for (const auto& entry : pc_map) {
+        if (shadow_offset < entry.shadow_offset ||
+            shadow_offset - entry.shadow_offset >= entry.shadow_length)
+            continue;
+        const size_t within = shadow_offset - entry.shadow_offset;
+        guest_offset = entry.guest_offset + (entry.linear ? within : 0);
+        return true;
+    }
+    return false;
+}
+
+bool map_backing_offset_to_shadow(const ShadowCode& shadow, uint64_t backing_offset,
+                                  size_t& shadow_offset) noexcept {
+    if (backing_offset < shadow.source_backing_begin) return false;
+    const uint64_t relative = backing_offset - shadow.source_backing_begin;
+    if (relative > SIZE_MAX) return false;
+    return map_guest_offset_to_shadow(shadow.pc_map,
+        static_cast<size_t>(relative), shadow_offset);
+}
 
 thread_local ActiveCodeExecution* active_guest_code_execution = nullptr;
 
@@ -175,7 +176,7 @@ public:
     explicit CodeExecutionGatePause(std::shared_ptr<CodeExecutionGate> gate,
                                     bool wait_for_executions = true)
         : gate_(std::move(gate)), owner_(wait_for_executions
-              ? gate_->close_and_wait() : gate_->close_if_idle()) {}
+              ? gate_->close_and_wait() : gate_->close_and_preserve_active()) {}
     ~CodeExecutionGatePause() { if (owner_) gate_->reopen(); }
     bool acquired() const noexcept { return owner_; }
 
@@ -197,10 +198,13 @@ std::mutex mapping_mutex;
 std::map<uintptr_t, Mapping> mappings;
 std::map<uint64_t, std::vector<PublishedCodeRange>> published_code_ranges;
 std::map<uint64_t, std::shared_ptr<CodeExecutionGate>> code_execution_gates;
+std::mutex sealed_write_pages_mutex;
+std::map<uintptr_t, SealedWritePage> sealed_write_pages;
 std::map<const void*, std::vector<bionic::vfs::MappingRegion>> loaded_images;
 std::map<std::pair<uint64_t, uint64_t>, int64_t> deferred_file_truncates;
-using GuestJitTranslator = int (*)(void*, void*, size_t);
+using GuestJitTranslator = winand_guest_jit_translator;
 std::atomic<GuestJitTranslator> guest_jit_translator{nullptr};
+const SYSTEM_INFO& system_info();
 
 std::shared_ptr<CodeExecutionGate> execution_gate_locked(uint64_t object_id) {
     const auto found = code_execution_gates.find(object_id);
@@ -210,6 +214,60 @@ std::shared_ptr<CodeExecutionGate> execution_gate_locked(uint64_t object_id) {
         return code_execution_gates.try_emplace(object_id, std::move(gate)).first->second;
     } catch (const std::bad_alloc&) {
         return {};
+    }
+}
+
+bool register_sealed_write_page_range(const Mapping& mapping,
+                                      const SealedProtection& range) {
+    if (!mapping.jit_backing_object || !range.address || !range.length) return false;
+    const uintptr_t page_size = system_info().dwPageSize;
+    const auto begin = reinterpret_cast<uintptr_t>(range.address);
+    if (!page_size || (page_size & (page_size - 1)) ||
+        begin > UINTPTR_MAX - range.length)
+        return false;
+    const auto end = begin + range.length;
+    auto gate = execution_gate_locked(mapping.jit_backing_object);
+    if (!gate) return false;
+
+    std::vector<uintptr_t> inserted;
+    try {
+        inserted.reserve(range.length / page_size +
+                         static_cast<size_t>(range.length % page_size != 0));
+        std::lock_guard page_lock(sealed_write_pages_mutex);
+        for (auto page = begin; page < end;) {
+            const auto [entry, was_inserted] = sealed_write_pages.try_emplace(page,
+                SealedWritePage{mapping.jit_backing_object, range.original, gate});
+            if (!was_inserted && (entry->second.object_id != mapping.jit_backing_object ||
+                                  entry->second.gate != gate)) {
+                for (const auto address : inserted) sealed_write_pages.erase(address);
+                return false;
+            }
+            if (was_inserted) inserted.push_back(page);
+            if (end - page <= page_size) break;
+            page += page_size;
+        }
+    } catch (const std::bad_alloc&) {
+        std::lock_guard page_lock(sealed_write_pages_mutex);
+        for (const auto address : inserted) sealed_write_pages.erase(address);
+        return false;
+    }
+    return true;
+}
+
+void unregister_sealed_write_page_range(uint64_t object_id,
+                                        const SealedProtection& range) noexcept {
+    if (!object_id || !range.address || !range.length) return;
+    const uintptr_t page_size = system_info().dwPageSize;
+    const auto begin = reinterpret_cast<uintptr_t>(range.address);
+    if (!page_size || begin > UINTPTR_MAX - range.length) return;
+    const auto end = begin + range.length;
+    std::lock_guard page_lock(sealed_write_pages_mutex);
+    for (auto page = begin; page < end;) {
+        const auto entry = sealed_write_pages.find(page);
+        if (entry != sealed_write_pages.end() && entry->second.object_id == object_id)
+            sealed_write_pages.erase(entry);
+        if (end - page <= page_size) break;
+        page += page_size;
     }
 }
 
@@ -230,6 +288,9 @@ struct DynamicTranslationContext {
     uint64_t backing_start;
     uintptr_t shadow_start;
     std::vector<uintptr_t> syscall_sites;
+    std::vector<winand_guest_pc_map_entry> pc_map;
+    std::vector<size_t> instruction_entries;
+    size_t shadow_capacity;
 };
 thread_local DynamicTranslationContext* active_translation_context = nullptr;
 
@@ -239,18 +300,39 @@ bool mapping_backing_range(const Mapping& mapping, uintptr_t start, size_t lengt
                            uint64_t& backing_start);
 
 bool dynamic_syscall_trap_is_current(uintptr_t site) {
-    const std::lock_guard mapping_lock(mapping_mutex);
-    // Publication and invalidation always take mapping_mutex before this lock.
-    // Read the trap and its mapping generation under the same lock pair so a
-    // generation retag cannot make a valid trap look stale between snapshots.
+    // A syscall can execute in an old immutable shadow after its source
+    // generation has been invalidated. The execution lease pins that shadow
+    // and carries the generation that was validated at entry; dispatch against
+    // that lease without taking mapping_mutex, which may be held by an
+    // invalidator waiting for this very execution to finish.
+    const auto* active = active_guest_code_execution;
+    if (!active || !active->entered || active->owner_thread != ::GetCurrentThreadId())
+        return false;
+    const auto shadow_begin = reinterpret_cast<uintptr_t>(active->shadow_begin);
+    if (site < shadow_begin ||
+        site - shadow_begin >= active->shadow->registered_length)
+        return false;
+    size_t guest_offset = 0;
+    if (!map_shadow_offset_to_guest(active->shadow->pc_map,
+            static_cast<size_t>(site - shadow_begin), guest_offset) ||
+        active->source_backing_offset < active->shadow->source_backing_begin ||
+        guest_offset < active->source_backing_offset -
+            active->shadow->source_backing_begin ||
+        guest_offset - (active->source_backing_offset -
+            active->shadow->source_backing_begin) >= active->length ||
+        !active->source_object_id ||
+        active->shadow->source_backing_begin > UINT64_MAX - guest_offset)
+        return false;
+    const uint64_t trap_backing_offset =
+        active->shadow->source_backing_begin + guest_offset;
+
     const std::lock_guard trap_lock(dynamic_syscall_traps_mutex);
     const auto trap_it = dynamic_syscall_traps.find(site);
     if (trap_it == dynamic_syscall_traps.end()) return false;
     const auto& trap = trap_it->second;
-    return trap.object_id && trap.backing_offset <=
-        (std::numeric_limits<uint64_t>::max)() - 2 &&
-        object_range_is_published(trap.object_id, trap.backing_offset, 2,
-                                  trap.generation);
+    return trap.object_id == active->source_object_id &&
+        trap.backing_offset == trap_backing_offset &&
+        trap.generation == active->source_generation;
 }
 
 LONG CALLBACK HandleDynamicGuestSyscall(EXCEPTION_POINTERS* exception) {
@@ -278,51 +360,17 @@ bool ensure_dynamic_syscall_handler() {
     return dynamic_syscall_handler_registration != nullptr;
 }
 
-void retire_dynamic_syscall_traps(uintptr_t start, size_t length) {
-    if (!length || start > (std::numeric_limits<uintptr_t>::max)() - length) return;
-    const uintptr_t end = start + length;
+void retire_dynamic_syscall_traps(const std::vector<uintptr_t>& sites) {
+    if (sites.empty()) return;
     const std::lock_guard lock(dynamic_syscall_traps_mutex);
-    // A translated SYSCALL occupies two bytes. Invalidation can begin at its
-    // second byte, so remove entries whose instruction overlaps the range,
-    // rather than only entries whose starting address lies inside it.
-    const uintptr_t first_overlapping_site = start ? start - 1 : start;
-    dynamic_syscall_traps.erase(dynamic_syscall_traps.lower_bound(first_overlapping_site),
-                                dynamic_syscall_traps.lower_bound(end));
+    for (const uintptr_t site : sites) dynamic_syscall_traps.erase(site);
 }
 
-void retire_dynamic_syscall_traps(uint64_t object_id, uint64_t backing_start,
-                                 uint64_t length) {
-    if (!object_id || !length ||
-        length > (std::numeric_limits<uint64_t>::max)() - backing_start)
-        return;
-    const uint64_t backing_end = backing_start + length;
-    const std::lock_guard lock(dynamic_syscall_traps_mutex);
-    for (auto trap = dynamic_syscall_traps.begin(); trap != dynamic_syscall_traps.end();) {
-        const auto offset = trap->second.backing_offset;
-        if (trap->second.object_id == object_id &&
-            offset <= (std::numeric_limits<uint64_t>::max)() - 2 &&
-            offset < backing_end && backing_start < offset + 2)
-            trap = dynamic_syscall_traps.erase(trap);
-        else
-            ++trap;
-    }
-}
-
-void relocate_dynamic_syscall_traps(uintptr_t old_start, size_t length,
-                                    uintptr_t new_start, uint64_t object_id) {
-    if (!length || old_start > (std::numeric_limits<uintptr_t>::max)() - length ||
-        new_start > (std::numeric_limits<uintptr_t>::max)() - length)
-        return;
-    const uintptr_t old_end = old_start + length;
-    const std::lock_guard lock(dynamic_syscall_traps_mutex);
-    auto trap = dynamic_syscall_traps.lower_bound(old_start);
-    while (trap != dynamic_syscall_traps.end() && trap->first < old_end) {
-        auto current = trap++;
-        if (current->second.object_id != object_id) continue;
-        auto node = dynamic_syscall_traps.extract(current);
-        node.key() = new_start + (node.key() - old_start);
-        if (!dynamic_syscall_traps.insert(std::move(node)).inserted) continue;
-    }
+ShadowCode::~ShadowCode() {
+    retire_dynamic_syscall_traps(syscall_sites);
+    if (address)
+        winand_unregister_guest_shadow_range(address, registered_length);
+    if (address) VirtualFree(address, 0, MEM_RELEASE);
 }
 
 void commit_dynamic_syscall_traps(const DynamicTranslationContext& context,
@@ -332,23 +380,6 @@ void commit_dynamic_syscall_traps(const DynamicTranslationContext& context,
     for (const auto site : context.syscall_sites) {
         const auto trap = dynamic_syscall_traps.find(site);
         if (trap != dynamic_syscall_traps.end()) trap->second.generation = generation;
-    }
-}
-
-void retag_dynamic_syscall_traps(uint64_t object_id, uint64_t backing_start,
-                                 size_t length, uint64_t generation) {
-    if (!object_id || !length || length >
-        (std::numeric_limits<uint64_t>::max)() - backing_start)
-        return;
-    const uint64_t backing_end = backing_start + length;
-    const std::lock_guard trap_lock(dynamic_syscall_traps_mutex);
-    for (auto& [site, trap] : dynamic_syscall_traps) {
-        (void)site;
-        if (trap.object_id != object_id) continue;
-        const auto site_backing = trap.backing_offset;
-        if (backing_start <= site_backing && site_backing <= backing_end &&
-            2 <= backing_end - site_backing)
-            trap.generation = generation;
     }
 }
 
@@ -365,10 +396,22 @@ std::atomic<uint64_t> next_exec_generation{1};
 std::atomic<uint64_t> next_guest_memory_object{1};
 
 void assign_guest_memory_identity(Mapping& mapping) {
-    // Shared file views of the same Windows file object share a WinAnd-owned
-    // identity. MAP_PRIVATE views and anonymous mappings receive independent
-    // identities because writes to them do not modify their backing aliases.
-    if (mapping.region.shared && (mapping.region.device || mapping.region.inode)) {
+    // Shared ashmem descriptor aliases and shared views of the same Windows
+    // file object share a WinAnd-owned identity. MAP_PRIVATE views and
+    // anonymous mappings receive independent identities.
+    if (mapping.region.shared && mapping.region.shared_object_id) {
+        for (const auto& [base, existing] : mappings) {
+            (void)base;
+            if (existing.region.shared && existing.region.shared_object_id ==
+                    mapping.region.shared_object_id) {
+                mapping.jit_backing_object = existing.jit_backing_object;
+                break;
+            }
+        }
+        if (!mapping.jit_backing_object)
+            mapping.jit_backing_object =
+                next_guest_memory_object.fetch_add(1, std::memory_order_relaxed);
+    } else if (mapping.region.shared && (mapping.region.device || mapping.region.inode)) {
         for (const auto& [base, existing] : mappings) {
             (void)base;
             if (existing.region.shared && existing.region.device == mapping.region.device &&
@@ -396,15 +439,6 @@ void bump_exec_generation(Mapping& mapping) {
         next_exec_generation.fetch_add(1, std::memory_order_relaxed);
     mapping.exec_generation = generation;
     if (!mapping.jit_backing_object) return;
-    {
-        const std::lock_guard trap_lock(dynamic_syscall_traps_mutex);
-        for (auto trap = dynamic_syscall_traps.begin(); trap != dynamic_syscall_traps.end();) {
-            if (trap->second.object_id == mapping.jit_backing_object)
-                trap = dynamic_syscall_traps.erase(trap);
-            else
-                ++trap;
-        }
-    }
     for (auto& [base, alias] : mappings) {
         (void)base;
         if (alias.jit_backing_object == mapping.jit_backing_object) {
@@ -604,9 +638,67 @@ bool restore_sealed_write_range(Mapping& mapping, const SealedProtection& sealed
 
 const SYSTEM_INFO& system_info();
 
+bool open_sealed_write_page_for_pending_invalidation(const void* address) {
+    if (!address) return false;
+    const uintptr_t page_size = system_info().dwPageSize;
+    if (!page_size || (page_size & (page_size - 1))) return false;
+    const auto fault_address = reinterpret_cast<uintptr_t>(address);
+    const auto page = fault_address & ~(page_size - 1);
+
+    SealedWritePage sealed{};
+    {
+        std::lock_guard page_lock(sealed_write_pages_mutex);
+        const auto found = sealed_write_pages.find(page);
+        if (found == sealed_write_pages.end()) return false;
+        sealed = found->second;
+    }
+    const auto* active = active_guest_code_execution;
+    if (!sealed.object_id || !sealed.gate || !active || !active->entered ||
+        active->source_object_id != sealed.object_id || active->gate != sealed.gate ||
+        !sealed.gate->is_closed())
+        return false;
+
+    sealed.gate->mark_pending_write_fault();
+    MEMORY_BASIC_INFORMATION info{};
+    if (::VirtualQuery(address, &info, sizeof(info)) != sizeof(info) ||
+        info.State != MEM_COMMIT || protection_is_writable(info.Protect))
+        return false;
+    DWORD ignored = 0;
+    return ::VirtualProtect(reinterpret_cast<void*>(page), page_size,
+        sealed.writable_protection, &ignored) != FALSE;
+}
+
+LONG CALLBACK handle_sealed_guest_write_fault(EXCEPTION_POINTERS* exception) {
+    if (!exception || !exception->ExceptionRecord ||
+        exception->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        exception->ExceptionRecord->NumberParameters < 2 ||
+        exception->ExceptionRecord->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    try {
+        const auto* address = reinterpret_cast<const void*>(
+            exception->ExceptionRecord->ExceptionInformation[1]);
+        return open_sealed_write_page_for_pending_invalidation(address) ||
+               winand_guest_jit_handle_write_fault(address)
+            ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    } catch (...) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+}
+
+bool ensure_sealed_write_fault_handler() {
+    struct Registration {
+        PVOID handle = ::AddVectoredExceptionHandler(1, handle_sealed_guest_write_fault);
+        ~Registration() {
+            if (handle) ::RemoveVectoredExceptionHandler(handle);
+        }
+    };
+    static Registration registration;
+    return registration.handle != nullptr;
+}
+
 bool seal_object_writable_aliases(uint64_t object_id, uint64_t backing_start,
                                   size_t backing_length) {
-    if (!object_id || !backing_length ||
+    if (!ensure_sealed_write_fault_handler() || !object_id || !backing_length ||
         backing_length > (std::numeric_limits<uint64_t>::max)() - backing_start)
         return false;
     const uint64_t backing_end = backing_start + backing_length;
@@ -660,11 +752,14 @@ bool seal_object_writable_aliases(uint64_t object_id, uint64_t backing_start,
                 const auto segment_end = std::min(info_end, end);
                 if (protection_is_writable(info.Protect)) {
                     const size_t segment_length = segment_end - cursor;
-                    mapping.sealed_write_ranges.push_back({
-                        reinterpret_cast<void*>(cursor), segment_length, info.Protect});
+                    const SealedProtection sealed_range{
+                        reinterpret_cast<void*>(cursor), segment_length, info.Protect};
+                    mapping.sealed_write_ranges.push_back(sealed_range);
                     DWORD ignored = 0;
                     if (!VirtualProtect(reinterpret_cast<void*>(cursor), segment_length,
                                         readonly_protection(info.Protect), &ignored))
+                        goto rollback;
+                    if (!register_sealed_write_page_range(mapping, sealed_range))
                         goto rollback;
                 }
                 cursor = segment_end;
@@ -677,9 +772,10 @@ bool seal_object_writable_aliases(uint64_t object_id, uint64_t backing_start,
 rollback:
     for (const auto& [mapping, prior_count] : prior_seal_counts) {
         while (mapping->sealed_write_ranges.size() > prior_count) {
-            if (!restore_sealed_write_range(
-                    *mapping, mapping->sealed_write_ranges.back()))
+            const auto& sealed = mapping->sealed_write_ranges.back();
+            if (!restore_sealed_write_range(*mapping, sealed))
                 break;
+            unregister_sealed_write_page_range(mapping->jit_backing_object, sealed);
             mapping->sealed_write_ranges.pop_back();
         }
     }
@@ -723,9 +819,10 @@ bool restore_object_writable_aliases(uint64_t object_id) {
                 ++it;
                 continue;
             }
-            if (restore_sealed_write_range(mapping, *it))
+            if (restore_sealed_write_range(mapping, *it)) {
+                unregister_sealed_write_page_range(mapping.jit_backing_object, *it);
                 it = mapping.sealed_write_ranges.erase(it);
-            else {
+            } else {
                 restored = false;
                 ++it;
             }
@@ -894,8 +991,30 @@ uint64_t advance_object_generation_for_range(uint64_t object_id, uint64_t invali
 
     auto execution_gate = execution_gate_locked(object_id);
     if (!execution_gate) return fail(12), 0;
-    CodeExecutionGatePause execution_pause(std::move(execution_gate), wait_for_executions);
+    CodeExecutionGatePause execution_pause(execution_gate, wait_for_executions);
     if (!execution_pause.acquired()) return fail(16), 0;
+
+    // A leased guest may fault while writing a sealed alias as an invalidator
+    // waits for that lease under mapping_mutex. The VEH opens only the faulting
+    // page and marks the gate pending; once leases drain, retire the whole
+    // backing object before reopening admission.
+    const bool pending_write_fault = execution_gate->has_pending_write_fault();
+    if (pending_write_fault) {
+        uint64_t object_begin = (std::numeric_limits<uint64_t>::max)();
+        uint64_t object_end = 0;
+        for (const auto& [base, mapping] : mappings) {
+            (void)base;
+            if (mapping.jit_backing_object != object_id) continue;
+            if (mapping.jit_backing_offset > UINT64_MAX - mapping.length)
+                return fail(75), 0;
+            object_begin = (std::min)(object_begin, mapping.jit_backing_offset);
+            object_end = (std::max)(object_end,
+                mapping.jit_backing_offset + mapping.length);
+        }
+        if (object_begin >= object_end) return fail(22), 0;
+        invalidated_begin = object_begin;
+        invalidated_length = object_end - object_begin;
+    }
 
     auto ranges_it = published_code_ranges.find(object_id);
     if (ranges_it == published_code_ranges.end()) {
@@ -927,12 +1046,11 @@ uint64_t advance_object_generation_for_range(uint64_t object_id, uint64_t invali
                         updated_ranges.push_back({range.begin, invalidated_begin,
                             range.generation, std::min(range.translated_begin, invalidated_begin),
                             std::min(range.translated_end, invalidated_begin),
-                            range.shadow_offset, range.shadow});
+                            range.shadow});
                     if (invalidated_end < range.end)
                         updated_ranges.push_back({invalidated_end, range.end,
                             range.generation, std::max(range.translated_begin, invalidated_end),
                             std::max(range.translated_end, invalidated_end),
-                            range.shadow_offset + invalidated_end - range.begin,
                             range.shadow});
                 }
                 ranges = std::move(updated_ranges);
@@ -959,26 +1077,11 @@ uint64_t advance_object_generation_for_range(uint64_t object_id, uint64_t invali
         mapping.jit_published = has_published_bytes;
     }
 
-    {
-        const std::lock_guard trap_lock(dynamic_syscall_traps_mutex);
-        for (auto trap_it = dynamic_syscall_traps.begin();
-             trap_it != dynamic_syscall_traps.end();) {
-            if (trap_it->second.object_id != object_id) {
-                ++trap_it;
-                continue;
-            }
-            const uint64_t backing_site = trap_it->second.backing_offset;
-            const bool remains_published = backing_site <=
-                (std::numeric_limits<uint64_t>::max)() - 2 &&
-                object_range_is_published(object_id, backing_site, 2,
-                                          trap_it->second.generation);
-            if (remains_published) {
-                ++trap_it;
-            } else {
-                trap_it = dynamic_syscall_traps.erase(trap_it);
-            }
-        }
-    }
+    if (pending_write_fault && !restore_object_writable_aliases(object_id))
+        return fail(13), 0;
+    execution_gate->clear_pending_write_fault();
+    execution_gate->advance_generation();
+
     return generation;
 }
 
@@ -1251,9 +1354,10 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
             int open_flags = 0;
             int section_protection = 0;
             uint64_t section_size = 0;
+            uint64_t shared_object_id = 0;
             file.value = bionic::vfs::duplicate_mapping_file(fd, open_flags, section_size,
-                section_protection, static_cast<uint64_t>(offset), rounded, protection,
-                region.path);
+                section_protection, shared_object_id, static_cast<uint64_t>(offset),
+                rounded, protection, region.path);
             if (file.value == INVALID_HANDLE_VALUE) return MAP_FAILED;
             BY_HANDLE_FILE_INFORMATION identity{};
             if (GetFileInformationByHandle(file.value, &identity)) {
@@ -1268,6 +1372,10 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
                 readable = (section_protection & PROT_READ) != 0;
                 writable = writable && (section_protection & PROT_WRITE);
                 executable = (section_protection & PROT_EXEC) != 0;
+                if (region.path.starts_with("/dev/ashmem/")) {
+                    region.shared_object_id = shared_object_id;
+                    if (!region.shared_object_id) return map_failure(5);
+                }
             } else if (section_protection & PROT_EXEC) {
                 // memfd is used by ART for dual-view JIT code. Create each
                 // section with execute rights so separate writable and RX
@@ -1360,7 +1468,6 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
         DWORD old_protection = 0;
         if (!VirtualProtect(address, rounded, PAGE_READWRITE, &old_protection))
             return map_failure(memory_error(GetLastError()));
-        retire_dynamic_syscall_traps(requested, rounded);
         std::memset(address, 0, rounded);
         if (!anonymous) {
             const auto length = static_cast<SIZE_T>(
@@ -1434,7 +1541,6 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
             if (!restore_object_writable_aliases(existing->second.jit_backing_object))
                 return map_failure(13);
         } else {
-            retire_dynamic_syscall_traps(requested, rounded);
             existing->second.jit_published = false;
             bump_exec_generation(existing->second);
         }
@@ -1661,7 +1767,6 @@ void* mremap(void* address, size_t old_size, size_t new_size, int flags, ...) {
             return map_failure(22);
         if (!VirtualFree(bytes + new_length, old_length - new_length, MEM_DECOMMIT))
             return map_failure(memory_error(GetLastError()));
-        retire_dynamic_syscall_traps(start + new_length, old_length - new_length);
         mapping.guest_protections =
             std::move(truncated_guest_protections);
         mapping.length = new_length;
@@ -1761,8 +1866,6 @@ void* mremap(void* address, size_t old_size, size_t new_size, int flags, ...) {
     if (guest_range_has_execute(node.mapped(), node.key(), old_length) &&
         !node.mapped().jit_backing_object)
         bump_exec_generation(node.mapped());
-    relocate_dynamic_syscall_traps(start, old_length, node.key(),
-                                   node.mapped().jit_backing_object);
     mappings.insert(std::move(node));
     return replacement;
 }
@@ -1805,7 +1908,6 @@ int munmap(void* address, size_t length) {
             return fail(errno ? errno : 12);
         if (!VirtualFree(address, rounded, MEM_DECOMMIT))
             return fail(memory_error(GetLastError()));
-        retire_dynamic_syscall_traps(start, rounded);
         auto node = mappings.extract(entry);
         node.key() = start + rounded;
         node.mapped().length -= rounded;
@@ -1833,7 +1935,6 @@ int munmap(void* address, size_t length) {
             !advance_object_generation_for_range(mapping.jit_backing_object, 0, 0))
             return fail(errno ? errno : 12);
         if (!VirtualFree(address, rounded, MEM_DECOMMIT)) return fail(memory_error(GetLastError()));
-        retire_dynamic_syscall_traps(start, rounded);
         // The host reservation remains until the guest unmaps the surviving prefix.
         mapping.length = offset;
         mapping.region.end = start;
@@ -1849,8 +1950,8 @@ int munmap(void* address, size_t length) {
         return fail(errno ? errno : 12);
     if (!release(mapping)) return fail(memory_error(GetLastError()));
     Mapping released = std::move(mapping);
-    retire_dynamic_syscall_traps(reinterpret_cast<uintptr_t>(released.region.start),
-                                 released.length);
+    for (const auto& sealed : released.sealed_write_ranges)
+        unregister_sealed_write_page_range(released.jit_backing_object, sealed);
     mappings.erase(entry);
     discard_unmapped_code_object_ranges(released.jit_backing_object);
     released.shared_view.reset();
@@ -2323,24 +2424,63 @@ bool currently_readable(uintptr_t start, size_t length) {
 }
 
 bool translate_guest_code_locked(uintptr_t start, size_t instruction_length,
-                                 void* shadow_buffer,
+                                 void* shadow_buffer, size_t shadow_capacity,
+                                 size_t& translated_length,
                                  DynamicTranslationContext& context) {
     const auto translator = guest_jit_translator.load(std::memory_order_acquire);
     if (!translator) return fail(95), false;
     if (!shadow_buffer) return fail(13), false;
     if (active_translation_context) return fail(35), false;
     active_translation_context = &context;
+    translated_length = 0;
     int result = -1;
     try {
         result = translator(reinterpret_cast<void*>(start), shadow_buffer,
-                            instruction_length);
+                            shadow_capacity, instruction_length,
+                            &translated_length);
     } catch (...) {
         active_translation_context = nullptr;
         return fail(95), false;
     }
     active_translation_context = nullptr;
-    if (result != 0)
+    if (result != 0 || translated_length == 0 || translated_length > shadow_capacity)
         return fail(95), false;
+    if (context.pc_map.empty() && translated_length == instruction_length) {
+        try {
+            context.pc_map.push_back({0, translated_length, 0, instruction_length, 1});
+        } catch (const std::bad_alloc&) {
+            return fail(12), false;
+        }
+    }
+    size_t shadow_covered = 0;
+    size_t guest_covered = 0;
+    for (const auto& entry : context.pc_map) {
+        if (!entry.shadow_length || !entry.guest_length ||
+            entry.shadow_offset != shadow_covered || entry.guest_offset != guest_covered ||
+            shadow_covered > translated_length ||
+            entry.shadow_length > translated_length - shadow_covered ||
+            guest_covered > instruction_length ||
+            entry.guest_length > instruction_length - guest_covered ||
+            (entry.linear && entry.shadow_length != entry.guest_length))
+            return fail(95), false;
+        shadow_covered += entry.shadow_length;
+        guest_covered += entry.guest_length;
+    }
+    if (shadow_covered != translated_length || guest_covered != instruction_length)
+        return fail(95), false;
+    if (context.instruction_entries.empty() ||
+        context.instruction_entries.front() != 0)
+        return fail(95), false;
+    size_t previous_entry = 0;
+    for (size_t index = 0; index < context.instruction_entries.size(); ++index) {
+        const size_t entry = context.instruction_entries[index];
+        size_t shadow_entry = 0;
+        if (entry >= instruction_length || (index && entry <= previous_entry) ||
+            !map_guest_offset_to_shadow(context.pc_map, entry, shadow_entry) ||
+            shadow_entry >= translated_length)
+            return fail(95), false;
+        previous_entry = entry;
+    }
     return true;
 }
 
@@ -2403,6 +2543,14 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
     if (mapping.jit_backing_object &&
         !seal_object_writable_aliases(mapping.jit_backing_object, backing_start, length))
         return fail(13), 0;
+    struct SealedAliasesTransaction {
+        uint64_t object_id;
+        bool committed = false;
+        ~SealedAliasesTransaction() {
+            if (object_id && !committed)
+                (void)restore_object_writable_aliases(object_id);
+        }
+    } sealed_aliases{mapping.jit_backing_object};
     MEMORY_BASIC_INFORMATION source_info{};
     if (!VirtualQuery(reinterpret_cast<void*>(start), &source_info, sizeof(source_info)) ||
         source_info.State != MEM_COMMIT)
@@ -2439,63 +2587,73 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
     } catch (const std::bad_alloc&) {
         return fail(12), 0;
     }
-    const size_t shadow_length = length;
-    shadow->address = allocate_shadow_near(start, shadow_length);
+    if (instruction_length > SIZE_MAX - length) return fail(75), 0;
+    // A semantic segment replacement is at most one byte longer than its
+    // shortest supported source form. Reserving one byte per source byte
+    // provides a checked upper bound for the translator's expanded prefix.
+    const size_t shadow_capacity = length + instruction_length;
+    shadow->address = allocate_shadow_near(start, shadow_capacity);
     if (!shadow->address) return fail(memory_error(GetLastError())), 0;
-    shadow->length = shadow_length;
+    shadow->length = shadow_capacity;
     auto* shadow_code = static_cast<unsigned char*>(shadow->address);
     std::memcpy(shadow_code, original.data(), length);
-
-    if (mapping.jit_backing_object) {
-        const auto translated_suffix_start = backing_start + previously_translated_prefix;
-        const auto translated_suffix_length = length - previously_translated_prefix;
-        if (previously_translated_prefix)
-            retag_dynamic_syscall_traps(mapping.jit_backing_object, backing_start,
-                previously_translated_prefix, publication_generation);
-        if (translated_suffix_length)
-            retire_dynamic_syscall_traps(mapping.jit_backing_object,
-                translated_suffix_start, translated_suffix_length);
-    } else {
-        retire_dynamic_syscall_traps(start, length);
-    }
 
     DynamicTranslationContext translation_context{
         start + previously_translated_prefix,
         instruction_length - (std::min)(instruction_length, previously_translated_prefix),
         mapping.jit_backing_object, backing_start + previously_translated_prefix,
-        reinterpret_cast<uintptr_t>(shadow_code) + previously_translated_prefix, {}};
+        reinterpret_cast<uintptr_t>(shadow_code) + previously_translated_prefix,
+        {}, {}, {}, shadow_capacity};
 
     const auto rollback = [&](int error) -> uint64_t {
-        for (const auto site : translation_context.syscall_sites)
-            retire_dynamic_syscall_traps(site, 2);
-        if (mapping.jit_backing_object)
-            retire_dynamic_syscall_traps(mapping.jit_backing_object, backing_start, length);
+        retire_dynamic_syscall_traps(translation_context.syscall_sites);
         if (mapping.jit_backing_object &&
             !restore_object_writable_aliases(mapping.jit_backing_object))
             return fail(13), 0;
         return fail(error), 0;
     };
 
+    size_t translated_instruction_length =
+        translation_context.instruction_length;
     if (translation_context.instruction_length &&
         !translate_guest_code_locked(translation_context.start,
             translation_context.instruction_length,
             reinterpret_cast<void*>(translation_context.shadow_start),
+            shadow_capacity, translated_instruction_length,
             translation_context)) {
         const int translation_error = errno ? errno : 95;
         return rollback(translation_error);
     }
+    const size_t suffix_length = length - instruction_length;
+    if (translated_instruction_length > SIZE_MAX - suffix_length ||
+        translated_instruction_length + suffix_length > shadow_capacity)
+        return rollback(95);
+    const size_t shadow_length = translated_instruction_length + suffix_length;
+    if (suffix_length)
+        std::memcpy(shadow_code + translated_instruction_length,
+            original.data() + instruction_length, suffix_length);
+    shadow->length = shadow_length;
     DWORD shadow_protection = 0;
     if (!VirtualProtect(shadow->address, shadow_length, PAGE_EXECUTE_READ, &shadow_protection))
         return rollback(memory_error(GetLastError()));
     if (!FlushInstructionCache(GetCurrentProcess(), shadow->address, shadow_length))
         return rollback(memory_error(GetLastError()));
 
-    if (winand_register_guest_shadow_range(shadow->address, shadow_length, start,
-            mapping.jit_backing_object, mapping.jit_backing_object ? backing_start : 0,
-            mapping.jit_backing_object ? publication_generation : 0) != 0)
+    // Arm teardown before registration: registration can fail after the
+    // translator staged thunk metadata owned by this allocation.
+    shadow->registered_length = translated_instruction_length;
+    if (winand_register_guest_shadow_range_mapped(shadow->address,
+            translated_instruction_length, start, instruction_length,
+            mapping.jit_backing_object,
+            mapping.jit_backing_object ? backing_start : 0,
+            mapping.jit_backing_object ? publication_generation : 0,
+            translation_context.pc_map.data(), translation_context.pc_map.size()) != 0)
         return rollback(12);
-    shadow->pc_registered = true;
-
+    shadow->source_instruction_length = instruction_length;
+    shadow->source_guest_begin = start;
+    shadow->source_backing_begin = backing_start;
+    shadow->pc_map = std::move(translation_context.pc_map);
+    shadow->instruction_entries = std::move(translation_context.instruction_entries);
     if (apply_final_protection) {
         DWORD ignored = 0;
         if (!VirtualProtect(reinterpret_cast<void*>(start), length,
@@ -2511,10 +2669,17 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
             if (!insert_published_code_range(published_ranges->second,
                 {backing_start, backing_start + length, publication_generation,
                  backing_start, backing_start + (std::max)(instruction_length,
-                     previously_translated_prefix), 0, shadow}))
+                     previously_translated_prefix), shadow}))
                 return rollback(22);
         } catch (const std::bad_alloc&) {
             return rollback(12);
+        }
+        if (!winand_activate_guest_shadow_range(shadow->address,
+                translated_instruction_length)) {
+            std::erase_if(published_ranges->second, [&](const PublishedCodeRange& range) {
+                return range.shadow == shadow;
+            });
+            return rollback(22);
         }
         for (auto& [base, alias] : mappings) {
             (void)base;
@@ -2522,10 +2687,19 @@ uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t len
                 alias.jit_published = true;
         }
         commit_dynamic_syscall_traps(translation_context, publication_generation);
+        shadow->syscall_sites = std::move(translation_context.syscall_sites);
+        sealed_aliases.committed = true;
         return publication_generation;
     }
     mapping.jit_published = true;
+    if (!winand_activate_guest_shadow_range(shadow->address,
+            translated_instruction_length)) {
+        mapping.jit_published = false;
+        return rollback(22);
+    }
     commit_dynamic_syscall_traps(translation_context, publication_generation);
+    shadow->syscall_sites = std::move(translation_context.syscall_sites);
+    sealed_aliases.committed = true;
     return publication_generation;
 }
 
@@ -2535,12 +2709,36 @@ extern "C" BIONIC_API int winand_guest_jit_record_syscall_site(size_t instructio
     auto* context = active_translation_context;
     if (!context || instruction_offset > context->instruction_length ||
         context->instruction_length - instruction_offset < 2 ||
-        instruction_offset > (std::numeric_limits<uintptr_t>::max)() - context->shadow_start ||
         instruction_offset > (std::numeric_limits<uint64_t>::max)() - context->backing_start ||
-        !context->object_id)
+        !context->object_id ||
+        !std::binary_search(context->instruction_entries.begin(),
+            context->instruction_entries.end(), instruction_offset))
+        return fail(22);
+    size_t shadow_offset = 0;
+    size_t translated_end = 0;
+    for (const auto& entry : context->pc_map) {
+        if (!entry.shadow_length || entry.shadow_offset > SIZE_MAX - entry.shadow_length)
+            return fail(22);
+        translated_end = (std::max)(translated_end, entry.shadow_offset + entry.shadow_length);
+    }
+    if (translated_end > context->shadow_capacity ||
+        !map_guest_offset_to_shadow(context->pc_map, instruction_offset, shadow_offset) ||
+        shadow_offset > translated_end || translated_end - shadow_offset < 2 ||
+        context->shadow_start == (std::numeric_limits<uintptr_t>::max)() ||
+        shadow_offset > (std::numeric_limits<uintptr_t>::max)() -
+            context->shadow_start - 1)
+        return fail(22);
+    const auto* source = reinterpret_cast<const unsigned char*>(context->start) + instruction_offset;
+    const auto* shadow = reinterpret_cast<const unsigned char*>(context->shadow_start) + shadow_offset;
+    // A registration is only valid when the original instruction really is
+    // Linux SYSCALL and its published shadow contains the UD2 gateway trap.
+    // This prevents a producer from registering an arbitrary instruction
+    // while leaving a host-executable syscall in the shadow.
+    if (source[0] != 0x0f || source[1] != 0x05 ||
+        shadow[0] != 0x0f || shadow[1] != 0x0b)
         return fail(22);
     if (!ensure_dynamic_syscall_handler()) return fail(5);
-    const uintptr_t shadow_site = context->shadow_start + instruction_offset;
+    const uintptr_t shadow_site = context->shadow_start + shadow_offset;
     const uint64_t backing_site = context->backing_start + instruction_offset;
     const size_t old_site_count = context->syscall_sites.size();
     try {
@@ -2565,6 +2763,63 @@ extern "C" BIONIC_API int winand_guest_jit_record_syscall_site(size_t instructio
         return fail(12);
     }
     return 0;
+}
+
+extern "C" BIONIC_API int winand_guest_jit_record_shadow_thunk_range(
+        const void* begin, size_t size, uintptr_t guest_pc,
+        const void* owner_shadow_begin) {
+    const auto* context = active_translation_context;
+    if (!context) return 1;
+    const auto thunk_begin = reinterpret_cast<uintptr_t>(begin);
+    const auto owner_begin = reinterpret_cast<uintptr_t>(owner_shadow_begin);
+    if (!thunk_begin || !size || size > UINTPTR_MAX - thunk_begin || !owner_begin ||
+        guest_pc < context->start || guest_pc - context->start >= context->instruction_length ||
+        context->shadow_start != owner_begin)
+        return fail(22);
+    size_t expected_shadow_offset = 0;
+    if (!map_guest_offset_to_shadow(context->pc_map,
+            static_cast<size_t>(guest_pc - context->start), expected_shadow_offset))
+        return fail(22);
+    (void)expected_shadow_offset;
+    return winand_register_guest_shadow_thunk_range(
+        begin, size, guest_pc, owner_shadow_begin);
+}
+
+extern "C" BIONIC_API int winand_guest_jit_record_shadow_pc_map(
+        const winand_guest_pc_map_entry* entries, size_t entry_count) {
+    auto* context = active_translation_context;
+    if (!context) return 1;
+    if (!entries || !entry_count || !context->pc_map.empty() ||
+        entry_count > context->instruction_length)
+        return fail(22);
+    try {
+        context->pc_map.assign(entries, entries + entry_count);
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
+}
+
+extern "C" BIONIC_API int winand_guest_jit_record_instruction_entries(
+        const size_t* offsets, size_t entry_count) {
+    auto* context = active_translation_context;
+    if (!context) return 1;
+    if (!offsets || !entry_count || !context->instruction_entries.empty() ||
+        entry_count > context->instruction_length || offsets[0] != 0)
+        return fail(22);
+    size_t previous = 0;
+    for (size_t index = 0; index < entry_count; ++index) {
+        if (offsets[index] >= context->instruction_length ||
+            (index && offsets[index] <= previous))
+            return fail(22);
+        previous = offsets[index];
+    }
+    try {
+        context->instruction_entries.assign(offsets, offsets + entry_count);
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12);
+    }
 }
 
 extern "C" BIONIC_API void winand_guest_jit_set_translator(GuestJitTranslator translator) {
@@ -2642,7 +2897,6 @@ extern "C" BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t le
     if (!source) return 0;
     if (!source->jit_backing_object) {
         if (!source->executable) return 0;
-        retire_dynamic_syscall_traps(start, length);
         bump_exec_generation(*source);
         source->jit_published = false;
         return source->exec_generation;
@@ -2661,6 +2915,38 @@ extern "C" BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t le
         return 0;
     }
     return generation;
+}
+
+// Called from the first-chance exception path before SIGSEGV delivery. A write
+// fault on a WUGE-sealed alias withdraws every translation covering that
+// backing page, opens the aliases for the guest write, and resumes the original
+// instruction. Existing leases keep their immutable shadows alive until return.
+extern "C" BIONIC_API bool winand_guest_jit_handle_write_fault(const void* address) {
+    if (!address) return false;
+    const auto start = reinterpret_cast<uintptr_t>(address);
+    std::lock_guard lock(mapping_mutex);
+    auto* mapping = mapping_for_code_range_locked(start, 1);
+    if (!mapping || !mapping->jit_backing_object) return false;
+    const auto sealed = std::ranges::find_if(mapping->sealed_write_ranges,
+        [start](const SealedProtection& range) {
+            const auto begin = reinterpret_cast<uintptr_t>(range.address);
+            return start >= begin && start - begin < range.length;
+        });
+    if (sealed == mapping->sealed_write_ranges.end()) return false;
+
+    const uintptr_t page_size = system_info().dwPageSize;
+    if (!page_size || (page_size & (page_size - 1))) return false;
+    const uintptr_t page_start = start & ~(page_size - 1);
+    uint64_t backing_start = 0;
+    if (!mapping_backing_range(*mapping, page_start, page_size, backing_start))
+        return false;
+    const auto object_id = mapping->jit_backing_object;
+    if (!advance_object_generation_for_range(object_id, backing_start, page_size, false))
+        return false;
+    if (restore_object_writable_aliases(object_id)) return true;
+    MEMORY_BASIC_INFORMATION info{};
+    return ::VirtualQuery(address, &info, sizeof(info)) == sizeof(info) &&
+        info.State == MEM_COMMIT && protection_is_writable(info.Protect);
 }
 
 extern "C" BIONIC_API uint64_t winand_guest_jit_generation(const void* code, size_t length) {
@@ -2736,18 +3022,27 @@ extern "C" BIONIC_API int winand_guest_jit_acquire(const void* code, size_t leng
     const auto& published = *std::prev(after);
     if (backing_offset < published.begin || backing_offset > published.end ||
         length > published.end - backing_offset || !published.shadow ||
-        published.shadow_offset > published.shadow->length ||
-        backing_offset - published.begin > published.shadow->length - published.shadow_offset ||
-        length > published.shadow->length - published.shadow_offset -
-            (backing_offset - published.begin))
+        backing_offset < published.translated_begin ||
+        backing_offset >= published.translated_end ||
+        length > published.translated_end - backing_offset)
+        return fail(22);
+    size_t translated_entry_offset = 0;
+    if (!map_backing_offset_to_shadow(*published.shadow, backing_offset,
+            translated_entry_offset) ||
+        translated_entry_offset >= published.shadow->length)
         return fail(22);
     auto* shadow_entry = static_cast<unsigned char*>(published.shadow->address) +
-        published.shadow_offset + (backing_offset - published.begin);
+        translated_entry_offset;
+    uint64_t gate_generation = 0;
+    if (!gate->acquire(gate_generation)) return fail(11);
     std::unique_ptr<ActiveCodeExecution> active(new (std::nothrow)
         ActiveCodeExecution(gate, start, length, published.shadow, shadow_entry,
-            mapping->jit_backing_object, backing_offset, range_generation));
-    if (!active) return fail(12);
-    if (!gate->acquire()) return fail(11);
+            mapping->jit_backing_object, backing_offset, range_generation,
+            gate_generation));
+    if (!active) {
+        gate->release();
+        return fail(12);
+    }
 
     active->active = true;
     lease->opaque = active.release();
@@ -2775,13 +3070,30 @@ extern "C" BIONIC_API void* winand_guest_jit_lease_entry(
     if (entry < active->guest_begin || entry - active->guest_begin >= active->length)
         return nullptr;
     if (active->entered && active_guest_code_execution != active) return nullptr;
+    if (entry - active->guest_begin > UINT64_MAX - active->source_backing_offset)
+        return nullptr;
+    const uint64_t source_offset = active->source_backing_offset +
+        (entry - active->guest_begin);
+    if (source_offset < active->shadow->source_backing_begin ||
+        source_offset - active->shadow->source_backing_begin > SIZE_MAX ||
+        !std::binary_search(active->shadow->instruction_entries.begin(),
+            active->shadow->instruction_entries.end(),
+            static_cast<size_t>(source_offset - active->shadow->source_backing_begin)))
+        return nullptr;
+    size_t translated_entry_offset = 0;
+    if (!map_backing_offset_to_shadow(*active->shadow,
+            source_offset,
+            translated_entry_offset) ||
+        translated_entry_offset >= active->shadow->length)
+        return nullptr;
     if (!active->entered) {
+        if (!active->gate->admit_entry(active->gate_generation)) return nullptr;
         active->previous_active = active_guest_code_execution;
         active_guest_code_execution = active;
         active->entered = true;
     }
-    return static_cast<unsigned char*>(active->shadow_begin) +
-        (entry - active->guest_begin);
+    return static_cast<unsigned char*>(active->shadow->address) +
+        translated_entry_offset;
 }
 
 extern "C" BIONIC_API bool winand_guest_jit_active_shadow_location(
@@ -2790,14 +3102,24 @@ extern "C" BIONIC_API bool winand_guest_jit_active_shadow_location(
         uintptr_t* translated_offset) {
     const auto* active = active_guest_code_execution;
     if (!active || !active->entered) return false;
-    const auto begin = reinterpret_cast<uintptr_t>(active->shadow_begin);
-    if (translated_pc < begin || translated_pc - begin >= active->length) return false;
+    const auto begin = reinterpret_cast<uintptr_t>(active->shadow->address);
+    if (translated_pc < begin ||
+        translated_pc - begin >= active->shadow->registered_length) return false;
     const auto offset = translated_pc - begin;
-    if (guest_pc) *guest_pc = active->guest_begin + offset;
+    size_t source_offset = 0;
+    if (!map_shadow_offset_to_guest(active->shadow->pc_map,
+            static_cast<size_t>(offset), source_offset) ||
+        source_offset > UINT64_MAX - active->shadow->source_backing_begin)
+        return false;
+    const uint64_t source_backing = active->shadow->source_backing_begin + source_offset;
+    if (source_backing < active->source_backing_offset ||
+        source_backing - active->source_backing_offset >= active->length)
+        return false;
+    if (guest_pc) *guest_pc = active->guest_begin +
+        static_cast<uintptr_t>(source_backing - active->source_backing_offset);
     if (source_object_id) *source_object_id = active->source_object_id;
     if (source_backing_offset)
-        *source_backing_offset = active->source_object_id
-            ? active->source_backing_offset + offset : 0;
+        *source_backing_offset = active->source_object_id ? source_backing : 0;
     if (source_generation) *source_generation = active->source_generation;
     if (translated_offset) *translated_offset = offset;
     return true;

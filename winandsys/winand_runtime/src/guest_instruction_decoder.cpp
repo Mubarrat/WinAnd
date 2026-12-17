@@ -1,8 +1,10 @@
 #include "winand/guest_instruction_decoder.h"
 
 #include <Zydis/Zydis.h>
+#include "winand/guest_syscall_instruction.h"
 
 #include <algorithm>
+#include <iomanip>
 #include <limits>
 #include <sstream>
 #include <utility>
@@ -29,25 +31,18 @@ bool is_segment_base_instruction(ZydisMnemonic mnemonic) {
 }
 
 std::optional<uint8_t> guest_gpr_index(ZydisRegister reg) {
-    switch (reg) {
-        case ZYDIS_REGISTER_RAX: case ZYDIS_REGISTER_EAX: return 0;
-        case ZYDIS_REGISTER_RCX: case ZYDIS_REGISTER_ECX: return 1;
-        case ZYDIS_REGISTER_RDX: case ZYDIS_REGISTER_EDX: return 2;
-        case ZYDIS_REGISTER_RBX: case ZYDIS_REGISTER_EBX: return 3;
-        case ZYDIS_REGISTER_RSP: case ZYDIS_REGISTER_ESP: return 4;
-        case ZYDIS_REGISTER_RBP: case ZYDIS_REGISTER_EBP: return 5;
-        case ZYDIS_REGISTER_RSI: case ZYDIS_REGISTER_ESI: return 6;
-        case ZYDIS_REGISTER_RDI: case ZYDIS_REGISTER_EDI: return 7;
-        case ZYDIS_REGISTER_R8: case ZYDIS_REGISTER_R8D: return 8;
-        case ZYDIS_REGISTER_R9: case ZYDIS_REGISTER_R9D: return 9;
-        case ZYDIS_REGISTER_R10: case ZYDIS_REGISTER_R10D: return 10;
-        case ZYDIS_REGISTER_R11: case ZYDIS_REGISTER_R11D: return 11;
-        case ZYDIS_REGISTER_R12: case ZYDIS_REGISTER_R12D: return 12;
-        case ZYDIS_REGISTER_R13: case ZYDIS_REGISTER_R13D: return 13;
-        case ZYDIS_REGISTER_R14: case ZYDIS_REGISTER_R14D: return 14;
-        case ZYDIS_REGISTER_R15: case ZYDIS_REGISTER_R15D: return 15;
-        default: return std::nullopt;
+    switch (ZydisRegisterGetClass(reg)) {
+        case ZYDIS_REGCLASS_GPR8:
+        case ZYDIS_REGCLASS_GPR16:
+        case ZYDIS_REGCLASS_GPR32:
+        case ZYDIS_REGCLASS_GPR64:
+            break;
+        default:
+            return std::nullopt;
     }
+    const auto index = ZydisRegisterGetId(reg);
+    if (index < 0 || index >= 16) return std::nullopt;
+    return static_cast<uint8_t>(index);
 }
 
 DecodeError make_decode_error(uint64_t address, ZyanStatus status,
@@ -85,6 +80,11 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
     decoded.length = instruction.length;
     std::copy_n(bytes.data(), decoded.length, decoded.bytes.data());
     decoded.is_syscall = instruction.mnemonic == ZYDIS_MNEMONIC_SYSCALL;
+    const char* mnemonic_name = ZydisMnemonicGetString(instruction.mnemonic);
+    decoded.is_software_interrupt = mnemonic_name &&
+        IsGuestSoftwareInterruptMnemonic(mnemonic_name);
+    decoded.is_guest_system_transition = mnemonic_name &&
+        IsGuestSystemTransitionMnemonic(mnemonic_name);
     decoded.is_ud2 = instruction.mnemonic == ZYDIS_MNEMONIC_UD2;
     decoded.is_segment_base_instruction =
         is_segment_base_instruction(instruction.mnemonic);
@@ -122,10 +122,15 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
     decoded.is_conditional_branch = instruction.meta.category == ZYDIS_CATEGORY_COND_BR;
     decoded.is_unconditional_branch = instruction.meta.category == ZYDIS_CATEGORY_UNCOND_BR;
     decoded.is_return = instruction.meta.category == ZYDIS_CATEGORY_RET;
-    decoded.is_indirect_branch = decoded.is_unconditional_branch;
+    decoded.is_indirect_branch = false;
 
     for (uint8_t index = 0; index < instruction.operand_count; ++index) {
         const auto& operand = operands[index];
+        if (operand.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            (operand.reg.value == ZYDIS_REGISTER_FS ||
+             operand.reg.value == ZYDIS_REGISTER_GS)) {
+            decoded.is_host_segment_selector_access = true;
+        }
         if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY) {
             if (operand.mem.base == ZYDIS_REGISTER_RIP ||
                 operand.mem.base == ZYDIS_REGISTER_EIP) {
@@ -141,8 +146,9 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
                     target,
                     false});
             }
-            if (operand.mem.segment == ZYDIS_REGISTER_FS ||
-                operand.mem.segment == ZYDIS_REGISTER_GS) {
+            if (instruction.mnemonic != ZYDIS_MNEMONIC_LEA &&
+                (operand.mem.segment == ZYDIS_REGISTER_FS ||
+                 operand.mem.segment == ZYDIS_REGISTER_GS)) {
                 uint8_t segment_prefix_offset = decoded.length;
                 for (uint8_t prefix = 0; prefix < instruction.raw.prefix_count; ++prefix) {
                     if (instruction.raw.prefixes[prefix].value ==
@@ -185,6 +191,31 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
                         }
                     }
                 }
+                if (instruction.mnemonic == ZYDIS_MNEMONIC_MOVZX &&
+                    instruction.operand_count >= 2) {
+                    const uint8_t data_index = index == 0 ? 1 : 0;
+                    const auto& data_operand = operands[data_index];
+                    if (data_operand.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                        if (const auto data_register = guest_gpr_index(data_operand.reg.value)) {
+                            access.data_register = *data_register;
+                            access.data_register_size_bits = data_operand.size;
+                            access.zero_extend_load = true;
+                        }
+                    }
+                }
+                if (instruction.mnemonic == ZYDIS_MNEMONIC_CMPXCHG &&
+                    instruction.operand_count >= 2 &&
+                    (instruction.attributes & ZYDIS_ATTRIB_HAS_LOCK)) {
+                    const uint8_t data_index = index == 0 ? 1 : 0;
+                    const auto& data_operand = operands[data_index];
+                    if (data_operand.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                        if (const auto data_register = guest_gpr_index(data_operand.reg.value)) {
+                            access.data_register = *data_register;
+                            access.data_register_size_bits = data_operand.size;
+                            access.locked_compare_exchange = true;
+                        }
+                    }
+                }
                 decoded.segment_accesses.push_back(access);
             }
         }
@@ -201,7 +232,17 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
             }
         }
     }
-    if (decoded.is_unconditional_branch && !decoded.direct_control_flow_target)
+    if (decoded.segment_accesses.empty()) {
+        for (uint8_t prefix = 0; prefix < instruction.raw.prefix_count; ++prefix) {
+            const auto value = instruction.raw.prefixes[prefix].value;
+            if (value == 0x64 || value == 0x65) {
+                decoded.has_ignored_fs_gs_override = true;
+                break;
+            }
+        }
+    }
+    if ((decoded.is_call || decoded.is_unconditional_branch) &&
+        !decoded.direct_control_flow_target)
         decoded.is_indirect_branch = true;
     else if (decoded.direct_control_flow_target)
         decoded.is_indirect_branch = false;
@@ -277,8 +318,19 @@ DecodedInstruction DecodeGuestInstruction(std::span<const uint8_t> bytes,
                                            uint64_t guest_address) {
     ZydisDecoder decoder = make_decoder(guest_address, bytes.size());
     auto decoded = decode_one(decoder, bytes, guest_address);
-    if (decoded.length != bytes.size())
-        throw DecodeError("guest translation site does not contain exactly one instruction");
+    if (decoded.length != bytes.size()) {
+        std::ostringstream message;
+        message << "guest translation site at 0x" << std::hex << guest_address
+                << " contains multiple instructions (first length=" << std::dec
+                << static_cast<unsigned>(decoded.length) << ", supplied bytes=";
+        for (size_t index = 0; index < bytes.size(); ++index) {
+            if (index) message << ' ';
+            message << std::hex << std::setw(2) << std::setfill('0')
+                    << static_cast<unsigned>(bytes[index]);
+        }
+        message << ')';
+        throw DecodeError(message.str());
+    }
     return decoded;
 }
 

@@ -215,10 +215,12 @@ VirtualDirectory virtual_directory(std::string_view path) {
 }
 
 // Duplicates share this object, including the Win32 file pointer and access flags.
+std::atomic<uint64_t> next_ashmem_shared_object_id{1};
 struct Ashmem {
     uint64_t size = 0;
     int protection = PROT_READ | PROT_WRITE | PROT_EXEC;
     std::array<char, ASHMEM_NAME_LEN> name = {"dev/ashmem"};
+    uint64_t shared_object_id = 0;
 };
 
 struct Pipe {
@@ -736,6 +738,8 @@ int open_path(int dirfd, const char* path, int flags, uint32_t mode) {
         } else if (is_ashmem_device(file->guest_path)) {
             file->kind = NodeKind::ashmem;
             file->ashmem = std::make_unique<Ashmem>();
+            file->ashmem->shared_object_id =
+                next_ashmem_shared_object_id.fetch_add(1, std::memory_order_relaxed);
         } else return fail(2);
         if ((flags & O_DIRECTORY) || std::string_view(path).ends_with('/')) return fail(20);
         if ((flags & O_CREAT) && (flags & O_EXCL)) return fail(17);
@@ -1713,9 +1717,11 @@ HANDLE open_ea_descriptor(int fd, DWORD access) {
     return result;
 }
 
-HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size, int& section_protection,
+HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size,
+                               int& section_protection, uint64_t& shared_object_id,
                                uint64_t offset, uint64_t length, int protection, std::string& path) {
     try {
+        shared_object_id = 0;
         const auto file = descriptors().get(fd);
         auto error = [](int number) {
             fail(number);
@@ -1758,6 +1764,7 @@ HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size, int& s
             }
             section_size = region.size;
             section_protection = region.protection;
+            shared_object_id = region.shared_object_id;
         } else if (file->directory || file->kind != NodeKind::handle ||
                    GetFileType(file->handle) != FILE_TYPE_DISK) {
             return error(19);

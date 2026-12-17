@@ -5,6 +5,7 @@
 *.ico binary
 *.zip binary
 *.7z binary
+*.gz binary
 *.apk binary
 *.jar binary
 *.img binary

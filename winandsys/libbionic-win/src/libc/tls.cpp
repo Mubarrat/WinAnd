@@ -265,6 +265,10 @@ winand_guest_thread_state* winand_guest_thread_state_current(void) {
     return state;
 }
 
+winand_guest_thread_state* winand_guest_thread_state_current_ms_abi(void) {
+    return winand_guest_thread_state_current();
+}
+
 uint64_t winand_guest_thread_state_fs_generation(void) {
     auto* state = guest_anchor_read();
     return state ? state->guest_fs_generation : 0;
@@ -319,68 +323,53 @@ uint32_t winand_guest_fs_slot_teb_displacement(uint32_t guest_offset) {
     return static_cast<uint32_t>(displacement);
 }
 
-// The packed layout uses a TLS vector index in the upper half and a byte
-// offset within the module TLS block in the lower half.
-uint64_t winand_guest_fs_static_tls_layout() {
-    const auto* blocks = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58));
-    if (!blocks || !blocks[_tls_index]) return UINT64_MAX;
-    const auto address = reinterpret_cast<uintptr_t>(guest_slots);
-    if (address < blocks[_tls_index]) return UINT64_MAX;
-    const auto offset = address - blocks[_tls_index];
-    if (offset > UINT32_MAX) return UINT64_MAX;
-    return (uint64_t{_tls_index} << 32) | static_cast<uint32_t>(offset);
-}
-
-uint64_t winand_guest_gs_static_tls_layout() {
-    const auto* blocks = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58));
-    const auto offset = reinterpret_cast<uintptr_t>(&guest_slots[art_thread_base_slot]) -
-                        blocks[_tls_index];
-    return (uint64_t{_tls_index} << 32) | static_cast<uint32_t>(offset);
-}
-
 int winand_guest_arch_prctl(int operation, uintptr_t argument) {
     constexpr int set_gs = 0x1001;
     constexpr int set_fs = 0x1002;
     constexpr int get_fs = 0x1003;
     constexpr int get_gs = 0x1004;
+    auto is_user_address = [](uintptr_t address) {
+        return address < (uintptr_t{1} << 47);
+    };
+    auto write_user_word = [](uintptr_t address, uintptr_t value) {
+        if (!address) return false;
+        SIZE_T written = 0;
+        return ::WriteProcessMemory(::GetCurrentProcess(),
+            reinterpret_cast<void*>(address), &value, sizeof(value), &written) != FALSE &&
+            written == sizeof(value);
+    };
+    auto* state = winand_guest_thread_state_current();
+    if (!state) {
+        errno = 12;
+        return -1;
+    }
     switch (operation) {
         case get_fs:
-            if (!argument) {
+            if (!write_user_word(argument, state->guest_fs_base)) {
                 errno = 14;
                 return -1;
             }
-            *reinterpret_cast<uintptr_t*>(argument) = guest_fs_depth ? guest_slots[0] : 0;
             return 0;
         case set_fs:
-            if (guest_fs_depth && argument == guest_slots[0]) {
-                winand_set_guest_fs_base(argument);
-                return 0;
-            }
-            errno = 95;
-            return -1;
-        case set_gs:
-        case get_gs:
-            if (!guest_gs_translation_depth) {
-                errno = 95;
+            if (!is_user_address(argument)) {
+                errno = 22;
                 return -1;
             }
-            if (operation == set_gs) {
-                // Linux user-space bases occupy the lower canonical address range.
-                if (argument >= (uintptr_t{1} << 47)) {
-                    errno = 1;
-                    return -1;
-                }
-                winand_set_guest_gs_base(argument);
-                return 0;
+            winand_set_guest_fs_base(argument);
+            return 0;
+        case set_gs:
+            if (!is_user_address(argument)) {
+                errno = 22;
+                return -1;
             }
-            __try {
-                *reinterpret_cast<uintptr_t*>(argument) = winand_guest_gs_base();
-                return 0;
-            } __except(GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ?
-                       EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            winand_set_guest_gs_base(argument);
+            return 0;
+        case get_gs:
+            if (!write_user_word(argument, state->guest_gs_base)) {
                 errno = 14;
                 return -1;
             }
+            return 0;
         default:
             errno = 22;
             return -1;

@@ -11,7 +11,10 @@ namespace bionic::vfs {
 uint64_t descriptor_limit();
 
 // A nonzero section_size identifies an ashmem section rather than a disk file.
-HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size, int& section_protection,
+// Returns a nonzero shared_object_id for an ashmem backing object; zero for
+// disk files and other section-backed descriptors.
+HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size,
+                               int& section_protection, uint64_t& shared_object_id,
                                uint64_t offset, uint64_t length, int protection, std::string& path);
 HANDLE open_ea_path(const char* path, DWORD access, bool nofollow);
 HANDLE open_ea_descriptor(int fd, DWORD access);
@@ -43,6 +46,7 @@ struct MappingRegion {
     uint64_t inode = 0;
     bool shared = false;
     std::string path;
+    uint64_t shared_object_id = 0;
 };
 
 std::vector<MappingRegion> mapping_regions();

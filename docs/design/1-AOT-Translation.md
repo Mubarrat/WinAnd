@@ -161,14 +161,17 @@ GS load boundary for ART instructions whose prefix bytes overlap the load.
 
 For staged runtime libraries, the preparation tools publish adjacent files:
 
-- `library.so.winand-syscalls.bin`: versioned `WASYSP01` little-endian header,
+- `library.so.winand-syscalls.bin`: versioned `WASYSP03` little-endian header,
   original ELF, source package, and translated ELF SHA-256 digests, followed by
   fixed-width standalone and fused syscall records. A fused record represents
   exactly `mov eax, imm32; syscall` and includes its virtual address, file
-  offset, syscall number, and instruction size.
+  offset, syscall number, and instruction size. The version commits to the
+  scanner's system-instruction policy; the runtime rejects older v1/v2 plans.
 - `library.so.winand-syscalls.elf`: a same-size copy with the trap opcodes.
   Standalone and fused syscall opcodes are changed to `ud2` in this prepared
-  file. Libraries with no decoded syscalls do not need an executable copy.
+  file. A syscall plan is emitted even when the executable-section scan finds
+  no syscall instructions; the source hash and coverage flag bind that result.
+  Libraries with no decoded syscalls do not need an executable copy.
 
 The manifest is published last. Each file is replaced atomically, but a
 pair is not a transactional update. A launch racing preparation can fail
@@ -376,18 +379,29 @@ translator version, and source hash.
 
 ## Packed FS and GS TLS plans
 
-`winand_native_prep.exe aot-plan <elf> --objdump <path>` decodes the original
-x86-64 ELF and emits `.winand-tls.bin` (`WATLS003`; the loader also accepts
-legacy `WATLS002`). It records the source ELF hash, translated syscall-image
-hash, payload hash, and fixed-width records for supported FS/GS memory sites
-and direct guest segment-base instructions. A record contains its virtual
-address, target thunk address, exact original and replacement bytes, a
-precompiled thunk, and the TEB-anchor binding location. The 117-byte records
-use 64-byte thunk slots in the image's reserved executable tail. The loader
-checks hashes, sizes, source bytes, record order, and patch bounds. For
-segment-base records it re-decodes the original instruction and verifies the
-replacement and thunk against the shared emitter before binding the
-runtime-validated TEB anchor. It does no thunk synthesis at load time.
+`winand_native_prep.exe aot-plan <elf> --objdump <path>` uses LLVM objdump and
+the sibling `llvm-readobj.exe` to derive function extents from unwind metadata,
+then decodes the original x86-64 ELF and emits `.winand-tls.bin` (`WATLS005`).
+The loader rejects older
+WATLS plans because they do not resolve guest FS/GS semantics through the
+documented Windows TLS API; reprepare those artifacts before loading. The
+plan records the source ELF hash, translated syscall-image hash, payload hash,
+and fixed-width records for supported FS/GS memory sites and direct guest
+segment-base instructions. A record contains its virtual address, target
+thunk address, exact original and replacement bytes, a precompiled thunk, and
+the API-helper binding offset. The 309-byte records use 256-byte thunk slots
+in the image's reserved executable tail. The loader checks hashes, sizes,
+source bytes, record order, and patch bounds. For segment-base records it
+re-decodes the original instruction and verifies the replacement and thunk
+against the shared emitter before binding the documented
+`winand_guest_thread_state_current` helper. It does no thunk synthesis at load
+time.
+
+WATLS005 also marks preparation under the host-segment safety policy. The
+disassembly pass routes explicit FS/GS selector-register operands through the
+shared decoder and rejects them because their guest selector semantics are not
+implemented. WATLS004 plans predate that check and are rejected so a cached
+plan cannot silently bypass it.
 
 The offline preparer disassembles a disposable ELF snapshot. If an ordinary
 symbol section index points beyond the section table, it changes that index to
@@ -401,16 +415,14 @@ unchanged.
 Every successfully prepared x86-64 shared object receives a packed TLS plan,
 including an empty plan when no supported FS/GS sites are found. Unsupported
 decoded forms fail preparation with the library path, instruction address, and
-bytes in the staging error. The current compiler covers fixed-slot 64-bit FS
-loads and the existing GS emitter forms; indexed FS memory operations (for
-example, `movl %fs:0x4(%rbx), %eax`) are not supported. AOSP copies of the
+bytes in the staging error. The shared translator covers supported absolute and based/indexed FS/GS
+register `MOV`, `MOVZX` word loads, word stores, 32-bit locked
+compare-exchange forms, and qword pushes. These forms preserve 64-bit or
+32-bit address size, including modulo-2^32 effective-offset calculation before adding the
+guest segment base. Other decoded forms remain fail-closed. AOSP copies of the
 SONAMEs routed to `libbionic-win.dll` (`libc.so`, `libm.so`, `libdl.so`,
 `libdl_android.so`, `libstatspull.so`, and `libstatssocket.so`) are excluded
-from native AOT preparation because the ART loader never maps them. This
-allows AOSP bootstrap `libc.so` to contain indexed FS operations without
-blocking staging. Such operations remain unsupported for other guest ELFs;
-Those indexed operations are currently rejected or excluded from preparation;
-the thunk implementation does not support them.
+from native AOT preparation because the ART loader never maps them.
 Each TLS record is represented with inline fixed-size buffers. The loader
 validates the GS and FS address sequences and checks cross-plan overlaps in
 linear time. It memory-maps binary plans only; there is no JSON plan fallback.
@@ -419,8 +431,8 @@ Guest entry scopes initialize Bionic TLS without changing Windows FS. Prepared
 FS and GS sites use thunks while Windows GS continues to address the TEB.
 Guest `RDFSBASE`, `WRFSBASE`, `RDGSBASE`, and `WRGSBASE` instructions are
 translated to guest-owned `GuestThreadState` access by the same thunk emitter
-used for dynamic publication. WATLS003 records identify these sites and the
-loader validates and binds their TEB anchor before applying the source branch.
+used for dynamic publication. WATLS005 records identify these sites and the
+loader validates and binds their API helper before applying the source branch.
 `SWAPGS` remains rejected because it has no user-mode guest semantics. Fused
 syscall sites use direct-call bridges and standalone
 sites retain `ud2` plus VEH dispatch. Startup diagnostics and `winand doctor
@@ -515,9 +527,10 @@ can see `ud2` in the loaded image where the original symbol file shows
 `syscall`. The runtime handles only registered guest trap addresses; other
 illegal instructions must retain their normal exception behavior.
 
-The runtime parses packed WATLS002 and WATLS003 plans through a standalone
-validated parser with direct CTest coverage for hashes, source/image binding,
-truncation, malformed anchor fields, and invalid thunk sizes. The C++ prepared
+The runtime parses only policy-checked WATLS005 plans through a
+standalone validated parser. Direct CTest coverage includes rejection of
+legacy plans and missing API bindings, hashes, source/image binding,
+truncation, malformed helper fields, and invalid thunk sizes. The C++ prepared
 TLS fixture checks GS access and FS access after a simulated FS reset, and
 rejects an invalid fixup. Prepared syscall sidecars use a similarly isolated
 parser with direct coverage for fused and empty plans, source/output hashes,
@@ -527,3 +540,15 @@ ranges. The ELF execution fixture checks both the existing syscall rewriting pat
 mode. A Windows build, real staged AOSP preparation, and an adapter-owned
 ART launch are required to validate integration. No runtime speedup or
 successful Activity launch is implied by the format change.
+
+Dynamic publication, AOT preparation, and prepared-plan loading link the same
+producer-independent guest-instruction backend. It classifies ordinary
+instructions, exact Linux `SYSCALL` sites, software interrupts, system
+transitions, and supported FS/GS operations. `INT`, `INT1`/`ICEBP`, `INT3`,
+`INTO`, `SYSENTER`, `SYSEXIT`, and `SYSRET` are rejected until their guest
+exception or system-call semantics have an adapter;
+preparation and dynamic publication emit the same UD2 syscall gateway bytes,
+and prepared/static and dynamic TLS paths share the segment classifier and
+thunk emitter. Plan validation, syscall-trap registration, full-code admission,
+and generation-aware dispatch remain adapter-specific or incomplete, so this
+does not yet constitute universal WUGE entry coverage.

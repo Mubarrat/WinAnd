@@ -16,13 +16,19 @@ and packed binary plans, including plans for staged framework/APEX `.odex`
 ELF files. The persistent content-keyed cache under
 `%LOCALAPPDATA%/WinAnd/aosp-cache` survives CMake clean and is shared across
 Debug and Release; `WINAND_AOSP_CACHE_DIR` changes its location. Guest `%fs`
-accesses use prepared thunks backed by per-thread guest state; Windows FS is
-never rebound. `%gs` uses prepared AOT thunks with Windows GS preserved. Fused syscalls use
+accesses covered by the prepared instruction templates use thunks backed by
+per-thread guest state; unsupported forms fail preparation. Dynamic absolute
+and based/indexed FS register `MOV` loads/stores also use guest-owned state, and
+unsupported dynamic forms fail closed instead of aliasing Windows TEB slots.
+`arch_prctl` GET/SET operations use guest segment state and advance its
+generation. Prepared AOT and load-time static FS/GS thunks call the documented
+Windows TLS API helper and bind it through WATLS005, while Windows FS/GS bases
+remain unchanged. Older WATLS plans must be regenerated. Fused syscalls use
 direct-call bridges, while standalone sites retain VEH dispatch. BoringCrypto
-plans include mode-specific integrity hashes. Staging captures the framework
-library graph into a canonical `framework-bundle.bin` snapshot restored at a
-fixed guest arena with recorded fixups (253-image closure at time of
-writing); APK-to-EXE builds embed prepared application-native artifacts and,
+plans include mode-specific integrity hashes. Staging validates the pinned
+Android 17 image and extracts the distributed canonical
+`framework-bundle.bin` snapshot restored at a fixed guest arena with recorded
+fixups (293-image closure); APK-to-EXE builds embed prepared application-native artifacts and,
 when the package has native libraries, a conditional `WINANDAB` app bundle
 in a disjoint arena. Packaged startup loads supported x86-64 APK libraries
 through the ELF loader, from the app bundle when present. See
@@ -238,10 +244,11 @@ for that GC mode.
 ### Universal dynamic-code execution (WUGE)
 
 WUGE is implemented only as a partial foundation. WinAnd assigns process-local
-identities to selected guest mappings, tracks code-range generations, snapshots
-code through its publication API, stores translated RX shadows, and exposes
-lease-based entry helpers. The decoder/translator supports selected x86-64
-instruction forms and fails closed on unsupported forms. These facilities do
+identities to shared disk/memfd views and ashmem descriptor aliases, tracks
+code-range generations, snapshots code through its publication API, stores
+translated RX shadows, and exposes lease-based entry helpers. The
+decoder/translator supports selected x86-64 instruction forms and fails closed
+on unsupported forms. These facilities do
 not yet form the architecture's universal execution path: static ELF entries,
 ART quick entries, indirect guest calls, and all other guest entrypoints do not
 resolve through one generation-aware dispatcher. Writable aliases are not
@@ -274,6 +281,20 @@ the shadow PC. A publication hook alone did not meet WUGE. No ART publication
 adapter is active. If ART JIT is requested, startup now fails explicitly until
 the required dispatcher, metadata, invalidation, and reclamation integrations
 exist. Compiled ART-method execution is not supported or verified.
+
+The shared instruction backend classifies ordinary instructions, exact Linux
+`SYSCALL` instructions, the one-byte `INT3` breakpoint, and supported FS/GS
+operations. A Windows breakpoint exception from a registered guest shadow is
+delivered as guest `SIGTRAP`; Linux `INT 0x80`, `INT1`/`ICEBP`, `INTO`, and
+unadapted system transitions (`SYSENTER`, `SYSEXIT`, and `SYSRET`) remain
+rejected. AOT preparation and dynamic publication share UD2 syscall-site
+emission; prepared and legacy ELF TLS records share their segment classifier
+and emitter. Native syscall preparation now decodes only syscall and system
+transition candidates, preserving the separate TLS scan's Nterp recovery.
+This still does not provide whole-code admission, generation-aware indirect
+dispatch, or ART integration. Full AOSP staging exposes two GS-relative ART
+quick-entrypoint calls in `libart.so` that fail closed until WUGE has a
+generation-aware indirect-call path.
 
 The next implementation work follows WUGE's required invariants:
 

@@ -3,6 +3,9 @@
 #include "encoding.h"
 #include "package_file.h"
 #include "winand/guest_syscall_fast_path.h"
+#include "winand/guest_syscall_instruction.h"
+#include "winand/guest_instruction_decoder.h"
+#include "winand/guest_instruction_translation.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -143,6 +146,125 @@ std::string Decode(const fs::path& decoder, std::span<const std::wstring> args) 
     const PackageFile result(output.path());
     const auto bytes = result.bytes();
     return {bytes.begin(), bytes.end()};
+}
+
+ElfFunctionRanges read_elf_function_ranges_impl(std::wstring_view llvm_objdump,
+                                                 const fs::path& elf) {
+    const fs::path readobj = fs::path(llvm_objdump).parent_path() / L"llvm-readobj.exe";
+    if (!fs::is_regular_file(readobj))
+        throw std::runtime_error(
+            "llvm-readobj.exe beside llvm-objdump is required for ELF function boundaries");
+    const std::wstring args[]{L"--unwind", elf.wstring()};
+    const auto output = Decode(readobj, args);
+    ElfFunctionRanges ranges;
+    std::optional<uint64_t> function_start;
+    std::istringstream lines(output);
+    for (std::string line; std::getline(lines, line);) {
+        constexpr std::string_view start_key = "initial_location:";
+        constexpr std::string_view range_key = "address_range:";
+        if (const auto start_at = line.find(start_key); start_at != line.npos) {
+            auto value = std::string_view(line).substr(start_at + start_key.size());
+            const auto first = value.find_first_not_of(" \t");
+            if (first == value.npos) {
+                function_start.reset();
+                continue;
+            }
+            value.remove_prefix(first);
+            if (value.starts_with("0x") || value.starts_with("0X")) value.remove_prefix(2);
+            uint64_t parsed{};
+            const auto end = value.find_first_of(" \t)");
+            const auto token_end = end == value.npos ? value.size() : end;
+            const auto [parsed_end, error] = std::from_chars(
+                value.data(), value.data() + token_end, parsed, 16);
+            if (error != std::errc{} || parsed_end != value.data() + token_end)
+                throw std::runtime_error("Invalid ELF unwind function start address");
+            function_start = parsed;
+            continue;
+        }
+        const auto range_at = line.find(range_key);
+        if (!function_start || range_at == line.npos) continue;
+        auto value = std::string_view(line).substr(range_at + range_key.size());
+        const auto first = value.find_first_not_of(" \t");
+        if (first == value.npos)
+            throw std::runtime_error("Empty ELF unwind function range");
+        value.remove_prefix(first);
+        if (value.starts_with("0x") || value.starts_with("0X")) value.remove_prefix(2);
+        const auto end = value.find_first_of(" \t)");
+        const auto token_end = end == value.npos ? value.size() : end;
+        uint64_t length{};
+        const auto [parsed_end, error] = std::from_chars(
+            value.data(), value.data() + token_end, length, 16);
+        if (error != std::errc{} || parsed_end != value.data() + token_end)
+            throw std::runtime_error("Invalid ELF unwind function length");
+        if (length) {
+            if (length > UINT64_MAX - *function_start)
+                throw std::runtime_error("Invalid ELF unwind function range");
+            ranges.emplace_back(*function_start, *function_start + length);
+        }
+        function_start.reset();
+    }
+    std::ranges::sort(ranges);
+    if (ranges.empty()) {
+        const std::wstring symbol_args[]{L"--symbols", elf.wstring()};
+        const auto symbols = Decode(readobj, symbol_args);
+        bool in_symbol = false;
+        bool function = false;
+        std::optional<uint64_t> value;
+        std::optional<uint64_t> size;
+        const auto append_symbol = [&] {
+            if (in_symbol && function && value && size && *size && *size <= UINT64_MAX - *value)
+                ranges.emplace_back(*value, *value + *size);
+            in_symbol = false;
+            function = false;
+            value.reset();
+            size.reset();
+        };
+        std::istringstream symbol_lines(symbols);
+        for (std::string line; std::getline(symbol_lines, line);) {
+            if (line.find("Symbol {") != line.npos) {
+                append_symbol();
+                in_symbol = true;
+                continue;
+            }
+            if (!in_symbol) continue;
+            if (line.find("Type: Function") != line.npos) {
+                function = true;
+                continue;
+            }
+            const auto parse_field = [&](std::string_view key, int base) -> std::optional<uint64_t> {
+                const auto field = line.find(key);
+                if (field == line.npos) return {};
+                auto token = std::string_view(line).substr(field + key.size());
+                const auto first = token.find_first_not_of(" \t");
+                if (first == token.npos) return {};
+                token.remove_prefix(first);
+                if (token.starts_with("0x") || token.starts_with("0X")) token.remove_prefix(2);
+                const auto end = token.find_first_of(" \t)");
+                const auto count = end == token.npos ? token.size() : end;
+                uint64_t parsed{};
+                const auto [parsed_end, error] = std::from_chars(
+                    token.data(), token.data() + count, parsed, base);
+                if (error != std::errc{} || parsed_end != token.data() + count)
+                    throw std::runtime_error("Invalid ELF function symbol field");
+                return parsed;
+            };
+            if (auto parsed = parse_field("Value:", 16)) value = *parsed;
+            if (auto parsed = parse_field("Size:", 10)) size = *parsed;
+            if (line.find('}') != line.npos) append_symbol();
+        }
+        append_symbol();
+        std::ranges::sort(ranges);
+    }
+    if (ranges.empty())
+        throw std::runtime_error("ELF has no function ranges in unwind metadata or function symbols");
+    return ranges;
+}
+
+bool is_address_in_elf_function_range_impl(const ElfFunctionRanges& ranges,
+                                           uint64_t address) {
+    const auto after = std::upper_bound(ranges.begin(), ranges.end(), address,
+        [](uint64_t value, const auto& range) { return value < range.first; });
+    return after != ranges.begin() && address < std::prev(after)->second;
 }
 
 fs::path ExecutableDirectory() {
@@ -347,19 +469,22 @@ std::optional<DecodedInstruction> DecodeInstruction(std::string_view line) {
         address_text.data() + first, address_text.data() + address_text.size(), address, 16);
     if (address_error != std::errc{} || address_end != address_text.data() + address_text.size()) return {};
     size_t cursor = colon + 1;
+    const size_t instruction_separator = line.find('\t', cursor);
+    const size_t bytes_end = instruction_separator == line.npos
+        ? line.size() : instruction_separator;
     DecodedInstruction result;
     result.address = address;
-    while (cursor < line.size()) {
-        while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t')) ++cursor;
-        if (cursor + 2 > line.size() || !std::isxdigit(static_cast<unsigned char>(line[cursor])) ||
+    while (cursor < bytes_end) {
+        while (cursor < bytes_end && (line[cursor] == ' ' || line[cursor] == '\t')) ++cursor;
+        if (cursor + 2 > bytes_end || !std::isxdigit(static_cast<unsigned char>(line[cursor])) ||
             !std::isxdigit(static_cast<unsigned char>(line[cursor + 1]))) break;
         unsigned byte{};
         const auto [end, error] = std::from_chars(line.data() + cursor, line.data() + cursor + 2, byte, 16);
         if (error != std::errc{} || end != line.data() + cursor + 2) break;
         result.bytes.push_back(static_cast<unsigned char>(byte));
         cursor += 2;
-        if (cursor < line.size() && line[cursor] != ' ' && line[cursor] != '\t') break;
     }
+    cursor = instruction_separator == line.npos ? bytes_end : instruction_separator + 1;
     while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t')) ++cursor;
     const auto instruction = line.substr(cursor);
     const auto split = instruction.find_first_of(" \t");
@@ -407,11 +532,47 @@ SyscallSitesResult SyscallSites(Bytes image, std::span<const Segment> segments, 
         instructions.push_back(std::move(*decoded));
     }
 
+    const bool needs_function_ranges = std::ranges::any_of(instructions,
+        [](const DecodedInstruction& instruction) {
+            return winand::guest::IsGuestSoftwareInterruptMnemonic(instruction.mnemonic) &&
+                !(instruction.bytes.size() == 1 && instruction.bytes[0] == 0xcc);
+        });
+    ElfFunctionRanges function_ranges;
+    if (needs_function_ranges)
+        function_ranges = read_elf_function_ranges_impl(decoder.wstring(), snapshot.path());
+
     SyscallSitesResult result;
     for (size_t i = 0; i < instructions.size(); ++i) {
         const auto& instruction = instructions[i];
-        if (instruction.mnemonic != "syscall") continue;
-        if (instruction.bytes.size() != 2 || instruction.bytes[0] != 0x0f || instruction.bytes[1] != 0x05)
+        const bool syscall_candidate = instruction.mnemonic == "syscall";
+        const bool software_interrupt_candidate =
+            winand::guest::IsGuestSoftwareInterruptMnemonic(instruction.mnemonic);
+        const bool system_transition_candidate =
+            winand::guest::IsGuestSystemTransitionMnemonic(instruction.mnemonic);
+        if (!syscall_candidate && !software_interrupt_candidate &&
+            !system_transition_candidate)
+            continue;
+        if (software_interrupt_candidate &&
+            !(instruction.bytes.size() == 1 && instruction.bytes[0] == 0xcc) &&
+            !is_address_in_elf_function_range_impl(function_ranges, instruction.address))
+            continue;
+        const auto decoded = winand::guest::DecodeGuestInstruction(
+            std::span<const uint8_t>(instruction.bytes.data(), instruction.bytes.size()),
+            instruction.address);
+        if (decoded.length != instruction.bytes.size())
+            throw std::runtime_error("AOT disassembly line does not contain one complete instruction");
+        winand::guest::GuestInstructionSemantics semantics{};
+        std::string semantic_error;
+        if (!winand::guest::ClassifyGuestInstruction(decoded, semantics, semantic_error))
+            throw std::runtime_error(semantic_error.empty()
+                ? "AOT disassembly contains an unsupported guest instruction"
+                : semantic_error);
+        const bool decoded_syscall =
+            semantics.kind == winand::guest::GuestInstructionKind::syscall;
+        if (syscall_candidate != decoded_syscall)
+            throw std::runtime_error("AOT syscall mnemonic disagrees with decoded instruction bytes");
+        if (!decoded_syscall) continue;
+        if (!winand::guest::IsExactGuestSyscall(instruction.bytes))
             throw std::runtime_error("Unsupported decoded syscall encoding");
         bool fused = false;
         if (i && instructions[i - 1].address <= UINT64_MAX - 5 &&
@@ -440,6 +601,15 @@ SyscallSitesResult SyscallSites(Bytes image, std::span<const Segment> segments, 
 }
 
 } // namespace
+
+ElfFunctionRanges ReadElfFunctionRanges(std::wstring_view llvm_objdump,
+                                         const std::filesystem::path& elf) {
+    return read_elf_function_ranges_impl(llvm_objdump, elf);
+}
+
+bool IsAddressInElfFunctionRange(const ElfFunctionRanges& ranges, uint64_t address) {
+    return is_address_in_elf_function_range_impl(ranges, address);
+}
 
 fs::path NativePrepTool() {
     wchar_t configured[32768]{};
@@ -487,12 +657,6 @@ PreparedSyscalls PrepareApkSyscalls(Bytes image, Bytes package) {
         Number(image, 16, 2) != 3 || Number(image, 18, 2) != 62)
         throw std::runtime_error("APK x86-64 native member is not an ELF shared object");
     const auto segments = ExecutableSegments(image);
-    constexpr std::string_view opcode("\x0f\x05", 2);
-    if (std::ranges::none_of(segments, [&](const Segment& segment) {
-        return std::string_view(image.data() + segment.offset, static_cast<size_t>(segment.size)).find(opcode) !=
-            std::string_view::npos;
-    })) return {};
-
     std::wstring override_path(32768, L'\0');
     const DWORD length = GetEnvironmentVariableW(L"WINAND_LLVM_OBJDUMP", override_path.data(),
                                                  static_cast<DWORD>(override_path.size()));
@@ -501,8 +665,6 @@ PreparedSyscalls PrepareApkSyscalls(Bytes image, Bytes package) {
     const auto decoder = FindDecoder(override_path.empty() ? "llvm-objdump" : encode_text(override_path, Encoding::Utf8));
     bool normalized = false;
     const auto sites = SyscallSites(image, segments, decoder, normalized);
-    if (sites.standalone.empty() && sites.fused.empty()) return {};
-
     PreparedSyscalls result;
     result.executable.assign(image.begin(), image.end());
     std::vector<Site> all_sites = sites.standalone;
@@ -518,14 +680,27 @@ PreparedSyscalls PrepareApkSyscalls(Bytes image, Bytes package) {
             !offsets.insert(syscall_offset + 1).second || image[syscall_offset] != '\x0f' ||
             image[syscall_offset + 1] != '\x05')
             throw std::runtime_error("Overlapping or invalid guest syscall site");
-        result.executable[syscall_offset + 1] = '\x0b';
+        const std::span source_syscall(reinterpret_cast<const uint8_t*>(
+            image.data() + syscall_offset), size_t{2});
+        std::array<uint8_t, 2> gateway_trap{};
+        if (!winand::guest::EmitGuestSyscallGatewayTrap(source_syscall, gateway_trap))
+            throw std::runtime_error("Shared WUGE syscall backend rejected the recorded site");
+        std::copy(gateway_trap.begin(), gateway_trap.end(),
+                  result.executable.begin() + static_cast<std::ptrdiff_t>(syscall_offset));
         previous_end = site.address + length;
     }
 
-    // WASYSP01 is a typed, little-endian plan: no JSON text is created or parsed.
-    result.plan.insert(result.plan.end(), {'W', 'A', 'S', 'Y', 'S', 'P', '0', '1'});
-    AppendLittle<uint32_t>(result.plan, 1);
-    AppendLittle<uint32_t>(result.plan, normalized ? 1 : 0);
+    // WASYSP03 records that the preparation-time decoder completed coverage
+    // over every executable section, including when no syscall sites exist.
+    // It also commits to the shared policy that rejects software interrupts
+    // and unsupported system transitions. Runtime binds this evidence to the
+    // exact source bytes and validates all declared syscall records.
+    result.plan.insert(result.plan.end(),
+        winand::guest::kPreparedSyscallPlanMagic.begin(),
+        winand::guest::kPreparedSyscallPlanMagic.end());
+    AppendLittle<uint32_t>(result.plan,
+        winand::guest::kPreparedSyscallPlanVersion);
+    AppendLittle<uint32_t>(result.plan, (normalized ? 1u : 0u) | (1u << 1));
     AppendLittle<uint32_t>(result.plan, static_cast<uint32_t>(sites.standalone.size()));
     AppendLittle<uint32_t>(result.plan, static_cast<uint32_t>(sites.fused.size()));
     AppendHash(result.plan, image);
@@ -631,7 +806,8 @@ std::vector<char> CaptureAppBundle(std::span<const AppBundleLibrary> libraries) 
         WriteBytes(path.wstring() + L".winand-tls.bin", library.tls_plan);
         if (!library.syscall_plan.empty()) {
             WriteBytes(path.wstring() + L".winand-syscalls.bin", library.syscall_plan);
-            WriteBytes(path.wstring() + L".winand-syscalls.elf", library.syscall_image);
+            if (!library.syscall_image.empty())
+                WriteBytes(path.wstring() + L".winand-syscalls.elf", library.syscall_image);
         }
         lib_paths.push_back(path.wstring());
     }

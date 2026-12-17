@@ -25,8 +25,6 @@ BIONIC_API int winand_enter_guest_fs(uintptr_t* previous);
 BIONIC_API void winand_leave_guest_fs(uintptr_t previous);
 BIONIC_API uintptr_t winand_guest_gs_base(void);
 BIONIC_API void android_reset_stack_guards(void);
-BIONIC_API uint64_t winand_guest_fs_static_tls_layout(void);
-BIONIC_API uint64_t winand_guest_gs_static_tls_layout(void);
 BIONIC_API bool winand_guest_gs_translation_active(void);
 BIONIC_API void winand_enter_guest_gs_translation(void);
 BIONIC_API void winand_leave_guest_gs_translation(void);
@@ -39,6 +37,9 @@ BIONIC_API void winand_leave_guest_gs_translation(void);
 // diagnostics.
 BIONIC_API struct winand_guest_thread_state* winand_guest_thread_state_peek(void);
 BIONIC_API struct winand_guest_thread_state* winand_guest_thread_state_current(void);
+// Windows-ABI bridge for generated host thunks. It calls the SysV API above
+// and preserves the wider set of guest registers required by the host ABI.
+BIONIC_MS_ABI_API struct winand_guest_thread_state* winand_guest_thread_state_current_ms_abi(void);
 BIONIC_API uint64_t winand_guest_thread_state_fs_generation(void);
 BIONIC_API uint64_t winand_guest_thread_state_gs_generation(void);
 BIONIC_API bool winand_guest_thread_anchor_fast_path(void);

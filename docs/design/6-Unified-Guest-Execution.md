@@ -70,6 +70,15 @@ not an ABI. The probe in libbionic-win validates it before use and falls back
 to the documented API otherwise. Index values at or beyond the 64 inline slots
 (and expansion slots generally) always use the API path.
 
+Machine-code thunks for prepared, static, and dynamic FS/GS instructions call
+the documented `winand_guest_thread_state_current` helper. The helper uses the
+Windows TLS API to resolve the current thread's guest state; generated code
+saves guest-visible registers, flags, SIMD volatile state, and the red zone
+around the Windows ABI call. Prepared WATLS005 records carry a zero helper
+placeholder that the loader binds and validates. The inline TEB lookup remains
+an optional optimization for C++ lookup paths only; generated guest code does
+not depend on it.
+
 The Bionic TLS layout itself is unchanged: slot 0 is the TLS self pointer,
 slot 1 the thread ID, slot 5 the stack guard, slot 7 the ART thread pointer
 slot, slot 8 the DTV, slot 9 Bionic TLS state, slot 10 the native-bridge
@@ -83,9 +92,10 @@ Guest segment bases are ordinary values in guest-owned memory. Translation
 turns a guest segment-relative operand into a host operand computed from the
 guest base:
 
-- `mov reg, fs:[disp]` becomes a load through the guest FS base obtained from
-  the TEB-anchored context (the Bionic invariant `fs:0 == guest_fs_base` also
-  allows the self-pointer load to materialize the base directly).
+- Supported FS and GS operands are lowered through the corresponding
+  `GuestThreadState` base obtained through the documented Windows TLS API. This includes
+  dynamic 32-bit and 64-bit register `MOV` loads/stores with absolute or
+  base/index/scale/displacement addressing.
 - General forms (`fs:[rbx+rcx*4+disp]`, stores, compares, tests, atomics,
   indirect calls through GS) must keep their existing instruction semantics;
   only the base may change to the corresponding guest base. Current support is
@@ -103,22 +113,38 @@ matching segment generation. It preserves guest flags, the target/source
 register semantics, and the red zone. `SWAPGS`, RSP operands, and instruction
 forms too short for the in-place branch are rejected. Static ELF/AOT planning
 now emits the same segment-base thunk through the shared emitter, records the
-operation in WATLS003, and validates it again before load-time anchor binding.
+operation in WATLS005, and validates it again before binding the API helper.
+The loader rejects older WATLS records; prepared artifacts using Windows
+TLS-vector or inline-anchor encodings must be regenerated.
 This covers only these four instructions in the selected preparation and
 dynamic-publication paths. Dynamic guest GS supports selected absolute
 operations and 32-bit/64-bit register `MOV` loads/stores with base, index,
-scale, and displacement addressing. Non-absolute based/indexed FS register
-`MOV` loads/stores use `guest_fs_base`; mirrored absolute Bionic TLS slots retain
-their dedicated TEB-slot mapping. Other FS/GS operations and direct static ELF
-entrypoints remain unsupported, so universal WUGE coverage is incomplete.
+scale, and displacement addressing. Dynamic guest FS register `MOV`
+loads/stores use `guest_fs_base` for both absolute and base/index/scale forms.
+Other dynamic FS/GS operations are rejected unless they have an explicit
+guest-base implementation; they are not redirected to Windows TEB TLS slots.
+FS/GS override prefixes on `LEA` are ignored and preserved because `LEA`
+computes an effective offset without reading through the segment; regressions
+cover both prefixes, but remain unbuilt and unrun.
+`arch_prctl(ARCH_SET_FS/GS)` updates guest state and advances its segment
+generation; `ARCH_GET_FS/GS` reads that state and reports invalid output
+pointers. Prepared AOT translation still accepts only its explicitly listed
+instruction forms, and direct static ELF entrypoints do not yet have universal
+WUGE entry coverage.
 
 ## Syscalls: one native gateway
 
 Every guest `SYSCALL` instruction in a prepared ELF image is replaced before
 execution, either by `UD2` trapped to `winand_guest_raw_syscall`, or by a
 direct call to a generated bridge that saves the full register frame and calls
-the same dispatcher. A guest syscall therefore never reaches the Windows
-kernel. The dispatcher implements the Linux x86-64 ABI (numbers, argument
+the same dispatcher. At load time, every `0F 05` byte pair in executable
+`PT_LOAD` file bytes must have a match in the validated plan; a missing,
+incomplete, or extra plan rejects the image before entry. This check is
+deliberately conservative while preparation lacks full instruction reachability
+metadata. Published dynamic code rewrites
+each decoded syscall to a registered `UD2` site before executable publication.
+A guest syscall therefore never reaches the Windows kernel through these
+admitted paths. The dispatcher implements the Linux x86-64 ABI (numbers, argument
 registers RDI/RSI/RDX/R10/R8/R9, `-errno` returns, RCX/R11 clobber semantics)
 using Windows facilities — including `WaitOnAddress`-based futexes, which are
 process-local and noted as a limitation for cross-process futex semantics.
@@ -211,11 +237,13 @@ currently waits for leases anywhere in that object.
 Mapping-topology changes, such as partial unmap or remap growth/move, also
 advance the mapping-level epoch while retaining unchanged published backing
 bytes; shrinking a mapping preserves the epoch because its surviving bytes do
-not change. Trap entries for removed guest addresses are retired, while traps
-for unchanged published spans retain their range generation. Transitions that
-can change bytes but lack an exact range still invalidate the whole object and
-may cause extra recompilation; they also retire syscall trap registrations
-for the object.
+not change. Syscall trap records are owned by their immutable shadow and remain
+available only while an execution lease for that exact shadow generation is
+active. This lets an already leased generation finish a syscall after source
+invalidation while stale direct entries cannot use the trap. The records are
+removed when the shadow is reclaimed. Transitions that can change bytes but
+lack an exact range still invalidate the whole object and may cause extra
+recompilation.
 IDs are process-local and must not be persisted
 across launches. Publishing seals every writable-alias page touched by the
 published range, including partial boundary pages that may also contain
@@ -233,12 +261,20 @@ local-symbol lookup helper were removed. The generic publication API does not
 replace ART entry dispatch, ART metadata mapping, alias invalidation, execution
 leases, or safe reclamation.
 
-Published Bionic JIT shadows now register a linear shadow-PC range with the
-source guest address, backing object, backing offset, and code generation. The
-mapping is removed when the owning immutable shadow is reclaimed, so a retired
+The write-fault path closes admission without waiting for leases already in
+flight. Those executions retain their immutable shadows and finish; a release
+decrements the still-preserved gate count after admission reopens. This avoids
+waiting on a guest thread that itself faulted while executing a lease.
+
+Published Bionic JIT shadows stage a linear shadow-PC range with the source
+guest address, backing object, backing offset, and code generation. The runtime
+activates that metadata only after the published-code registry accepts the
+generation. The mapping is removed when the owning immutable shadow is reclaimed, so a retired
 shadow remains diagnosable while a lease still retains it. PC lookup during a
 leased entry uses that lease's guest alias, which avoids reporting the alias
 used at publication when execution entered through another shared mapping.
+Dynamic segment-base thunk mappings remain pending until their owning shadow
+range is activated, and are removed with that shadow on rollback or reclaim.
 Leases that enter code are thread-affine and nested entries must unwind in
 LIFO order. The SIGSEGV adapter exposes the reconstructed guest RIP to the
 guest handler; if the handler leaves RIP unchanged, WinAnd resumes the exact
@@ -258,29 +294,50 @@ race between invalidation and mutation. If an active execution lease exists,
 the file mutation fails with `EBUSY` rather than blocking the guest thread that
 may itself be performing the write. This covers mutations routed through the
 Bionic VFS; writes performed by host APIs outside WinAnd remain unobservable.
-WUGE-007 therefore remains partial. A Windows regression test checks rejection
-during a lease and invalidation before a subsequent `pwrite`.
+Guest writes to sealed shared aliases now take a first-chance write-fault path:
+WUGE closes new leases, invalidates every translated range on the backing page,
+keeps already leased immutable shadows and their syscall trap records alive,
+restores guest write permission, and resumes the faulting instruction. A new
+Windows regression executes a guest store through that fault path and then
+executes a rewritten `getpid` syscall from the same retired shadow before
+returning; it also checks the source identity is no longer publishable and the
+shadow metadata disappears after lease release. WUGE-007 remains partial
+because host writes outside WinAnd and mappings not created by Bionic are not
+observable. This regression has not yet run on Windows.
 The ART bridge registers a decoder-backed dynamic translator before loading
-ART. It rewrites supported read-only absolute FS accesses within mirrored
-Bionic TLS slots 0 through 88 in the private shadow. Guest source bytes remain
-unchanged. Guest `SYSCALL` instructions become `UD2` in the shadow; trap
-registrations are keyed by shadow address and validated against source backing
-identity, offset, and current code generation before dispatch to the common
-Linux syscall gateway. The current dynamic translator rejects unsupported
+ART. It lowers supported dynamic FS/GS register `MOV` accesses through the
+matching guest segment base in the private shadow. Unsupported FS/GS forms
+fail closed instead of being redirected to a Windows TEB TLS slot. Guest
+source bytes remain unchanged. Guest `SYSCALL` instructions become `UD2` in the shadow; trap
+registrations are keyed by shadow address and validated against the active
+lease's source object, backing offset, and generation before dispatch to the
+common Linux syscall gateway. The trap record lives as long as its immutable
+shadow, allowing a valid old lease to finish after source invalidation. The
+current dynamic translator rejects unsupported
 segment forms and invalid instruction streams. It still linearly decodes the
 producer-supplied instruction prefix; stock ART does not supply complete
 reachability metadata, so embedded literal data inside that prefix can cause
 publication rejection. Windows tests verify immutable source bytes, leased
 shadow dispatch, dynamic syscall handling, aliases, and fail-closed behavior.
+The shared decoder identifies `INT`, `INT1`/`ICEBP`, `INT3`, and `INTO` as guest
+software interrupts, and identifies `SYSENTER`, `SYSEXIT`, and `SYSRET` as
+system transitions. Preparation and dynamic publication reject them until
+WinAnd has guest interrupt and system-transition adapters; these instructions
+are not allowed to reach Windows unchanged.
 
 The shadow dispatcher currently serves callers using
 `InvokePublishedGuestCode` or the C lease-entry API. It does not intercept
-arbitrary function pointers, ART quick entrypoints, static ELF entrypoints, or
-direct branches from code outside the leased generation. Guest mappings made
-through the Bionic `mmap`/`mprotect` layer are host non-executable, including
-before publication. The custom static ELF loader and other mappings outside
-that layer are not yet routed through WUGE, so universal source non-execution
-and entry dispatch remain outstanding requirements.
+arbitrary function pointers, ART quick entrypoints, or direct branches from
+code outside the leased generation. The current ELF process entry still goes
+through `RunGuestElfProcess`: `winand_enter_guest_process` installs the guest
+stack and directly jumps to `Image::EntryPoint()`. `Image::Initialize` also
+calls initializer addresses directly. Static ELF callback symbols have a
+temporary-shadow adapter, but it rejects syscall and thunk-requiring code and
+does not acquire a generation lease. Guest mappings made through the Bionic
+`mmap`/`mprotect` layer are host non-executable, including before publication;
+the custom static ELF loader and other mappings outside that layer are not yet
+routed through WUGE. These are concrete WUGE-009 bypasses, so universal source
+non-execution and entry dispatch remain outstanding.
 
 Pthread-key values retain callback lifetimes. `pthread_setspecific` acquires a
 lease for a published Bionic JIT destructor; replacing the value, clearing the
@@ -322,6 +379,32 @@ instruction boundaries, segment-memory operands, syscall instructions, and
 direct branch targets, and rejects invalid or truncated streams. Do not
 describe this subset as end-to-end or runtime-independent JIT support.
 
+The dynamic publisher identifies indirect `CALL` and `JMP` instructions and
+rejects the publication before exposing a shadow generation because it has no
+generation-aware target resolver. This includes indirect calls through GS;
+lowering such a call to a raw host call would bypass target identity, lease
+acquisition, and retirement checks. Direct branches within one decoded range
+remain valid; direct cross-range branches are rejected by target validation.
+`RET` remains usable for a leased entry returning to its caller, while guest
+stack inspection, cross-generation returns, and complete unwind metadata remain
+unsupported.
+
+### WUGE-009 entry-path audit
+
+| Entry path | Current behavior | WUGE-009 gap |
+| --- | --- | --- |
+| Android ELF process entry | [`RunGuestElfProcess`](../../winandsys/winand_runtime/src/guest_process_start.cpp) installs the guest stack, then `winand_enter_guest_process` jumps directly to `Image::EntryPoint()`. | No published-code lookup or execution lease; executable segment boundaries and cross-range targets are not translated. |
+| ELF initializers | [`Image::Initialize`](../../winandsys/winand_runtime/src/elf_image.cpp) invokes `DT_INIT`/`DT_INIT_ARRAY` pointers directly. | No WUGE generation lookup or lease. |
+| ART VM startup | [`art_vm_startup.cpp`](../../winandsys/winand_runtime/src/art_vm_startup.cpp) calls `JNI_CreateJavaVM` and later JNI/JavaVM function-table entries directly. | ART entrypoints and metadata are not adapted; enabling ART JIT is rejected because this integration is absent. |
+| Published Bionic JIT callbacks | `pthread_setspecific` records a source identity and lease; cleanup resolves the leased shadow entry. | Covered only when the callback range has already been published by WUGE. |
+| Static ELF pthread callbacks | The loader registers visible function-symbol ranges; dispatch pins the owning image and makes a temporary shadow using the common translator. | No code-generation registry lease; functions requiring syscall, segment thunks, indirect calls, or unavailable boundaries fail closed. |
+| Dynamic indirect calls and jumps | The translator rejects them. | No generation-aware target resolver, cross-generation link, or return-lifetime protocol exists. |
+| Exception/signal redirection | The SIGSEGV path resumes the exact translated RIP when the handler leaves guest RIP unchanged. | Redirecting to a different guest PC is rejected because the dispatcher cannot acquire a target generation and preserve its metadata. |
+
+This audit records current bypasses; it is not a compatibility exception.
+Direct paths must move under the WUGE dispatcher before WUGE-009 can be marked
+implemented.
+
 The implementation must preserve guest registers, flags, stack and ABI
 behavior, memory ordering, and exception behavior. It must map translated PCs
 back to guest PCs and preserve runtime metadata required for stack walking,
@@ -349,21 +432,21 @@ normative requirements in `docs/architectures/WUGE.md`.
 
 | WUGE invariant | Current status | Evidence and remaining requirement |
 | --- | --- | --- |
-| WUGE-001 Host FS/GS state is never modified by guest execution | Partial / not conformant | Runtime TLS scopes no longer install guest FS, and prepared/dynamic translations rewrite the four supported segment-base instructions; static ELF entrypoints still bypass universal dispatch, so every guest instruction path has not been proven to preserve host bases. |
-| WUGE-002 Guest FS/GS semantics use guest-owned state | Partial | `GuestThreadState`, TLS anchors, selected AOT translations, dynamic based/indexed FS/GS register `MOV` operations, and shared dynamic/AOT 32/64-bit segment-base thunks exist; broader memory forms and complete entry coverage remain. |
-| WUGE-003 Guest Linux syscalls never execute directly on the host | Partial | Prepared ELF syscall sites use bridges or registered traps; arbitrary dynamically generated code and every entry path are not covered. |
-| WUGE-004 All guest code sources use one translation architecture | Not implemented | Static ELF/AOT and dynamic-code processing still use distinct pipelines; no universal backend and dispatcher cover all sources. |
-| WUGE-005 Original guest executable bytes remain authoritative | Partial | Dynamic publication snapshots immutable source bytes into RX shadows and Bionic guest mappings remain host non-executable; custom static loading and all runtime-generated code are not yet routed through this authority. |
-| WUGE-006 Shared aliases resolve to consistent backing identities | Partial | WinAnd identities cover selected mappings and shared file-backed views; not every memory object and mapping operation is covered. |
-| WUGE-007 Published code cannot be modified without invalidation | Partial | Known writable aliases are sealed by touched page, source mappings stay host non-executable after invalidation, and Bionic VFS writes/truncations invalidate mapped file-backed objects before mutation. Host writes outside WinAnd, other mapping producers, and every runtime mutation path are not observable yet. |
-| WUGE-008 Publication is atomic and rejects incomplete translation | Partial | The generic publisher snapshots, validates decoded direct branch targets within its range, translates, seals, and records supported ranges; producer-proven instruction reachability, all runtime metadata, failure atomicity across every producer, and the complete registry transaction remain incomplete. |
-| WUGE-009 All guest entrypoints use generation-aware dispatch | Not implemented | `InvokePublishedGuestCode`, lease APIs, published Bionic JIT pthread-key callbacks, and static ELF pthread-key callbacks with registered function-symbol ranges use shadows; ELF entrypoints, ART, hidden or unregistered callbacks, most other callbacks, indirect branches, and cross-generation paths bypass a universal dispatcher. |
-| WUGE-010 Stale generations cannot receive new leases | Partial | Identity and generation are checked by the lease API and covered by Windows tests; not every entry uses that API. |
+| WUGE-001 Host FS/GS state is never modified by guest execution | Implemented for admitted execution paths | The runtime source audit found no host FS/GS base writes; `GuestFsScope` only maintains guest-owned TLS state. Production ELF/OAT loads require a source-bound WATLS plan that rewrites supported segment-base instructions and rejects unsupported `SWAPGS`; published dynamic code uses the WUGE translator, while ART JIT is rejected before VM creation. The shared decoder now rejects explicit guest FS/GS selector-register operations instead of passing them through against host state. Windows regressions verify dynamic hardware bases and static `_start` guest-base changes while host FS sampling and `GetCurrentThreadId` remain valid. Code sources without these adapters are not admitted for execution. The new selector regression has not been built or run. |
+| WUGE-002 Guest FS/GS semantics use guest-owned state | Partial; runtime verification pending | `GuestThreadState` owns both bases; prepared and static thunks bind the documented TLS API helper, and the dynamic translator sends supported absolute and based/indexed FS/GS `MOV`, `MOVZX` word loads, word stores, and 32-bit `LOCK CMPXCHG` (including RSP-based addresses and supported RSP stores), absolute `TEST`, immediate store/compare, register compare, qword push, and the specific Nterp address-size load through guest state. Selected memory forms preserve 32-bit address-size semantics by wrapping the effective offset modulo 2^32 before adding the guest base; the new regression checks high register bits and wraparound, but remains unbuilt and unrun. Loads into RSP fail closed because the current thunk must retain its host stack. FS/GS override prefixes with no consuming memory operand are now decoded as ignored prefixes and preserved byte-for-byte; the regression has not been built or run. `arch_prctl` GET/SET advances generations. Unsupported decoded forms fail closed before publication/preparation. The dynamic callback now supports capacity-bounded variable-size output and validates complete guest-to-shadow PC maps. Short forms such as `mov fs:[rcx], sp` expand to a five-byte shadow branch, with following entries and PC-relative references relocated through that map. Added regressions exercise the direct mapping, a branch and syscall after expansion, and published lease execution through the guest syscall gateway; they have not been built or run. Broader opcode support and universal entry coverage remain compatibility limits tracked under WUGE-004/009. Windows regressions also cover segment-base operations, FS/GS register MOV, dynamic FS TEST and qword push, indexed MOVZX and word stores, an RSP-based FS load, storing RSP through FS, and indexed locked CMPXCHG. |
+| WUGE-003 Guest Linux syscalls never execute directly on the host | Implemented for admitted execution paths | WASYSP03 binds the preparation-time executable-code disassembly scan and decoded syscall records to the source ELF hash and system-instruction policy. Runtime validates each declared syscall site against executable bytes. Dynamic publication rewrites decoded syscalls to shadow-owned `UD2` sites before exposure and verifies both the source opcode and emitted trap bytes before registering each site; the unrewritten-trap regression remains unbuilt and unrun; the VEH dispatches only for the matching shadow and source-generation lease, including while a retired shadow finishes after invalidation. Linux `INT 0x80`, `INT1`/`ICEBP`, `INTO`, `SYSENTER`, `SYSEXIT`, and `SYSRET` remain rejected. The one-byte `INT3` is preserved and its registered shadow exception is delivered as guest `SIGTRAP`. Windows `libbionic-win.all`, shared decoder, and native-preparation tests passed after these changes. Stock ART JIT and unadapted code sources are rejected before execution; universal source admission remains part of WUGE-004/009. |
+| WUGE-004 All guest code sources use one translation architecture | Partial | A producer-independent instruction classifier/emitter represents ordinary instructions, exact Linux `SYSCALL` sites, the byte-identical x86 `INT3` breakpoint instruction, rejected guest software interrupts and privileged system transitions, and supported FS/GS operations. Runtime decoding, APK preparation, and AOT preparation use shared classification rules. Dynamic publication, APK/AOT syscall preparation, and static ELF inline syscall rewriting use the shared UD2 gateway emitter; prepared, legacy ELF, and fixed-slot ELF TLS paths use the shared FS/GS classifier/emitter. ELF plan validation and trap registration remain adapter-specific, full-code admission and ART code production are incomplete, and no universal dispatcher covers every source. An effective ART JIT request now fails before ART is mapped; the dynamic translator is registered only after that admission check and is removed when the ART session tears down. |
+| WUGE-005 Original guest executable bytes remain authoritative | Partial | Dynamic publication snapshots source bytes into an RX shadow, leaves the guest mapping non-executable on the host, and now limits execution leases to the translated instruction prefix so literal tails cannot be entered. Static ELF loading still patches its mapped executable image in place, and not every runtime-generated code source is routed through publication. |
+| WUGE-006 Shared aliases resolve to consistent backing identities | Partial | Shared disk/memfd views use volume/file identity and backing offsets; shared ashmem aliases carry a per-object WinAnd identity. Windows regressions cover duplicated ashmem aliases, equal object identity/offset/generation, invalidation propagation, and private memfd views with independent identities and generation survival. A new regression maps the same memfd through a duplicated descriptor and requires its published identity and backing offset to match the original view; it has not been built or run. Cross-process identity/coherence is not covered; `fork()` remains unsupported. |
+| WUGE-007 Published code cannot be modified without invalidation | Partial | Known writable aliases, including ashmem aliases, are sealed by touched page. A guest write fault withdraws the full backing page from publication, blocks new leases, preserves active immutable shadows and their shadow-owned syscall traps, restores guest write permission, and retries the original instruction. Windows regressions execute a store and rewritten syscall through a sealed alias, verify publication withdrawal and shadow retention, and verify a leased writer can progress while external invalidation waits without taking the mapping lock in the VEH. `libbionic-win.all` passed with these tests. Bionic VFS writes/truncations also invalidate mapped file-backed objects before mutation. Host writes outside WinAnd and mappings not created by Bionic remain unobservable. |
+| WUGE-008 Publication is atomic and rejects incomplete translation | Partial | The generic publisher snapshots, validates decoded direct branch targets within its range, translates, inserts the code record under the mapping lock, then activates shadow-PC and thunk metadata; thunk metadata registration is now accepted only from the active publication transaction, so standalone translator calls cannot mutate that registry. Failures remove pending metadata and restore alias write permissions. Producer-proven instruction reachability, ART/runtime metadata, generation-aware entry across producers, and a single registry transaction across every producer remain incomplete. |
+| WUGE-009 All guest entrypoints use generation-aware dispatch | Not implemented | `InvokePublishedGuestCode`, lease APIs, and published Bionic JIT pthread-key callbacks use shadows. Dynamic publication now requires the translator to provide sorted verified source instruction-entry offsets, and `winand_guest_jit_lease_entry` rejects a requested entry that falls inside an instruction; the expanded-FS publication regression covers rejection of `code + 1` and acceptance of the next instruction. New Bionic regressions verify publication fails when a successful callback omits entry-boundary metadata or attempts to record duplicate offsets, restores source write permission, and exposes no generation. These regressions remain unbuilt and unrun. The main ELF entry still directly jumps to `Image::EntryPoint()`, initializers are directly invoked, and the static callback temporary-shadow adapter is not generation-leased. Full AOSP staging currently rejects two GS-relative ART quick-entrypoint indirect calls in `libart.so`; ART entrypoints, hidden callbacks, other indirect paths, and cross-generation links still lack universal dispatch. |
+| WUGE-010 Stale generations cannot receive new leases | Partial | Identity, generation, publication state, and instruction-entry boundaries are checked by the lease API. Acquired leases pin their shadow, and first-entry admission now linearizes against generation-gate closure so a dormant lease cannot start after retirement. Not every guest entry uses this API, so universal enforcement remains incomplete. The added gate regression has not been built or run. |
 | WUGE-011 Shadow code is not reclaimed while reachable | Partial | Participating lease owners retain shadows, including published Bionic JIT pthread-key callbacks while stored and during invocation; a static ELF pthread-key callback pins its image while a temporary shadow executes. Untracked direct entries, returns, links, other callbacks, and exceptions remain uncovered. |
-| WUGE-012 Guest instruction and ABI semantics are preserved | Partial | Tests exercise selected FS/GS, syscall, atomic, control-flow, and ABI cases; broad differential and adversarial coverage is missing. |
-| WUGE-013 Runtime metadata remains correct | Partial for leased dynamic code; not implemented for ART | Published shadow ranges retain source identity, backing offset, generation, and PC mappings through shadow lifetime; lease-aware alias lookup and unchanged-RIP SIGSEGV resumption are tested. ART CodeInfo, stack maps, safepoints, root locations, deoptimization, stack walking, and redirected guest-PC dispatch are not integrated. |
-| WUGE-014 Runtime adapters do not introduce independent translators | Partial | The removed ART detour no longer has an ART-specific translator; static preparation and dynamic translation are not yet one common backend. |
-| WUGE-015 AOT and runtime translation obey the same semantics | Not implemented | The preparation and runtime paths have no comprehensive equivalence suite or shared complete translator implementation. |
+| WUGE-012 Guest instruction and ABI semantics are preserved | Partial | Tests exercise selected FS/GS, syscall, INT3 signal-context, atomic, control-flow, and ABI cases; broad differential and adversarial coverage is missing. |
+| WUGE-013 Runtime metadata remains correct | Partial for leased dynamic code; not implemented for ART | Published shadow ranges retain source identity, backing offset, generation, and source-to-shadow mappings; the current source change adds mapped registration for expanded instruction spans and maps syscall sites, entry leases, thunk attribution, and PC-relative references through those spans. This change is not yet built or runtime-verified. Lease-aware alias lookup and unchanged-RIP SIGSEGV resumption are tested. ART CodeInfo, stack maps, safepoints, root locations, deoptimization, stack walking, and redirected guest-PC dispatch are not integrated. |
+| WUGE-014 Runtime adapters do not introduce independent translators | Partial | Prepared AOT, direct ELF, dynamic FS/GS operations, and the fixed-slot ELF FS adapter share the common classifier/emitter; AOT preparation, static ELF loading, and dynamic publication share exact syscall classification and UD2 emission. The fixed-slot helper now validates its legacy record shape and delegates translation instead of generating machine code. Plan formats, trap registration, full-code admission, and ART integration remain adapter-specific. |
+| WUGE-015 AOT and runtime translation obey the same semantics | Partial | AOT preparation, static ELF loading, and dynamic publication use the same syscall classifier and UD2 emitter; AOT preparation, static loading, and dynamic publication use the same FS/GS semantic classifier and emitter, with loader revalidation for prepared records. Full instruction coverage and a comprehensive cross-path equivalence suite are missing. |
 
 ### Dynamic-code correctness gates
 

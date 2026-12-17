@@ -52,12 +52,12 @@ first-launch ODEX path invokes Android's target `dex2oat64` from the staged
 system image.
 
 WUGE currently translates selected dynamic FS/GS instruction forms, prepared
-ELF/OAT FS/GS sites, and syscall traps. Dynamic and AOT paths share the thunk
-emitter for guest `RDFSBASE`, `WRFSBASE`, `RDGSBASE`, and `WRGSBASE` operations.
-The dynamic translator handles 32-bit and 64-bit FS/GS `MOV` register loads and
-stores with base/index/scale addressing. Non-absolute FS forms use
-`guest_fs_base`; absolute mirrored Bionic TLS slots use their dedicated
-mapping. Supported absolute GS forms are also translated.
+ELF/OAT FS/GS sites, and syscall traps. Dynamic, prepared AOT, and legacy
+direct-ELF segment sites share one classifier and thunk emitter. Prepared
+WATLS005 plans bind generated thunks to the documented Windows TLS API helper
+and attest that preparation rejected unsupported host FS/GS selector access.
+Supported guest segment-base instructions and absolute or based/indexed FS/GS
+memory forms resolve through `GuestThreadState`; unsupported forms fail closed.
 Stock ART's dual-mapped JIT writes are not observed by WUGE, and no
 generation-aware ART dispatch or GC/stack-map integration exists. ART JIT
 requests fail explicitly; compiled ODEX execution is not verified, so the
@@ -81,12 +81,18 @@ The native C++ executable exposes `aot-plan` and `fips-plan`. AOSP staging runs
 these operations for every x86-64 shared library before publishing the staged
 tree. They write packed binary sidecars only:
 
-- `.winand-tls.bin` (`WATLS003`; `WATLS002` remains readable) contains source,
-  translated-image, and payload hashes plus fixed-width FS/GS memory and
-  guest segment-base instruction records.
-- `.winand-syscalls.bin` (`WASYSP01`) contains source and translated-image
-  hashes plus standalone and fused syscall records. A matching `.winand-syscalls.elf`
-  is written only when syscall sites exist.
+- `.winand-tls.bin` (`WATLS005`) contains source, translated-image, and payload
+  hashes plus fixed-width FS/GS memory and guest segment-base records with a
+  documented Windows TLS API helper binding. Older WATLS plans are rejected.
+- `.winand-syscalls.bin` (`WASYSP03`) contains source and translated-image
+  hashes, a completed executable-code coverage marker, and standalone/fused
+  syscall records. It is emitted even when no syscall instruction is found.
+  A matching `.winand-syscalls.elf` is written only when syscall sites exist.
+  The version also binds the guest system-instruction policy; older v1/v2
+  syscall plans are rejected, so app executables carrying them must be rebuilt.
+  Guest `INT`, `INT1`/`ICEBP`, `INT3`, `INTO`, `SYSENTER`, `SYSEXIT`, and
+  `SYSRET` instructions are rejected during preparation until their guest
+  interrupt or system-transition adapters exist.
 - `.winand-fips.bin` (`WAFIPS02`) records the verified BoringCrypto layout,
   original HMAC, and translated HMACs for both FS modes.
 
@@ -120,7 +126,8 @@ time. Graph and phase timings use microseconds; per-image plan timings expose
 file I/O, parsing/allocation, hashing, and other validation separately.
 Mapped-page faults can be charged to the phase that first touches those pages.
 
-The native preparer uses LLVM objdump. To prepare a library manually:
+The native preparer uses LLVM objdump and llvm-readobj from the same LLVM `bin`
+directory. Keep both tools beside each other when preparing a library manually:
 
 ~~~powershell
 build/winand/winandsys/bin/winand_native_prep.exe aot-plan <library.so> --objdump <llvm-objdump.exe>

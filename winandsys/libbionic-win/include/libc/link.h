@@ -16,6 +16,14 @@ typedef struct {
     uint64_t p_align;
 } Elf64_Phdr;
 
+typedef struct winand_guest_pc_map_entry {
+    size_t shadow_offset;
+    size_t shadow_length;
+    size_t guest_offset;
+    size_t guest_length;
+    uint8_t linear;
+} winand_guest_pc_map_entry;
+
 struct dl_phdr_info {
     uint64_t dlpi_addr;
     const char* dlpi_name;
@@ -51,13 +59,26 @@ BIONIC_API uint64_t winand_guest_exec_range_generation(const void* address, size
 // winand_guest_pc_for_shadow resolves either kind of translated PC.
 BIONIC_API int winand_register_guest_thunk_range(const void* begin, size_t size,
                                                  uintptr_t guest_pc);
+// Dynamic thunk mappings remain invisible until their owning shadow range is
+// registered, and are removed with that shadow's lifetime.
+BIONIC_API int winand_register_guest_shadow_thunk_range(const void* begin,
+    size_t size, uintptr_t guest_pc, const void* owner_shadow_begin);
 BIONIC_API void winand_unregister_guest_thunk_range(const void* begin, size_t size);
 // Register an immutable translated-code range while its owning shadow is
-// alive. Guest PCs are reconstructed linearly; the source identity and
-// generation let runtime metadata consumers reject stale locations.
+// alive. Registration is pending until activate succeeds, so metadata appears
+// atomically with the published generation. Guest PCs are reconstructed
+// linearly and source identity/generation are retained for runtime consumers.
 BIONIC_API int winand_register_guest_shadow_range(const void* translated_begin,
     size_t size, uintptr_t guest_begin, uint64_t source_object_id,
     uint64_t source_backing_offset, uint64_t source_generation);
+BIONIC_API int winand_register_guest_shadow_range_mapped(
+    const void* translated_begin, size_t translated_size,
+    uintptr_t guest_begin, size_t guest_size,
+    uint64_t source_object_id, uint64_t source_backing_offset,
+    uint64_t source_generation, const winand_guest_pc_map_entry* pc_map,
+    size_t pc_map_count);
+BIONIC_API bool winand_activate_guest_shadow_range(const void* translated_begin,
+                                                    size_t size);
 BIONIC_API void winand_unregister_guest_shadow_range(const void* translated_begin,
                                                        size_t size);
 BIONIC_API bool winand_guest_shadow_location_for_pc(uintptr_t translated_pc,

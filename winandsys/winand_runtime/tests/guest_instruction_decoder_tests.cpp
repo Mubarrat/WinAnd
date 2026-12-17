@@ -1,9 +1,12 @@
 #include "winand/guest_instruction_decoder.h"
+#include "winand/guest_instruction_translation.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -25,6 +28,7 @@ void decodes_instruction_boundaries_and_guest_sensitive_operations() {
     require(decoded.size() == 5, "decoder instruction count mismatch");
     require(decoded[0].guest_address == base && decoded[0].length == 9 &&
             decoded[0].segment_accesses.size() == 1 &&
+            !decoded[0].has_ignored_fs_gs_override &&
             decoded[0].segment_accesses[0].segment == winand::guest::SegmentRegister::fs &&
             decoded[0].segment_accesses[0].reads && !decoded[0].segment_accesses[0].writes,
             "FS load decode mismatch");
@@ -36,6 +40,7 @@ void decodes_instruction_boundaries_and_guest_sensitive_operations() {
             decoded[2].is_syscall, "syscall decode mismatch");
     require(decoded[3].guest_address == base + 20 && decoded[3].length == 5 &&
             decoded[3].direct_control_flow_target == base + 25 &&
+            !decoded[3].is_indirect_branch &&
             decoded[3].pc_relative_references.size() == 1 &&
             decoded[3].pc_relative_references[0].displacement_offset == 1 &&
             decoded[3].pc_relative_references[0].displacement_size == 4 &&
@@ -49,6 +54,60 @@ void decodes_instruction_boundaries_and_guest_sensitive_operations() {
     const auto decoded_ud2 = winand::guest::DecodeGuestInstruction(ud2, base + 0x40);
     require(decoded_ud2.is_ud2 && !decoded_ud2.is_syscall,
             "prepared syscall trap decode mismatch");
+}
+
+void preserves_ignored_segment_override_prefixes() {
+    for (const std::array<uint8_t, 2> code : {
+            std::array<uint8_t, 2>{0x64, 0x90}, // FS-prefixed NOP
+            std::array<uint8_t, 2>{0x65, 0x90}}) { // GS-prefixed NOP
+        const auto decoded = winand::guest::DecodeGuestCode(code, 0x1000);
+        require(decoded.size() == 1 && decoded[0].has_ignored_fs_gs_override &&
+                decoded[0].segment_accesses.empty(),
+                "ignored FS/GS override prefix was not identified");
+        winand::guest::GuestInstructionSemantics semantics{};
+        std::string error;
+        require(winand::guest::ClassifyGuestInstruction(decoded[0], semantics, error) &&
+                semantics.kind == winand::guest::GuestInstructionKind::ordinary,
+                "architecturally ignored segment prefix was rejected");
+        winand::guest::GuestSegmentTranslation emitted{};
+        require(winand::guest::EmitGuestInstruction(decoded[0], semantics,
+                0x1000, 0x2000, 0, emitted, error) &&
+                emitted.replacement == std::vector<uint8_t>(code.begin(), code.end()),
+                "ignored segment prefix was not preserved byte-for-byte");
+    }
+
+    // LEA computes the effective offset without reading through the segment.
+    for (const std::array<uint8_t, 4> lea : {
+            std::array<uint8_t, 4>{0x64, 0x48, 0x8d, 0x00},
+            std::array<uint8_t, 4>{0x65, 0x48, 0x8d, 0x00}}) {
+        const auto decoded = winand::guest::DecodeGuestCode(lea, 0x1100);
+        require(decoded.size() == 1 && decoded[0].has_ignored_fs_gs_override &&
+                decoded[0].segment_accesses.empty(),
+                "FS/GS override on LEA was treated as a guest memory access");
+        winand::guest::GuestInstructionSemantics semantics{};
+        std::string error;
+        winand::guest::GuestSegmentTranslation emitted{};
+        require(winand::guest::ClassifyGuestInstruction(decoded[0], semantics, error) &&
+                semantics.kind == winand::guest::GuestInstructionKind::ordinary &&
+                winand::guest::EmitGuestInstruction(decoded[0], semantics,
+                    0x1100, 0x2100, 0, emitted, error) &&
+                emitted.replacement == std::vector<uint8_t>(lea.begin(), lea.end()),
+                "FS/GS override on LEA was not preserved byte-for-byte");
+    }
+}
+
+void identifies_indirect_calls_and_jumps_without_targets() {
+    constexpr uint64_t base = 0x18000000;
+    constexpr std::array<uint8_t, 4> code{
+        0xff, 0xd0, // call rax
+        0xff, 0xe0  // jmp rax
+    };
+    const auto decoded = winand::guest::DecodeGuestCode(code, base);
+    require(decoded.size() == 2 && decoded[0].is_call &&
+            decoded[0].is_indirect_branch && !decoded[0].direct_control_flow_target &&
+            decoded[1].is_unconditional_branch && decoded[1].is_indirect_branch &&
+            !decoded[1].direct_control_flow_target,
+            "indirect call/jump targets were not identified as unresolved");
 }
 
 void decodes_rip_relative_memory_targets() {
@@ -224,10 +283,114 @@ void identifies_host_segment_base_instructions() {
     }
 }
 
+void rejects_guest_fs_gs_selector_accesses() {
+    constexpr std::array<std::array<uint8_t, 2>, 4> instructions{{
+        {0x8c, 0xe0}, // mov ax, fs
+        {0x8c, 0xe8}, // mov ax, gs
+        {0x8e, 0xe0}, // mov fs, ax
+        {0x8e, 0xe8}, // mov gs, ax
+    }};
+    for (const auto& bytes : instructions) {
+        const auto decoded = winand::guest::DecodeGuestCode(bytes, 0x2400);
+        require(decoded.size() == 1 &&
+                decoded.front().is_host_segment_selector_access,
+                "FS selector operation was not marked host-sensitive");
+        winand::guest::GuestInstructionSemantics semantics{};
+        std::string error;
+        require(!winand::guest::ClassifyGuestInstruction(
+                    decoded.front(), semantics, error) &&
+                error.find("FS/GS selector") != std::string::npos,
+                "unadapted guest FS selector operation was admitted");
+    }
+}
+
+void shared_instruction_backend_emits_syscall_traps_and_preserves_plain_code() {
+    constexpr std::array<uint8_t, 2> syscall{0x0f, 0x05};
+    const auto decoded_syscall = winand::guest::DecodeGuestCode(syscall, 0x1000);
+    require(decoded_syscall.size() == 1, "SYSCALL instruction count mismatch");
+    winand::guest::GuestInstructionSemantics semantics{};
+    std::string error;
+    require(winand::guest::ClassifyGuestInstruction(
+                decoded_syscall.front(), semantics, error) &&
+            semantics.kind == winand::guest::GuestInstructionKind::syscall,
+            "shared backend did not classify guest SYSCALL");
+    winand::guest::GuestSegmentTranslation emitted{};
+    require(winand::guest::EmitGuestInstruction(
+                decoded_syscall.front(), semantics, 0x1000, 0, 0, emitted, error) &&
+            emitted.replacement == std::vector<uint8_t>{0x0f, 0x0b} &&
+            emitted.thunk.empty(),
+            "shared backend did not emit the registered UD2 gateway site");
+
+    constexpr std::array<uint8_t, 2> linux_int80{0xcd, 0x80};
+    const auto decoded_int80 = winand::guest::DecodeGuestCode(linux_int80, 0x1800);
+    require(decoded_int80.size() == 1 && decoded_int80.front().is_software_interrupt &&
+            !winand::guest::ClassifyGuestInstruction(
+                decoded_int80.front(), semantics, error) &&
+            error.find("software interrupt") != std::string::npos,
+            "shared backend admitted an unvirtualized Linux INT 0x80 syscall");
+
+    constexpr std::array<uint8_t, 1> int3{0xcc};
+    const auto decoded_int3 = winand::guest::DecodeGuestCode(int3, 0x1900);
+    winand::guest::GuestSegmentTranslation emitted_int3{};
+    require(decoded_int3.size() == 1 && decoded_int3.front().is_software_interrupt &&
+            winand::guest::ClassifyGuestInstruction(
+                decoded_int3.front(), semantics, error) &&
+            semantics.kind == winand::guest::GuestInstructionKind::breakpoint &&
+            winand::guest::EmitGuestInstruction(
+                decoded_int3.front(), semantics, 0x1900, 0, 0, emitted_int3, error) &&
+            emitted_int3.replacement == std::vector<uint8_t>{0xcc} &&
+            emitted_int3.thunk.empty(),
+            "shared backend did not preserve INT3 for the guest SIGTRAP adapter");
+
+    constexpr std::array<uint8_t, 3> sysenter{0x0f, 0x34, 0xc3};
+    const auto decoded_sysenter = winand::guest::DecodeGuestCode(sysenter, 0x1a00);
+    require(decoded_sysenter.size() == 2 &&
+            decoded_sysenter.front().is_guest_system_transition &&
+            !winand::guest::ClassifyGuestInstruction(
+                decoded_sysenter.front(), semantics, error) &&
+            error.find("system-transition") != std::string::npos,
+            "shared backend admitted an unvirtualized guest SYSENTER");
+
+    constexpr std::array<std::array<uint8_t, 2>, 2> guest_returns{{
+        {0x0f, 0x35}, // SYSEXIT
+        {0x0f, 0x07}, // SYSRET
+    }};
+    for (size_t index = 0; index < guest_returns.size(); ++index) {
+        const auto decoded = winand::guest::DecodeGuestCode(
+            guest_returns[index], 0x1b00 + index * 2);
+        require(decoded.size() == 1 && decoded.front().is_guest_system_transition &&
+                !winand::guest::ClassifyGuestInstruction(decoded.front(), semantics, error),
+                "shared backend admitted a guest privileged system return");
+    }
+
+    constexpr std::array<uint8_t, 3> prefixed_syscall{0xf3, 0x0f, 0x05};
+    winand::guest::DecodedInstruction decoded_prefixed{};
+    decoded_prefixed.is_syscall = true;
+    decoded_prefixed.length = static_cast<uint8_t>(prefixed_syscall.size());
+    std::copy(prefixed_syscall.begin(), prefixed_syscall.end(),
+              decoded_prefixed.bytes.begin());
+    require(!winand::guest::ClassifyGuestInstruction(
+                decoded_prefixed, semantics, error),
+            "shared backend admitted a prefixed guest SYSCALL");
+
+    constexpr std::array<uint8_t, 1> nop{0x90};
+    const auto decoded_nop = winand::guest::DecodeGuestCode(nop, 0x2000);
+    require(decoded_nop.size() == 1 &&
+            winand::guest::ClassifyGuestInstruction(
+                decoded_nop.front(), semantics, error) &&
+            semantics.kind == winand::guest::GuestInstructionKind::ordinary &&
+            winand::guest::EmitGuestInstruction(
+                decoded_nop.front(), semantics, 0x2000, 0, 0, emitted, error) &&
+            emitted.replacement == std::vector<uint8_t>{0x90},
+            "shared backend changed an ordinary guest instruction");
+}
+
 } // namespace
 
 int main() {
     decodes_instruction_boundaries_and_guest_sensitive_operations();
+    preserves_ignored_segment_override_prefixes();
+    identifies_indirect_calls_and_jumps_without_targets();
     decodes_rip_relative_memory_targets();
     decodes_segmented_register_indexed_mov_operands();
     rejects_invalid_and_truncated_streams();
@@ -236,5 +399,7 @@ int main() {
     decodes_exactly_one_translation_site();
     validates_control_flow_targets_against_instruction_boundaries();
     identifies_host_segment_base_instructions();
+    rejects_guest_fs_gs_selector_accesses();
+    shared_instruction_backend_emits_syscall_traps_and_preserves_plain_code();
     return 0;
 }

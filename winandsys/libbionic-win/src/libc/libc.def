@@ -59,6 +59,7 @@ EXPORTS
     winand_is_guest_code_range
     winand_guest_thread_state_peek
     winand_guest_thread_state_current
+    winand_guest_thread_state_current_ms_abi
     winand_guest_thread_state_fs_generation
     winand_guest_thread_state_gs_generation
     winand_guest_thread_anchor_fast_path
@@ -69,8 +70,13 @@ EXPORTS
     winand_guest_exec_generation
     winand_guest_exec_range_generation
     winand_guest_jit_publish
+    winand_guest_jit_record_syscall_site
+    winand_guest_jit_record_shadow_thunk_range
+    winand_guest_jit_record_shadow_pc_map
+    winand_guest_jit_record_instruction_entries
     winand_guest_jit_set_translator
     winand_guest_jit_invalidate
+    winand_guest_jit_handle_write_fault
     winand_guest_jit_generation
     winand_guest_jit_query
     winand_guest_jit_acquire
@@ -78,9 +84,11 @@ EXPORTS
     winand_guest_jit_release
     winand_guest_jit_track_alias
     winand_register_guest_thunk_range
+    winand_register_guest_shadow_thunk_range
     winand_unregister_guest_thunk_range
     winand_guest_pc_for_shadow
     winand_register_guest_shadow_range
+    winand_activate_guest_shadow_range
     winand_unregister_guest_shadow_range
     winand_guest_shadow_location_for_pc
     winand_guest_jit_active_shadow_location

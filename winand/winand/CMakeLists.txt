@@ -11,7 +11,7 @@ winand_add_common(winand_common_static)
 winand_apply_defaults(winand_common_static)
 if(MSVC)
     set_property(TARGET winand_common_static PROPERTY MSVC_RUNTIME_LIBRARY
-        "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        "$<IF:$<CONFIG:Release>,MultiThreaded,$<IF:$<CONFIG:Debug>,MultiThreadedDebugDLL,MultiThreadedDLL>>")
 endif()
 
 add_executable(winand
@@ -24,7 +24,7 @@ add_executable(winand
 winand_apply_defaults(winand)
 if(MSVC)
     set_property(TARGET winand PROPERTY MSVC_RUNTIME_LIBRARY
-        "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        "$<IF:$<CONFIG:Release>,MultiThreaded,$<IF:$<CONFIG:Debug>,MultiThreadedDebugDLL,MultiThreadedDLL>>")
 endif()
 
 target_include_directories(winand PRIVATE
@@ -35,6 +35,7 @@ target_include_directories(winand PRIVATE
 
 target_link_libraries(winand PRIVATE
     winand_common_static
+    winand_guest_instruction_translation
     advapi32
     bcrypt
     shell32

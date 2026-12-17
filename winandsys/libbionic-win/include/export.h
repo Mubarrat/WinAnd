@@ -7,10 +7,13 @@
 
     #if defined(LIBBIONIC_WIN_BUILDING_DLL)
         #define BIONIC_API __declspec(dllexport) BIONIC_CALL
+        #define BIONIC_MS_ABI_API __declspec(dllexport) __attribute__((ms_abi))
     #else
         #define BIONIC_API __declspec(dllimport) BIONIC_CALL
+        #define BIONIC_MS_ABI_API __declspec(dllimport) __attribute__((ms_abi))
     #endif
 #else
     #define BIONIC_CALL
     #define BIONIC_API
+    #define BIONIC_MS_ABI_API
 #endif

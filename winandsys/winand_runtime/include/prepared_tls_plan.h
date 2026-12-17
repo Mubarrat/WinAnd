@@ -16,8 +16,10 @@ struct PackedTlsPlan {
     std::vector<uint64_t> syscall_sites;
 };
 
-// Validates WATLS002/WATLS003 framing and hashes, decodes fixed-width records,
-// and binds the plan to the optional same-size syscall-translated ELF image.
+// Validates policy-checked WATLS005 framing and hashes, decodes
+// fixed-width records, and binds the plan to the optional same-size
+// syscall-translated ELF image. Legacy WATLS plans are rejected because they
+// do not bind the documented GuestThreadState lookup helper.
 PackedTlsPlan ParsePackedTlsPlan(std::span<const char> plan,
                                  std::span<const char> original,
                                  std::optional<std::span<const char>> translated_syscall_image = std::nullopt,

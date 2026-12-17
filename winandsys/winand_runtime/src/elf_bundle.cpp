@@ -14,10 +14,10 @@ namespace winand::elf {
 namespace {
 
 constexpr char kMagic[4] = {'W', 'F', 'B', '1'};
-// v3 appends per-image shadow-PC thunk sites to the manifest record;
-// v2 bundles remain readable (empty thunk list).
-constexpr std::uint32_t kFormatVersion = 3;
-constexpr std::uint32_t kMinReadableVersion = 2;
+// v3 appends shadow-PC thunk sites; v4 removes Windows TLS-vector fixups;
+// v5 binds generated guest-state thunks through the documented TLS API.
+constexpr std::uint32_t kFormatVersion = 5;
+constexpr std::uint32_t kMinReadableVersion = 5;
 constexpr std::uint32_t kHeaderSize = 128;
 constexpr std::uint64_t kAlignment = 64 * 1024;
 
@@ -432,6 +432,16 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
                 SnapshotFixup fixup;
                 fixup.offset = m.U64();
                 fixup.kind = static_cast<SnapshotFixupKind>(m.U32());
+                switch (fixup.kind) {
+                case SnapshotFixupKind::kHostFunction:
+                case SnapshotFixupKind::kTlsLookup:
+                case SnapshotFixupKind::kDispatcher:
+                case SnapshotFixupKind::kGuestPointer:
+                case SnapshotFixupKind::kTlsModule:
+                    break;
+                default:
+                    throw std::runtime_error("Unsupported framework bundle fixup kind");
+                }
                 fixup.aux = m.U32();
                 fixup.extra = m.U64();
                 image.capture.fixups.push_back(fixup);
@@ -467,15 +477,13 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
             const auto import_count = m.U32();
             for (std::uint32_t s2 = 0; s2 < import_count; ++s2)
                 image.capture.import_names.push_back(m.Str());
-            if (version >= 3) {
-                const auto thunk_count = m.U32();
-                for (std::uint32_t s2 = 0; s2 < thunk_count; ++s2) {
-                    SnapshotCapture::ThunkSite thunk;
-                    thunk.site_offset = m.U64();
-                    thunk.thunk_offset = m.U64();
-                    thunk.thunk_size = m.U64();
-                    image.capture.thunk_sites.push_back(thunk);
-                }
+            const auto thunk_count = m.U32();
+            for (std::uint32_t s2 = 0; s2 < thunk_count; ++s2) {
+                SnapshotCapture::ThunkSite thunk;
+                thunk.site_offset = m.U64();
+                thunk.thunk_offset = m.U64();
+                thunk.thunk_size = m.U64();
+                image.capture.thunk_sites.push_back(thunk);
             }
             const auto payload_offset = m.U64();
             const auto payload_size = m.U64();

@@ -79,6 +79,16 @@ if(MSVC)
     install(FILES ${winand_release_crt_files}
         DESTINATION winandsys/bin
         CONFIGURATIONS Release)
+    if(WINAND_FETCH_AOSP_PREBUILTS)
+        install(FILES
+            "${CMAKE_CURRENT_BINARY_DIR}/system/framework-bundle.bin"
+            DESTINATION winandsys/system
+            CONFIGURATIONS Release)
+        install(FILES
+            "${CMAKE_CURRENT_BINARY_DIR}/system/etc/NOTICE.xml.gz"
+            DESTINATION winandsys/system/etc
+            CONFIGURATIONS Release)
+    endif()
     if(WINAND_ANGLE_PACKAGE_ROOT)
         install(FILES
             "${WINAND_ANGLE_PACKAGE_ROOT}/bin/libEGL.dll"

@@ -13,9 +13,8 @@ namespace winand::runtime {
 namespace {
 
 constexpr size_t kHeaderSize = 112;
-constexpr size_t kTlsRecordSizeV2 = 115;
-constexpr size_t kTlsRecordSizeV3 = 117;
-constexpr size_t kMaximumRecords = 256 * 1024 * 1024 / 64;
+constexpr size_t kTlsRecordSize = 309;
+constexpr size_t kMaximumRecords = 256 * 1024 * 1024 / kTlsRecordSize;
 
 uint32_t read_u32(std::span<const char> bytes, size_t offset) {
     uint32_t value{};
@@ -47,8 +46,8 @@ bool digest_matches(std::span<const char> plan, size_t offset,
 }
 
 std::vector<winand::elf::Image::PreparedTlsPatch> read_records(
-    std::span<const char> payload, size_t count, bool anchor_plan) {
-    const size_t record_size = anchor_plan ? kTlsRecordSizeV3 : kTlsRecordSizeV2;
+    std::span<const char> payload, size_t count) {
+    constexpr size_t record_size = kTlsRecordSize;
     if (count > payload.size() / record_size || count * record_size != payload.size())
         throw std::runtime_error("Invalid prepared TLS record payload size");
 
@@ -60,7 +59,8 @@ std::vector<winand::elf::Image::PreparedTlsPatch> read_records(
         const uint8_t is_fs = bytes[16];
         const uint8_t instruction_size = bytes[17];
         const uint8_t thunk_size = bytes[18];
-        if (is_fs > 1 || instruction_size < 5 || instruction_size > 15 || thunk_size > 64)
+        if (is_fs > 1 || instruction_size < 5 || instruction_size > 15 ||
+            thunk_size < sizeof(uintptr_t))
             throw std::runtime_error("Invalid prepared TLS template record");
 
         winand::elf::Image::PreparedTlsPatch patch{};
@@ -72,20 +72,29 @@ std::vector<winand::elf::Image::PreparedTlsPatch> read_records(
         patch.thunk_size = thunk_size;
         patch.index_offset = bytes[19];
         patch.slot_offset = bytes[20];
-        if (anchor_plan) {
-            const uint8_t anchor_flags = bytes[116];
-            patch.anchor = (anchor_flags & 0x01) != 0;
-            patch.segment_base = (anchor_flags & 0x02) != 0;
-            patch.anchor_offset = bytes[115];
-            if ((anchor_flags & ~0x03u) ||
-                (patch.anchor && !patch.anchor_offset) ||
-                (!patch.anchor && patch.anchor_offset) ||
-                (patch.segment_base && !patch.anchor))
-                throw std::runtime_error("Invalid prepared TLS anchor record");
-        }
+        const uint8_t record_flags = bytes[308];
+        patch.api_lookup = (record_flags & 0x01) != 0;
+        patch.segment_base = (record_flags & 0x02) != 0;
+        patch.helper_offset = bytes[307];
+        if ((record_flags & ~0x03u) ||
+            (patch.api_lookup && patch.helper_offset == 0) ||
+            (!patch.api_lookup && patch.helper_offset != 0) ||
+            (patch.segment_base && !patch.api_lookup) ||
+            bytes[19] != 0 || bytes[20] != 0)
+            throw std::runtime_error("Invalid prepared TLS API lookup record");
+        if (!patch.api_lookup)
+            throw std::runtime_error(
+                "Prepared TLS record does not resolve GuestThreadState through the Windows TLS API");
         std::memcpy(patch.expected.data(), bytes + 21, instruction_size);
         std::memcpy(patch.replacement.data(), bytes + 36, instruction_size);
         std::memcpy(patch.thunk.data(), bytes + 51, thunk_size);
+        if (patch.helper_offset > patch.thunk_size - sizeof(uintptr_t))
+            throw std::runtime_error("Prepared TLS API helper fixup is outside its thunk");
+        uintptr_t helper_placeholder = 1;
+        std::memcpy(&helper_placeholder, patch.thunk.data() + patch.helper_offset,
+                    sizeof(helper_placeholder));
+        if (helper_placeholder != 0)
+            throw std::runtime_error("Prepared TLS API helper placeholder is not zero");
         result.push_back(std::move(patch));
     }
     return result;
@@ -99,12 +108,12 @@ PackedTlsPlan ParsePackedTlsPlan(std::span<const char> plan,
                                  std::chrono::steady_clock::duration* hash_time) {
     if (plan.size() < kHeaderSize)
         throw std::runtime_error("Invalid packed guest TLS header");
-    const bool anchor_plan = std::memcmp(plan.data(), "WATLS003", 8) == 0;
-    const bool legacy_plan = std::memcmp(plan.data(), "WATLS002", 8) == 0;
-    if (!anchor_plan && !legacy_plan)
-        throw std::runtime_error("Invalid packed guest TLS header");
+    const bool policy_checked_plan = std::memcmp(plan.data(), "WATLS005", 8) == 0;
+    if (!policy_checked_plan)
+        throw std::runtime_error(
+            "Unsupported packed guest TLS plan; regenerate it with WATLS005");
 
-    const size_t record_size = anchor_plan ? kTlsRecordSizeV3 : kTlsRecordSizeV2;
+    const size_t record_size = kTlsRecordSize;
     const uint32_t record_count = read_u32(plan, 8);
     const uint32_t syscall_count = read_u32(plan, 12);
     if (record_count > kMaximumRecords || syscall_count > kMaximumRecords)
@@ -137,7 +146,7 @@ PackedTlsPlan ParsePackedTlsPlan(std::span<const char> plan,
     }
 
     PackedTlsPlan result;
-    result.patches = read_records(payload.first(records_size), record_count, anchor_plan);
+    result.patches = read_records(payload.first(records_size), record_count);
     result.syscall_sites.reserve(syscall_count);
     for (size_t index = 0; index < syscall_count; ++index)
         result.syscall_sites.push_back(read_u64_le(payload, records_size + index * sizeof(uint64_t)));

@@ -64,7 +64,7 @@ struct Fixture {
     std::array<char, 112 + RecordSize + 8> plan{};
 
     Fixture() {
-        std::memcpy(plan.data(), RecordSize == 117 ? "WATLS003" : "WATLS002", 8);
+        std::memcpy(plan.data(), RecordSize == 309 ? "WATLS005" : "WATLS002", 8);
         write_u32(plan, 8, 1);
         write_u32(plan, 12, 1);
         put_hash(plan, 16, original);
@@ -75,55 +75,74 @@ struct Fixture {
         write_u64(record, 8, 0x2000);
         record[16] = 1;
         record[17] = 6;
-        record[18] = 3;
-        record[19] = 1;
-        record[20] = 2;
+        record[18] = 32;
+        // WATLS005 records bind the documented API helper address.
+        record[19] = 0;
+        record[20] = 0;
         std::memcpy(record.data() + 21, original.data(), original.size());
         std::memcpy(record.data() + 36, translated.data(), translated.size());
-        record[51] = char(0x48);
-        record[52] = char(0x89);
-        record[53] = char(0xc0);
-        if constexpr (RecordSize == 117) {
-            record[115] = 9;
-            record[116] = 1;
+        std::fill(record.begin() + 51, record.begin() + 83, char(0x90));
+        if constexpr (RecordSize == 309) {
+            record[307] = 16;
+            record[308] = 1;
+            std::fill(record.begin() + 51 + 16, record.begin() + 51 + 16 + 8, 0);
         }
         write_u64(plan, 112 + RecordSize, 0x3000);
         put_hash(plan, 80, std::span<const char>(plan).subspan(112));
     }
 };
 
-void parses_anchor_plan_and_binds_translated_syscall_image() {
-    Fixture<117> fixture;
+void parses_api_plan_and_binds_translated_syscall_image() {
+    Fixture<309> fixture;
     const auto parsed = winand::runtime::ParsePackedTlsPlan(
         fixture.plan, fixture.original, fixture.translated);
-    require(parsed.patches.size() == 1 && parsed.patches[0].anchor);
-    require(parsed.patches[0].anchor_offset == 9 && parsed.patches[0].fs);
+    require(parsed.patches.size() == 1 && parsed.patches[0].api_lookup);
+    require(parsed.patches[0].helper_offset == 16 && parsed.patches[0].fs);
     require(parsed.fs_sites == std::vector<uint64_t>{0x1000});
     require(parsed.gs_sites.empty());
     require(parsed.syscall_sites == std::vector<uint64_t>{0x3000});
 }
 
-void parses_segment_base_anchor_flag() {
-    Fixture<117> fixture;
-    fixture.plan[112 + 116] = 0x03;
+void parses_segment_base_api_flag() {
+    Fixture<309> fixture;
+    fixture.plan[112 + 308] = 0x03;
     put_hash(fixture.plan, 80, std::span<const char>(fixture.plan).subspan(112));
     const auto parsed = winand::runtime::ParsePackedTlsPlan(
         fixture.plan, fixture.original, fixture.translated);
-    require(parsed.patches.size() == 1 && parsed.patches[0].anchor &&
+    require(parsed.patches.size() == 1 && parsed.patches[0].api_lookup &&
             parsed.patches[0].segment_base && parsed.patches[0].fs);
 }
 
-void parses_legacy_tls_record_without_anchor_fields() {
+void rejects_legacy_tls_record_without_api_lookup() {
     Fixture<115> fixture;
-    const auto parsed = winand::runtime::ParsePackedTlsPlan(
-        fixture.plan, fixture.original, fixture.translated);
-    require(parsed.patches.size() == 1 && !parsed.patches[0].anchor);
-    require(parsed.patches[0].anchor_offset == 0 && parsed.patches[0].address == 0x1000);
-    require(parsed.syscall_sites == std::vector<uint64_t>{0x3000});
+    require_rejected([&] {
+        (void)winand::runtime::ParsePackedTlsPlan(
+            fixture.plan, fixture.original, fixture.translated);
+    });
 }
 
-void rejects_stale_hashes_truncated_payload_and_malformed_anchor_records() {
-    Fixture<117> fixture;
+void rejects_pre_policy_watls004_plan() {
+    Fixture<309> fixture;
+    std::memcpy(fixture.plan.data(), "WATLS004", 8);
+    require_rejected([&] {
+        (void)winand::runtime::ParsePackedTlsPlan(
+            fixture.plan, fixture.original, fixture.translated);
+    });
+}
+
+void rejects_records_without_api_lookup() {
+    Fixture<309> fixture;
+    fixture.plan[112 + 307] = 0;
+    fixture.plan[112 + 308] = 0;
+    put_hash(fixture.plan, 80, std::span<const char>(fixture.plan).subspan(112));
+    require_rejected([&] {
+        (void)winand::runtime::ParsePackedTlsPlan(
+            fixture.plan, fixture.original, fixture.translated);
+    });
+}
+
+void rejects_stale_hashes_truncated_payload_and_malformed_lookup_records() {
+    Fixture<309> fixture;
     auto stale_source = fixture.plan;
     stale_source[16] ^= 1;
     require_rejected([&] {
@@ -144,25 +163,25 @@ void rejects_stale_hashes_truncated_payload_and_malformed_anchor_records() {
                                                    fixture.translated);
     });
 
-    auto invalid_anchor = fixture.plan;
-    invalid_anchor[112 + 116] = 0x80;
-    put_hash(invalid_anchor, 80, std::span<const char>(invalid_anchor).subspan(112));
+    auto invalid_flags = fixture.plan;
+    invalid_flags[112 + 308] = 0x80;
+    put_hash(invalid_flags, 80, std::span<const char>(invalid_flags).subspan(112));
     require_rejected([&] {
-        (void)winand::runtime::ParsePackedTlsPlan(invalid_anchor, fixture.original,
+        (void)winand::runtime::ParsePackedTlsPlan(invalid_flags, fixture.original,
                                                    fixture.translated);
     });
 
-    auto invalid_thunk_size = fixture.plan;
-    invalid_thunk_size[112 + 18] = 65;
-    put_hash(invalid_thunk_size, 80, std::span<const char>(invalid_thunk_size).subspan(112));
+    auto invalid_helper_offset = fixture.plan;
+    invalid_helper_offset[112 + 307] = 250;
+    put_hash(invalid_helper_offset, 80, std::span<const char>(invalid_helper_offset).subspan(112));
     require_rejected([&] {
-        (void)winand::runtime::ParsePackedTlsPlan(invalid_thunk_size, fixture.original,
+        (void)winand::runtime::ParsePackedTlsPlan(invalid_helper_offset, fixture.original,
                                                    fixture.translated);
     });
 }
 
 void rejects_missing_or_unexpected_translated_syscall_images() {
-    Fixture<117> fixture;
+    Fixture<309> fixture;
     require_rejected([&] {
         (void)winand::runtime::ParsePackedTlsPlan(fixture.plan, fixture.original);
     });
@@ -185,10 +204,12 @@ void rejects_missing_or_unexpected_translated_syscall_images() {
 
 int main() {
     try {
-        parses_anchor_plan_and_binds_translated_syscall_image();
-        parses_segment_base_anchor_flag();
-        parses_legacy_tls_record_without_anchor_fields();
-        rejects_stale_hashes_truncated_payload_and_malformed_anchor_records();
+        parses_api_plan_and_binds_translated_syscall_image();
+        parses_segment_base_api_flag();
+        rejects_legacy_tls_record_without_api_lookup();
+        rejects_pre_policy_watls004_plan();
+        rejects_records_without_api_lookup();
+        rejects_stale_hashes_truncated_payload_and_malformed_lookup_records();
         rejects_missing_or_unexpected_translated_syscall_images();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "unexpected parser exception: %s\n", error.what());

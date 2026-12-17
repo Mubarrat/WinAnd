@@ -52,6 +52,7 @@ include(WinAndDefaults)
 
 option(WINAND_BUILD_DEVTOOLS "Build the optional Developer Tools executable" ON)
 
+add_subdirectory(cw32)
 add_subdirectory(common)
 add_subdirectory(winand)
 add_subdirectory(winandsys)

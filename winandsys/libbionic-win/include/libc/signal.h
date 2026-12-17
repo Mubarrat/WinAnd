@@ -14,6 +14,8 @@ union bionic_sigval {
 };
 
 #define BIONIC_SIGSEGV 11
+#define BIONIC_SIGTRAP 5
+#define BIONIC_TRAP_BRKPT 1
 #define BIONIC_SIG_BLOCK 0
 #define BIONIC_SIG_UNBLOCK 1
 #define BIONIC_SIG_SETMASK 2

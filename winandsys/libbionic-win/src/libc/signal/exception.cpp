@@ -166,24 +166,44 @@ int raise_software_signal(const bionic_siginfo_t& info) {
 LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     const auto& record = *exception->ExceptionRecord;
     auto& context = *exception->ContextRecord;
-    if (handling || (blocked & bit(BIONIC_SIGSEGV)) || record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
-        record.NumberParameters < 2 || (record.ExceptionFlags & EXCEPTION_NONCONTINUABLE) ||
-        !winand_is_guest_code(context.Rip)) return EXCEPTION_CONTINUE_SEARCH;
+    const bool breakpoint = record.ExceptionCode == EXCEPTION_BREAKPOINT;
+    const bool access_violation = record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION;
+    const int signal = breakpoint ? BIONIC_SIGTRAP : BIONIC_SIGSEGV;
+    if (handling || (blocked & bit(signal)) || (!breakpoint && !access_violation) ||
+        (access_violation && (record.NumberParameters < 2 ||
+         (record.ExceptionFlags & EXCEPTION_NONCONTINUABLE))))
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    uintptr_t guest_breakpoint_pc = 0;
+    if (breakpoint) {
+        if (!record.ExceptionAddress || !winand_guest_pc_for_shadow(
+                reinterpret_cast<uintptr_t>(record.ExceptionAddress),
+                &guest_breakpoint_pc, nullptr))
+            return EXCEPTION_CONTINUE_SEARCH;
+    } else if (!winand_is_guest_code(context.Rip)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
 
     bionic_sigaction action{};
     {
         std::unique_lock lock(action_mutex, std::try_to_lock);
         if (!lock) return EXCEPTION_CONTINUE_SEARCH;
-        action = actions[BIONIC_SIGSEGV];
-        if (reinterpret_cast<uintptr_t>(action.sa_handler) <= 1) return EXCEPTION_CONTINUE_SEARCH;
-        if (static_cast<unsigned>(action.sa_flags) & BIONIC_SA_RESETHAND) actions[BIONIC_SIGSEGV] = {};
+        action = actions[signal];
+        const auto handler = reinterpret_cast<uintptr_t>(action.sa_handler);
+        if (handler == 1 && breakpoint) return EXCEPTION_CONTINUE_EXECUTION;
+        if (handler <= 1) return EXCEPTION_CONTINUE_SEARCH;
+        if (static_cast<unsigned>(action.sa_flags) & BIONIC_SA_RESETHAND)
+            actions[signal] = {};
     }
 
-    const auto address = record.ExceptionInformation[1];
+    const auto address = breakpoint ? guest_breakpoint_pc
+                                    : record.ExceptionInformation[1];
     MEMORY_BASIC_INFORMATION region{};
-    const bool mapped = VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) &&
-        region.State == MEM_COMMIT;
-    bionic_siginfo_t info{BIONIC_SIGSEGV, 0, mapped ? 2 : 1, 0,
+    const bool mapped = breakpoint ||
+        (VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) &&
+         region.State == MEM_COMMIT);
+    bionic_siginfo_t info{signal, 0,
+        breakpoint ? BIONIC_TRAP_BRKPT : (mapped ? 2 : 1), 0,
         reinterpret_cast<void*>(address), {}};
     bionic_ucontext_t guest{};
     guest.uc_stack = current_alt_stack();
@@ -199,30 +219,60 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     };
     for (size_t index = 0; index <= REG_RIP; ++index)
         registers[index] = static_cast<int64_t>(*native[index]);
-    if (translated_rip) registers[REG_RIP] = static_cast<int64_t>(guest_rip);
+    if (breakpoint)
+        registers[REG_RIP] = static_cast<int64_t>(guest_breakpoint_pc);
+    else if (translated_rip)
+        registers[REG_RIP] = static_cast<int64_t>(guest_rip);
     registers[REG_EFL] = context.EFlags;
     registers[REG_CSGSFS] = context.SegCs | (uint64_t{context.SegGs} << 16) |
         (uint64_t{context.SegFs} << 32) | (uint64_t{context.SegSs} << 48);
-    registers[REG_ERR] = (mapped ? 1 : 0) | 4;
-    if (record.ExceptionInformation[0] == 1) registers[REG_ERR] |= 2;
-    if (record.ExceptionInformation[0] == 8) registers[REG_ERR] |= 16;
-    registers[REG_TRAPNO] = 14;
-    registers[REG_CR2] = static_cast<int64_t>(address);
+    if (breakpoint) {
+        registers[REG_ERR] = 0;
+        registers[REG_TRAPNO] = 3;
+        registers[REG_CR2] = 0;
+    } else {
+        registers[REG_ERR] = (mapped ? 1 : 0) | 4;
+        if (record.ExceptionInformation[0] == 1) registers[REG_ERR] |= 2;
+        if (record.ExceptionInformation[0] == 8) registers[REG_ERR] |= 16;
+        registers[REG_TRAPNO] = 14;
+        registers[REG_CR2] = static_cast<int64_t>(address);
+    }
 
     handling = true;
-    call_action(BIONIC_SIGSEGV, action, info, &guest);
+    call_action(signal, action, info, &guest);
     handling = false;
 
     // An unchanged guest PC means resume the precise translated instruction
     // that faulted. Redirecting to an arbitrary guest PC requires the WUGE
     // dispatcher and cannot be implemented by copying a source address into
     // Windows RIP.
-    if (translated_rip && registers[REG_RIP] != static_cast<int64_t>(guest_rip))
+    if (breakpoint) {
+        const auto next_guest_pc = guest_breakpoint_pc + 1;
+        if (registers[REG_RIP] != static_cast<int64_t>(guest_breakpoint_pc) &&
+            (guest_breakpoint_pc == UINTPTR_MAX ||
+             registers[REG_RIP] != static_cast<int64_t>(next_guest_pc)))
+            return EXCEPTION_CONTINUE_SEARCH;
+    } else if (translated_rip &&
+               registers[REG_RIP] != static_cast<int64_t>(guest_rip)) {
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    uintptr_t resume_rip = host_rip;
+    if (breakpoint) {
+        const auto breakpoint_rip = reinterpret_cast<uintptr_t>(record.ExceptionAddress);
+        if (host_rip == breakpoint_rip) {
+            if (breakpoint_rip == UINTPTR_MAX) return EXCEPTION_CONTINUE_SEARCH;
+            resume_rip = breakpoint_rip + 1;
+        } else if (breakpoint_rip == UINTPTR_MAX ||
+                   host_rip != breakpoint_rip + 1) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    }
 
     for (size_t index = 0; index <= REG_RIP; ++index)
         *native[index] = static_cast<DWORD64>(registers[index]);
-    if (translated_rip) context.Rip = host_rip;
+    if (breakpoint) context.Rip = resume_rip;
+    else if (translated_rip) context.Rip = host_rip;
     context.EFlags = static_cast<DWORD>(registers[REG_EFL]);
     return EXCEPTION_CONTINUE_EXECUTION;
 }
@@ -245,7 +295,7 @@ int sigaction(int signal, const bionic_sigaction* action, bionic_sigaction* old_
         return -1;
     }
     std::lock_guard lock(action_mutex);
-    if (signal == BIONIC_SIGSEGV && action &&
+    if ((signal == BIONIC_SIGSEGV || signal == BIONIC_SIGTRAP) && action &&
         reinterpret_cast<uintptr_t>(action->sa_handler) > 1 && !registration.handle) {
         registration.handle = AddVectoredExceptionHandler(1, dispatch_fault);
         if (!registration.handle) {

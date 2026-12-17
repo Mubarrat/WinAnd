@@ -32,8 +32,8 @@ struct SegmentMemoryAccess {
     uint8_t displacement_size;
     uint8_t segment_prefix_offset;
     uint8_t address_width_bits = 64;
-    // Register operands for the common MOV r64/r32 <-> segment:[effective-address]
-    // form. 0xff means that the corresponding register is absent.
+    // Register operands for supported MOV/MOVZX segment-memory forms. 0xff
+    // means that the corresponding register is absent.
     uint8_t base_register = 0xff;
     uint8_t index_register = 0xff;
     uint8_t scale = 1;
@@ -41,6 +41,8 @@ struct SegmentMemoryAccess {
     uint8_t data_register = 0xff;
     uint16_t data_register_size_bits = 0;
     bool plain_move = false;
+    bool zero_extend_load = false;
+    bool locked_compare_exchange = false;
 };
 
 struct PcRelativeReference {
@@ -57,6 +59,9 @@ struct DecodedInstruction {
     uint8_t length = 0;
     std::array<uint8_t, kMaximumLength> bytes{};
     bool is_syscall = false;
+    bool is_software_interrupt = false;
+    // SYSENTER/SYSEXIT/SYSRET must never fall through to the Windows host.
+    bool is_guest_system_transition = false;
     bool is_ud2 = false;
     bool is_call = false;
     bool is_conditional_branch = false;
@@ -66,6 +71,12 @@ struct DecodedInstruction {
     // Instructions that read or change the host FS/GS base directly must not
     // pass through as ordinary guest code on Windows.
     bool is_segment_base_instruction = false;
+    // Explicit FS/GS selector operands (MOV/PUSH/POP/LFS/LGS) are not guest
+    // base operations and must never execute against the Windows host state.
+    bool is_host_segment_selector_access = false;
+    // FS/GS override prefix is present but no decoded memory operand consumes
+    // it, so x86 ignores the prefix and the original instruction is equivalent.
+    bool has_ignored_fs_gs_override = false;
     GuestSegmentBaseOperation segment_base_operation = GuestSegmentBaseOperation::none;
     uint8_t segment_base_register = 0;
     uint8_t segment_base_width = 0;

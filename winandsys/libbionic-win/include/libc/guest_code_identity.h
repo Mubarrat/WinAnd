@@ -34,9 +34,11 @@ BIONIC_API int winand_guest_jit_query(const void* code, size_t length,
 // when building the dispatch entry. A mismatch (including republishing the
 // same address with a new generation) fails with -1 and sets errno. Invalidation
 // waits for acquired leases to drain and prevents new leases while it changes
-// publication state. Every dispatcher that may enter generated code must hold
-// the lease for the entire execution interval; direct calls that bypass this
-// API are not protected.
+// publication state. The leased range must lie within the translated
+// instruction prefix; an associated literal-data tail can be queried for its
+// identity but cannot be entered through a lease. Every dispatcher that may
+// enter generated code must hold the lease for the entire execution interval;
+// direct calls that bypass this API are not protected.
 // Entered leases are thread-affine and must be released on their acquiring
 // thread after nested WUGE entries return in LIFO order. A wrong-thread or
 // out-of-order release of an entered lease leaves it active; a dormant lease

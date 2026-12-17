@@ -114,13 +114,19 @@ The native C++ preparer writes packed binary syscall, FS/GS TLS, and
 BoringCrypto plans. There is no JSON plan fallback. Fused
 `mov eax, imm32; syscall` sites use direct-call bridges; standalone syscall
 sites keep the `ud2` VEH path. Guest `%fs` accesses use prepared thunks backed
-by per-thread guest state; Windows FS is never rebound for guest TLS. `%gs`
-guest accesses use prepared thunks while Windows GS remains the TEB base.
-Staging also captures the framework library
-graph into a canonical `framework-bundle.bin` snapshot (post-relocation,
-pre-initializer images at fixed guest arena bases with a recorded fixup
-table); launch memory-maps and restores it instead of re-running
-relocation/translation, with automatic pristine fallback on any mismatch.
+by per-thread guest state through the documented Windows TLS API; Windows FS
+is never rebound for guest TLS. `%gs` guest accesses use prepared thunks while
+Windows GS remains the TEB base. Packed TLS plans use WATLS005 and bind the
+API helper at load time.
+AOSP staging validates the pinned image and preparation generation, then
+extracts the distributed canonical `framework-bundle.bin` snapshot from
+`winandsys/prebuilt/` (post-relocation, pre-initializer images at fixed guest
+arena bases with a recorded fixup table). Normal builds do not recapture it.
+The distributed candidate is currently WFB1 v4; the in-progress runtime
+accepts WFB1 v5 only, so the archive must be regenerated before that runtime
+can use it.
+Launch memory-maps and restores it instead of re-running relocation or
+translation, with automatic pristine fallback on any source mismatch.
 AOSP libc/libm are provided by `libbionic-win.dll`
 and are not loaded as guest ELF files. See the
 [native translation design](docs/design/1-AOT-Translation.md) for limits and
@@ -144,7 +150,9 @@ forms, including shared dynamic/AOT guest-state thunks for the four x86-64
 FS/GS base instructions, and rejects unsupported instructions. Bionic VFS
 file writes and truncations invalidate published code for matching mapped
 objects before mutation and reject writes while an execution lease is active.
-Host writes outside WinAnd and other mutation paths remain unobserved. The
+Shared disk/memfd aliases use file identity, and shared ashmem aliases use a
+per-object WinAnd identity. Host writes outside WinAnd and other mutation
+paths remain unobserved. The
 custom static ELF loader, general entrypoint dispatch, complete alias write
 tracking, runtime metadata integration, and safe reclamation are incomplete.
 The experimental ART `CommitCode` detour has been removed because it did not

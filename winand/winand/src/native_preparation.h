@@ -1,10 +1,20 @@
 #pragma once
 
 #include <span>
+#include <cstdint>
+#include <filesystem>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace winand::cli {
+using ElfFunctionRanges = std::vector<std::pair<uint64_t, uint64_t>>;
+
+ElfFunctionRanges ReadElfFunctionRanges(std::wstring_view llvm_objdump,
+                                         const std::filesystem::path& elf);
+bool IsAddressInElfFunctionRange(const ElfFunctionRanges& ranges, uint64_t address);
+
 struct PreparedSyscalls {
     std::vector<char> executable;
     std::vector<char> plan;
@@ -17,8 +27,8 @@ struct AppBundleLibrary {
     std::string name;                 // staged file name, e.g. libfoo.so
     std::vector<char> image;          // original ELF bytes
     std::vector<char> tls_plan;       // .winand-tls.bin contents
-    std::vector<char> syscall_plan;   // .winand-syscalls.bin (may be empty)
-    std::vector<char> syscall_image;  // .winand-syscalls.elf (may be empty)
+    std::vector<char> syscall_plan;   // .winand-syscalls.bin coverage record
+    std::vector<char> syscall_image;  // .winand-syscalls.elf when sites were rewritten
 };
 
 // Implicitly captures an app bundle during package build using the

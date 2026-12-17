@@ -18,10 +18,9 @@ using SnapshotFixupKind = Image::SnapshotFixupKind;
 // ELF images after relocation and prepared patching, taken before any
 // initializer runs. Images areassigned canonical 64 KiB-aligned offsets in
 // a single guest virtual arena; a restore that lands at the canonical base
-// needs no guest-to-guest relocation work. Process-local values (host
-// import addresses, TLS index/slot displacements, fused-syscall dispatcher
-// address, TLS module IDs, VEH trap registrations) are rebound at restore
-// from the recorded fixup table.
+// needs no guest-to-guest relocation work. Process-local values (host import
+// addresses, GuestThreadState anchor displacements, fused-syscall dispatcher
+// addresses, and TLS module IDs) are rebound at restore from the fixup table.
 inline constexpr std::uint64_t kBundleCanonicalBase = 0x00000200'00000000ULL;
 // App bundle arena is disjoint from and above the framework arena.
 inline constexpr std::uint64_t kAppBundleCanonicalBase = 0x00000210'00000000ULL;

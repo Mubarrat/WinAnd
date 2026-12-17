@@ -255,7 +255,8 @@ void AppendExpandedPackages(const std::filesystem::path& executable, std::span<c
             auto tls_plan = PrepareApkTls(data);
             add(".winand-tls.bin", tls_plan);
             if (!artifacts.plan.empty()) {
-                add(".winand-syscalls.elf", artifacts.executable);
+                if (!std::ranges::equal(artifacts.executable, data))
+                    add(".winand-syscalls.elf", artifacts.executable);
                 add(".winand-syscalls.bin", artifacts.plan);
             }
             bundle_libraries.push_back({std::string(library),

@@ -1,4 +1,5 @@
 #include "prepared_syscall_plan.h"
+#include "winand/guest_syscall_instruction.h"
 
 #include <Windows.h>
 #include <algorithm>
@@ -15,6 +16,7 @@ namespace {
 constexpr size_t kHeaderSize = 120;
 constexpr size_t kRecordSize = 24;
 constexpr uint32_t kMaximumRecordCount = 1'000'000;
+constexpr uint32_t kCoverageVerified = 1u << 1;
 
 uint32_t read_u32(std::span<const char> bytes, size_t offset) {
     uint32_t value{};
@@ -44,20 +46,93 @@ bool digest_matches(std::span<const char> plan, size_t offset,
     return std::memcmp(plan.data() + offset, digest.data(), digest.size()) == 0;
 }
 
+uint64_t read_elf_field(std::span<const char> image, size_t offset, size_t width) {
+    if (offset > image.size() || width > image.size() - offset || width > 8)
+        throw std::runtime_error("Truncated ELF program header in syscall coverage scan");
+    uint64_t value = 0;
+    for (size_t index = 0; index < width; ++index)
+        value |= static_cast<uint64_t>(static_cast<unsigned char>(image[offset + index])) <<
+                 (index * 8);
+    return value;
+}
+
 } // namespace
+
+void ValidatePreparedSyscallRecords(
+    std::span<const char> original, std::span<const uint64_t> sites,
+    std::span<const winand::elf::Image::FusedSyscallSite> fused) {
+    const auto program_header_offset = read_elf_field(original, 32, 8);
+    const auto entry_size = read_elf_field(original, 54, 2);
+    const auto entry_count = read_elf_field(original, 56, 2);
+    if (entry_size != 56 || program_header_offset > original.size() ||
+        entry_count > (original.size() - program_header_offset) / entry_size)
+        throw std::runtime_error("Invalid ELF program headers for syscall coverage");
+
+    std::vector<uint64_t> expected(sites.begin(), sites.end());
+    expected.reserve(expected.size() + fused.size());
+    for (const auto& site : fused) {
+        if (site.address > UINT64_MAX - 5)
+            throw std::runtime_error("Fused guest syscall address overflow");
+        expected.push_back(site.address + 5);
+    }
+    std::ranges::sort(expected);
+    if (std::adjacent_find(expected.begin(), expected.end()) != expected.end())
+        throw std::runtime_error("Duplicate prepared guest syscall address");
+
+    const auto executable_file_offset = [&](uint64_t address, uint64_t length) {
+        for (uint64_t index = 0; index < entry_count; ++index) {
+            const auto header = static_cast<size_t>(program_header_offset + index * entry_size);
+            if (read_elf_field(original, header, 4) != 1 ||
+                !(read_elf_field(original, header + 4, 4) & 1)) continue;
+            const auto file_offset = read_elf_field(original, header + 8, 8);
+            const auto virtual_address = read_elf_field(original, header + 16, 8);
+            const auto file_size = read_elf_field(original, header + 32, 8);
+            if (address < virtual_address) continue;
+            const auto relative = address - virtual_address;
+            if (relative <= file_size && length <= file_size - relative &&
+                file_offset <= original.size() && relative <= original.size() - file_offset &&
+                length <= original.size() - file_offset - relative)
+                return file_offset + relative;
+        }
+        throw std::runtime_error("Prepared syscall site is outside executable ELF bytes");
+    };
+
+    // Completeness comes from the preparation-time disassembler's recorded
+    // coverage bit, bound to the exact source ELF digest. Runtime validates
+    // every declared site against executable bytes; scanning every byte for
+    // 0f 05 here would mistake immediates and embedded literals for opcodes.
+    for (const auto address : sites) {
+        const auto offset = executable_file_offset(address, 2);
+        if (original[static_cast<size_t>(offset)] != '\x0f' ||
+            original[static_cast<size_t>(offset + 1)] != '\x05')
+            throw std::runtime_error("Prepared standalone syscall record does not match executable bytes");
+    }
+    for (const auto& site : fused) {
+        const auto offset = executable_file_offset(site.address, 7);
+        if (original[static_cast<size_t>(offset)] != '\xb8' ||
+            read_elf_field(original, static_cast<size_t>(offset + 1), 4) != site.number ||
+            original[static_cast<size_t>(offset + 5)] != '\x0f' ||
+            original[static_cast<size_t>(offset + 6)] != '\x05')
+            throw std::runtime_error("Prepared fused syscall record does not match executable bytes");
+    }
+}
 
 PreparedSyscallPlan ParsePreparedSyscallPlan(
     std::span<const char> plan, std::span<const char> original,
     std::optional<std::span<const char>> translated,
     std::span<const uint64_t> expected_sites) {
-    if (plan.size() < kHeaderSize || std::memcmp(plan.data(), "WASYSP01", 8) != 0)
+    if (plan.size() < kHeaderSize || std::memcmp(plan.data(),
+            winand::guest::kPreparedSyscallPlanMagic.data(),
+            winand::guest::kPreparedSyscallPlanMagic.size()) != 0)
         throw std::runtime_error("Invalid prepared guest syscall binary plan");
 
     const auto version = read_u32(plan, 8);
     const auto flags = read_u32(plan, 12);
     const auto standalone_count = read_u32(plan, 16);
     const auto fused_count = read_u32(plan, 20);
-    if (version != 1 || (flags & ~1u) || standalone_count > kMaximumRecordCount ||
+    if (version != winand::guest::kPreparedSyscallPlanVersion ||
+        (flags & ~(1u | kCoverageVerified)) ||
+        !(flags & kCoverageVerified) || standalone_count > kMaximumRecordCount ||
         fused_count > kMaximumRecordCount)
         throw std::runtime_error("Invalid prepared guest syscall binary plan counts");
 

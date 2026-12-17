@@ -13,16 +13,15 @@ FS/GS/syscall patching, before any `DT_INIT_ARRAY` initializer runs — into a
 single verifiable bundle file. At launch the bundle is memory-mapped, its
 manifest and per-image payloads are SHA-256 verified, and images are restored
 at deterministic canonical arena bases. Process-local values (host import
-addresses, Windows TLS index/slot displacements, the fused-syscall
-dispatcher address, TLS module IDs, VEH trap registrations) are rebound from
-a recorded fixup table; everything else is byte-identical to the captured
-post-relocation image.
+addresses, GuestThreadState API helper addresses, the fused-syscall dispatcher
+address, and TLS module IDs) are rebound from a recorded fixup table;
+everything else is byte-identical to the captured post-relocation image.
 
 Two bundles exist:
 
 | Bundle | Where it lives | Built when | Contents |
 | --- | --- | --- | --- |
-| `framework-bundle.bin` | staged system tree (`system/framework-bundle.bin`) | AOSP staging (`aosp_prebuilts` target) | ART + framework library graph (253 images at the time of writing) |
+| `framework-bundle.bin` | staged system tree (`system/framework-bundle.bin`) | extracted from the distributed bundle in `winandsys/prebuilt/` after AOSP image provenance validation | ART + framework library graph (293 images for pinned Android 17 build `17087704`) |
 | app bundle (`WINANDAB` section) | host `.exe` overlay between the `WINANDEX` and `WINANDPK` footers | `winand app build` / `winand app install`, only if the package has `lib/x86_64/*.so` | The APK's native libraries |
 
 Pure Java/Kotlin APKs (no `lib/x86_64/*.so`) get no app bundle; the `.exe`
@@ -58,20 +57,19 @@ Recorded per image at capture and applied at restore:
 | Kind | Meaning |
 | --- | --- |
 | `kHostFunction` | 8-byte host or cross-image import address, re-resolved by symbol name (addend preserved) |
-| `kTlsIndex` | 4-byte Windows TLS index displacement in prepared FS/GS thunks, rebound from the live static TLS layout |
-| `kTlsSlot` | 4-byte Windows TLS slot displacement (plus the captured FS extra), rebound likewise |
+| `kTlsLookup` | 8-byte `winand_guest_thread_state_current` helper address, rebound at restore |
 | `kDispatcher` | 8-byte fused-syscall dispatcher address in the syscall bridge |
 | `kGuestPointer` | 8-byte absolute pointer into the same image (RELATIVE/RELR/internal-symbol/PLT-internal writes), adjusted by `restore_base - capture_base` |
 | `kTlsModule` | 8-byte `DTPMOD` module ID, adjusted by the bundle TLS delta |
 
 No absolute host pointers are baked into a bundle: every captured pointer to
-host code is a fixup slot. Windows `_tls_index` values are never frozen —
-only the layout *offsets* of the thunk fields are, and displacements are
-rebound per process from `winand_guest_gs_static_tls_layout()` /
-`winand_guest_fs_static_tls_layout()`, so no main-executable `_tls_index == 0`
-assumption is required.
+host code is a fixup slot. WFB1 version 5 bundles use the documented
+GuestThreadState lookup helper for translated guest FS/GS code. Older versions
+are rejected; regenerate staged framework bundles after upgrading because
+they can encode guest segment accesses through Windows static TLS vectors or
+the removed inline TEB anchor.
 
-## Bundle format (WFB1 version 2)
+## Bundle format (WFB1 version 5)
 
 64-byte-aligned header (128 bytes), manifest, then 64 KiB-aligned per-image
 payloads. The manifest is SHA-256 hashed into the header; payloads point into
@@ -97,14 +95,34 @@ Restoring is eager and ordered, by design:
 Any failure marks the bundle unusable and the caller falls back to pristine
 ELF loading; a partially restored image is never published.
 
-## Capture
+## Distributed framework bundle
+
+Normal builds do not capture the framework graph. They extract
+`winandsys/prebuilt/framework-bundle.bin.7z` and verify the archive hash,
+expanded bundle hash and size, pinned system image hash, prepared-generation
+key, and Android notice hash against `framework-bundle.manifest.cmake`. A system image or native preparation generation that does not
+match the bundle's Android 17 provenance fails staging; CMake does not create
+a machine-specific replacement. The source archive is 36 MB and expands to
+the 142 MB WFB1 bundle used at runtime. Its accompanying `NOTICE.xml.gz` is
+the license notice for the pinned AOSP image.
+
+The current archive in this checkout is WFB1 v4, while the runtime now accepts
+WFB1 v5 only. It must be regenerated from the matching staged Android image
+after the WATLS005 runtime is built before the distributed archive is usable.
+
+Regenerating the distributed bundle is a maintainer operation. The capture
+worker can create one from the exact pinned image and prepared libraries, but
+updating the distributed bundle also requires updating its manifest and notice
+file together. The normal build only installs the validated prebuilt bundle.
+
+## Application bundle capture
 
 Capture is driven by `WinAndCaptureBundleV1` in `winand_art_bridge.dll`,
 exposed through:
 
 - `winand_aot_worker.exe --capture-bundle <system> <framework-out>
-  [app-out <count> <libs...>]` — used by CMake staging to regenerate
-  `system/framework-bundle.bin` whenever the staged system refreshes.
+  [app-out <count> <libs...>]` — maintainer tool for producing a new
+  distributed framework snapshot; normal CMake staging does not call it.
 - `winand_native_prep.exe capture-bundle ...` — used by `winand app build`
   (which loads the bridge DLL dynamically to avoid a build cycle with the
   unwinder prepared-plan target). App capture runs in app-only mode
@@ -163,8 +181,9 @@ to cold loads.
   restore (capture records the in-segment phdr offset when present);
   affected images would fail CFI owner lookup and abort — none of the
   staged framework images have this shape today.
-- Capture must run on a machine with the staged system available; it is not
-  distributed as a prebuilt artifact beyond the staging output.
+- The distributed archive currently contains WFB1 v4, while the runtime
+  requires WFB1 v5. Staging correctly rejects it until the maintainer recaptures
+  and republishes the bundle from the matching prepared Android image.
 - The bundle is an integrity mechanism (SHA-256 of manifest, payloads, and
   original ELFs), not a signature: it detects corruption and staleness, it
   does not authenticate provenance.

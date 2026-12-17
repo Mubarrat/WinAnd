@@ -44,17 +44,16 @@ public:
     struct PreparedTlsPatch {
         uint64_t address, thunk_address;
         bool fs;
-        // WATLS003 anchor templates: resolve the guest base through the
-        // TEB-anchored GuestThreadState. anchor_offset marks the GS-absolute
-        // placeholder bound to 0x1480 + anchor_index*8 at load; index/slot
-        // offsets are unused (0) for anchor patches.
-        bool anchor = false;
+        // WATLS005 templates resolve GuestThreadState through the documented
+        // Windows TLS API. helper_offset marks the process-local absolute
+        // helper-address placeholder bound by the loader.
+        bool api_lookup = false;
         bool segment_base = false;
-        unsigned anchor_offset = 0;
+        unsigned helper_offset = 0;
         unsigned index_offset, slot_offset;
         std::array<unsigned char, 15> expected{};
         std::array<unsigned char, 15> replacement{};
-        std::array<unsigned char, 64> thunk{};
+        std::array<unsigned char, 256> thunk{};
         unsigned expected_size = 0;
         unsigned replacement_size = 0;
         unsigned thunk_size = 0;
@@ -69,9 +68,7 @@ public:
     // as fixups and rebound by Restore().
     enum class SnapshotFixupKind : std::uint32_t {
         kHostFunction = 1,  // 8-byte host import address (via resolver name in aux index)
-        kTlsIndex = 2,      // 4-byte Windows TLS index displacement field
-        kTlsSlot = 3,       // 4-byte Windows TLS slot displacement field
-        kTlsAnchor = 7,     // 4-byte TEB anchor displacement (0x1480+index*8)
+        kTlsLookup = 8,     // 8-byte GuestThreadState API helper address
         kDispatcher = 4,    // 8-byte fused-syscall dispatcher address
         kGuestPointer = 5,  // 8-byte absolute pointer into own image; delta-applied
         kTlsModule = 6,     // 8-byte DTPMOD module ID; delta-applied (aux = recorded ID)
@@ -80,7 +77,7 @@ public:
         std::uint64_t offset = 0;       // guest offset of the field
         SnapshotFixupKind kind = SnapshotFixupKind::kHostFunction;
         std::uint32_t aux = 0;          // symbol-table index for kHostFunction
-        std::uint64_t extra = 0;        // addend recorded for kTlsSlot
+        std::uint64_t extra = 0;        // import addend or TLS-module value
     };
     struct SnapshotSegment {
         std::uint64_t address = 0;      // guest vaddr offset within the image

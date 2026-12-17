@@ -30,6 +30,7 @@
 #include "libc/stdlib.h"
 #include "libc/tls.h"
 #include "winand/guest_code_translator.h"
+#include "winand/guest_segment_base_thunk.h"
 #include "winand/desktop_transport.hpp"
 #include "winand/dl_backend.h"
 #include "winand/runtime_namespace.h"
@@ -301,13 +302,10 @@ std::optional<winand::runtime::PackedTlsPlan> ReadPackedTls(const std::filesyste
     return result;
 }
 
-// The original file remains the source of the existing GS/FS plans and debug
-// mapping. Only the separately prepared image supplies executable bytes.
 winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
     const std::filesystem::path& path, const OriginalElf& source,
     std::optional<winand::PackageFile>& prepared, std::span<const char>& executable,
     std::vector<uint64_t>& sites, std::vector<winand::elf::Image::FusedSyscallSite>& fused) {
-    using Encoding = winand::elf::Image::SyscallEncoding;
     auto plan_path = path;
     plan_path += L".winand-syscalls.bin";
     auto image_path = path;
@@ -315,7 +313,8 @@ winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
     if (!std::filesystem::exists(plan_path)) {
         if (std::filesystem::exists(image_path))
             throw std::runtime_error("Prepared guest syscall image has no binary plan");
-        return Encoding::original;
+        throw std::runtime_error(
+            "Guest ELF has no syscall coverage plan; rerun native preparation");
     }
     const MappedPlan plan(plan_path);
     if (std::filesystem::exists(image_path)) prepared.emplace(image_path);
@@ -326,6 +325,7 @@ winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
     executable = prepared ? prepared->bytes() : source.bytes;
     sites = std::move(parsed.sites);
     fused = std::move(parsed.fused_sites);
+    winand::runtime::ValidatePreparedSyscallRecords(source.bytes, sites, fused);
     return parsed.encoding;
 }
 
@@ -382,9 +382,9 @@ std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
     std::vector<char> direct_executable;
     if (syscall_direct) {
         const auto end = MappedImageEnd(source_elf.bytes);
-        if (tls.size() > (UINT64_MAX - end) / 64)
+        if (tls.size() > (UINT64_MAX - end) / winand::guest::kGuestTlsThunkStride)
             throw std::runtime_error("Guest TLS thunk area overflows ELF");
-        const auto syscall_area = end + tls.size() * 64;
+        const auto syscall_area = end + tls.size() * winand::guest::kGuestTlsThunkStride;
         direct_executable = winand::elf::ProjectFusedSyscallCalls(
             source_elf.bytes, executable, fused, syscall_area);
     } else direct_executable.assign(executable.begin(), executable.end());
@@ -2268,8 +2268,8 @@ std::optional<PreparedAppOat> PrepareAppOat(
     identity.runtime_sha256 = winand::runtime::Sha256FileHex(art);
     identity.compiler_sha256 = winand::runtime::Sha256FileHex(compiler);
     identity.compiler_options = L"x86_64;speed;" + compiler_inputs.class_loader_context +
-        L";boot-image=x86_64/boot.art;winand-fs-tls=1;translator=3";
-    identity.translator_version = 3;
+        L";boot-image=x86_64/boot.art;winand-fs-tls=1;translator=5";
+    identity.translator_version = 5;
     const auto key = winand::runtime::ComputeAppOatCacheKey(identity);
     const auto expected_oat = [&] {
         return apk_paths.front().parent_path() / L"oat" / L"x86_64" /
@@ -2486,7 +2486,7 @@ public:
             const auto* tls = find(".winand-tls.bin");
             const auto* syscall = find(".winand-syscalls.bin");
             const auto* translated = find(".winand-syscalls.elf");
-            if (!tls || !!syscall != !!translated)
+            if (!tls || !syscall)
                 throw std::runtime_error("Missing embedded native plans. Rebuild the APK package.");
             if (syscall) {
                 constexpr std::wstring_view hex = L"0123456789abcdef";
@@ -2505,7 +2505,8 @@ public:
             Write(path.wstring() + L".winand-tls.bin", *tls);
             if (syscall) {
                 Write(path.wstring() + L".winand-syscalls.bin", *syscall);
-                Write(path.wstring() + L".winand-syscalls.elf", *translated);
+                if (translated)
+                    Write(path.wstring() + L".winand-syscalls.elf", *translated);
             }
             paths.push_back(path);
         }
@@ -2639,7 +2640,24 @@ AndroidPackageIdentity ReadAndroidPackageIdentity(const wchar_t* executable,
     return identity;
 }
 
+struct GuestJitTranslatorRegistration {
+    bool installed = false;
+
+    void Install() noexcept {
+        winand_guest_jit_set_translator(
+            winand::guest::TranslatePublishedGuestCodeToShadow);
+        installed = true;
+    }
+
+    ~GuestJitTranslatorRegistration() {
+        if (installed) winand_guest_jit_set_translator(nullptr);
+    }
+};
+
 struct ArtSession {
+    // Declared first so it is destroyed after the mapped ART/framework
+    // libraries and their code-cache teardown have completed.
+    GuestJitTranslatorRegistration jit_translator_registration;
     std::filesystem::path system;
     std::vector<std::filesystem::path> library_dirs;
     StartupAppLibraries app_libraries;
@@ -2687,10 +2705,6 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
         return Fail(error, capacity, L"Invalid ART bridge launch request.", ERROR_INVALID_PARAMETER);
     *session = nullptr;
     try {
-        // Install WUGE's dynamic-code publication translator before ART is
-        // loaded or any compiler thread can publish executable code.
-        winand_guest_jit_set_translator(
-            winand::guest::TranslatePublishedGuestCodeToShadow);
         auto runtime = std::make_unique<ArtSession>();
         runtime->system = std::filesystem::path(guest->runtime_folder).parent_path() / L"system";
         std::wstring app_config_error;
@@ -2869,14 +2883,23 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             auto& libraries = *runtime->libraries;
             libraries.SetHostExe(guest->host_exe);
             const auto optimization = winand::runtime::OptimizationFromAppConfig(*app_config);
-            // Background AOT generation interferes with debugger-attached
-            // sessions (and their teardown); downgrade the AOT default
-            // under a debugger unless explicitly configured. The JIT
-            // equivalent is applied at AppStartup construction below.
+            // Background optimization can interfere with debugger-attached
+            // sessions; apply the debugger policy before VM construction.
             const bool effective_aot = optimization.aot &&
                 (optimization.aot_explicit || !::IsDebuggerPresent());
-            bool effective_jit = optimization.jit &&
+            const bool effective_jit = optimization.jit &&
                 (optimization.jit_explicit || !::IsDebuggerPresent());
+            if (effective_jit) {
+                const auto message = L"ART JIT is not admitted: its code-cache entrypoints, "
+                    L"runtime metadata, invalidation, and reclamation are not integrated "
+                    L"with WUGE.";
+                RecordDiagnostic(L"art.jit.rejected_by_wuge", L"art.vm.startup",
+                    L"error", message);
+                return Fail(error, capacity, message, ERROR_NOT_SUPPORTED);
+            }
+            // Install WUGE's translator before ART and framework ELF images
+            // are mapped. It remains registered through session teardown.
+            runtime->jit_translator_registration.Install();
             std::optional<std::future<std::optional<PreparedAppOat>>> app_oat_preflight;
             std::exception_ptr app_library_extraction_failure;
             const auto app_library_extraction_started = std::chrono::steady_clock::now();
@@ -2936,11 +2959,6 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             const auto& image = libraries.Load(art, false);
             std::fprintf(stderr, "[WinAnd ART] ART ELF load: %llu ms\n",
                 static_cast<unsigned long long>(::GetTickCount64() - art_load_start));
-            if (effective_jit) {
-                throw std::runtime_error(
-                    "ART JIT is unavailable: WUGE's ART adapter does not yet integrate "
-                    "entry dispatch, runtime metadata, invalidation, and reclamation");
-            }
             RecordDiagnostic(L"art.initializers.completed", L"art.initialization", L"information",
                              L"ART ELF initializers returned", art.filename().wstring());
             auto* create = image.FindFunction("JNI_CreateJavaVM");

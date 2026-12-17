@@ -117,7 +117,9 @@ DWORD Wait(PROCESS_INFORMATION process) {
 
 std::string BuildElf(const fs::path &path, const fs::path &clang, const fs::path &linker, bool shared,
                      bool unsupported = false, bool nterp_boundary = false,
-                     bool segment_base = false) {
+                     bool segment_base = false, bool indirect_gs_call = false,
+                     bool software_interrupt = false,
+                     bool system_transition = false) {
     auto source = path;
     source.replace_extension(L".S");
     std::string assembly = R"(.text
@@ -127,6 +129,7 @@ BORINGSSL_bcm_text_start:
 .globl guest_code
 .type guest_code,@function
 guest_code:
+.cfi_startproc
 )";
     assembly += unsupported ? "mov %fs:(%rdi), %rax\n" : "mov %fs:0x28, %rax\n";
     if (segment_base)
@@ -135,29 +138,88 @@ guest_code:
 mov %gs:0x18, %r10
 syscall
 ret
+.cfi_endproc
 .size guest_code, .-guest_code
 .globl guest_fused_syscall
 .type guest_fused_syscall,@function
 guest_fused_syscall:
+.cfi_startproc
 movl $39, %eax
 syscall
 ret
+.cfi_endproc
 .size guest_fused_syscall, .-guest_fused_syscall
+.globl guest_call_parser
+.type guest_call_parser,@function
+guest_call_parser:
+.cfi_startproc
+callq guest_call_target
+ret
+.cfi_endproc
+.size guest_call_parser, .-guest_call_parser
+.globl guest_call_target
+.type guest_call_target,@function
+guest_call_target:
+.cfi_startproc
+ret
+.cfi_endproc
+.size guest_call_target, .-guest_call_target
+.globl guest_breakpoint
+.type guest_breakpoint,@function
+guest_breakpoint:
+.cfi_startproc
+int3
+ret
+.cfi_endproc
+.size guest_breakpoint, .-guest_breakpoint
 )";
     if (nterp_boundary)
         assembly += R"(.globl guest_nterp_boundary
 .type guest_nterp_boundary,@function
 guest_nterp_boundary:
+.cfi_startproc
 .byte 0x67, 0xf0, 0x65, 0x48, 0x8b, 0x04, 0x25, 0xe0, 0, 0, 0
+.byte 0x67, 0x65, 0xff, 0x34, 0x25, 0xe0, 0, 0, 0
+popq %rax
+ret
+.cfi_endproc
+.size guest_nterp_boundary, .-guest_nterp_boundary
+)";
+    if (indirect_gs_call)
+        assembly += R"(.globl guest_indirect_gs_call
+.type guest_indirect_gs_call,@function
+guest_indirect_gs_call:
+.cfi_startproc
 callq *%gs:0x1d8
 ret
-.size guest_nterp_boundary, .-guest_nterp_boundary
+.cfi_endproc
+.size guest_indirect_gs_call, .-guest_indirect_gs_call
+)";
+    if (software_interrupt)
+        assembly += R"(.globl guest_linux_int80
+.type guest_linux_int80,@function
+guest_linux_int80:
+.cfi_startproc
+int $0x80
+ret
+.cfi_endproc
+.size guest_linux_int80, .-guest_linux_int80
+)";
+    if (system_transition)
+        assembly += R"(.globl guest_sysenter
+.type guest_sysenter,@function
+guest_sysenter:
+.cfi_startproc
+sysenter
+ret
+.cfi_endproc
+.size guest_sysenter, .-guest_sysenter
 )";
     assembly += R"(.globl BORINGSSL_bcm_text_end
 .type BORINGSSL_bcm_text_end,@object
 BORINGSSL_bcm_text_end:
-.byte 0
 .section .rodata
+.byte 0
 )";
     if (shared)
         assembly += R"(.globl BORINGSSL_bcm_rodata_start
@@ -190,7 +252,7 @@ BORINGSSL_bcm_text_hash:
     Write(source, assembly);
     Require(
         Run(clang, {L"--target=x86_64-linux-gnu", L"--ld-path=" + linker.wstring(), L"-nostdlib", L"-shared",
-                    L"-Wl,--hash-style=sysv,-z,separate-code,-soname,libguest.so",
+                    L"-Wl,--hash-style=sysv,--eh-frame-hdr,-z,separate-code,-soname,libguest.so",
                     shared ? L"-Wl,--strip-all" : L"-Wl,--discard-none", L"-o", path.wstring(), source.wstring()}) == 0,
         "Could not build preparation ELF");
     auto bytes = Read(path);
@@ -285,16 +347,19 @@ void CheckPreparation(wchar_t **argv) {
                 "Native binary AOT preparation failed");
         const auto tls=Read(library.wstring()+L".winand-tls.bin");
         const auto syscalls=Read(library.wstring()+L".winand-syscalls.bin");
-        Require(tls.starts_with("WATLS003") && tls.size()==112+3*117 &&
+        const bool plans_valid = tls.starts_with("WATLS005") && tls.size()==112+3*309 &&
                 static_cast<unsigned char>(tls[8])==3 &&
-                (static_cast<unsigned char>(tls[112+116])&1)!=0 &&
-                static_cast<unsigned char>(tls[112+115])!=0 &&
-                syscalls.starts_with("WASYSP01") && syscalls.size()==120+2*24 &&
+                (static_cast<unsigned char>(tls[112+308])&1)!=0 &&
+                static_cast<unsigned char>(tls[112+307])!=0 &&
+                syscalls.starts_with("WASYSP03") && syscalls.size()==120+2*24 &&
+                static_cast<unsigned char>(syscalls[8])==3 &&
+                (static_cast<unsigned char>(syscalls[12])&2)!=0 &&
                 static_cast<unsigned char>(syscalls[16])==1 && static_cast<unsigned char>(syscalls[20])==1 &&
                 !fs::exists(library.wstring()+L".winand-gs.json") &&
                 !fs::exists(library.wstring()+L".winand-fs.json") &&
                 !fs::exists(library.wstring()+L".winand-tls.json") &&
-                !fs::exists(library.wstring()+L".winand-syscalls.json"),
+                !fs::exists(library.wstring()+L".winand-syscalls.json");
+        Require(plans_valid,
                 "Native preparation emitted missing binary records or a JSON plan");
 
         const auto concurrent_a = Start(native_prep,
@@ -315,15 +380,45 @@ void CheckPreparation(wchar_t **argv) {
         Require(Run(native_prep,{L"aot-plan",nterp_boundary.wstring(),L"--objdump",decoder.wstring()})==0,
                 "Native AOT preparation failed to recover a GS instruction after overlapping prefix bytes");
         const auto nterp_tls=Read(nterp_boundary.wstring()+L".winand-tls.bin");
-        Require(nterp_tls.starts_with("WATLS003") && nterp_tls.size()>112+3*117,
+        Require(nterp_tls.starts_with("WATLS005") && nterp_tls.size()>112+3*309,
                 "Native AOT preparation did not retain the recovered Nterp GS load");
+        bool prepared_addr32_gs_push=false;
+        for (size_t record=112; record+309<=nterp_tls.size(); record+=309) {
+            prepared_addr32_gs_push |=
+                static_cast<unsigned char>(nterp_tls[record+17])==9 &&
+                static_cast<unsigned char>(nterp_tls[record+21])==0x67 &&
+                static_cast<unsigned char>(nterp_tls[record+22])==0x65 &&
+                static_cast<unsigned char>(nterp_tls[record+23])==0xff &&
+                static_cast<unsigned char>(nterp_tls[record+24])==0x34 &&
+                static_cast<unsigned char>(nterp_tls[record+25])==0x25;
+        }
+        Require(prepared_addr32_gs_push,
+                "Native AOT preparation did not emit the shared 32-bit GS push thunk");
+
+        const auto indirect_gs_call=root/"indirect-gs-call.so";
+        BuildElf(indirect_gs_call,clang,linker,false,false,false,false,true);
+        Require(Run(native_prep,{L"aot-plan",indirect_gs_call.wstring(),L"--objdump",decoder.wstring()})!=0 &&
+                !fs::exists(indirect_gs_call.wstring()+L".winand-tls.bin"),
+                "Native AOT preparation accepted indirect GS control flow without generation dispatch");
+
+        const auto linux_int80=root/"linux-int80.so";
+        BuildElf(linux_int80,clang,linker,false,false,false,false,false,true);
+        Require(Run(native_prep,{L"aot-plan",linux_int80.wstring(),L"--objdump",decoder.wstring()})!=0 &&
+                !fs::exists(linux_int80.wstring()+L".winand-syscalls.bin"),
+                "Native AOT preparation accepted an unvirtualized Linux INT 0x80 syscall");
+
+        const auto guest_sysenter=root/"guest-sysenter.so";
+        BuildElf(guest_sysenter,clang,linker,false,false,false,false,false,false,true);
+        Require(Run(native_prep,{L"aot-plan",guest_sysenter.wstring(),L"--objdump",decoder.wstring()})!=0 &&
+                !fs::exists(guest_sysenter.wstring()+L".winand-syscalls.bin"),
+                "Native AOT preparation accepted an unvirtualized guest SYSENTER");
 
         const auto host_segment_base=root/"host-segment-base.so";
         BuildElf(host_segment_base,clang,linker,false,false,false,true);
         Require(Run(native_prep,{L"aot-plan",host_segment_base.wstring(),L"--objdump",decoder.wstring()})==0,
                 "Native AOT preparation failed to translate guest WRFSBASE into guest-owned state");
         const auto segment_base_plan=Read(host_segment_base.wstring()+L".winand-tls.bin");
-        Require(segment_base_plan.starts_with("WATLS003") && segment_base_plan.size()>=112+117,
+        Require(segment_base_plan.starts_with("WATLS005") && segment_base_plan.size()>=112+309,
                 "Native AOT preparation omitted its segment-base translation record");
         const auto segment_base_count=static_cast<uint32_t>(
             static_cast<unsigned char>(segment_base_plan[8]) |
@@ -333,7 +428,7 @@ void CheckPreparation(wchar_t **argv) {
         bool has_segment_base_record=false;
         for(uint32_t index=0;index<segment_base_count;++index){
             const auto flags=static_cast<unsigned char>(segment_base_plan[112+
-                static_cast<size_t>(index)*117+116]);
+                static_cast<size_t>(index)*309+308]);
             has_segment_base_record |= (flags&0x02)!=0;
         }
         Require(has_segment_base_record,

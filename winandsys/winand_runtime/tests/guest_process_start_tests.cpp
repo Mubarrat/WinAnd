@@ -1,8 +1,10 @@
 #include "guest_process_start.h"
 #include "elf_image.h"
 #include "package_file.h"
+#include "prepared_tls_plan.h"
 
 #include <Windows.h>
+#include <immintrin.h>
 
 #include <array>
 #include <cstdint>
@@ -16,6 +18,19 @@ namespace {
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+extern "C" int winand_test_host_thread_id() {
+    return static_cast<int>(GetCurrentThreadId());
+}
+
+__attribute__((target("fsgsbase")))
+extern "C" unsigned long long winand_test_host_fs_base() noexcept {
+    __try {
+        return _readfsbase_u64();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return UINT64_MAX;
+    }
 }
 
 std::uintptr_t ReadWord(const std::uintptr_t* stack, std::size_t index) {
@@ -92,12 +107,14 @@ void RejectsMissingArgumentsAndInvalidElfMetadata() {
     Require(invalid_image_rejected, "Missing ELF entry point was accepted");
 }
 
-void ExecutesGuestProcessInChild(const std::filesystem::path& executable) {
+void ExecutesGuestProcessInChild(const std::filesystem::path& executable,
+                                 const std::filesystem::path& tls_plan) {
     std::wstring self(32768, L'\0');
     const auto length = GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size()));
     if (!length || length >= self.size()) throw std::runtime_error("Cannot resolve test executable path");
     self.resize(length);
-    std::wstring command = L"\"" + self + L"\" --child \"" + executable.native() + L"\"";
+    std::wstring command = L"\"" + self + L"\" --child \"" + executable.native() +
+        L"\" \"" + tls_plan.native() + L"\"";
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
@@ -119,20 +136,31 @@ void ExecutesGuestProcessInChild(const std::filesystem::path& executable) {
             std::to_string(got_status ? status : GetLastError()));
 }
 
-int RunGuestChild(const std::filesystem::path& executable) {
+int RunGuestChild(const std::filesystem::path& executable,
+                  const std::filesystem::path& tls_plan_path) {
     try {
         const auto bionic = LoadLibraryW(L"libbionic-win.dll");
         if (!bionic) return 120;
         winand::PackageFile file(executable);
+        winand::PackageFile tls_plan_file(tls_plan_path);
+        const auto tls_plan = winand::runtime::ParsePackedTlsPlan(
+            tls_plan_file.bytes(), file.bytes());
         winand::elf::Image image(file.bytes(),
             [bionic](std::string_view name) -> void* {
-                if (name != "__libc_init") return nullptr;
-                return reinterpret_cast<void*>(GetProcAddress(bionic, "__libc_init"));
+                if (name == "__libc_init")
+                    return reinterpret_cast<void*>(GetProcAddress(bionic, "__libc_init"));
+                if (name == "winand_test_host_thread_id")
+                    return reinterpret_cast<void*>(&winand_test_host_thread_id);
+                if (name == "winand_test_host_fs_base")
+                    return reinterpret_cast<void*>(&winand_test_host_fs_base);
+                return nullptr;
             },
             [](std::string_view name) {
                 if (name != "libc.so") throw std::runtime_error("Unexpected fixture dependency");
             }, "/system/bin/guest-process-fixture", {},
-            winand::elf::Image::Initialization::deferred);
+            winand::elf::Image::Initialization::deferred, {}, {},
+            tls_plan.gs_sites, tls_plan.syscall_sites, tls_plan.fs_sites,
+            winand::elf::Image::SyscallEncoding::original, tls_plan.patches);
         image.Initialize();
         std::wstring error;
         std::vector<std::string> arguments{"/system/bin/guest-process-fixture"};
@@ -148,6 +176,9 @@ int RunGuestChild(const std::filesystem::path& executable) {
             "/system/bin/guest-process-fixture", error);
         if (!returned) return 121;
         return 122;
+    } catch (const std::exception& error) {
+        std::cerr << "Guest process child setup failed: " << error.what() << '\n';
+        return 123;
     } catch (...) {
         return 123;
     }
@@ -156,11 +187,11 @@ int RunGuestChild(const std::filesystem::path& executable) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc == 3 && std::wstring_view(argv[1]) == L"--child")
-        return RunGuestChild(argv[2]);
-    if (argc == 3 && std::wstring_view(argv[1]) == L"--execute") {
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--child")
+        return RunGuestChild(argv[2], argv[3]);
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--execute") {
         try {
-            ExecutesGuestProcessInChild(argv[2]);
+            ExecutesGuestProcessInChild(argv[2], argv[3]);
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

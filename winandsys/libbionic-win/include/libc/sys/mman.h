@@ -78,18 +78,38 @@ BIONIC_API uint64_t winand_guest_jit_publish(void* code, size_t length);
 // published generation and are included in alias invalidation.
 BIONIC_API uint64_t winand_guest_jit_publish_code(
     void* code, size_t allocation_length, size_t instruction_length);
-// Called only by the active translator callback. Records a syscall instruction
-// offset so the memory authority can register it with the shared guest syscall
-// gateway when this code generation is published.
+// Called only by the active translator callback. The offset must be a reported
+// verified instruction boundary; source bytes must be SYSCALL and the mapped
+// shadow bytes must already contain the shared UD2 gateway trap. Records the
+// validated site for publication with this code generation.
 BIONIC_API int winand_guest_jit_record_syscall_site(size_t instruction_offset);
+// Stages thunk-PC metadata only while a WUGE publication callback is active.
+// Returns 1 for standalone translation, where no global metadata is published.
+BIONIC_API int winand_guest_jit_record_shadow_thunk_range(
+    const void* begin, size_t size, uintptr_t guest_pc,
+    const void* owner_shadow_begin);
+struct winand_guest_pc_map_entry;
+BIONIC_API int winand_guest_jit_record_shadow_pc_map(
+    const struct winand_guest_pc_map_entry* entries, size_t entry_count);
+// Records verified source instruction boundaries for the active publication.
+// Lease entry requests are accepted only at one of these offsets.
+BIONIC_API int winand_guest_jit_record_instruction_entries(
+    const size_t* offsets, size_t entry_count);
 // Installs the process's JIT translation callback. Publication fails closed
 // until one is registered. The callback runs under the mapping registry lock,
-// must not call mapping APIs, and writes translated bytes to shadow_buffer;
-// guest source bytes are read-only and remain unchanged. Passing nullptr
-// removes the callback.
+// must not call mapping APIs, and writes at most shadow_capacity bytes to
+// shadow_buffer. It reports translated length through translated_length;
+// guest source bytes are read-only and remain unchanged. Output may expand
+// only when the callback supplies a complete guest-to-shadow PC map and a
+// sorted, complete list of verified source instruction-entry offsets.
+// Passing nullptr removes the callback.
+typedef int (*winand_guest_jit_translator)(void* guest_code,
+    void* shadow_buffer, size_t shadow_capacity, size_t source_length,
+    size_t* translated_length);
 BIONIC_API void winand_guest_jit_set_translator(
-    int (*translator)(void* guest_code, void* shadow_buffer, size_t length));
+    winand_guest_jit_translator translator);
 BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t length);
+BIONIC_API bool winand_guest_jit_handle_write_fault(const void* address);
 BIONIC_API uint64_t winand_guest_jit_generation(const void* code, size_t length);
 BIONIC_API uint64_t winand_guest_jit_track_alias(void* alias, size_t length,
     const void* source, size_t source_offset);

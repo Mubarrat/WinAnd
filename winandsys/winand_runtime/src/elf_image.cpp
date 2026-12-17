@@ -1,10 +1,11 @@
 #include "elf_image.h"
 #include "elf_debug_mapping.h"
-#include "guest_fs_patch.h"
 #include "winand/guest_instruction_decoder.h"
+#include "winand/guest_instruction_translation.h"
 #include "winand/guest_segment_base_thunk.h"
 #include "winand/guest_code_translator.h"
 #include "winand/guest_syscall_fast_path.h"
+#include "winand/guest_syscall_instruction.h"
 #include "libc/tls.h"
 #include "libc/link.h"
 #include "winand/mapped_image.h"
@@ -13,6 +14,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +23,7 @@
 #include <optional>
 #include <mutex>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -460,7 +463,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             throw std::runtime_error("Unsupported ELF segment alignment, extent, or permissions");
         end = RoundUp(segment.address + segment.memory_size, page);
     }
-    constexpr uint64_t thunk_stride = 64;
+    constexpr uint64_t thunk_stride = winand::guest::kGuestTlsThunkStride;
     const auto max_thunks = (limit - end) / thunk_stride;
     if (gs_sites.size() > max_thunks || fs_sites.size() > max_thunks - gs_sites.size() ||
         prepared_tls.size() > max_thunks - gs_sites.size() - fs_sites.size())
@@ -804,8 +807,6 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
         if (!prepared_tls.empty()) {
             if (page != 4096 || prepared_tls.size() != gs_sites.size() + fs_sites.size())
                 throw std::runtime_error("Prepared TLS layout does not match ELF allocation");
-            const auto gs_layout = winand_guest_gs_static_tls_layout();
-            const auto fs_layout = winand_guest_fs_static_tls_layout();
             std::uint64_t previous_gs_end = 0;
             std::uint64_t previous_fs_end = 0;
             for (size_t i = 0; i < prepared_tls.size(); ++i) {
@@ -813,47 +814,57 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 const bool fs = i >= gs_sites.size();
                 const auto address = fs ? fs_sites[i - gs_sites.size()] : gs_sites[i];
                 const auto length = patch.expected_size;
+                // `expected` is a fixed 15-byte x86 instruction buffer. Reject
+                // malformed in-memory plans before constructing a span over it.
+                if (length < 5 || length > patch.expected.size())
+                    throw std::runtime_error("Invalid prepared guest TLS instruction length");
                 const auto target = end + i * thunk_stride;
-                bool valid_segment_base = false;
-                if (patch.segment_base) {
-                    const auto decoded = winand::guest::DecodeGuestCode(
-                        std::span<const uint8_t>(patch.expected.data(), length), address);
-                    if (decoded.size() == 1 && decoded.front().length == length &&
-                        decoded.front().is_segment_base_instruction) {
-                        const auto operation = decoded.front().segment_base_operation;
-                        const bool operation_matches_group = patch.fs
-                            ? operation == winand::guest::GuestSegmentBaseOperation::read_fs ||
-                              operation == winand::guest::GuestSegmentBaseOperation::write_fs
-                            : operation == winand::guest::GuestSegmentBaseOperation::read_gs ||
-                              operation == winand::guest::GuestSegmentBaseOperation::write_gs;
-                        winand::guest::GuestSegmentBasePatch expected_patch{};
-                        valid_segment_base = operation_matches_group &&
-                            winand::guest::EmitGuestSegmentBasePatch(operation,
-                                decoded.front().segment_base_register,
-                                decoded.front().segment_base_width,
-                                static_cast<uint8_t>(length), address, target, 0,
-                                expected_patch) &&
-                            patch.anchor_offset == expected_patch.anchor_fixup &&
-                            patch.thunk_size == expected_patch.thunk_size &&
-                            std::memcmp(patch.replacement.data(),
-                                        expected_patch.replacement.data(), length) == 0 &&
-                            std::memcmp(patch.thunk.data(),
-                                        expected_patch.thunk.data(), patch.thunk_size) == 0;
-                    }
-                }
+                const auto decoded = winand::guest::DecodeGuestCode(
+                    std::span<const uint8_t>(patch.expected.data(), length), address);
+                winand::guest::GuestInstructionSemantics semantics{};
+                std::string semantic_error;
+                const bool decoded_site_valid = decoded.size() == 1 &&
+                    decoded.front().length == length;
+                const bool semantic_valid = decoded_site_valid &&
+                    winand::guest::ClassifyGuestInstruction(
+                        decoded.front(), semantics, semantic_error) &&
+                    semantics.kind == winand::guest::GuestInstructionKind::segment;
+                const bool semantic_fs = semantic_valid &&
+                    semantics.segment.uses_guest_fs_base;
+                const bool semantic_segment_base = semantic_valid &&
+                    decoded.front().is_segment_base_instruction;
+                const auto operation_matches_group = [&] {
+                    if (!semantic_segment_base) return true;
+                    const auto operation = decoded.front().segment_base_operation;
+                    return patch.fs
+                        ? operation == winand::guest::GuestSegmentBaseOperation::read_fs ||
+                          operation == winand::guest::GuestSegmentBaseOperation::write_fs
+                        : operation == winand::guest::GuestSegmentBaseOperation::read_gs ||
+                          operation == winand::guest::GuestSegmentBaseOperation::write_gs;
+                }();
+                winand::guest::GuestSegmentTranslation expected_patch;
+                const bool valid_translation = semantic_valid && operation_matches_group &&
+                    winand::guest::EmitGuestInstruction(decoded.front(), semantics,
+                        address, target, 0, expected_patch, semantic_error) &&
+                    patch.helper_offset == expected_patch.helper_fixup &&
+                    patch.thunk_size == expected_patch.thunk.size() &&
+                    expected_patch.replacement.size() == length &&
+                    std::memcmp(patch.replacement.data(),
+                                expected_patch.replacement.data(), length) == 0 &&
+                    std::memcmp(patch.thunk.data(),
+                                expected_patch.thunk.data(), patch.thunk_size) == 0;
                 const bool replacement_branches_to_expected_thunk =
                     replacement_branches_to_thunk(patch, address, target, length);
-                if (patch.fs != fs || patch.address != address || patch.thunk_address != target ||
-                    length < 5 || length > 15 || (fs && length != 9 && !patch.segment_base) ||
+                if (!semantic_valid || semantic_fs != fs ||
+                    semantic_segment_base != patch.segment_base ||
+                    patch.fs != fs || patch.address != address || patch.thunk_address != target ||
                     !replacement_branches_to_expected_thunk ||
-                    (patch.segment_base && (!patch.anchor || !valid_segment_base)) ||
+                    !patch.api_lookup || !valid_translation ||
                     (!patch.segment_base && patch.expected[0] != (fs ? 0x64 : 0x65)) ||
                     patch.replacement_size != length || patch.thunk_size < 8 ||
                     patch.thunk_size > thunk_stride ||
-                    (!patch.anchor && (patch.index_offset > patch.thunk_size - 4 ||
-                    patch.slot_offset > patch.thunk_size - 4 ||
-                    patch.index_offset + 4 > patch.slot_offset)) ||
-                    (patch.anchor && patch.anchor_offset > patch.thunk_size - 4) ||
+                    !patch.api_lookup ||
+                    patch.helper_offset > patch.thunk_size - sizeof(uintptr_t) ||
                     address < (fs ? previous_fs_end : previous_gs_end) ||
                     !segment_at(address, length, 1) ||
                     std::memcmp(base + address, patch.expected.data(), length) != 0 ||
@@ -862,60 +873,20 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                                              " at guest address " + std::to_string(address));
                 (fs ? previous_fs_end : previous_gs_end) = address + length;
                 auto* destination = base + target;
-                if (patch.anchor) {
-                    // WATLS003: bind the TEB anchor displacement. Requires the
-                    // probe-validated direct TEB read; without it this plan
-                    // cannot run correctly -- fail loudly (re-prepare on a
-                    // supported host) instead of emitting wrong code.
-                    if (!winand_guest_thread_anchor_fast_path() ||
-                        winand_guest_thread_anchor_index() >= 64)
-                        throw std::runtime_error(
-                            "Prepared WATLS003 TLS plan requires the validated TEB anchor fast "
-                            "path; re-prepare on a supported Windows host");
-                    if (patch.anchor_offset > patch.thunk_size - 4)
-                        throw std::runtime_error("Invalid prepared TLS anchor offset");
-                    uint32_t placeholder;
-                    std::memcpy(&placeholder, patch.thunk.data() + patch.anchor_offset, 4);
-                    if (placeholder != 0)
-                        throw std::runtime_error("Invalid prepared TLS anchor placeholder");
-                    const uint32_t anchor_displacement = kGuestThreadAnchorTebBase +
-                        static_cast<uint32_t>(winand_guest_thread_anchor_index()) * 8;
-                    std::memcpy(destination, patch.thunk.data(), patch.thunk_size);
-                    std::memcpy(destination + patch.anchor_offset, &anchor_displacement, 4);
-                    std::memcpy(base + address, patch.replacement.data(), length);
-                    RegisterThunkRange(address, target, patch.thunk_size, capture);
-                    if (capture)
-                        capture->fixups.push_back({target + patch.anchor_offset,
-                                                   SnapshotFixupKind::kTlsAnchor, 0, 0});
-                    continue;
-                }
-                const auto layout = fs ? fs_layout : gs_layout;
-                const auto index = static_cast<uint32_t>(layout >> 32);
-                const auto slot = static_cast<uint32_t>(layout);
-                const uint32_t extra = fs ? patch.expected[5] : 0;
-                uint32_t index_value, slot_value;
-                std::memcpy(&index_value, patch.thunk.data() + patch.index_offset, 4);
-                std::memcpy(&slot_value, patch.thunk.data() + patch.slot_offset, 4);
-                if (index > INT32_MAX / 8 || slot > INT32_MAX - extra ||
-                    index_value != 0 || slot_value != extra)
-                    throw std::runtime_error("Invalid prepared TLS displacement");
-                // AOT has already selected the instructions, emitted the code,
-                // and resolved internal rel32 branches. Bind host TLS only.
+                uintptr_t placeholder = 1;
+                std::memcpy(&placeholder, patch.thunk.data() + patch.helper_offset,
+                            sizeof(placeholder));
+                if (placeholder != 0)
+                    throw std::runtime_error("Invalid prepared TLS helper placeholder");
                 std::memcpy(destination, patch.thunk.data(), patch.thunk_size);
-                const uint32_t index_displacement = index * 8;
-                const uint32_t slot_displacement = slot + extra;
-                std::memcpy(destination + patch.index_offset, &index_displacement, 4);
-                std::memcpy(destination + patch.slot_offset, &slot_displacement, 4);
+                const auto helper = reinterpret_cast<uintptr_t>(
+                    &winand_guest_thread_state_current_ms_abi);
+                std::memcpy(destination + patch.helper_offset, &helper, sizeof(helper));
                 std::memcpy(base + address, patch.replacement.data(), length);
                 RegisterThunkRange(address, target, patch.thunk_size, capture);
-                if (capture) {
-                    capture->fixups.push_back({target + patch.index_offset,
-                                               SnapshotFixupKind::kTlsIndex,
-                                               fs ? 1u : 0u, 0});
-                    capture->fixups.push_back({target + patch.slot_offset,
-                                               SnapshotFixupKind::kTlsSlot,
-                                               fs ? 1u : 0u, extra});
-                }
+                if (capture)
+                    capture->fixups.push_back({target + patch.helper_offset,
+                                               SnapshotFixupKind::kTlsLookup, 0, 0});
             }
             // GS and FS plan records are each ordered by address. Merge the two
             // sequences to catch cross-plan overlaps without allocating or sorting.
@@ -932,224 +903,99 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             }
         }
 
-        if (prepared_tls.empty() && !gs_sites.empty()) {
-            const auto layout = winand_guest_gs_static_tls_layout();
-            const auto index = static_cast<uint32_t>(layout >> 32);
-            const auto slot = static_cast<uint32_t>(layout);
-            if (index > INT32_MAX / 8 || slot > INT32_MAX)
-                throw std::runtime_error("Windows static TLS layout is outside GS thunk range");
-
-            const auto put32 = [](unsigned char* destination, uint32_t bits) {
-                std::memcpy(destination, &bits, sizeof(bits));
-            };
-            const auto jump = [&](unsigned char* destination, uint64_t from, uint64_t to) {
-                destination[0] = 0xe9;
-                put32(destination + 1, static_cast<uint32_t>(to - (from + 5)));
-            };
-            uint64_t previous_site_end = 0;
-            uint64_t thunk_address = end;
-            for (const auto address : gs_sites) {
-                if (address < previous_site_end || !segment_at(address, 5, 1))
-                    throw std::runtime_error("Invalid ELF guest GS site");
-                auto* site = reinterpret_cast<unsigned char*>(base + address);
-                constexpr unsigned char indexed_load[] = {0x65, 0x67, 0x4c, 0x8b, 0x30};
-                if (std::memcmp(site, indexed_load, sizeof(indexed_load)) == 0) {
-                    const auto original = file.At(address, sizeof(indexed_load));
-                    const auto decoded = winand::guest::DecodeGuestInstruction(
-                        {reinterpret_cast<const uint8_t*>(original.data()), original.size()}, address);
-                    if (decoded.length != sizeof(indexed_load) || decoded.segment_accesses.size() != 1 ||
-                        decoded.segment_accesses.front().segment != winand::guest::SegmentRegister::gs)
-                        throw std::runtime_error("Invalid decoded ELF guest GS site");
-                    // movq %gs:(%eax), %r14: zero-extend EAX in a saved scratch
-                    // register before adding it to the full-width guest GS base.
-                    unsigned char thunk[] = {
-                        0x48, 0x8d, 0x64, 0x24, 0x80, 0x41, 0x53,
-                        0x65, 0x4c, 0x8b, 0x34, 0x25, 0x58, 0, 0, 0,
-                        0x4d, 0x8b, 0xb6, 0, 0, 0, 0,
-                        0x4d, 0x8b, 0xb6, 0, 0, 0, 0,
-                        0x41, 0x89, 0xc3, 0x4f, 0x8b, 0x34, 0x1e,
-                        0x41, 0x5b, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0, 0, 0,
-                    };
-                    static_assert(sizeof(thunk) + 5 <= thunk_stride);
-                    put32(thunk + 19, index * 8);
-                    put32(thunk + 26, slot);
-                    auto* destination = reinterpret_cast<unsigned char*>(base + thunk_address);
-                    std::memcpy(destination, thunk, sizeof(thunk));
-                    previous_site_end = address + sizeof(indexed_load);
-                    jump(destination + sizeof(thunk), thunk_address + sizeof(thunk), previous_site_end);
-                    jump(site, address, thunk_address);
-                    RegisterThunkRange(address, thunk_address, sizeof(thunk) + 5, capture);
-                    thunk_address += thunk_stride;
-                    continue;
-                }
-                if (!segment_at(address, 8, 1))
-                    throw std::runtime_error("Truncated ELF guest GS instruction");
-                const bool narrow_compare = site[1] == 0x83;
-                const bool test = site[1] == 0xf7;
-                const bool immediate_store = site[1] == 0xc7;
-                const bool narrow_load = site[1] == 0x8b;
-                const bool call = site[1] == 0xff && site[2] == 0x14;
-                const bool push = site[1] == 0xff && site[2] == 0x34;
-                const bool no_rex = narrow_compare || test || immediate_store || narrow_load || call || push;
-                const bool zero_extend = site[1] == 0x0f && site[2] == 0xb7;
-                const bool word_store = site[1] == 0x66 && site[2] == 0x89;
-                const auto* opcode = site + (no_rex ? 1 : 2);
-                const bool compare = opcode[0] == 0x83;
-                const bool compare_register = opcode[0] == 0x39;
-                const bool store = opcode[0] == 0x89 || immediate_store;
-                const bool load = opcode[0] == 0x8b || zero_extend;
-                const unsigned length = test || immediate_store ? 12 :
-                    compare && !narrow_compare ? 10 : narrow_load || call || push ? 8 : 9;
-                const bool narrow_register = compare_register && site[1] == 0x44;
-                if (site[0] != 0x65 || (!no_rex && !zero_extend && !word_store &&
-                    !narrow_register &&
-                    site[1] != 0x48 && site[1] != 0x4c) ||
-                    (!call && !push && !test && !load && !store && !compare && !compare_register) ||
-                    ((test || immediate_store) && opcode[1] != 0x04) || (opcode[1] & 0xc7) != 4 ||
-                    opcode[2] != 0x25 || (compare && (opcode[1] != 0x3c ||
-                    (!narrow_compare && site[1] != 0x48))) || !segment_at(address, length, 1))
-                    throw std::runtime_error("Unsupported ELF guest GS encoding at virtual address " + std::to_string(address));
-                const auto original = file.At(address, length);
-                const auto decoded = winand::guest::DecodeGuestInstruction(
-                    {reinterpret_cast<const uint8_t*>(original.data()), original.size()}, address);
-                if (decoded.segment_accesses.size() != 1 ||
-                    decoded.segment_accesses.front().segment != winand::guest::SegmentRegister::gs)
-                    throw std::runtime_error("Invalid decoded ELF guest GS site");
-                const unsigned reg = (opcode[1] >> 3) & 7;
-                const unsigned extension = no_rex || zero_extend || word_store ?
-                    0 : (site[1] >> 2) & 1;
-                const bool stack_operand = reg == 4 && !extension;
-                if (load && stack_operand)
-                    throw std::runtime_error("Guest GS thunk cannot use RSP as a scratch register");
-
-                auto* cursor = reinterpret_cast<unsigned char*>(base + thunk_address);
-                const auto emit = [&](std::initializer_list<unsigned char> bytes) {
-                    cursor = std::copy(bytes.begin(), bytes.end(), cursor);
-                };
-                const unsigned source = reg + 8 * extension;
-                const unsigned scratch = load ? source : (source == 11 ? 10 : 11);
-                if (!load && !call) {
-                    // Keep the SysV red zone intact and preserve flags with LEA.
-                    emit({0x48, 0x8d, 0x64, 0x24, 0x80});
-                    emit({0x41, static_cast<unsigned char>(0x50 + (scratch & 7))});
-                    if (stack_operand) {
-                        emit({0x41, 0x52});
-                        emit({0x4c, 0x8d, 0x94, 0x24, 0x90, 0, 0, 0});
+        if (prepared_tls.empty() && (!gs_sites.empty() || (!fs_hardware && !fs_sites.empty()))) {
+            if (!winand_guest_thread_state_current())
+                throw std::runtime_error("Cannot initialize GuestThreadState for legacy ELF TLS sites");
+            const auto helper_address = reinterpret_cast<uintptr_t>(
+                &winand_guest_thread_state_current_ms_abi);
+            const auto translate_sites = [&](std::span<const uint64_t> sites,
+                                             winand::guest::SegmentRegister expected_segment,
+                                             uint64_t first_thunk) {
+                uint64_t previous_site_end = 0;
+                for (size_t index = 0; index < sites.size(); ++index) {
+                    const auto address = sites[index];
+                    if (address < previous_site_end || !segment_at(address, 5, 1))
+                        throw std::runtime_error("Invalid legacy ELF guest TLS site");
+                    uint64_t available = 0;
+                    for (const auto& segment : file.segments) {
+                        if (address >= segment.address &&
+                            address - segment.address < segment.file_size) {
+                            available = (std::min)(uint64_t{15},
+                                segment.file_size - (address - segment.address));
+                            break;
+                        }
                     }
-                }
-                const auto low = scratch & 7;
-                const auto high = scratch >> 3;
-                emit({0x65, static_cast<unsigned char>(0x48 | (high << 2)), 0x8b,
-                      static_cast<unsigned char>((low << 3) | 4), 0x25});
-                put32(cursor, 0x58);
-                cursor += 4;
-                const auto memory = [&](unsigned char operation, unsigned operand,
-                                        uint32_t displacement, bool wide = true,
-                                        bool escaped = false) {
-                    *cursor++ = static_cast<unsigned char>((wide ? 0x48 : 0x40) | ((operand >> 3) << 2) | high);
-                    if (escaped) *cursor++ = 0x0f;
-                    *cursor++ = operation;
-                    *cursor++ = static_cast<unsigned char>(0x80 | ((operand & 7) << 3) | low);
-                    if (low == 4) *cursor++ = 0x24;
-                    put32(cursor, displacement);
-                    cursor += 4;
-                };
-                uint32_t displacement;
-                std::memcpy(&displacement, opcode + 3, sizeof(displacement));
-                memory(0x8b, scratch, index * 8);
-                memory(0x8b, scratch, slot);
-                if (call) {
-                    memory(0x8b, scratch, displacement);
-                    emit({0x41, 0xff, 0xe3}); // jmp *%r11, a SysV call-clobbered register
-                    // Put the direct call last so the return address remains the guest PC.
-                    const auto prefix = length - 5;
-                    std::memset(site, 0x90, prefix);
-                    jump(site + prefix, address + prefix, thunk_address);
-                    site[prefix] = 0xe8;
-                    RegisterThunkRange(address, thunk_address,
-                                       static_cast<uint64_t>(reinterpret_cast<char*>(cursor) - (base + thunk_address)),
-                                       capture);
-                    previous_site_end = address + length;
-                    thunk_address += thunk_stride;
-                    continue;
-                }
-                if (push) {
-                    memory(0x8b, scratch, displacement);
-                    // Write the pushed value at original RSP - 8, above the spill.
-                    emit({0x4c, 0x89, 0x9c, 0x24, 0x80, 0, 0, 0});
-                } else if (test || immediate_store) {
-                    memory(opcode[0], 0, displacement, false);
-                    std::memcpy(cursor, opcode + 7, 4);
-                    cursor += 4;
-                } else if (compare) {
-                    memory(0x83, 7, displacement, !narrow_compare);
-                    *cursor++ = opcode[7];
-                } else if (compare_register) {
-                    memory(0x39, stack_operand ? 10 : source, displacement, !narrow_register);
-                } else if (zero_extend) {
-                    memory(0xb7, source, displacement, false, true);
-                } else if (word_store) {
-                    *cursor++ = 0x66;
-                    memory(0x89, stack_operand ? 10 : source, displacement, false);
-                } else {
-                    memory(store ? 0x89 : 0x8b, stack_operand ? 10 : source, displacement, !narrow_load);
-                }
-                if (!load) {
-                    if (stack_operand) emit({0x41, 0x5a});
-                    emit({0x41, static_cast<unsigned char>(0x58 + low)});
-                    emit({0x48, 0x8d, 0xa4, 0x24,
-                          static_cast<unsigned char>(push ? 0x78 : 0x80), 0, 0, 0});
-                }
-                jump(cursor, static_cast<uint64_t>(reinterpret_cast<char*>(cursor) - base), address + length);
-                jump(site, address, thunk_address);
-                std::memset(site + 5, 0x90, length - 5);
-                RegisterThunkRange(address, thunk_address,
-                                   static_cast<uint64_t>(reinterpret_cast<char*>(cursor) - (base + thunk_address)) + 5,
-                                   capture);
-                previous_site_end = address + length;
-                thunk_address += thunk_stride;
-            }
-        }
+                    if (available < 5)
+                        throw std::runtime_error("Truncated legacy ELF guest TLS instruction");
+                    const auto source = file.At(address, available);
+                    std::array<uint8_t, 15> instruction_bytes{};
+                    std::memcpy(instruction_bytes.data(), source.data(),
+                                static_cast<size_t>(available));
+                    winand::guest::DecodedInstruction decoded;
+                    bool decoded_complete = false;
+                    for (size_t length = 5; length <= available; ++length) {
+                        try {
+                            decoded = winand::guest::DecodeGuestInstruction(
+                                std::span<const uint8_t>(instruction_bytes.data(), length), address);
+                            decoded_complete = true;
+                            break;
+                        } catch (const winand::guest::DecodeError&) {
+                        }
+                    }
+                    if (!decoded_complete || decoded.length < 5 ||
+                        !segment_at(address, decoded.length, 1) ||
+                        std::memcmp(base + address, source.data(), decoded.length) != 0)
+                        throw std::runtime_error("Invalid decoded legacy ELF guest TLS site");
 
-        if (prepared_tls.empty() && !fs_hardware && !fs_sites.empty()) {
-            const auto layout = winand_guest_fs_static_tls_layout();
-            // WUGE: prefer the TEB-anchored thunk when the validated fast
-            // path is active; the Windows-TLS-vector builder remains the
-            // fallback whenever direct TEB access is unavailable.
-            const bool anchor_fast = winand_guest_thread_anchor_fast_path();
-            const unsigned long anchor_index = winand_guest_thread_anchor_index();
-            const bool use_anchor = anchor_fast && anchor_index < 64 &&
-                anchor_index <= (UINT32_MAX - kGuestThreadAnchorTebBase) / 8;
-            const uint32_t anchor_disp =
-                use_anchor ? kGuestThreadAnchorTebBase + static_cast<uint32_t>(anchor_index) * 8 : 0;
-            uint64_t thunk_address = end + gs_sites.size() * thunk_stride;
-            uint64_t previous_site_end = 0;
-            for (const auto address : fs_sites) {
-                constexpr size_t length = 9;
-                if (address < previous_site_end || !segment_at(address, length, 1))
-                    throw std::runtime_error("Invalid ELF guest FS site");
-                auto* site = reinterpret_cast<unsigned char*>(base + address);
-                // Also check the original file: a previous patch must not have
-                // created a new, apparently valid FS instruction by accident.
-                const auto original = file.At(address, length);
-                if (std::memcmp(site, original.data(), length) != 0)
-                    throw std::runtime_error("Overlapping ELF guest FS code patch");
-                const auto decoded = winand::guest::DecodeGuestInstruction(
-                    {reinterpret_cast<const uint8_t*>(original.data()), original.size()}, address);
-                if (decoded.segment_accesses.size() != 1 ||
-                    decoded.segment_accesses.front().segment != winand::guest::SegmentRegister::fs)
-                    throw std::runtime_error("Invalid decoded ELF guest FS site");
-                const auto patch = use_anchor
-                    ? BuildGuestFsAnchorPatch({site, length}, address, thunk_address,
-                                              anchor_disp, kGuestFsBaseCtxOffset)
-                    : BuildGuestFsPatch({site, length}, address, thunk_address, layout);
-                static_assert(sizeof(patch.thunk) <= thunk_stride);
-                std::memcpy(base + thunk_address, patch.thunk.data(), patch.thunk_size);
-                std::memcpy(site, patch.instruction.data(), patch.instruction.size());
-                RegisterThunkRange(address, thunk_address, patch.thunk_size, capture);
-                previous_site_end = address + length;
-                thunk_address += thunk_stride;
-            }
+                    const bool segment_matches = decoded.is_segment_base_instruction
+                        ? (expected_segment == winand::guest::SegmentRegister::fs
+                            ? decoded.segment_base_operation ==
+                                  winand::guest::GuestSegmentBaseOperation::read_fs ||
+                              decoded.segment_base_operation ==
+                                  winand::guest::GuestSegmentBaseOperation::write_fs
+                            : decoded.segment_base_operation ==
+                                  winand::guest::GuestSegmentBaseOperation::read_gs ||
+                              decoded.segment_base_operation ==
+                                  winand::guest::GuestSegmentBaseOperation::write_gs)
+                        : decoded.segment_accesses.size() == 1 &&
+                          decoded.segment_accesses.front().segment == expected_segment;
+                    if (!segment_matches)
+                        throw std::runtime_error("Legacy ELF guest TLS site has the wrong segment");
+
+                    winand::guest::GuestInstructionSemantics semantics{};
+                    std::string translation_error;
+                    if (!winand::guest::ClassifyGuestInstruction(
+                            decoded, semantics, translation_error) ||
+                        semantics.kind != winand::guest::GuestInstructionKind::segment)
+                        throw std::runtime_error("Unsupported legacy ELF guest TLS instruction: " +
+                            (translation_error.empty() ? "not a segment instruction" :
+                                                         translation_error));
+                    const auto thunk_address = first_thunk + index * thunk_stride;
+                    winand::guest::GuestSegmentTranslation translation;
+                    if (!winand::guest::EmitGuestInstruction(
+                            decoded, semantics,
+                            reinterpret_cast<uintptr_t>(base + address),
+                            reinterpret_cast<uintptr_t>(base + thunk_address),
+                            helper_address, translation, translation_error) ||
+                        translation.replacement.size() != decoded.length ||
+                        translation.thunk.empty() || translation.thunk.size() > thunk_stride)
+                        throw std::runtime_error("Cannot emit legacy ELF guest TLS instruction: " +
+                                                 translation_error);
+                    std::memcpy(base + thunk_address, translation.thunk.data(),
+                                translation.thunk.size());
+                    std::memcpy(base + address, translation.replacement.data(),
+                                translation.replacement.size());
+                    if (capture)
+                        capture->fixups.push_back({thunk_address + translation.helper_fixup,
+                                                   SnapshotFixupKind::kTlsLookup, 0, 0});
+                    RegisterThunkRange(address, thunk_address, translation.thunk.size(), capture);
+                    previous_site_end = address + decoded.length;
+                }
+            };
+            translate_sites(gs_sites, winand::guest::SegmentRegister::gs, end);
+            if (!fs_hardware)
+                translate_sites(fs_sites, winand::guest::SegmentRegister::fs,
+                    end + gs_sites.size() * thunk_stride);
         }
 
         if (!syscall_sites.empty() || (!syscall_direct && !fused_syscalls.empty())) {
@@ -1179,7 +1025,16 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             auto* site = reinterpret_cast<unsigned char*>(base + address);
             // Prepared images already contain UD2. Register the trap without
             // modifying their instruction bytes.
-            if (!prepared) site[1] = 0x0b;
+            if (!prepared) {
+                const auto source_bytes = std::span<const uint8_t>(
+                    reinterpret_cast<const uint8_t*>(original.data()),
+                    original.size());
+                const auto destination_bytes = std::span<uint8_t>(
+                    reinterpret_cast<uint8_t*>(site), sizeof(instruction));
+                if (!winand::guest::EmitGuestSyscallGatewayTrap(
+                        source_bytes, destination_bytes))
+                    throw std::runtime_error("Cannot emit guest syscall gateway trap");
+            }
             if (capture) capture->trap_sites.push_back(address);
             register_trap(reinterpret_cast<uintptr_t>(site));
             previous_site_end = address + sizeof(instruction);
@@ -1274,7 +1129,15 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     if (original[0] != 0xb8 || number != fused.number || original[5] != 0x0f ||
                         original[6] != expected_syscall || std::memcmp(base + fused.address, original, 7))
                         throw std::runtime_error("Fused guest syscall does not match the verified ELF");
-                    if (!prepared) base[fused.address + 6] = 0x0b;
+                    if (!prepared) {
+                        const auto source_syscall = std::span<const uint8_t>(
+                            reinterpret_cast<const uint8_t*>(original + 5), 2);
+                        const auto destination_syscall = std::span<uint8_t>(
+                            reinterpret_cast<uint8_t*>(base + fused.address + 5), 2);
+                        if (!winand::guest::EmitGuestSyscallGatewayTrap(
+                                source_syscall, destination_syscall))
+                            throw std::runtime_error("Cannot emit fused guest syscall gateway trap");
+                    }
                     if (capture) capture->trap_sites.push_back(fused.address + 5);
                     register_trap(reinterpret_cast<uintptr_t>(base + fused.address + 5));
                     previous_fused_end = fused.address + 7;
@@ -1524,8 +1387,6 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         const auto base_delta = static_cast<std::int64_t>(
             reinterpret_cast<std::uintptr_t>(base)) -
             static_cast<std::int64_t>(snapshot.capture_base);
-        const auto gs_layout = winand_guest_gs_static_tls_layout();
-        const auto fs_layout = winand_guest_fs_static_tls_layout();
         for (const auto& fixup : snapshot.fixups) {
             switch (fixup.kind) {
             case SnapshotFixupKind::kHostFunction: {
@@ -1542,27 +1403,10 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                 std::memcpy(base + fixup.offset, &target, sizeof(target));
                 break;
             }
-            case SnapshotFixupKind::kTlsIndex: {
-                const auto layout = fixup.aux ? fs_layout : gs_layout;
-                const uint32_t value = static_cast<uint32_t>(layout >> 32) * 8;
-                std::memcpy(base + fixup.offset, &value, sizeof(value));
-                break;
-            }
-            case SnapshotFixupKind::kTlsSlot: {
-                auto layout = fixup.aux ? fs_layout : gs_layout;
-                uint32_t value = static_cast<uint32_t>(layout) +
-                    static_cast<uint32_t>(fixup.extra);
-                std::memcpy(base + fixup.offset, &value, sizeof(value));
-                break;
-            }
-            case SnapshotFixupKind::kTlsAnchor: {
-                if (!winand_guest_thread_anchor_fast_path() ||
-                    winand_guest_thread_anchor_index() >= 64)
-                    throw std::runtime_error(
-                        "Snapshot requires the validated TEB anchor fast path");
-                const uint32_t value = kGuestThreadAnchorTebBase +
-                    static_cast<uint32_t>(winand_guest_thread_anchor_index()) * 8;
-                std::memcpy(base + fixup.offset, &value, sizeof(value));
+            case SnapshotFixupKind::kTlsLookup: {
+                const auto helper = reinterpret_cast<std::uintptr_t>(
+                    &winand_guest_thread_state_current_ms_abi);
+                std::memcpy(base + fixup.offset, &helper, sizeof(helper));
                 break;
             }
             case SnapshotFixupKind::kDispatcher: {
@@ -1587,6 +1431,8 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                 std::memcpy(base + fixup.offset, &value, sizeof(value));
                 break;
             }
+            default:
+                throw std::runtime_error("Unsupported ELF bundle fixup kind");
             }
         }
 
