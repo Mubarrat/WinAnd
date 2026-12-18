@@ -64,6 +64,7 @@ if(MSVC AND WINAND_BUILD_DEVTOOLS)
         "-DSTUB=$<TARGET_FILE:winand_stub>"
         "-DPDB=$<TARGET_PDB_FILE:winand_stub>"
         "-DCLI=$<TARGET_FILE:winand>"
+        "-DCONFIG=$<CONFIG>"
         "-DLLVM=$<TARGET_FILE_DIR:winand_devtools_adapter>/llvm/bin"
         "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/test-symbols/$<CONFIG>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/../tests/private_symbols.cmake")

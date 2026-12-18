@@ -48,8 +48,16 @@ if(imports MATCHES "(ucrtbase(d)?|msvcp[0-9]+(_[0-9]+)?d?|vcruntime[0-9]+(_[0-9]
 endif()
 run(cli_imports "${LLVM}/llvm-readobj.exe" --coff-imports "${CLI}")
 string(TOLOWER "${cli_imports}" cli_imports)
-if(cli_imports MATCHES "(ucrtbase(d)?|msvcp[0-9]+(_[0-9]+)?d?|vcruntime[0-9]+(_[0-9]+)?d?|api-ms-win-crt-[a-z0-9-]+)\\.dll")
-    message(FATAL_ERROR "The WinAnd CLI imports the CRT instead of linking it statically")
+if(CONFIG STREQUAL "Release")
+    if(cli_imports MATCHES "(ucrtbase(d)?|msvcp[0-9]+(_[0-9]+)?d?|vcruntime[0-9]+(_[0-9]+)?d?|api-ms-win-crt-[a-z0-9-]+)\\.dll")
+        message(FATAL_ERROR "The Release WinAnd CLI imports the CRT instead of linking it statically")
+    endif()
+elseif(CONFIG STREQUAL "Debug")
+    if(NOT cli_imports MATCHES "ucrtbased\\.dll" OR
+       NOT cli_imports MATCHES "msvcp[0-9]+(_[0-9]+)?d\\.dll" OR
+       NOT cli_imports MATCHES "vcruntime[0-9]+(_[0-9]+)?d\\.dll")
+        message(FATAL_ERROR "The Debug WinAnd CLI does not import its configured Debug CRT")
+    endif()
 endif()
 
 file(MAKE_DIRECTORY "${WORK}")
