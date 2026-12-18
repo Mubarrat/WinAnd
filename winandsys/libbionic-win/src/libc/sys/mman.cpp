@@ -141,6 +141,7 @@ struct GuestCallExecution {
 bool map_guest_offset_to_shadow(const std::vector<winand_guest_pc_map_entry>& pc_map,
                                 size_t guest_offset, size_t& shadow_offset) noexcept {
     for (const auto& entry : pc_map) {
+        if (entry.continuation) continue;
         if (guest_offset < entry.guest_offset ||
             guest_offset - entry.guest_offset >= entry.guest_length)
             continue;
@@ -158,6 +159,10 @@ bool map_shadow_offset_to_guest(const std::vector<winand_guest_pc_map_entry>& pc
         if (shadow_offset < entry.shadow_offset ||
             shadow_offset - entry.shadow_offset >= entry.shadow_length)
             continue;
+        if (entry.continuation) {
+            guest_offset = entry.guest_offset;
+            return true;
+        }
         const size_t within = shadow_offset - entry.shadow_offset;
         guest_offset = entry.guest_offset + (entry.linear ? within : 0);
         return true;
@@ -1438,7 +1443,10 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code(
         size_t shadow_covered = 0;
         size_t guest_covered = 0;
         for (const auto& entry : copied_pc_map) {
-            if (!entry.shadow_length || !entry.guest_length ||
+            if (!entry.shadow_length || entry.continuation > 1 ||
+                (!entry.continuation && !entry.guest_length) ||
+                (entry.continuation && (entry.guest_length || entry.linear ||
+                    entry.guest_offset > source_size)) ||
                 entry.shadow_offset != shadow_covered ||
                 entry.guest_offset != guest_covered ||
                 entry.shadow_length > translated_size - shadow_covered ||
@@ -1447,7 +1455,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code(
                 (entry.linear && entry.shadow_length != entry.guest_length))
                 return -1;
             shadow_covered += entry.shadow_length;
-            guest_covered += entry.guest_length;
+            if (!entry.continuation) guest_covered += entry.guest_length;
         }
         if (shadow_covered != translated_size || guest_covered != source_size ||
             instruction_entries[0] != 0)
@@ -2670,7 +2678,7 @@ bool translate_guest_code_locked(uintptr_t start, size_t instruction_length,
         return fail(95), false;
     if (context.pc_map.empty() && translated_length == instruction_length) {
         try {
-            context.pc_map.push_back({0, translated_length, 0, instruction_length, 1});
+            context.pc_map.push_back({0, translated_length, 0, instruction_length, 1, 0});
         } catch (const std::bad_alloc&) {
             return fail(12), false;
         }
@@ -2678,7 +2686,10 @@ bool translate_guest_code_locked(uintptr_t start, size_t instruction_length,
     size_t shadow_covered = 0;
     size_t guest_covered = 0;
     for (const auto& entry : context.pc_map) {
-        if (!entry.shadow_length || !entry.guest_length ||
+        if (!entry.shadow_length || entry.continuation > 1 ||
+            (!entry.continuation && !entry.guest_length) ||
+            (entry.continuation && (entry.guest_length || entry.linear ||
+                entry.guest_offset > instruction_length)) ||
             entry.shadow_offset != shadow_covered || entry.guest_offset != guest_covered ||
             shadow_covered > translated_length ||
             entry.shadow_length > translated_length - shadow_covered ||
@@ -2687,7 +2698,7 @@ bool translate_guest_code_locked(uintptr_t start, size_t instruction_length,
             (entry.linear && entry.shadow_length != entry.guest_length))
             return fail(95), false;
         shadow_covered += entry.shadow_length;
-        guest_covered += entry.guest_length;
+        if (!entry.continuation) guest_covered += entry.guest_length;
     }
     if (shadow_covered != translated_length || guest_covered != instruction_length)
         return fail(95), false;

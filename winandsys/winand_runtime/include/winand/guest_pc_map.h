@@ -12,6 +12,9 @@ enum class GuestPcMappingKind : uint8_t {
     // A generated instruction sequence implements one guest instruction. Every
     // translated PC in that sequence maps to the guest instruction's first byte.
     kExpandedInstruction,
+    // A shadow-only return/dispatch continuation maps to the next guest PC and
+    // has no source-byte extent.
+    kContinuation,
 };
 
 struct GuestPcMapping final {
@@ -37,8 +40,9 @@ struct GuestPcLocation final {
 };
 
 // Immutable piecewise map from translated instruction addresses to guest PCs.
-// The constructor sorts entries and rejects zero-sized, overflowing, or
-// overlapping translated spans. Linear entries require equal span sizes.
+// The constructor sorts entries and rejects zero-sized translated spans,
+// overflowing or overlapping translated/source spans. Continuation entries
+// are the exception to source-span size: they identify a guest PC boundary.
 class GuestPcMap final {
 public:
     explicit GuestPcMap(std::vector<GuestPcMapping> mappings);

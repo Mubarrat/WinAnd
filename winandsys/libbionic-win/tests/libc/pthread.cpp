@@ -1437,7 +1437,7 @@ int wuge_execution_lease_syscall_translator(void* executable_code, void* writabl
     std::memcpy(destination, source, length);
     destination[0] = 0x90;
     destination[syscall_offset + 1] = 0x0b;
-    const winand_guest_pc_map_entry pc_map[] = {{0, length, 0, length, 1}};
+    const winand_guest_pc_map_entry pc_map[] = {{0, length, 0, length, 1, 0}};
     constexpr size_t entries[] = {0, 16, syscall_offset};
     if (winand_guest_jit_record_shadow_pc_map(pc_map, 1) != 0 ||
         winand_guest_jit_record_instruction_entries(entries, 3) != 0) return -1;
@@ -1466,7 +1466,7 @@ int wuge_write_fault_syscall_translator(void* executable_code, void* writable_al
         return -1;
     std::memcpy(destination, source, length);
     destination[syscall_offset + 1] = 0x0b;
-    const winand_guest_pc_map_entry pc_map[] = {{0, length, 0, length, 1}};
+    const winand_guest_pc_map_entry pc_map[] = {{0, length, 0, length, 1, 0}};
     constexpr size_t entries[] = {0, syscall_offset};
     if (winand_guest_jit_record_shadow_pc_map(pc_map, 1) != 0 ||
         winand_guest_jit_record_instruction_entries(entries, 2) != 0) return -1;
@@ -1951,7 +1951,7 @@ void wuge_jit_publication_requires_a_translator() {
         *translated_length = source_length;
         std::memcpy(shadow, source, source_length);
         constexpr winand_guest_pc_map_entry pc_map[] = {
-            {0, 4096, 0, 4096, 1}};
+            {0, 4096, 0, 4096, 1, 0}};
         constexpr size_t instruction_entries[] = {0};
         return winand_guest_jit_record_shadow_pc_map(pc_map, 1) == 0 &&
             winand_guest_jit_record_instruction_entries(instruction_entries, 1) == 0 &&
@@ -2104,7 +2104,7 @@ void wuge_static_image_code_uses_generation_leases() {
     require(shadow != nullptr);
     std::memcpy(shadow, code, sizeof(code));
     require(VirtualProtect(shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
-    const winand_guest_pc_map_entry pc_map{0, code_size, 0, code_size, 1};
+    const winand_guest_pc_map_entry pc_map{0, code_size, 0, code_size, 1, 0};
     const size_t instruction_entries[] = {0, 5};
     require(winand_guest_jit_publish_image_code(guest, code_size, shadow, 4096,
         code_size, &pc_map, 1, instruction_entries, 2) == 0);
@@ -2684,26 +2684,36 @@ void wuge_shadow_pc_map_reconstructs_expanded_source_offsets() {
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     require(shadow != nullptr);
     constexpr winand_guest_pc_map_entry map[]{
-        {0, 2, 0, 2, 1},
-        {2, 2, 2, 1, 0},
-        {4, 1, 3, 1, 1},
+        {0, 2, 0, 2, 1, 0},
+        {2, 2, 2, 1, 0, 0},
+        {4, 5, 3, 0, 0, 1},
+        {9, 1, 3, 1, 1, 0},
     };
     const auto guest_begin = reinterpret_cast<uintptr_t>(source);
-    require(winand_register_guest_shadow_range_mapped(shadow, 5, guest_begin,
+    constexpr winand_guest_pc_map_entry invalid_continuation[]{
+        {0, 1, 5, 0, 0, 1},
+    };
+    require(winand_register_guest_shadow_range_mapped(shadow, 1, guest_begin,
+        sizeof(source), 0, 0, 0, invalid_continuation,
+        ARRAYSIZE(invalid_continuation)) != 0);
+    require(winand_register_guest_shadow_range_mapped(shadow, 10, guest_begin,
         sizeof(source), 0, 0, 0, map, ARRAYSIZE(map)) == 0);
-    require(winand_activate_guest_shadow_range(shadow, 5));
+    require(winand_activate_guest_shadow_range(shadow, 10));
 
     uintptr_t guest_pc = 0;
     uintptr_t translated_offset = 0;
     require(winand_guest_pc_for_shadow(reinterpret_cast<uintptr_t>(shadow) + 3,
         &guest_pc, &translated_offset));
     require(guest_pc == guest_begin + 2 && translated_offset == 3);
+    require(winand_guest_pc_for_shadow(reinterpret_cast<uintptr_t>(shadow) + 5,
+        &guest_pc, &translated_offset));
+    require(guest_pc == guest_begin + 3 && translated_offset == 5);
     require(winand_guest_shadow_location_for_pc(
-        reinterpret_cast<uintptr_t>(shadow) + 4, &guest_pc, nullptr,
+        reinterpret_cast<uintptr_t>(shadow) + 9, &guest_pc, nullptr,
         nullptr, nullptr, &translated_offset));
-    require(guest_pc == guest_begin + 3 && translated_offset == 4);
+    require(guest_pc == guest_begin + 3 && translated_offset == 9);
 
-    winand_unregister_guest_shadow_range(shadow, 5);
+    winand_unregister_guest_shadow_range(shadow, 10);
     require(!winand_guest_pc_for_shadow(reinterpret_cast<uintptr_t>(shadow) + 3,
         &guest_pc, &translated_offset));
     require(VirtualFree(shadow, 0, MEM_RELEASE));

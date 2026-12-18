@@ -285,6 +285,10 @@ generation. The mapping is removed when the owning immutable shadow is reclaimed
 shadow remains diagnosable while a lease still retains it. PC lookup during a
 leased entry uses that lease's guest alias, which avoids reporting the alias
 used at publication when execution entered through another shared mapping.
+The PC-map format also accepts explicit shadow-only continuation spans. They
+map generated return/dispatch bytes to a guest PC boundary without claiming
+source bytes, and source-entry lookup skips them. This is metadata support for
+future call-site dispatch stubs; no such stub is emitted or enabled yet.
 Dynamic segment-base thunk mappings remain pending until their owning shadow
 range is activated, and are removed with that shadow on rollback or reclaim.
 Leases that enter code are thread-affine and nested entries must unwind in

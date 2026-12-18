@@ -19,13 +19,18 @@ bool overflows(uint64_t begin, uint64_t size) {
 GuestPcMap::GuestPcMap(std::vector<GuestPcMapping> mappings)
     : mappings_(std::move(mappings)) {
     for (const auto& mapping : mappings_) {
-        if (!mapping.translated_size || !mapping.guest_size ||
+        const bool continuation =
+            mapping.kind == GuestPcMappingKind::kContinuation;
+        if (!mapping.translated_size ||
+            (!mapping.guest_size && !continuation) ||
+            (continuation && mapping.guest_size) ||
             overflows(mapping.translated_begin, mapping.translated_size) ||
             overflows(mapping.guest_begin, mapping.guest_size)) {
             throw std::invalid_argument("invalid guest PC mapping extent");
         }
         if (mapping.kind != GuestPcMappingKind::kLinear &&
-            mapping.kind != GuestPcMappingKind::kExpandedInstruction) {
+            mapping.kind != GuestPcMappingKind::kExpandedInstruction &&
+            mapping.kind != GuestPcMappingKind::kContinuation) {
             throw std::invalid_argument("unknown guest PC mapping kind");
         }
         if (mapping.kind == GuestPcMappingKind::kLinear &&
@@ -58,7 +63,8 @@ GuestPcMap::GuestPcMap(std::vector<GuestPcMapping> mappings)
     std::vector<const GuestPcMapping*> source_mappings;
     source_mappings.reserve(mappings_.size());
     for (const auto& mapping : mappings_) {
-        if (mapping.source_object_id) source_mappings.push_back(&mapping);
+        if (mapping.source_object_id && mapping.guest_size)
+            source_mappings.push_back(&mapping);
     }
     std::sort(source_mappings.begin(), source_mappings.end(), [](const auto* left,
                                                                   const auto* right) {

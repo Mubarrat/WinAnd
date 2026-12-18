@@ -21,6 +21,7 @@ struct GuestPcMapEntry final {
     size_t guest_offset = 0;
     size_t guest_length = 0;
     bool linear = false;
+    bool continuation = false;
 };
 
 struct DynamicTranslation final {

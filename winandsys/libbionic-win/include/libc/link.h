@@ -22,6 +22,9 @@ typedef struct winand_guest_pc_map_entry {
     size_t guest_offset;
     size_t guest_length;
     uint8_t linear;
+    // A shadow-only return/dispatch continuation maps to guest_offset, which
+    // may equal the end of the source range. It consumes no source bytes.
+    uint8_t continuation;
 } winand_guest_pc_map_entry;
 
 struct dl_phdr_info {

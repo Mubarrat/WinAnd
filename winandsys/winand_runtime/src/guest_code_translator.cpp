@@ -476,7 +476,8 @@ static int translate_published_guest_code_to_shadow(void* guest_code, void* shad
         for (const auto& entry : translated.pc_map) {
             pc_map.push_back({entry.shadow_offset, entry.shadow_length,
                 entry.guest_offset, entry.guest_length,
-                static_cast<uint8_t>(entry.linear)});
+                static_cast<uint8_t>(entry.linear),
+                static_cast<uint8_t>(entry.continuation)});
         }
         if (winand_guest_jit_record_shadow_pc_map(
                 pc_map.data(), pc_map.size()) < 0)
@@ -626,7 +627,8 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
         for (const auto& entry : translated.pc_map) {
             pc_map.push_back({entry.shadow_offset, entry.shadow_length,
                 entry.guest_offset, entry.guest_length,
-                static_cast<uint8_t>(entry.linear)});
+                static_cast<uint8_t>(entry.linear),
+                static_cast<uint8_t>(entry.continuation)});
         }
         const int publication = winand_guest_jit_publish_image_code(guest_entry,
             code_size, shadow, allocation_size, translated.bytes.size(),

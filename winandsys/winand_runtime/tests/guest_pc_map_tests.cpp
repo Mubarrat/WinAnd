@@ -88,6 +88,27 @@ void maps_backing_identity_and_rejects_stale_generations() {
     });
 }
 
+void maps_shadow_only_return_continuations() {
+    using namespace winand::guest;
+    GuestPcMap map({
+        {0x5000, 5, 0x2000, 5, GuestPcMappingKind::kLinear,
+         0xabc, 0x40, 3},
+        {0x5005, 12, 0x2005, 0, GuestPcMappingKind::kContinuation,
+         0xabc, 0x45, 3},
+        {0x5011, 4, 0x2005, 4, GuestPcMappingKind::kLinear,
+         0xabc, 0x45, 3},
+    });
+
+    const auto return_pc = map.Lookup(0x500a, 0xabc, 3);
+    require(return_pc && return_pc->guest_pc == 0x2005 &&
+            return_pc->kind == GuestPcMappingKind::kContinuation &&
+            return_pc->source_backing_offset == 0x45);
+    const auto resumed_instruction = map.Lookup(0x5011, 0xabc, 3);
+    require(resumed_instruction && resumed_instruction->guest_pc == 0x2005 &&
+            resumed_instruction->kind == GuestPcMappingKind::kLinear);
+    require(!map.Lookup(0x500a, 0xabc, 2));
+}
+
 void sorts_entries_and_rejects_ambiguous_spans() {
     using namespace winand::guest;
     GuestPcMap map({
@@ -138,6 +159,7 @@ int main() {
     try {
         maps_unchanged_offsets_and_expanded_instructions();
         maps_backing_identity_and_rejects_stale_generations();
+        maps_shadow_only_return_continuations();
         sorts_entries_and_rejects_ambiguous_spans();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -427,7 +427,7 @@ extern "C" BIONIC_API int winand_register_guest_shadow_range(
         const void* translated_begin, size_t size, uintptr_t guest_begin,
         uint64_t source_object_id, uint64_t source_backing_offset,
         uint64_t source_generation) {
-    const winand_guest_pc_map_entry identity{0, size, 0, size, 1};
+    const winand_guest_pc_map_entry identity{0, size, 0, size, 1, 0};
     return winand_register_guest_shadow_range_mapped(translated_begin, size,
         guest_begin, size, source_object_id, source_backing_offset,
         source_generation, &identity, 1);
@@ -451,7 +451,10 @@ extern "C" BIONIC_API int winand_register_guest_shadow_range_mapped(
         size_t shadow_covered = 0;
         size_t guest_covered = 0;
         for (const auto& entry : copied_map) {
-            if (!entry.shadow_length || !entry.guest_length ||
+            if (!entry.shadow_length || entry.continuation > 1 ||
+                (!entry.continuation && !entry.guest_length) ||
+                (entry.continuation && (entry.guest_length || entry.linear ||
+                    entry.guest_offset > guest_size)) ||
                 entry.shadow_offset != shadow_covered ||
                 entry.guest_offset != guest_covered ||
                 entry.shadow_length > translated_size - shadow_covered ||
@@ -459,7 +462,7 @@ extern "C" BIONIC_API int winand_register_guest_shadow_range_mapped(
                 (entry.linear && entry.shadow_length != entry.guest_length))
                 return -1;
             shadow_covered += entry.shadow_length;
-            guest_covered += entry.guest_length;
+            if (!entry.continuation) guest_covered += entry.guest_length;
         }
         if (shadow_covered != translated_size || guest_covered != guest_size)
             return -1;
