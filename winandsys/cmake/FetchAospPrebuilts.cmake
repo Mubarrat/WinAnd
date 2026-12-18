@@ -285,8 +285,6 @@ add_custom_command(OUTPUT "${aosp_framework_bundle}"
     DEPENDS "${aosp_stamp}" "${aosp_framework_bundle_archive}"
         "${aosp_framework_bundle_manifest}" "${aosp_framework_bundle_notice}"
         "${aosp_framework_bundle_script}"
-        "${aosp_stage}/.winand-aosp-system-image.sha256"
-        "${aosp_stage}/.winand-aosp-generation" "${aosp_stage}/etc/NOTICE.xml.gz"
         "${aosp_tools}/7zr.exe"
     COMMENT "Installing the validated distributed Android 17 framework bundle"
     VERBATIM)
