@@ -75,6 +75,14 @@ target_include_directories(winand_typed_cli_tests PRIVATE "${CMAKE_CURRENT_SOURC
 target_link_libraries(winand_typed_cli_tests PRIVATE winand_common)
 add_test(NAME winand.typed_cli COMMAND winand_typed_cli_tests)
 
+add_executable(winand_native_preparation_tests
+    tests/native_preparation_tests.cpp
+    src/elf_function_ranges.cpp)
+winand_apply_defaults(winand_native_preparation_tests)
+target_include_directories(winand_native_preparation_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+add_test(NAME winand.native_preparation COMMAND winand_native_preparation_tests)
+
 if(WIN32)
     add_executable(winand_service_test_worker tests/service_worker.cpp)
     winand_apply_defaults(winand_service_test_worker)

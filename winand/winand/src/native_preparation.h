@@ -13,6 +13,11 @@ using ElfFunctionRanges = std::vector<std::pair<uint64_t, uint64_t>>;
 
 ElfFunctionRanges ReadElfFunctionRanges(std::wstring_view llvm_objdump,
                                          const std::filesystem::path& elf);
+// Parses llvm-readobj --unwind and --symbols output. Zero-sized local
+// STT_NOTYPE labels in executable .text sections are bounded by the next
+// symbol in that section when no unwind range covers the label.
+ElfFunctionRanges ParseElfFunctionRanges(std::string_view unwind_output,
+                                        std::string_view symbol_output);
 bool IsAddressInElfFunctionRange(const ElfFunctionRanges& ranges, uint64_t address);
 
 struct PreparedSyscalls {

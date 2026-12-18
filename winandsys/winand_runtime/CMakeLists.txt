@@ -406,6 +406,7 @@ endif()
 add_executable(winand_native_prep tools/prepare_aot.cpp tools/aosp_symbol_archive.cpp
     src/guest_fips.cpp
     "${PROJECT_SOURCE_DIR}/winand/winand/src/zip_inflate.cpp"
+    "${PROJECT_SOURCE_DIR}/winand/winand/src/elf_function_ranges.cpp"
     "${PROJECT_SOURCE_DIR}/winand/winand/src/native_preparation.cpp")
 winand_apply_defaults(winand_native_prep)
 target_include_directories(winand_native_prep PRIVATE

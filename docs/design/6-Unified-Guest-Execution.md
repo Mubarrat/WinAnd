@@ -386,6 +386,14 @@ range or equivalent reachability metadata. Do not skip undecodable instruction
 bytes or call them padding: WUGE must know which offsets are instructions
 before it can guarantee that FS/GS or syscall operations were not missed.
 
+The Windows preparation helper now combines unwind ranges with sized function
+symbols and zero-sized local `STT_NOTYPE` labels from executable `.text`
+sections. An uncovered local label is bounded by the next symbol in its
+section; the regression fixture includes the `NterpNewInstance`/`NterpNewArray`
+label pattern. These ranges are currently preparation-side analysis data only.
+They are not serialized into the AOT plan, registered as runtime entrypoints,
+or a substitute for validating every instruction boundary in the range.
+
 This is a first runtime translation path, not universal JIT support. It does
 not translate unmodified ART's GS accesses and can reject methods containing
 unsupported operations. The dynamic publisher has a generation-aware lease
