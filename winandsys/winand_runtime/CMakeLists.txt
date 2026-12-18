@@ -492,6 +492,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
         set(elf_dependency "${CMAKE_CURRENT_BINARY_DIR}/elf_dependency.so")
         set(elf_process_fixture "${CMAKE_CURRENT_BINARY_DIR}/elf_process_fixture")
         set(guest_process_entry_fixture "${CMAKE_CURRENT_BINARY_DIR}/guest_process_entry_fixture")
+        set(guest_process_worker_fixture "${CMAKE_CURRENT_BINARY_DIR}/guest_process_worker_fixture.so")
         add_custom_command(OUTPUT "${elf_dependency}"
             COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
                 "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
@@ -522,6 +523,25 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
                 -o "${guest_process_entry_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_process_entry_fixture.c"
             DEPENDS tests/guest_process_entry_fixture.c VERBATIM)
         add_custom_target(winand_guest_process_entry_fixture DEPENDS "${guest_process_entry_fixture}")
+        add_custom_command(OUTPUT "${guest_process_worker_fixture}"
+            COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
+                "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
+                -fPIC -fvisibility=hidden -nostdlib -shared
+                "-Wl,--hash-style=sysv,-z,separate-code,-e,_start"
+                -o "${guest_process_worker_fixture}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_process_worker_fixture.c"
+            DEPENDS tests/guest_process_worker_fixture.c VERBATIM)
+        add_custom_target(winand_guest_process_worker_fixture
+            DEPENDS "${guest_process_worker_fixture}")
+        set(guest_process_worker_plan "${guest_process_worker_fixture}.winand-tls.bin")
+        add_custom_command(OUTPUT "${guest_process_worker_plan}"
+            COMMAND "$<TARGET_FILE:winand_native_prep>" aot-plan
+                "${guest_process_worker_fixture}" --objdump "${WINAND_BUNDLED_OBJDUMP}"
+            DEPENDS "${guest_process_worker_fixture}" winand_native_prep
+                "${WINAND_BUNDLED_READOBJ}"
+            VERBATIM)
+        add_custom_target(winand_guest_process_worker_plan
+            DEPENDS "${guest_process_worker_plan}")
         add_dependencies(winand_guest_process_start_tests winand_guest_process_entry_fixture)
         set(guest_process_entry_plan "${guest_process_entry_fixture}.winand-tls.bin")
         add_custom_command(OUTPUT "${guest_process_entry_plan}"
@@ -537,11 +557,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
                 "${guest_process_entry_fixture}" "${guest_process_entry_plan}")
         add_dependencies(winand_aot_worker winand_guest_process_entry_plan)
         if(WINAND_FETCH_AOSP_PREBUILTS)
+            add_dependencies(winand_aot_worker winand_guest_process_worker_plan)
             add_test(NAME winand_runtime.aot_worker_smoke
                 COMMAND "${CMAKE_COMMAND}"
                     "-DWORKER=$<TARGET_FILE:winand_aot_worker>"
                     "-DSYSTEM_ROOT=${CMAKE_BINARY_DIR}/winandsys/system"
-                    "-DFIXTURE=${guest_process_entry_fixture}"
+                    "-DFIXTURE=${guest_process_worker_fixture}"
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/aot_worker_smoke_test.cmake")
         endif()
         add_executable(winand_elf_tests tests/elf_tests.cpp tests/guest_fips_patch_tests.cpp
