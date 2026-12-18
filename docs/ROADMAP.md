@@ -269,11 +269,14 @@ Indirect calls/jumps still fail closed, and registered symbol ranges do not
 cover every hidden entry or direct cross-generation branch, so the universal
 dispatcher remains incomplete.
 The lease API also exposes a nested call scope that resolves and enters a
-registered target, keeping its shadow pinned until the paired end call. It is
-not yet wired into translated guest call sites; Android exception unwinding
-and cross-generation return paths remain uncovered. Bionic thread exit drains
-any abandoned call scopes after thread destructors and key callbacks, verified
-by a Windows regression that exits while holding a guest-call lease.
+registered target, keeping its shadow pinned until the paired end call. A
+guest CALL/RET lease protocol records the guest return PC, validates and maps
+that PC in the caller's retained generation, and releases the callee only
+after resolving the caller shadow PC. A Windows regression covers nested entry,
+wrong-return rejection, and caller-PC resolution. No generated guest CALL/RET
+stubs use the protocol yet; Android exception unwinding and cross-generation
+return paths remain uncovered. Bionic thread exit drains abandoned call scopes
+after thread destructors and key callbacks.
 
 Regular-file mutations through Bionic VFS now invalidate published code for
 matching mapped file objects before `write`, `pwrite`, `sendfile`,

@@ -136,6 +136,8 @@ struct ActiveCodeExecution {
 struct GuestCallExecution {
     winand_guest_code_lease lease{};
     GuestCallExecution* previous = nullptr;
+    uintptr_t guest_return_pc = 0;
+    bool guest_call = false;
 };
 
 bool map_guest_offset_to_shadow(const std::vector<winand_guest_pc_map_entry>& pc_map,
@@ -3458,6 +3460,99 @@ extern "C" BIONIC_API void* winand_guest_jit_call_begin(const void* guest_entry)
     execution->previous = active_guest_call_execution;
     active_guest_call_execution = execution;
     return shadow_entry;
+}
+
+extern "C" BIONIC_API void* winand_guest_jit_guest_call_begin(
+        const void* guest_entry, const void* guest_return_pc) {
+    auto* const caller = active_guest_code_execution;
+    const auto return_pc = reinterpret_cast<uintptr_t>(guest_return_pc);
+    if (!caller || !caller->entered || !guest_entry || !return_pc ||
+        caller->owner_thread != ::GetCurrentThreadId()) {
+        errno = EINVAL;
+        return nullptr;
+    }
+
+    // The guest return address is part of the guest ABI and remains on the
+    // guest stack. Validate it against the currently leased caller before
+    // acquiring a callee generation.
+    const auto caller_begin = caller->guest_begin;
+    if (return_pc < caller_begin || return_pc - caller_begin >= caller->length ||
+        return_pc - caller_begin > UINT64_MAX - caller->source_backing_offset)
+        return nullptr;
+    const auto caller_source_offset = caller->source_backing_offset +
+        (return_pc - caller_begin);
+    if (caller_source_offset < caller->shadow->source_backing_begin ||
+        caller_source_offset - caller->shadow->source_backing_begin > SIZE_MAX ||
+        !std::binary_search(caller->shadow->instruction_entries.begin(),
+            caller->shadow->instruction_entries.end(),
+            static_cast<size_t>(caller_source_offset -
+                caller->shadow->source_backing_begin)))
+        return nullptr;
+    size_t caller_shadow_offset = 0;
+    if (!map_backing_offset_to_shadow(*caller->shadow, caller_source_offset,
+            caller_shadow_offset) || caller_shadow_offset >= caller->shadow->length)
+        return nullptr;
+
+    auto* const shadow_entry = winand_guest_jit_call_begin(guest_entry);
+    if (!shadow_entry) return nullptr;
+    auto* const execution = active_guest_call_execution;
+    if (!execution || execution->previous == nullptr ||
+        execution->lease.opaque == nullptr) {
+        winand_guest_jit_call_end();
+        errno = EFAULT;
+        return nullptr;
+    }
+    execution->guest_return_pc = return_pc;
+    execution->guest_call = true;
+    return shadow_entry;
+}
+
+extern "C" BIONIC_API void* winand_guest_jit_guest_return(
+        const void* guest_return_pc) {
+    auto* const execution = active_guest_call_execution;
+    const auto return_pc = reinterpret_cast<uintptr_t>(guest_return_pc);
+    if (!execution || !execution->guest_call || !return_pc ||
+        return_pc != execution->guest_return_pc ||
+        execution->lease.opaque == nullptr ||
+        execution->previous == nullptr) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    auto* const callee = static_cast<ActiveCodeExecution*>(execution->lease.opaque);
+    auto* const caller = static_cast<ActiveCodeExecution*>(
+        execution->previous->lease.opaque);
+    if (!callee->entered || !caller || !caller->entered ||
+        callee->owner_thread != ::GetCurrentThreadId() ||
+        caller->owner_thread != ::GetCurrentThreadId() ||
+        active_guest_code_execution != callee ||
+        callee->previous_active != caller ||
+        return_pc < caller->guest_begin ||
+        return_pc - caller->guest_begin >= caller->length ||
+        return_pc - caller->guest_begin > UINT64_MAX - caller->source_backing_offset) {
+        errno = EACCES;
+        return nullptr;
+    }
+
+    const auto source_offset = caller->source_backing_offset +
+        (return_pc - caller->guest_begin);
+    if (source_offset < caller->shadow->source_backing_begin ||
+        source_offset - caller->shadow->source_backing_begin > SIZE_MAX ||
+        !std::binary_search(caller->shadow->instruction_entries.begin(),
+            caller->shadow->instruction_entries.end(),
+            static_cast<size_t>(source_offset - caller->shadow->source_backing_begin))) {
+        errno = EACCES;
+        return nullptr;
+    }
+    size_t shadow_offset = 0;
+    if (!map_backing_offset_to_shadow(*caller->shadow, source_offset,
+            shadow_offset) || shadow_offset >= caller->shadow->length) {
+        errno = EACCES;
+        return nullptr;
+    }
+    auto* const shadow_return = static_cast<unsigned char*>(caller->shadow->address) +
+        shadow_offset;
+    winand_guest_jit_call_end();
+    return shadow_return;
 }
 
 extern "C" BIONIC_API void winand_guest_jit_call_end(void) {

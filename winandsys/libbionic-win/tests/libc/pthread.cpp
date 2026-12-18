@@ -2182,6 +2182,51 @@ void wuge_nested_guest_calls_keep_distinct_generations_leased() {
     winand_guest_jit_set_translator(nullptr);
 }
 
+void wuge_guest_call_return_resolves_guest_pc_in_caller_generation() {
+    constexpr size_t code_size = 32;
+    auto* guest = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(guest != nullptr);
+    std::memset(guest, 0x90, code_size);
+    guest[16] = 0xc3;
+    DWORD previous = 0;
+    require(VirtualProtect(guest, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    const winand_image_segment segment{
+        reinterpret_cast<uintptr_t>(guest),
+        reinterpret_cast<uintptr_t>(guest) + 4096, 0};
+    require(winand_register_image(guest, "wuge-guest-return-test", &segment, 1) == 0);
+    require(winand_register_guest_image_code_range(guest, guest, code_size) == 0);
+
+    auto* shadow = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(shadow != nullptr);
+    std::memcpy(shadow, guest, code_size);
+    require(VirtualProtect(shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    const winand_guest_pc_map_entry pc_map{0, code_size, 0, code_size, 1, 0};
+    const size_t instruction_entries[] = {0, 1, 16};
+    require(winand_guest_jit_publish_image_code(guest, code_size, shadow, 4096,
+        code_size, &pc_map, 1, instruction_entries,
+        ARRAYSIZE(instruction_entries)) == 0);
+
+    auto* caller_shadow = static_cast<unsigned char*>(
+        winand_guest_jit_call_begin(guest));
+    require(caller_shadow != nullptr);
+    auto* callee_shadow = static_cast<unsigned char*>(
+        winand_guest_jit_guest_call_begin(guest + 16, guest + 1));
+    require(callee_shadow == shadow + 16);
+    require(winand_guest_jit_guest_return(guest + 2) == nullptr);
+    require(winand_guest_jit_guest_return(guest + 1) == shadow + 1);
+    // Resolving the caller does not end its root lease; it remains active and
+    // can continue executing after the callee generation is released.
+    require(caller_shadow == shadow);
+    winand_guest_jit_call_end();
+
+    // Publication transfers shadow ownership to the immutable code registry;
+    // unregistering the image releases it after all leases are gone.
+    winand_unregister_image(guest);
+    VirtualFree(guest, 0, MEM_RELEASE);
+}
+
 void wuge_jit_partial_invalidation_preserves_unaffected_ranges() {
     constexpr size_t page = 4096;
     constexpr size_t length = page * 2;
@@ -2796,6 +2841,7 @@ int main(int argc, char** argv) {
         wuge_jit_publication_translates_only_instruction_prefix();
         wuge_static_image_code_uses_generation_leases();
         wuge_nested_guest_calls_keep_distinct_generations_leased();
+        wuge_guest_call_return_resolves_guest_pc_in_caller_generation();
         wuge_jit_partial_invalidation_preserves_unaffected_ranges();
         wuge_jit_execution_leases_drain_before_invalidation();
         wuge_jit_lease_lives_while_pthread_destructor_is_reachable();

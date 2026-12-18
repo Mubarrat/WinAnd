@@ -68,6 +68,14 @@ BIONIC_API void winand_guest_jit_release(winand_guest_code_lease* lease);
 // the acquiring thread. Failure returns nullptr without entering guest code.
 BIONIC_API void* winand_guest_jit_call_begin(const void* guest_entry);
 BIONIC_API void winand_guest_jit_call_end(void);
+// Guest CALL/RET dispatch protocol. The guest return PC is recorded separately
+// from the host shadow address so guest stack contents remain guest-visible.
+// guest_return resolves it in the still-leased caller generation, then drops
+// the callee lease and returns the caller's shadow PC. Both operations are
+// thread-affine and must follow guest control-flow nesting.
+BIONIC_API void* winand_guest_jit_guest_call_begin(const void* guest_entry,
+    const void* guest_return_pc);
+BIONIC_API void* winand_guest_jit_guest_return(const void* guest_return_pc);
 // Release any call scopes left on this Bionic thread after its guest
 // destructors have run. This is thread-exit cleanup, not exception unwinding.
 BIONIC_API void winand_guest_jit_cleanup_thread(void);
