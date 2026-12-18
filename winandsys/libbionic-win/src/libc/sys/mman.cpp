@@ -88,6 +88,7 @@ struct PublishedCodeRange {
 };
 
 struct ShadowCode {
+    winand_guest_control_flow_dispatcher image_dispatcher = nullptr;
     void* address = nullptr;
     size_t length = 0;
     size_t registered_length = 0;
@@ -456,10 +457,12 @@ LONG CALLBACK HandleDynamicGuestControlFlow(EXCEPTION_POINTERS* exception) {
     if (!dynamic_control_flow_trap_is_current(
             static_cast<uintptr_t>(cpu.Rip), trap, guest_pc))
         return EXCEPTION_CONTINUE_SEARCH;
-    const auto dispatcher = guest_control_flow_dispatcher.load(
-        std::memory_order_acquire);
     const auto* active = active_guest_code_execution;
-    if (!dispatcher || !active)
+    if (!active) return EXCEPTION_CONTINUE_SEARCH;
+    const auto dispatcher = active->shadow->image_dispatcher
+        ? active->shadow->image_dispatcher
+        : guest_control_flow_dispatcher.load(std::memory_order_acquire);
+    if (!dispatcher)
         return EXCEPTION_CONTINUE_SEARCH;
     if (dispatcher(guest_pc,
             active->shadow->source_bytes.data() + trap.source_offset,
@@ -1575,6 +1578,20 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code(
     const size_t* instruction_entries, size_t instruction_entry_count,
     const winand_guest_control_flow_site* control_flow_sites,
     size_t control_flow_site_count) {
+    return winand_guest_jit_publish_image_code_with_dispatcher(
+        guest_entry, source_size, shadow_address, shadow_allocation_size,
+        translated_size, pc_map, pc_map_count, instruction_entries,
+        instruction_entry_count, control_flow_sites, control_flow_site_count,
+        guest_control_flow_dispatcher.load(std::memory_order_acquire));
+}
+
+extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
+    const void* guest_entry, size_t source_size, void* shadow_address,
+    size_t shadow_allocation_size, size_t translated_size,
+    const winand_guest_pc_map_entry* pc_map, size_t pc_map_count,
+    const size_t* instruction_entries, size_t instruction_entry_count,
+    const winand_guest_control_flow_site* control_flow_sites,
+    size_t control_flow_site_count, winand_guest_control_flow_dispatcher dispatcher) {
     const auto guest_begin = reinterpret_cast<uintptr_t>(guest_entry);
     const auto shadow_begin = reinterpret_cast<uintptr_t>(shadow_address);
     if (!guest_begin || !source_size || source_size > UINTPTR_MAX - guest_begin ||
@@ -1652,12 +1669,11 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code(
                 control_flow_shadow_sites.end()) return -1;
             control_flow_shadow_sites.push_back(address);
         }
-        if (control_flow_site_count &&
-            (!guest_control_flow_dispatcher.load(std::memory_order_acquire) ||
-             !ensure_dynamic_control_flow_handler()))
+        if (control_flow_site_count && (!dispatcher || !ensure_dynamic_control_flow_handler()))
             return -1;
 
         auto shadow = std::make_shared<ShadowCode>();
+        shadow->image_dispatcher = dispatcher;
         shadow->length = shadow_allocation_size;
         shadow->registered_length = translated_size;
         shadow->source_instruction_length = source_size;

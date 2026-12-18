@@ -785,6 +785,10 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
             release_shadow();
             return -1;
         }
+        if (translated.bytes.size() > allocation_size) {
+            release_shadow();
+            return -1;
+        }
         std::memcpy(shadow, translated.bytes.data(), translated.bytes.size());
         DWORD previous = 0;
         if (!::VirtualProtect(shadow, allocation_size, PAGE_EXECUTE_READ, &previous) ||
@@ -809,11 +813,11 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
                 site.shadow_offset, site.instruction_length,
                 static_cast<uint8_t>(site.kind)});
         }
-        const int publication = winand_guest_jit_publish_image_code(guest_entry,
+        const int publication = winand_guest_jit_publish_image_code_with_dispatcher(guest_entry,
             code_size, shadow, allocation_size, translated.bytes.size(),
             pc_map.data(), pc_map.size(), translated.instruction_entries.data(),
             translated.instruction_entries.size(), control_flow_sites.data(),
-            control_flow_sites.size());
+            control_flow_sites.size(), DispatchGuestControlFlow);
         if (publication == 0) {
             shadow = nullptr;
             return 0;

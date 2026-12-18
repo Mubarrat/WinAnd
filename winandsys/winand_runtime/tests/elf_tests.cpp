@@ -1001,6 +1001,20 @@ static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
     if (!guest_state)
         throw std::runtime_error("Patched ELF GS load has no GuestThreadState");
     const auto original_gs = guest_state->guest_gs_base;
+    {
+        auto* caller = original.FindFunction("elf_gs_call_fixture");
+        auto* target = original.FindFunction("elf_gs_call_target");
+        if (!caller || !target) throw std::runtime_error("Missing static GS call fixture");
+        uintptr_t slots[]{0, reinterpret_cast<uintptr_t>(target)};
+        winand_set_guest_gs_base(reinterpret_cast<uintptr_t>(slots));
+        auto* entry = winand_guest_jit_call_begin(caller);
+        if (!entry || entry == caller) throw std::runtime_error("Missing static GS call shadow");
+        const auto return_pc = reinterpret_cast<Load>(entry)();
+        winand_guest_jit_call_end();
+        winand_set_guest_gs_base(original_gs);
+        if (return_pc != reinterpret_cast<uintptr_t>(caller) + 8 || NtCurrentTeb() != teb)
+            throw std::runtime_error("Static GS call lost the guest return PC or host GS");
+    }
     uintptr_t state_only_values[]{0x4321, 0x9876};
     guest_state->guest_gs_base = reinterpret_cast<uintptr_t>(state_only_values);
     if (load() != state_only_values[1])

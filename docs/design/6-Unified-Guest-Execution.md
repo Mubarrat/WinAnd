@@ -371,7 +371,9 @@ key, deleting the key, or finishing thread cleanup releases that lease.
 Invalidation therefore waits while the destructor remains reachable and while
 it executes. Cleanup resolves the leased guest entry to its shadow. Static ELF
 callbacks pin their owning image and use the same dynamic decoder and semantic
-translator to build a temporary RX shadow for callback execution; the source
+translator to publish an RX shadow for callback execution. Static shadows
+bind the publisher's control-flow dispatcher at publication, so CALL, JMP
+and RET gates can run independently of ART session registration. The source
 image is never invoked by this adapter. This callback adapter rejects syscall
 sites and thunk-requiring operations because it does not yet carry the
 universal dispatcher context. Unpublished or retired JIT callbacks are
