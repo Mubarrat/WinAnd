@@ -2184,47 +2184,71 @@ void wuge_nested_guest_calls_keep_distinct_generations_leased() {
 
 void wuge_guest_call_return_resolves_guest_pc_in_caller_generation() {
     constexpr size_t code_size = 32;
-    auto* guest = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+    auto* caller_guest = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    require(guest != nullptr);
-    std::memset(guest, 0x90, code_size);
-    guest[16] = 0xc3;
+    auto* callee_guest = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(caller_guest != nullptr && callee_guest != nullptr);
+    std::memset(caller_guest, 0x90, code_size);
+    std::memset(callee_guest, 0x90, code_size);
+    callee_guest[16] = 0xc3;
     DWORD previous = 0;
-    require(VirtualProtect(guest, 4096, PAGE_EXECUTE_READ, &previous) != 0);
-    const winand_image_segment segment{
-        reinterpret_cast<uintptr_t>(guest),
-        reinterpret_cast<uintptr_t>(guest) + 4096, 0};
-    require(winand_register_image(guest, "wuge-guest-return-test", &segment, 1) == 0);
-    require(winand_register_guest_image_code_range(guest, guest, code_size) == 0);
+    require(VirtualProtect(caller_guest, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    require(VirtualProtect(callee_guest, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    const winand_image_segment caller_segment{
+        reinterpret_cast<uintptr_t>(caller_guest),
+        reinterpret_cast<uintptr_t>(caller_guest) + 4096, 0};
+    const winand_image_segment callee_segment{
+        reinterpret_cast<uintptr_t>(callee_guest),
+        reinterpret_cast<uintptr_t>(callee_guest) + 4096, 0};
+    require(winand_register_image(caller_guest, "wuge-caller-return-test",
+        &caller_segment, 1) == 0);
+    require(winand_register_image(callee_guest, "wuge-callee-return-test",
+        &callee_segment, 1) == 0);
+    require(winand_register_guest_image_code_range(caller_guest, caller_guest,
+        code_size) == 0);
+    require(winand_register_guest_image_code_range(callee_guest, callee_guest,
+        code_size) == 0);
 
-    auto* shadow = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+    auto* caller_shadow = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    require(shadow != nullptr);
-    std::memcpy(shadow, guest, code_size);
-    require(VirtualProtect(shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    auto* callee_shadow = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(caller_shadow != nullptr && callee_shadow != nullptr);
+    std::memcpy(caller_shadow, caller_guest, code_size);
+    std::memcpy(callee_shadow, callee_guest, code_size);
+    require(VirtualProtect(caller_shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    require(VirtualProtect(callee_shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
     const winand_guest_pc_map_entry pc_map{0, code_size, 0, code_size, 1, 0};
     const size_t instruction_entries[] = {0, 1, 16};
-    require(winand_guest_jit_publish_image_code(guest, code_size, shadow, 4096,
+    require(winand_guest_jit_publish_image_code(caller_guest, code_size,
+        caller_shadow, 4096,
+        code_size, &pc_map, 1, instruction_entries,
+        ARRAYSIZE(instruction_entries)) == 0);
+    require(winand_guest_jit_publish_image_code(callee_guest, code_size,
+        callee_shadow, 4096,
         code_size, &pc_map, 1, instruction_entries,
         ARRAYSIZE(instruction_entries)) == 0);
 
-    auto* caller_shadow = static_cast<unsigned char*>(
-        winand_guest_jit_call_begin(guest));
-    require(caller_shadow != nullptr);
-    auto* callee_shadow = static_cast<unsigned char*>(
-        winand_guest_jit_guest_call_begin(guest + 16, guest + 1));
-    require(callee_shadow == shadow + 16);
-    require(winand_guest_jit_guest_return(guest + 2) == nullptr);
-    require(winand_guest_jit_guest_return(guest + 1) == shadow + 1);
+    auto* caller_entry = static_cast<unsigned char*>(
+        winand_guest_jit_call_begin(caller_guest));
+    require(caller_entry == caller_shadow);
+    auto* callee_entry = static_cast<unsigned char*>(
+        winand_guest_jit_guest_call_begin(callee_guest + 16, caller_guest + 1));
+    require(callee_entry == callee_shadow + 16);
+    require(winand_guest_jit_guest_return(caller_guest + 2) == nullptr);
+    require(winand_guest_jit_guest_return(caller_guest + 1) == caller_shadow + 1);
     // Resolving the caller does not end its root lease; it remains active and
-    // can continue executing after the callee generation is released.
-    require(caller_shadow == shadow);
+    // can continue executing after the separate callee generation is released.
+    require(caller_entry == caller_shadow);
     winand_guest_jit_call_end();
 
     // Publication transfers shadow ownership to the immutable code registry;
     // unregistering the image releases it after all leases are gone.
-    winand_unregister_image(guest);
-    VirtualFree(guest, 0, MEM_RELEASE);
+    winand_unregister_image(callee_guest);
+    winand_unregister_image(caller_guest);
+    VirtualFree(callee_guest, 0, MEM_RELEASE);
+    VirtualFree(caller_guest, 0, MEM_RELEASE);
 }
 
 void wuge_jit_partial_invalidation_preserves_unaffected_ranges() {

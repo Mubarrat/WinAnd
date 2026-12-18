@@ -429,10 +429,11 @@ rejection after return. Resolver and dispatch tests cover GS displacement, FS
 with wrapping 32-bit indexed addressing, RIP-relative targets, register
 targets, and read failure. A Bionic regression also verifies wrong-return
 rejection, correct guest-PC resolution into a retained caller shadow, and
-callee lease release. The focused Windows decoder, translator, and Bionic
-tests pass. No adapter is yet emitted at guest CALL/RET sites, so guest stack
-push/pop behavior, exception, tail-jump, or cross-generation return semantics
-are not integrated. Therefore it does
+callee lease release across separate caller and callee code objects. The
+focused Windows decoder, translator, and Bionic tests pass. No adapter is yet
+emitted at guest CALL/RET sites, so guest stack push/pop behavior, exception,
+tail-jump, or machine-level cross-generation return dispatch are not
+integrated. Therefore it does
 not wire indirect guest control flow into execution, and the AOSP `libart.so`
 gate remains blocked.
 
