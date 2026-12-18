@@ -133,6 +133,11 @@ struct ActiveCodeExecution {
     bool active = false;
 };
 
+struct GuestCallExecution {
+    winand_guest_code_lease lease{};
+    GuestCallExecution* previous = nullptr;
+};
+
 bool map_guest_offset_to_shadow(const std::vector<winand_guest_pc_map_entry>& pc_map,
                                 size_t guest_offset, size_t& shadow_offset) noexcept {
     for (const auto& entry : pc_map) {
@@ -170,6 +175,7 @@ bool map_backing_offset_to_shadow(const ShadowCode& shadow, uint64_t backing_off
 }
 
 thread_local ActiveCodeExecution* active_guest_code_execution = nullptr;
+thread_local GuestCallExecution* active_guest_call_execution = nullptr;
 
 class CodeExecutionGatePause {
 public:
@@ -3402,6 +3408,52 @@ extern "C" BIONIC_API void* winand_guest_jit_lease_entry(
     }
     return static_cast<unsigned char*>(active->shadow->address) +
         translated_entry_offset;
+}
+
+extern "C" BIONIC_API void* winand_guest_jit_call_begin(const void* guest_entry) {
+    if (!guest_entry) {
+        errno = EINVAL;
+        return nullptr;
+    }
+
+    auto* execution = new (std::nothrow) GuestCallExecution{};
+    if (!execution) {
+        errno = ENOMEM;
+        return nullptr;
+    }
+
+    winand_guest_code_identity identity{};
+    if (winand_guest_jit_acquire_guest_entry(guest_entry, &identity,
+            &execution->lease) != 0) {
+        delete execution;
+        return nullptr;
+    }
+    auto* shadow_entry = winand_guest_jit_lease_entry(&execution->lease, guest_entry);
+    if (!shadow_entry) {
+        winand_guest_jit_release(&execution->lease);
+        delete execution;
+        errno = EACCES;
+        return nullptr;
+    }
+
+    execution->previous = active_guest_call_execution;
+    active_guest_call_execution = execution;
+    return shadow_entry;
+}
+
+extern "C" BIONIC_API void winand_guest_jit_call_end(void) {
+    auto* execution = active_guest_call_execution;
+    if (!execution) return;
+
+    auto* active = static_cast<ActiveCodeExecution*>(execution->lease.opaque);
+    if (!active || !active->entered ||
+        active->owner_thread != ::GetCurrentThreadId() ||
+        active_guest_code_execution != active)
+        return;
+
+    active_guest_call_execution = execution->previous;
+    winand_guest_jit_release(&execution->lease);
+    delete execution;
 }
 
 extern "C" BIONIC_API bool winand_guest_jit_active_shadow_location(

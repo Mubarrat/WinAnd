@@ -2104,14 +2104,15 @@ void wuge_static_image_code_uses_generation_leases() {
     require(winand_guest_jit_publish_image_code(guest, code_size, shadow, 4096,
         code_size, &pc_map, 1, instruction_entries, 2) == 0);
 
-    winand_guest_code_identity identity{};
-    winand_guest_code_lease lease{};
-    require(winand_guest_jit_acquire_guest_entry(guest, &identity, &lease) == 0);
-    require(identity.object_id != 0 && identity.object_generation != 0);
-    auto* entry = winand_guest_jit_lease_entry(&lease, guest);
-    require(entry != nullptr);
-    require(reinterpret_cast<int (BIONIC_CALL *)()>(entry)() == 42);
-    winand_guest_jit_release(&lease);
+    auto* outer_entry = winand_guest_jit_call_begin(guest);
+    require(outer_entry != nullptr);
+    auto* inner_entry = winand_guest_jit_call_begin(guest);
+    require(inner_entry != nullptr);
+    require(reinterpret_cast<int (BIONIC_CALL *)()>(inner_entry)() == 42);
+    winand_guest_jit_call_end();
+    require(reinterpret_cast<int (BIONIC_CALL *)()>(outer_entry)() == 42);
+    winand_guest_jit_call_end();
+    require(winand_guest_jit_call_begin(guest + code_size) == nullptr);
     winand_unregister_image(guest);
     VirtualFree(guest, 0, MEM_RELEASE);
 }

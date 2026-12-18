@@ -259,6 +259,10 @@ lease; the callback registry pins the owning image. Unsupported instructions
 and unregistered hidden callbacks fail closed. This narrow callback adapter
 does not route ordinary ELF entrypoints or other callbacks through the
 universal dispatcher.
+The lease API also exposes a nested call scope that resolves and enters a
+registered target, keeping its shadow pinned until the paired end call. It is
+not yet wired into translated guest call sites; exceptional unwinding and
+cross-generation return paths remain uncovered.
 
 Regular-file mutations through Bionic VFS now invalidate published code for
 matching mapped file objects before `write`, `pwrite`, `sendfile`,

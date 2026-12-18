@@ -62,6 +62,13 @@ BIONIC_API void* winand_guest_jit_lease_entry(
     const winand_guest_code_lease* lease, const void* guest_entry);
 BIONIC_API void winand_guest_jit_release(winand_guest_code_lease* lease);
 
+// Acquire and enter a guest target for a translated call. A successful call
+// returns its immutable shadow entry and retains the generation lease until
+// winand_guest_jit_call_end(). Calls may nest, but must end in LIFO order on
+// the acquiring thread. Failure returns nullptr without entering guest code.
+BIONIC_API void* winand_guest_jit_call_begin(const void* guest_entry);
+BIONIC_API void winand_guest_jit_call_end(void);
+
 // Invalidation (declared in libc/sys/mman.h) withdraws only overlapping
 // published ranges. It reopens a sealed alias page only when no retained
 // published bytes share that backing page. Pages containing retained code

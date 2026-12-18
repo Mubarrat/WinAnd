@@ -81,6 +81,8 @@ EXPORTS
     winand_guest_jit_query
     winand_guest_jit_acquire
     winand_guest_jit_acquire_guest_entry
+    winand_guest_jit_call_begin
+    winand_guest_jit_call_end
     winand_guest_jit_publish_image_code
     winand_guest_jit_lease_entry
     winand_guest_jit_release

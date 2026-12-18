@@ -158,6 +158,9 @@ paths remain unobserved. Registered static ELF callbacks now enter translated
 shadows under execution leases, but ordinary static ELF entrypoints and
 initializers still bypass generation-aware dispatch. Complete alias write
 tracking, runtime metadata integration, and safe reclamation are incomplete.
+The lease API now provides a nested call scope that pins a resolved shadow
+through an ordinary return; no guest call-site thunk uses it yet, and exception
+unwinding is not covered.
 The experimental ART `CommitCode` detour has been removed because it did not
 register shadow code with ART or satisfy ART's metadata and execution-lifetime
 contracts. A configured ART JIT request now fails explicitly until those WUGE
