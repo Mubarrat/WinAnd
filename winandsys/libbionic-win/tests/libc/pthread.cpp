@@ -2236,8 +2236,22 @@ void wuge_guest_call_return_resolves_guest_pc_in_caller_generation() {
     auto* callee_entry = static_cast<unsigned char*>(
         winand_guest_jit_guest_call_begin(callee_guest + 16, caller_guest + 1));
     require(callee_entry == callee_shadow + 16);
+
+    std::atomic<bool> retirement_started = false;
+    std::atomic<bool> retirement_finished = false;
+    std::thread retire_callee([&] {
+        retirement_started.store(true, std::memory_order_release);
+        winand_unregister_image(callee_guest);
+        retirement_finished.store(true, std::memory_order_release);
+    });
+    while (!retirement_started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    require(!retirement_finished.load(std::memory_order_acquire));
     require(winand_guest_jit_guest_return(caller_guest + 2) == nullptr);
     require(winand_guest_jit_guest_return(caller_guest + 1) == caller_shadow + 1);
+    retire_callee.join();
+    require(retirement_finished.load(std::memory_order_acquire));
     // Resolving the caller does not end its root lease; it remains active and
     // can continue executing after the separate callee generation is released.
     require(caller_entry == caller_shadow);
@@ -2245,7 +2259,6 @@ void wuge_guest_call_return_resolves_guest_pc_in_caller_generation() {
 
     // Publication transfers shadow ownership to the immutable code registry;
     // unregistering the image releases it after all leases are gone.
-    winand_unregister_image(callee_guest);
     winand_unregister_image(caller_guest);
     VirtualFree(callee_guest, 0, MEM_RELEASE);
     VirtualFree(caller_guest, 0, MEM_RELEASE);

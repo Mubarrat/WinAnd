@@ -1837,6 +1837,8 @@ void indirect_call_scope_keeps_target_leased_until_return() {
         std::string error;
         if (!winand::guest::BeginGuestIndirectCall(indirect_call, registers,
                 0, 0, nullptr, nullptr, call, error)) {
+            std::fprintf(stderr, "indirect call dispatch setup failed: %s\n",
+                error.c_str());
             call_finished.store(true, std::memory_order_release);
             return;
         }
@@ -1845,7 +1847,7 @@ void indirect_call_scope_keeps_target_leased_until_return() {
         result = reinterpret_cast<GuestFunction>(call.entry())();
         call_finished.store(true, std::memory_order_release);
     });
-    while (!call_started.load(std::memory_order_acquire) &&
+    while (InterlockedCompareExchange(&lease_guest_state, 0, 0) != 1 &&
            !call_finished.load(std::memory_order_acquire))
         std::this_thread::yield();
     require(call_started.load(std::memory_order_acquire) &&

@@ -275,9 +275,10 @@ that PC in the caller's retained generation, and releases the callee only
 after resolving the caller shadow PC. A Windows regression covers nested entry
 across separate caller and callee code objects, wrong-return rejection, and
 caller-PC resolution. No generated guest CALL/RET stubs use the protocol yet;
-Android exception unwinding and machine-level cross-generation return dispatch
-remain uncovered. Bionic thread exit drains abandoned call scopes after thread
-destructors and key callbacks.
+concurrent callee-image retirement waits for the guest-call frame and completes
+after return. Android exception unwinding and machine-level cross-generation
+return dispatch remain uncovered. Bionic thread exit drains abandoned call
+scopes after thread destructors and key callbacks.
 
 Regular-file mutations through Bionic VFS now invalidate published code for
 matching mapped file objects before `write`, `pwrite`, `sendfile`,
