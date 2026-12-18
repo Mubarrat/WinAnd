@@ -31,7 +31,7 @@ int wmain(int argc, wchar_t** argv) {
     if (environment_variable(L"WINAND_FAKE_BUNDLE_FAIL") == L"1")
         return 7;
 
-    unsigned version = 5;
+    unsigned version = 6;
     const auto version_text = environment_variable(L"WINAND_FAKE_BUNDLE_VERSION");
     if (!version_text.empty())
         version = static_cast<unsigned>(std::wcstoul(version_text.c_str(), nullptr, 10));

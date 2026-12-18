@@ -108,6 +108,14 @@ public:
             std::uint64_t size = 0;
         };
         std::vector<SymbolInfo> functions;
+        // Local executable entry ranges from the ELF symbol table. These do
+        // not enter the public symbol index, but do receive lazy WUGE
+        // preparation and generation-aware dispatch after bundle restore.
+        struct GuestCodeRange {
+            std::uint64_t offset = 0;
+            std::uint64_t size = 0;
+        };
+        std::vector<GuestCodeRange> guest_code_ranges;
         std::vector<SymbolInfo> objects;
         std::vector<std::pair<std::string, std::uint64_t>> tls_symbols;
         std::uint64_t entry_point_offset = UINT64_MAX;
@@ -206,6 +214,7 @@ private:
     std::string path_;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> load_ranges_;
     std::vector<Symbol> functions_;
+    std::vector<std::pair<void*, std::uint64_t>> guest_code_ranges_;
     std::vector<Symbol> objects_;
     ExportIndex function_index_, object_index_, tls_index_;
     std::vector<std::uintptr_t> initializers_;

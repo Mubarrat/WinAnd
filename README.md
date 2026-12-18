@@ -119,7 +119,7 @@ is never rebound for guest TLS. `%gs` guest accesses use prepared thunks while
 Windows GS remains the TEB base. Packed TLS plans use WATLS005 and bind the
 API helper at load time.
 AOSP staging validates the pinned image and preparation generation, then
-captures a canonical WFB1 v5 `framework-bundle.bin` with the build's
+captures a canonical WFB1 v6 `framework-bundle.bin` with the build's
 `winand_aot_worker`. The generated cache lives at
 `build/winand/winandsys/bin/android/framework-bundle.bin`; CMake copies it into
 the staged system tree for runtime and app preparation. The generated bundle

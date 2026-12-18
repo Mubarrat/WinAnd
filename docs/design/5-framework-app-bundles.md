@@ -65,13 +65,13 @@ Recorded per image at capture and applied at restore:
 | `kTlsModule` | 8-byte `DTPMOD` module ID, adjusted by the bundle TLS delta |
 
 No absolute host pointers are baked into a bundle: every captured pointer to
-host code is a fixup slot. WFB1 version 5 bundles use the documented
+host code is a fixup slot. WFB1 version 6 bundles use the documented
 GuestThreadState lookup helper for translated guest FS/GS code. Older versions
 are rejected; regenerate staged framework bundles after upgrading because
 they can encode guest segment accesses through Windows static TLS vectors or
 the removed inline TEB anchor.
 
-## Bundle format (WFB1 version 5)
+## Bundle format (WFB1 version 6)
 
 64-byte-aligned header (128 bytes), manifest, then 64 KiB-aligned per-image
 payloads. The manifest is SHA-256 hashed into the header; payloads point into
@@ -80,6 +80,15 @@ the `MapViewOfFile` mapping and are hashed lazily at restore
 image also records the SHA-256 of its original staged ELF; restore refuses
 (rather than partially applying) an image whose staged file no longer matches
 — it falls back to pristine loading for that image.
+
+Version 6 also records private executable code ranges derived from local
+`STT_FUNC` and `STT_NOTYPE` symbols in the ELF symbol table. These ranges are
+kept separate from the exported symbol index and restored with the image so
+the static-image WUGE publisher can lazily prepare them through the shared
+guest-code translation and dispatch path. Ranges outside executable load
+segments or overlapping exported functions are excluded. Stripped ELFs may
+have no local ranges; that does not imply that their other code entry paths
+are covered by WUGE.
 
 ## Restore order and initialization
 
@@ -101,7 +110,7 @@ ELF loading; a partially restored image is never published.
 
 The build captures the framework graph after AOSP staging and native
 preparation complete. `winand_aot_worker --capture-bundle` writes a temporary
-WFB1 v5 file, and CMake validates its header and size before publishing it to
+WFB1 v6 file, and CMake validates its header and size before publishing it to
 `build/winand/winandsys/bin/android/framework-bundle.bin`. That generated file
 is the build cache: Ninja reruns capture when the staged-image stamp, worker,
 or capture script changes. CMake copies the cached file into
@@ -112,7 +121,9 @@ The adjacent build-only `.manifest` binds the bundle size and SHA-256 to the
 staged image SHA-256, staged build metadata, AOSP preparation generation,
 WFB1 format version, capture script, and hashes of the worker and runtime
 capture dependencies. A cache hit requires both a matching identity and a
-valid bundle digest/header. If the image or preparation generation changes,
+valid bundle digest/header. WFB1 v6 changes the manifest layout to include the
+private local-code ranges, so the cache identity and bundle header reject
+older snapshots. If the image or preparation generation changes,
 capture must succeed for the new key before the build can stage or install a
 replacement. An older cached artifact is retained only for rollback and is
 not accepted as the current generation. These local hashes detect staleness
@@ -193,7 +204,7 @@ to cold loads.
   staged framework images have this shape today.
 - Framework capture is a Windows build step and requires the staged image,
   prepared libraries, and a successfully built `winand_aot_worker`. Capture or
-  WFB1 v5 validation failure stops the prepared build; there is no source-tree
+  WFB1 v6 validation failure stops the prepared build; there is no source-tree
   bundle fallback.
 - The bundle is an integrity mechanism (SHA-256 of manifest, payloads, and
   original ELFs), not a signature: it detects corruption and staleness, it

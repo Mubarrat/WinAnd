@@ -718,6 +718,8 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
               dependency_file, dependency_capture, 0, {});
     add_image("elf_fixture.so", "/apex/fixture/lib64/elf_fixture.so",
               main_file, main_capture, slot, {"elf_dependency.so"});
+    if (main_capture.guest_code_ranges.empty())
+        throw std::runtime_error("ELF fixture did not capture local WUGE code ranges");
 
     const auto bundle_path = std::filesystem::temp_directory_path() /
         (L"winand-bundle-test-" + std::to_wstring(::GetCurrentProcessId()) + L".bin");
@@ -736,8 +738,8 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
         if (written.bytes().size() < 8)
             throw std::runtime_error("Written framework bundle header is truncated");
         std::memcpy(&version, written.bytes().data() + 4, sizeof(version));
-        if (version != 5)
-            throw std::runtime_error("Framework bundle writer did not emit WFB1 version 5");
+        if (version != 6)
+            throw std::runtime_error("Framework bundle writer did not emit WFB1 version 6");
     }
 
     // The v5 fixup contract binds API-backed guest-state lookup thunks.
@@ -769,6 +771,16 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
                                  winand::encode_text(error, winand::Encoding::Utf8));
     if (bundle.data().images.size() != 2)
         throw std::runtime_error("Test bundle image count mismatch");
+    const auto* bundled_main = bundle.Find("elf_fixture.so");
+    if (!bundled_main || bundled_main->capture.guest_code_ranges.size() !=
+            main_capture.guest_code_ranges.size())
+        throw std::runtime_error("WFB1 v6 did not round-trip local WUGE code ranges");
+    for (size_t index = 0; index < main_capture.guest_code_ranges.size(); ++index) {
+        const auto& expected = main_capture.guest_code_ranges[index];
+        const auto& actual = bundled_main->capture.guest_code_ranges[index];
+        if (actual.offset != expected.offset || actual.size != expected.size)
+            throw std::runtime_error("WFB1 v6 changed a local WUGE code range");
+    }
 
     std::int64_t tls_delta = INT64_MIN;
     std::unique_ptr<Image> restored_dependency;
@@ -1396,6 +1408,19 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 6 && std::wstring_view(argv[1]) == L"--preparation")
         return RunPreparationTests(argv);
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--bundle-round-trip") {
+        try {
+            if (!SetEnvironmentVariableW(L"WINAND_DISABLE_TEB_ANCHOR_FAST_PATH", L"1"))
+                throw std::runtime_error("Cannot force documented TLS API for bundle tests");
+            const winand::PackageFile main_file(argv[2]);
+            const winand::PackageFile dependency_file(argv[3]);
+            check_bundle_round_trip(main_file, dependency_file);
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+        return 0;
+    }
     if (argc != 4 && argc != 6 && argc != 7)
         return 1;
     try {

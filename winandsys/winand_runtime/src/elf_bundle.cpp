@@ -15,9 +15,10 @@ namespace {
 
 constexpr char kMagic[4] = {'W', 'F', 'B', '1'};
 // v3 appends shadow-PC thunk sites; v4 removes Windows TLS-vector fixups;
-// v5 binds generated guest-state thunks through the documented TLS API.
-constexpr std::uint32_t kFormatVersion = 5;
-constexpr std::uint32_t kMinReadableVersion = 5;
+// v5 binds generated guest-state thunks through the documented TLS API;
+// v6 carries private local ELF code ranges for lazy WUGE dispatch.
+constexpr std::uint32_t kFormatVersion = 6;
+constexpr std::uint32_t kMinReadableVersion = 6;
 constexpr std::uint32_t kHeaderSize = 128;
 constexpr std::uint64_t kAlignment = 64 * 1024;
 
@@ -150,6 +151,15 @@ bool WriteFrameworkBundle(const BundleData& bundle,
                     manifest.Str(sym.name);
                     manifest.U64(sym.offset);
                     manifest.U64(sym.size);
+                }
+                manifest.U32(static_cast<std::uint32_t>(
+                    image.capture.guest_code_ranges.size()));
+                for (const auto& range : image.capture.guest_code_ranges) {
+                    if (!range.size || range.offset > image.capture.allocation_size ||
+                        range.size > image.capture.allocation_size - range.offset)
+                        throw std::runtime_error("Invalid captured WUGE guest code range");
+                    manifest.U64(range.offset);
+                    manifest.U64(range.size);
                 }
                 manifest.U32(static_cast<std::uint32_t>(image.capture.objects.size()));
                 for (const auto& sym : image.capture.objects) {
@@ -459,6 +469,19 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
                 sym.offset = m.U64();
                 sym.size = m.U64();
                 image.capture.functions.push_back(std::move(sym));
+            }
+            const auto guest_code_range_count = m.U32();
+            if (guest_code_range_count > m.size / 16)
+                throw std::runtime_error("Invalid WUGE guest code range count");
+            for (std::uint32_t range_index = 0;
+                 range_index < guest_code_range_count; ++range_index) {
+                SnapshotCapture::GuestCodeRange range;
+                range.offset = m.U64();
+                range.size = m.U64();
+                if (!range.size || range.offset > image.capture.allocation_size ||
+                    range.size > image.capture.allocation_size - range.offset)
+                    throw std::runtime_error("Invalid WUGE guest code range");
+                image.capture.guest_code_ranges.push_back(range);
             }
             const auto object_count = m.U32();
             for (std::uint32_t s2 = 0; s2 < object_count; ++s2) {

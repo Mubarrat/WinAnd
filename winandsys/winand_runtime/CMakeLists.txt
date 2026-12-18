@@ -574,6 +574,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
             libbionic-win bcrypt)
         add_dependencies(winand_elf_tests winand_elf_fixture winand_elf_process_fixture)
         add_test(NAME winand_runtime.elf_execution COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}" "${elf_process_fixture}")
+        add_test(NAME winand_runtime.framework_bundle_round_trip
+            COMMAND winand_elf_tests --bundle-round-trip "${elf_fixture}" "${elf_dependency}")
 
         set(guest_abi_bridge_fixture "${CMAKE_CURRENT_BINARY_DIR}/guest_abi_bridge_fixture.so")
         add_custom_command(OUTPUT "${guest_abi_bridge_fixture}"

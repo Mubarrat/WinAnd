@@ -21,9 +21,11 @@
 #include <format>
 #include <optional>
 #include <mutex>
+#include <ranges>
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 namespace winand::elf {
@@ -198,6 +200,139 @@ std::string_view Text(Bytes strings, std::uint64_t offset) {
     return {tail.data(), static_cast<size_t>(end - tail.data())};
 }
 
+struct LocalGuestCodeRange {
+    std::uint64_t address;
+    std::uint64_t size;
+};
+
+std::vector<LocalGuestCodeRange> ReadLocalGuestCodeRanges(Bytes bytes) {
+    const auto section_offset = Number(bytes, 40, 8);
+    const auto section_entry_size = Number(bytes, 58, 2);
+    std::uint64_t section_count = Number(bytes, 60, 2);
+    if (!section_offset || !section_entry_size) return {};
+    if (section_entry_size != 64 || section_offset > bytes.size() ||
+        section_entry_size > bytes.size() - section_offset)
+        throw std::runtime_error("Invalid ELF section table for WUGE code ranges");
+    if (!section_count) section_count = Number(bytes, section_offset + 32, 8);
+    if (!section_count || section_count >
+            (bytes.size() - section_offset) / section_entry_size)
+        throw std::runtime_error("Truncated ELF section table for WUGE code ranges");
+
+    struct Section {
+        std::uint32_t type;
+        std::uint64_t flags;
+        std::uint64_t address;
+        std::uint64_t offset;
+        std::uint64_t size;
+        std::uint32_t link;
+        std::uint64_t entry_size;
+    };
+    std::vector<Section> sections;
+    sections.reserve(static_cast<size_t>(section_count));
+    for (std::uint64_t index = 0; index < section_count; ++index) {
+        const auto header = section_offset + index * section_entry_size;
+        sections.push_back({static_cast<std::uint32_t>(Number(bytes, header + 4, 4)),
+            Number(bytes, header + 8, 8), Number(bytes, header + 16, 8),
+            Number(bytes, header + 24, 8), Number(bytes, header + 32, 8),
+            static_cast<std::uint32_t>(Number(bytes, header + 40, 4)),
+            Number(bytes, header + 56, 8)});
+    }
+
+    struct Symbol {
+        std::uint32_t section;
+        std::uint64_t address;
+        std::uint64_t size;
+        std::uint8_t binding;
+        std::uint8_t type;
+    };
+    std::vector<Symbol> symbols;
+    constexpr std::uint32_t kSymbolTable = 2;
+    constexpr std::uint8_t kNoType = 0;
+    constexpr std::uint8_t kFunction = 2;
+    constexpr std::uint8_t kLocalBinding = 0;
+    for (const auto& table : sections) {
+        if (table.type != kSymbolTable || !table.size) continue;
+        if (table.entry_size != 24 || table.size % table.entry_size ||
+            table.offset > bytes.size() || table.size > bytes.size() - table.offset ||
+            table.link >= sections.size())
+            throw std::runtime_error("Invalid ELF symbol table for WUGE code ranges");
+        const auto& strings = sections[table.link];
+        if (strings.offset > bytes.size() || strings.size > bytes.size() - strings.offset)
+            throw std::runtime_error("Invalid ELF symbol strings for WUGE code ranges");
+        for (std::uint64_t cursor = 0; cursor < table.size; cursor += table.entry_size) {
+            const auto symbol_offset = table.offset + cursor;
+            const auto info = static_cast<std::uint8_t>(Number(bytes, symbol_offset + 4, 1));
+            const auto binding = static_cast<std::uint8_t>(info >> 4);
+            const auto type = static_cast<std::uint8_t>(info & 0x0f);
+            const auto section = static_cast<std::uint32_t>(Number(bytes, symbol_offset + 6, 2));
+            if (binding != kLocalBinding || section == 0 || section >= sections.size() ||
+                (type != kFunction && type != kNoType) ||
+                !(sections[section].flags & 4))
+                continue;
+            const auto address = Number(bytes, symbol_offset + 8, 8);
+            const auto size = Number(bytes, symbol_offset + 16, 8);
+            const auto& code = sections[section];
+            if (address < code.address || address - code.address >= code.size ||
+                size > code.size - (address - code.address))
+                continue;
+            symbols.push_back({section, address, size, binding, type});
+        }
+    }
+    std::ranges::sort(symbols, [](const Symbol& left, const Symbol& right) {
+        return std::tie(left.section, left.address, left.type, left.size) <
+            std::tie(right.section, right.address, right.type, right.size);
+    });
+
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> function_ranges;
+    for (const auto& symbol : symbols) {
+        if (symbol.type == kFunction && symbol.size)
+            function_ranges.emplace_back(symbol.address, symbol.address + symbol.size);
+    }
+    const auto covered = [](const auto& ranges, std::uint64_t address) {
+        return std::ranges::any_of(ranges, [address](const auto& range) {
+            return address >= range.first && address < range.second;
+        });
+    };
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    for (size_t index = 0; index < symbols.size(); ++index) {
+        const auto& symbol = symbols[index];
+        if (symbol.type == kFunction && symbol.size) {
+            const auto end = symbol.address + symbol.size;
+            const bool overlaps_other_function = std::ranges::any_of(
+                function_ranges, [&](const auto& range) {
+                    return range.first != symbol.address &&
+                        range.first < end && symbol.address < range.second;
+                });
+            if (!overlaps_other_function)
+                ranges.emplace_back(symbol.address, end);
+            continue;
+        }
+        if (symbol.type != kNoType || covered(function_ranges, symbol.address))
+            continue;
+        size_t next = index + 1;
+        while (next < symbols.size() && symbols[next].section == symbol.section &&
+               symbols[next].address <= symbol.address)
+            ++next;
+        if (next == symbols.size() || symbols[next].section != symbol.section ||
+            symbols[next].address <= symbol.address)
+            continue;
+        ranges.emplace_back(symbol.address, symbols[next].address);
+    }
+    std::ranges::sort(ranges);
+    std::vector<LocalGuestCodeRange> result;
+    for (const auto& range : ranges) {
+        if (range.first >= range.second) continue;
+        if (!result.empty() && range.first < result.back().address + result.back().size) {
+            const auto end = (std::max)(result.back().address + result.back().size,
+                                        range.second);
+            result.back().size = end - result.back().address;
+        } else {
+            result.push_back({range.first, range.second - range.first});
+        }
+    }
+    return result;
+}
+
 struct Segment {
     std::uint64_t offset;
     std::uint64_t address;
@@ -260,6 +395,7 @@ struct File {
     Bytes headers;
     Bytes bytes;
     std::vector<Segment> segments;
+    std::vector<LocalGuestCodeRange> guest_code_ranges;
     Bytes dynamic;
     std::uint64_t entry_point;
     std::uint64_t program_headers_address = UINT64_MAX;
@@ -327,6 +463,7 @@ struct File {
                 }
             }
         }
+        guest_code_ranges = ReadLocalGuestCodeRanges(bytes);
         if (segments.empty() || dynamic.size() < 16 || dynamic.size() % 16)
             throw std::runtime_error("ELF load or dynamic table is missing");
         for (size_t index = 0; index < dynamic.size(); index += 16) {
@@ -756,6 +893,19 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 base + address, Number(symbols, offset + 16, 8)});
         }
 
+        guest_code_ranges_.reserve(file.guest_code_ranges.size());
+        for (const auto& range : file.guest_code_ranges) {
+            const auto overlaps_export = std::ranges::any_of(functions_,
+                [&](const Symbol& function) {
+                    const auto begin = reinterpret_cast<std::uintptr_t>(function.address) -
+                        reinterpret_cast<std::uintptr_t>(base);
+                    return range.address < begin + function.size &&
+                        begin < range.address + range.size;
+                });
+            if (!overlaps_export && segment_at(range.address, range.size, 1))
+                guest_code_ranges_.emplace_back(base + range.address, range.size);
+        }
+
         function_index_.Build(functions_, [](const Symbol& symbol) -> const std::string& { return symbol.name; });
         object_index_.Build(objects_, [](const Symbol& symbol) -> const std::string& { return symbol.name; });
         tls_index_.Build(tls_symbols_, [](const auto& symbol) -> const std::string& { return symbol.first; });
@@ -962,8 +1112,14 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     winand::guest::GuestInstructionSemantics semantics{};
                     std::string translation_error;
                     if (!winand::guest::ClassifyGuestInstruction(
-                            decoded, semantics, translation_error) ||
-                        semantics.kind != winand::guest::GuestInstructionKind::segment)
+                            decoded, semantics, translation_error))
+                        throw std::runtime_error("Unsupported legacy ELF guest TLS instruction: " +
+                            (translation_error.empty() ? "not a segment instruction" :
+                                                         translation_error));
+                    if (semantics.kind == winand::guest::GuestInstructionKind::control_flow)
+                        throw std::runtime_error(
+                            "indirect guest control flow requires generation-aware dispatch");
+                    if (semantics.kind != winand::guest::GuestInstructionKind::segment)
                         throw std::runtime_error("Unsupported legacy ELF guest TLS instruction: " +
                             (translation_error.empty() ? "not a segment instruction" :
                                                          translation_error));
@@ -1190,6 +1346,15 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                     symbol.name, reinterpret_cast<std::uintptr_t>(symbol.address),
                     symbol.size));
         }
+        for (const auto& [address, size] : guest_code_ranges_) {
+            if (winand_register_guest_image_function(memory_, address,
+                    static_cast<size_t>(size),
+                    &winand::guest::PrepareStaticGuestFunction,
+                    &winand::guest::DispatchStaticGuestCallback) != 0)
+                throw std::runtime_error(std::format(
+                    "Cannot register WUGE local ELF code range at {:#x} ({} bytes)",
+                    reinterpret_cast<std::uintptr_t>(address), size));
+        }
         if (profile) {
             const auto done = ::GetTickCount64();
             std::fprintf(stderr, "[WinAnd ELF] %s: deps(inclusive)=%llu ms, map+reloc=%llu ms, "
@@ -1236,6 +1401,10 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                 capture->functions.push_back({symbol.name,
                     reinterpret_cast<std::uintptr_t>(symbol.address) -
                         reinterpret_cast<std::uintptr_t>(base), symbol.size});
+            for (const auto& [address, size] : guest_code_ranges_)
+                capture->guest_code_ranges.push_back({
+                    reinterpret_cast<std::uintptr_t>(address) -
+                        reinterpret_cast<std::uintptr_t>(base), size});
             for (const auto& symbol : objects_)
                 capture->objects.push_back({symbol.name,
                     reinterpret_cast<std::uintptr_t>(symbol.address) -
@@ -1447,6 +1616,9 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         for (const auto& symbol : snapshot.functions)
             functions_.push_back({symbol.name,
                 base + symbol.offset, symbol.size});
+        guest_code_ranges_.reserve(snapshot.guest_code_ranges.size());
+        for (const auto& range : snapshot.guest_code_ranges)
+            guest_code_ranges_.emplace_back(base + range.offset, range.size);
         objects_.reserve(snapshot.objects.size());
         for (const auto& symbol : snapshot.objects)
             objects_.push_back({symbol.name,
@@ -1534,6 +1706,15 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                         "Cannot register WUGE ELF callback function {} at {:#x} ({} bytes)",
                         symbol.name, reinterpret_cast<std::uintptr_t>(symbol.address),
                         symbol.size));
+            }
+            for (const auto& [address, size] : guest_code_ranges_) {
+                if (winand_register_guest_image_function(memory_, address,
+                        static_cast<size_t>(size),
+                        &winand::guest::PrepareStaticGuestFunction,
+                        &winand::guest::DispatchStaticGuestCallback) != 0)
+                    throw std::runtime_error(std::format(
+                        "Cannot restore WUGE local ELF code range at {:#x} ({} bytes)",
+                        reinterpret_cast<std::uintptr_t>(address), size));
             }
         }
         // Register trap PCs only once the code is executable and flushed, so
