@@ -48,6 +48,96 @@ target_include_directories(winand_guest_instruction_translation PRIVATE
 target_link_libraries(winand_guest_instruction_translation PUBLIC
     winand_guest_instruction_decoder winand_guest_segment_base_thunk)
 
+# The standalone CLI uses the static CRT in Release and the Debug CRT in
+# Debug. Build a translator dependency chain with the same configuration so
+# the CLI never mixes CRT ABIs with its translator objects.
+if(MSVC)
+    set(WINAND_CLI_MSVC_RUNTIME_LIBRARY
+        "$<IF:$<CONFIG:Release>,MultiThreaded,$<IF:$<CONFIG:Debug>,MultiThreadedDebugDLL,MultiThreadedDLL>>")
+    function(winand_add_cli_crt_variant variant original)
+        get_target_property(source_dir "${original}" SOURCE_DIR)
+        get_target_property(sources "${original}" SOURCES)
+        if(NOT sources)
+            message(FATAL_ERROR "Cannot clone sources for ${original}")
+        endif()
+        set(absolute_sources "")
+        foreach(source IN LISTS sources)
+            if(IS_ABSOLUTE "${source}" OR "${source}" MATCHES "^\\$<")
+                list(APPEND absolute_sources "${source}")
+            else()
+                list(APPEND absolute_sources "${source_dir}/${source}")
+            endif()
+        endforeach()
+        add_library("${variant}" STATIC ${absolute_sources})
+        get_target_property(include_directories "${original}" INCLUDE_DIRECTORIES)
+        if(include_directories)
+            target_include_directories("${variant}" PRIVATE ${include_directories})
+        endif()
+        get_target_property(interface_includes "${original}" INTERFACE_INCLUDE_DIRECTORIES)
+        if(interface_includes)
+            target_include_directories("${variant}" PUBLIC ${interface_includes})
+        endif()
+        foreach(property IN ITEMS COMPILE_DEFINITIONS COMPILE_OPTIONS COMPILE_FEATURES)
+            get_target_property(value "${original}" "${property}")
+            if(NOT value)
+                continue()
+            endif()
+            if(property STREQUAL "COMPILE_DEFINITIONS")
+                target_compile_definitions("${variant}" PRIVATE ${value})
+            elseif(property STREQUAL "COMPILE_OPTIONS")
+                target_compile_options("${variant}" PRIVATE ${value})
+            else()
+                target_compile_features("${variant}" PRIVATE ${value})
+            endif()
+        endforeach()
+        get_target_property(interface_definitions "${original}" INTERFACE_COMPILE_DEFINITIONS)
+        if(interface_definitions)
+            target_compile_definitions("${variant}" PUBLIC ${interface_definitions})
+        endif()
+        get_target_property(interface_options "${original}" INTERFACE_COMPILE_OPTIONS)
+        if(interface_options)
+            target_compile_options("${variant}" PUBLIC ${interface_options})
+        endif()
+        get_target_property(interface_features "${original}" INTERFACE_COMPILE_FEATURES)
+        if(interface_features)
+            target_compile_features("${variant}" PUBLIC ${interface_features})
+        endif()
+        set_property(TARGET "${variant}" PROPERTY MSVC_RUNTIME_LIBRARY
+            "${WINAND_CLI_MSVC_RUNTIME_LIBRARY}")
+    endfunction()
+
+    winand_add_cli_crt_variant(winand_zycore_cli Zycore)
+    winand_add_cli_crt_variant(winand_zydis_cli Zydis)
+    target_link_libraries(winand_zydis_cli PUBLIC winand_zycore_cli)
+
+    add_library(winand_guest_instruction_decoder_cli STATIC
+        src/guest_instruction_decoder.cpp)
+    winand_apply_defaults(winand_guest_instruction_decoder_cli)
+    target_include_directories(winand_guest_instruction_decoder_cli PUBLIC include)
+    target_include_directories(winand_guest_instruction_decoder_cli PRIVATE
+        "${PROJECT_SOURCE_DIR}/common/include")
+    target_link_libraries(winand_guest_instruction_decoder_cli PUBLIC winand_zydis_cli)
+    set_property(TARGET winand_guest_instruction_decoder_cli PROPERTY MSVC_RUNTIME_LIBRARY
+        "${WINAND_CLI_MSVC_RUNTIME_LIBRARY}")
+
+    add_library(winand_guest_segment_base_thunk_cli STATIC src/guest_segment_base_thunk.cpp)
+    winand_apply_defaults(winand_guest_segment_base_thunk_cli)
+    target_include_directories(winand_guest_segment_base_thunk_cli PUBLIC include)
+    set_property(TARGET winand_guest_segment_base_thunk_cli PROPERTY MSVC_RUNTIME_LIBRARY
+        "${WINAND_CLI_MSVC_RUNTIME_LIBRARY}")
+
+    add_library(winand_guest_instruction_translation_cli STATIC
+        src/guest_instruction_translation.cpp)
+    winand_apply_defaults(winand_guest_instruction_translation_cli)
+    target_include_directories(winand_guest_instruction_translation_cli PUBLIC include)
+    target_include_directories(winand_guest_instruction_translation_cli PRIVATE
+        "${PROJECT_SOURCE_DIR}/common/include")
+    target_link_libraries(winand_guest_instruction_translation_cli PUBLIC
+        winand_guest_instruction_decoder_cli winand_guest_segment_base_thunk_cli)
+    set_property(TARGET winand_guest_instruction_translation_cli PROPERTY MSVC_RUNTIME_LIBRARY
+        "${WINAND_CLI_MSVC_RUNTIME_LIBRARY}")
+endif()
+
 add_library(winand_guest_code_translator STATIC src/guest_code_translator.cpp)
 winand_apply_defaults(winand_guest_code_translator)
 target_include_directories(winand_guest_code_translator PUBLIC include)

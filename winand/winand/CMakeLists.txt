@@ -25,6 +25,9 @@ winand_apply_defaults(winand)
 if(MSVC)
     set_property(TARGET winand PROPERTY MSVC_RUNTIME_LIBRARY
         "$<IF:$<CONFIG:Release>,MultiThreaded,$<IF:$<CONFIG:Debug>,MultiThreadedDebugDLL,MultiThreadedDLL>>")
+    set(WINAND_CLI_TRANSLATION_TARGET winand_guest_instruction_translation_cli)
+else()
+    set(WINAND_CLI_TRANSLATION_TARGET winand_guest_instruction_translation)
 endif()
 
 target_include_directories(winand PRIVATE
@@ -35,7 +38,7 @@ target_include_directories(winand PRIVATE
 
 target_link_libraries(winand PRIVATE
     winand_common_static
-    winand_guest_instruction_translation
+    ${WINAND_CLI_TRANSLATION_TARGET}
     advapi32
     bcrypt
     shell32
