@@ -3899,6 +3899,74 @@ extern "C" BIONIC_API void* winand_guest_jit_guest_return(
     return shadow_return;
 }
 
+extern "C" BIONIC_API void* winand_guest_jit_guest_tail_transfer(
+        const void* guest_entry) {
+    auto* const frame = active_guest_call_execution;
+    const auto target = reinterpret_cast<uintptr_t>(guest_entry);
+    if (!frame || !frame->lease.opaque || !target) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    auto* const previous_active = static_cast<ActiveCodeExecution*>(
+        frame->lease.opaque);
+    if (!previous_active->entered ||
+        previous_active->owner_thread != ::GetCurrentThreadId() ||
+        active_guest_code_execution != previous_active ||
+        (frame->guest_call && (!frame->previous ||
+            !frame->previous->lease.opaque))) {
+        errno = EACCES;
+        return nullptr;
+    }
+    if (frame->guest_call) {
+        auto* const caller = static_cast<ActiveCodeExecution*>(
+            frame->previous->lease.opaque);
+        if (!caller->entered || previous_active->previous_active != caller) {
+            errno = EACCES;
+            return nullptr;
+        }
+    }
+
+    winand_guest_code_identity identity{};
+    winand_guest_code_lease next_lease{};
+    if (winand_guest_jit_acquire_guest_entry(guest_entry, &identity,
+            &next_lease) != 0) {
+        // Static ELF function entries are translated lazily through their
+        // registered image range, using the same WUGE translator and lease
+        // registry as dynamic publications.
+        if (winand_prepare_guest_image_code(guest_entry) != 0 ||
+            winand_guest_jit_acquire_guest_entry(guest_entry, &identity,
+                &next_lease) != 0)
+            return nullptr;
+    }
+    auto* const next_entry = winand_guest_jit_lease_entry(
+        &next_lease, guest_entry);
+    if (!next_entry || !next_lease.opaque) {
+        winand_guest_jit_release(&next_lease);
+        errno = EACCES;
+        return nullptr;
+    }
+
+    auto* const next_active = static_cast<ActiveCodeExecution*>(
+        next_lease.opaque);
+    // lease_entry temporarily nests the new execution under the old one. A
+    // tail jump replaces the old frame, so reconnect the new lease to the old
+    // frame's caller before releasing the old generation.
+    if (!next_active->entered || next_active->previous_active != previous_active ||
+        active_guest_code_execution != next_active) {
+        winand_guest_jit_release(&next_lease);
+        errno = EACCES;
+        return nullptr;
+    }
+    next_active->previous_active = previous_active->previous_active;
+    next_active->nested_generation_parent = nullptr;
+    frame->lease = next_lease;
+    previous_active->gate->release();
+    previous_active->active = false;
+    previous_active->entered = false;
+    delete previous_active;
+    return next_entry;
+}
+
 extern "C" BIONIC_API void* winand_guest_jit_current_shadow_entry(
         const void* guest_entry) {
     auto* const active = active_guest_code_execution;

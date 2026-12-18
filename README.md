@@ -74,7 +74,7 @@ test because there is no staged system tree in this configuration.
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
 | ART and app launch | ART creates the VM. First-launch app ODEX/VDEX preparation is runtime-owned and can produce a cache, but compiled ODEX installation/execution is not currently verified with stock ART. ART JIT is rejected at startup until WUGE provides ART entry dispatch, metadata integration, invalidation, and reclamation. Boot-image code execution is also unverified. |
-| Unified guest execution (WUGE) | Mapping identities, dynamic publication, immutable RX shadows, and translation for tested instruction subsets are implemented. Dynamic near CALL/RET use generation-aware dispatch. An indirect JMP can resolve only to a verified entry in the currently leased shadow generation; cross-generation tail jumps fail closed. Static ELF process entry and initializers and arbitrary guest entrypoints still do not use one universal dispatcher. No ART publication adapter is active; ART JIT compiled-method execution, runtime metadata integration, complete alias write tracking, and safe reclamation are not implemented. |
+| Unified guest execution (WUGE) | Mapping identities, dynamic publication, immutable RX shadows, and translation for tested instruction subsets are implemented. Dynamic near CALL/RET use generation-aware dispatch. Indirect JMP can resolve a verified same-generation entry or transfer its active lease to a verified published target generation, preserving the current guest return frame. Static ELF process entry and initializers and arbitrary guest entrypoints still do not use one universal dispatcher. No ART publication adapter is active; ART JIT compiled-method execution, runtime metadata integration, complete alias write tracking, and safe reclamation are not implemented. AOT plan integration for control-flow gates remains incomplete. |
 | Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. The software Breezy interaction gate passes through the detached DecorView fallback and advances Choreographer. GPU mode renders Breezy HWUI through ANGLE/D3D11 directly into the DirectComposition swap-chain buffer; the resize gate passes with `readbacks=0`, while the latest GPU interaction gate fails before confirming Android input dispatch, location-search launch, and the next frame. Software mode remains supported. Normal attached ViewRootImpl input and the Android SurfaceControl/BLAST/BufferQueue path are still incomplete. |
 | Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. It also has a tested bounded desktop Section/Event channel and in-memory task/window state, but framework launch/window transactions do not yet use that state. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
 | GPU and JIT | ANGLE chromium_7258#3 can be staged beside the runtime. GPU mode initializes HWUI on ANGLE/D3D11 and presents directly to the host swap chain without CPU pixel readback; Breezy resize passes, while the latest GPU interaction gate fails. This uses a host-backed EGL client-buffer surface, not a complete Android native-window/BufferQueue implementation. Stock ART JIT publication, GS translation, ART metadata integration, and safe invalidation remain incomplete. |
@@ -157,8 +157,8 @@ paths remain unobserved. Registered static ELF callbacks now enter translated
 shadows through the scoped generation-lease path. Registered function symbols
 can be prepared lazily through that same translator when an entry lease is
 requested. Static ELF process entry and initializers still bypass generation
-dispatch; indirect JMP can remain within the active leased shadow, while
-cross-generation tail jumps fail closed. The current Windows
+dispatch. An indirect JMP can transfer its active lease to a verified target
+generation while preserving the existing guest return frame. The current Windows
 build compiled these paths, and focused ELF execution, Bionic, decoder, and
 translator tests pass. Complete alias write tracking, runtime metadata
 integration, and safe reclamation are also incomplete.
@@ -167,10 +167,10 @@ through an ordinary return. Dynamic CALL/RET gates now record guest return
 PCs, validate them in the retained caller generation, map returns to the caller
 shadow, and release the callee lease afterward. Focused Windows tests cover
 this dispatch, including GS-based indirect calls and invalidation while a
-nested call is active. A published-code regression executes an indirect JMP to
-a verified instruction entry in the same active generation. Cross-generation
-tail-jump lease transfer, AOT plan integration, and Android exception unwinding
-remain unsupported. Abandoned scopes are released at
+nested call is active. Published-code regressions execute indirect JMPs both
+within one generation and across generations, with the cross-generation case
+preserving the root guest return. AOT plan integration, Android exception
+unwinding, and universal entry routing remain unsupported. Abandoned scopes are released at
 Bionic thread exit after guest destructors and pthread-key callbacks run.
 The full Windows build remains blocked during AOSP preparation: the WATLS
 planner encounters `callq *%gs:0x1d8` in `libart.so:0x22c9e1`, but that

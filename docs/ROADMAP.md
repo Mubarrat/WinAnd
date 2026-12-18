@@ -253,13 +253,16 @@ translated RX shadows, and exposes lease-based entry helpers. The
 decoder/translator supports selected x86-64 instruction forms and fails closed
 on unsupported forms. These facilities do
 not yet form the architecture's universal execution path: static ELF entries,
-ART quick entries, indirect JMP, and all other guest entrypoints do not resolve
-through one generation-aware dispatcher. Dynamic near CALL/RET sites now emit
+ART quick entries, and most guest entrypoints do not resolve through one
+generation-aware dispatcher. Dynamic near CALL/RET sites now emit
 generation-aware dispatch gates, including GS-based indirect CALL resolution.
-Dynamic indirect JMP dispatch now resolves a target only to a verified
-instruction entry inside the currently leased shadow generation; cross-
-generation tail jumps fail closed until lease transfer and return/unwind
-semantics are implemented.
+Dynamic indirect JMP dispatch resolves verified entries in the active shadow
+or transfers the active call-frame lease to a verified published target
+generation. The transfer enters the target before releasing the old lease and
+preserves the existing guest return PC. Windows execution coverage verifies a
+published indirect jump across two code objects returns through the original
+root frame. AOT control-flow plan integration, cross-generation conditional
+branches, and exception unwinding remain open.
 Writable aliases are not
 completely observed, and leases do not cover every execution or return path.
 Registered static ELF callback functions are translated once into the common
@@ -271,9 +274,9 @@ typed lazy-preparer callback so a lease request can publish their shadow
 through the common translator; focused Windows ELF execution and translator
 tests pass. Process entry and initializers still bypass the dispatcher.
 Unsupported instructions and unregistered hidden callbacks fail closed.
-Indirect JMP still fails closed, and registered symbol ranges do not cover
-every hidden entry or direct cross-generation branch, so the universal
-dispatcher remains incomplete.
+Indirect JMP can transfer between verified published generations, but
+registered symbol ranges do not cover every hidden entry or direct
+cross-generation branch, so the universal dispatcher remains incomplete.
 The lease API also exposes a nested call scope that resolves and enters a
 registered target, keeping its shadow pinned until the paired end call. A
 guest CALL/RET lease protocol records the guest return PC, validates and maps
@@ -281,10 +284,11 @@ that PC in the caller's retained generation, and releases the callee only
 after resolving the caller shadow PC. Dynamic CALL/RET gates now use this
 protocol. Windows regressions cover GS-based indirect CALL, nested entry across
 separate caller and callee code objects, wrong-return rejection, caller-PC
-resolution, and invalidation while a nested call is active. Indirect JMP,
-tail-call lease transfer, Android exception unwinding, and cross-generation
-conditional branches remain uncovered. Bionic thread exit drains abandoned
-call scopes after thread destructors and key callbacks.
+resolution, and invalidation while a nested call is active. Dynamic indirect
+JMP now transfers the active lease across published generations while
+preserving the guest return frame. Android exception unwinding, AOT plan
+integration, and cross-generation conditional branches remain uncovered.
+Bionic thread exit drains abandoned call scopes after thread destructors and key callbacks.
 
 Regular-file mutations through Bionic VFS now invalidate published code for
 matching mapped file objects before `write`, `pwrite`, `sendfile`,
@@ -322,11 +326,11 @@ emission; prepared and legacy ELF TLS records share their segment classifier
 and emitter. Native syscall preparation now decodes only syscall and system
 transition candidates, preserving the separate TLS scan's Nterp recovery.
 This still does not provide whole-code admission or ART integration. Dynamic
-indirect CALL and same-generation indirect JMP dispatch are generation-aware,
-but the AOT prepared plan does not encode control-flow gates and cross-
-generation indirect JMP remains unsupported. Full AOSP staging fails
-closed at `libart.so:0x22c9e1` when the TLS planner encounters an ART GS-relative
-indirect CALL; the instruction cannot be treated as a TLS load or skipped.
+indirect CALL and same/cross-generation indirect JMP dispatch are
+generation-aware, but the AOT prepared plan does not encode control-flow gates.
+Full AOSP staging fails closed at `libart.so:0x22c9e1` when the TLS planner
+encounters an ART GS-relative indirect CALL; the instruction cannot be treated
+as a TLS load or skipped.
 
 The next implementation work follows WUGE's required invariants:
 

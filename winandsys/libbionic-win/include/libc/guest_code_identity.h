@@ -87,6 +87,11 @@ BIONIC_API void winand_guest_jit_call_end(void);
 BIONIC_API void* winand_guest_jit_guest_call_begin(const void* guest_entry,
     const void* guest_return_pc);
 BIONIC_API void* winand_guest_jit_guest_return(const void* guest_return_pc);
+// Transfers the active guest call frame to a tail-jump target in another
+// published generation. The current guest return PC and call nesting remain
+// unchanged; the old execution lease is released only after the target lease
+// has entered successfully.
+BIONIC_API void* winand_guest_jit_guest_tail_transfer(const void* guest_entry);
 // Completes an outer guest entry whose RET returns to its host adapter. The
 // lease remains owned by the adapter's call scope and is released there.
 BIONIC_API int winand_guest_jit_guest_root_return(const void* host_return_pc);

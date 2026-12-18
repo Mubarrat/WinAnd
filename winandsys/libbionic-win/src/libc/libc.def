@@ -89,6 +89,7 @@ EXPORTS
     winand_guest_jit_call_end
     winand_guest_jit_guest_call_begin
     winand_guest_jit_guest_return
+    winand_guest_jit_guest_tail_transfer
     winand_guest_jit_guest_root_return
     winand_guest_jit_cleanup_thread
     winand_guest_jit_publish_image_code

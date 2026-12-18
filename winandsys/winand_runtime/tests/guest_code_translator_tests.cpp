@@ -2152,6 +2152,57 @@ void published_indirect_jump_stays_in_its_leased_generation() {
         munmap(executable, page_size) == 0 && close(fd) == 0);
 }
 
+void published_indirect_jump_transfers_lease_across_generations() {
+    constexpr size_t page_size = 4096;
+    constexpr size_t caller_size = 12;
+    constexpr std::array<uint8_t, 6> callee_source{
+        0xb8, 73, 0, 0, 0, // mov eax, 73
+        0xc3};             // ret to the original guest caller
+    const int caller_fd = memfd_create("wuge-tail-jump-caller", MFD_CLOEXEC);
+    const int callee_fd = memfd_create("wuge-tail-jump-callee", MFD_CLOEXEC);
+    require(caller_fd >= 0 && callee_fd >= 0 &&
+        ftruncate(caller_fd, page_size) == 0 &&
+        ftruncate(callee_fd, page_size) == 0);
+    auto* caller_writable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, caller_fd, 0));
+    auto* caller_executable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, caller_fd, 0));
+    auto* callee_writable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, callee_fd, 0));
+    auto* callee_executable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, callee_fd, 0));
+    require(caller_writable != MAP_FAILED && caller_executable != MAP_FAILED &&
+        callee_writable != MAP_FAILED && callee_executable != MAP_FAILED);
+
+    std::array<uint8_t, caller_size> caller_source{
+        0x48, 0xb8,                         // movabs rax, target
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0xff, 0xe0};                        // jmp rax
+    const uint64_t target = reinterpret_cast<uintptr_t>(callee_executable);
+    std::memcpy(caller_source.data() + 2, &target, sizeof(target));
+    std::copy(caller_source.begin(), caller_source.end(), caller_writable);
+    std::copy(callee_source.begin(), callee_source.end(), callee_writable);
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeToShadow);
+    require(winand_guest_jit_publish(callee_executable,
+                callee_source.size()) != 0 &&
+            winand_guest_jit_publish(caller_executable,
+                caller_source.size()) != 0);
+    winand_guest_jit_set_translator(nullptr);
+
+    auto* const entry = winand_guest_jit_call_begin(caller_executable);
+    require(entry != nullptr);
+    using GuestFunction = int (__attribute__((sysv_abi)) *)();
+    const int result = reinterpret_cast<GuestFunction>(entry)();
+    winand_guest_jit_call_end();
+    require(result == 73);
+    require(munmap(caller_writable, page_size) == 0 &&
+        munmap(caller_executable, page_size) == 0 &&
+        munmap(callee_writable, page_size) == 0 &&
+        munmap(callee_executable, page_size) == 0 &&
+        close(caller_fd) == 0 && close(callee_fd) == 0);
+}
+
 void static_guest_callback_uses_scoped_generation_dispatch() {
     constexpr size_t code_size = 7;
     auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096,
@@ -2230,6 +2281,7 @@ int main() {
         active_generation_call_completes_during_invalidation();
         published_gs_call_dispatches_across_generations_and_returns();
         published_indirect_jump_stays_in_its_leased_generation();
+        published_indirect_jump_transfers_lease_across_generations();
         static_guest_callback_uses_scoped_generation_dispatch();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "guest code translator test failed: %s\n", error.what());
