@@ -7,6 +7,7 @@
 #include "libc/errno.h"
 #include "libc/guest_code_identity.h"
 #include "libc/sys/sendfile.h"
+#include "winand/mapped_image.h"
 
 #include <Windows.h>
 #include <immintrin.h>
@@ -1722,6 +1723,32 @@ void invoke_published_guest_code_holds_lease_until_return() {
     require(close(fd) == 0);
 }
 
+void static_guest_callback_uses_scoped_generation_dispatch() {
+    constexpr size_t code_size = 7;
+    auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(guest != nullptr);
+    constexpr std::array<uint8_t, code_size> code{
+        0xc7, 0x07, 42, 0, 0, 0, // mov dword ptr [rdi], 42
+        0xc3};
+    std::memcpy(guest, code.data(), code.size());
+    DWORD previous = 0;
+    require(::VirtualProtect(guest, 4096, PAGE_EXECUTE_READ, &previous) != FALSE);
+
+    const winand_image_segment segment{
+        reinterpret_cast<uintptr_t>(guest),
+        reinterpret_cast<uintptr_t>(guest) + 4096, 0};
+    require(winand_register_image(guest, "wuge-callback-test", &segment, 1) == 0);
+    require(winand_register_guest_image_code_range(guest, guest, code_size) == 0);
+
+    int result = 0;
+    require(winand::guest::DispatchStaticGuestCallback(guest, code_size, &result) == 0);
+    require(result == 42);
+
+    winand_unregister_image(guest);
+    require(::VirtualFree(guest, 0, MEM_RELEASE) != FALSE);
+}
+
 } // namespace
 
 int main() {
@@ -1747,6 +1774,7 @@ int main() {
         file_writes_invalidate_published_code_before_mutation();
         published_dynamic_syscall_uses_the_guest_syscall_gateway();
         invoke_published_guest_code_holds_lease_until_return();
+        static_guest_callback_uses_scoped_generation_dispatch();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "guest code translator test failed: %s\n", error.what());
         ::ExitProcess(4);

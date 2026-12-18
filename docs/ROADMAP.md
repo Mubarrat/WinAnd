@@ -255,14 +255,16 @@ resolve through one generation-aware dispatcher. Writable aliases are not
 completely observed, and leases do not cover every execution or return path.
 Registered static ELF callback functions are translated once into the common
 published-shadow registry and invoked under a generation-aware execution
-lease; the callback registry pins the owning image. Unsupported instructions
+lease; the callback registry pins the owning image. The callback adapter now
+uses the nested call-scope API, and the Windows translator regression verifies
+its dispatch and guest-visible result. Unsupported instructions
 and unregistered hidden callbacks fail closed. This narrow callback adapter
 does not route ordinary ELF entrypoints or other callbacks through the
 universal dispatcher.
 The lease API also exposes a nested call scope that resolves and enters a
 registered target, keeping its shadow pinned until the paired end call. It is
-not yet wired into translated guest call sites; exceptional unwinding and
-cross-generation return paths remain uncovered.
+not yet wired into translated guest call sites; Android exception unwinding
+and cross-generation return paths remain uncovered.
 
 Regular-file mutations through Bionic VFS now invalidate published code for
 matching mapped file objects before `write`, `pwrite`, `sendfile`,

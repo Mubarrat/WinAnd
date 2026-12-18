@@ -542,17 +542,12 @@ int BIONIC_CALL DispatchStaticGuestCallback(const void* guest_entry,
     if (!guest_entry || !code_size || code_size > 1024 * 1024) return -1;
     using Callback = void (BIONIC_CALL *)(void*);
     auto invoke_published = [&]() noexcept {
-        winand_guest_code_identity identity{};
-        winand_guest_code_lease lease{};
-        if (winand_guest_jit_acquire_guest_entry(guest_entry, &identity, &lease) != 0)
-            return false;
-        auto* entry = winand_guest_jit_lease_entry(&lease, guest_entry);
-        if (!entry) {
-            winand_guest_jit_release(&lease);
-            return false;
-        }
+        auto* entry = winand_guest_jit_call_begin(guest_entry);
+        if (!entry) return false;
+        struct CallEnd final {
+            ~CallEnd() { winand_guest_jit_call_end(); }
+        } call_end;
         reinterpret_cast<Callback>(entry)(argument);
-        winand_guest_jit_release(&lease);
         return true;
     };
     if (invoke_published()) return 0;
