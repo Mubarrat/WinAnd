@@ -2,6 +2,7 @@
 
 #include "winand/guest_instruction_decoder.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -72,6 +73,28 @@ struct GuestInstructionSemantics final {
     GuestInstructionKind kind = GuestInstructionKind::ordinary;
     GuestShadowInstruction segment{};
 };
+
+struct GuestRegisterContext final {
+    // x86-64 register encoding order: RAX, RCX, RDX, RBX, RSP, RBP, RSI,
+    // RDI, R8 through R15. RSP is the guest value at the original branch,
+    // before CALL applies its stack effect.
+    std::array<uint64_t, 16> general{};
+};
+
+using GuestIndirectTargetReader = bool (*)(uint64_t guest_address,
+                                           uint64_t& target,
+                                           void* context);
+
+// Resolve the guest target value of one decoded indirect CALL/JMP. Effective
+// addresses use the supplied guest registers, FS/GS bases, and guest PC; the
+// reader supplies guest memory semantics. This function does not grant an
+// execution lease or make the target executable.
+bool ResolveGuestIndirectBranchTarget(
+    const DecodedInstruction& instruction,
+    const GuestRegisterContext& registers,
+    uint64_t guest_fs_base, uint64_t guest_gs_base,
+    GuestIndirectTargetReader read_target, void* reader_context,
+    uint64_t& target, std::string& error);
 
 // Classifies one decoded FS/GS instruction for the shared guest-state
 // translator. Returns false with a diagnostic when its exact semantics are

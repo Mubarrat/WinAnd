@@ -2,7 +2,10 @@
 
 ## Status
 
-**Phase 1 is partially implemented.** The focused `art_first_frame` gate
+Percentages are engineering-completeness estimates for the stated scope, not
+test-pass rates.
+
+**Phase 1 implementation estimate: 60%.** The focused `art_first_frame` gate
 passes. `art_interaction` dispatches “Add a new location,” launches
 `SearchActivity`, observes a changed software-frame fingerprint, and records a
 newer Choreographer `doFrame`. The detached software fallback dispatches to
@@ -269,7 +272,7 @@ target architecture.
   That behavior is not passing in the latest checkout. The
   `IActivityTaskManager.startActivity` parser follows the serialized Intent
   field order used by the verified request.
-- **Partial:** the broker returns no native Android `InputChannel`, and the
+- **20% implemented:** the broker returns no native Android `InputChannel`, and the
   detached software fallback dispatches directly to DecorView. This is not
   native InputChannel transport or ViewRootImpl input-stage delivery. Wheel, keyboard,
   character, IME composition, arbitrary Activity stacks, and normal window
@@ -299,12 +302,12 @@ target architecture.
 
 ## Phase 2 design
 
-- **Partially implemented:** pin and stage the Windows ANGLE D3D11 runtime when
+- **60% implemented:** pin and stage the Windows ANGLE D3D11 runtime when
   explicitly configured. The bridge initializes ANGLE for HWUI and presents
   into a host swap-chain client buffer; first-frame and resize gates report
   zero pixel readbacks. The Android native-window and producer lifecycle is
   still absent, so this does not provide a general Android EGL window surface.
-- **Partially implemented:** `ISurfaceComposer.createConnection()` returns a
+- **20% implemented:** `ISurfaceComposer.createConnection()` returns a
   client Binder; `ISurfaceComposerClient.createSurface()` accepts a null-parent
   request and returns a layer Binder identity and ID. The broker does not yet
   create a compositor layer or a GraphicBufferProducer. Android 17
@@ -375,8 +378,9 @@ target architecture.
 
 Update the README project-status snapshot, `winand/SUPPORT.md`,
 `docs/ROADMAP.md`, and this design page as capabilities change. Keep
-implemented, partial, planned, and unsupported behavior distinct. Update the
-design index when this proposal is accepted.
+current completion percentages, planned work, and unsupported behavior
+distinct. Percentages are engineering estimates, not test-pass rates. Update
+the design index when this proposal is accepted.
 
 ## Risks and open engineering checks
 

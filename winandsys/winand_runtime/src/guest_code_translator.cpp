@@ -536,22 +536,52 @@ int TranslatePublishedGuestCodeToShadow(void* guest_code, void* shadow_buffer,
         guest_code, shadow_buffer, shadow_capacity, source_length, translated_length);
 }
 
-int BIONIC_CALL DispatchStaticGuestCallback(const void* guest_entry,
-                                           size_t code_size,
-                                           void* argument) noexcept {
-    if (!guest_entry || !code_size || code_size > 1024 * 1024) return -1;
-    using Callback = void (BIONIC_CALL *)(void*);
-    auto invoke_published = [&]() noexcept {
-        auto* entry = winand_guest_jit_call_begin(guest_entry);
-        if (!entry) return false;
-        struct CallEnd final {
-            ~CallEnd() { winand_guest_jit_call_end(); }
-        } call_end;
-        reinterpret_cast<Callback>(entry)(argument);
-        return true;
-    };
-    if (invoke_published()) return 0;
+bool BeginGuestIndirectCall(
+        const DecodedInstruction& instruction,
+        const GuestRegisterContext& registers,
+        uint64_t guest_fs_base, uint64_t guest_gs_base,
+        GuestIndirectTargetReader read_target, void* reader_context,
+        GuestIndirectCallScope& scope, std::string& error) {
+    if (scope.entry_) {
+        error = "indirect-call lease scope is already active";
+        return false;
+    }
+    if (!instruction.is_call || !instruction.is_indirect_branch) {
+        error = "indirect call dispatch requires a decoded indirect CALL";
+        return false;
+    }
+    uint64_t guest_target = 0;
+    if (!ResolveGuestIndirectBranchTarget(instruction, registers,
+            guest_fs_base, guest_gs_base, read_target, reader_context,
+            guest_target, error))
+        return false;
+    auto* shadow_entry = winand_guest_jit_call_begin(
+        reinterpret_cast<const void*>(guest_target));
+    if (!shadow_entry) {
+        error = "indirect guest target has no current published generation";
+        return false;
+    }
+    scope.entry_ = shadow_entry;
+    scope.owner_thread_ = ::GetCurrentThreadId();
+    error.clear();
+    return true;
+}
 
+GuestIndirectCallScope::~GuestIndirectCallScope() {
+    if (!entry_) return;
+    if (owner_thread_ != ::GetCurrentThreadId()) {
+        ReportTranslationFailure(
+            "indirect-call lease scope left its owning thread before destruction");
+        return;
+    }
+    winand_guest_jit_call_end();
+    entry_ = nullptr;
+    owner_thread_ = 0;
+}
+
+int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
+                                          size_t code_size) noexcept {
+    if (!guest_entry || !code_size || code_size > 1024 * 1024) return -1;
     const auto page_size = [] {
         SYSTEM_INFO info{};
         ::GetSystemInfo(&info);
@@ -604,14 +634,35 @@ int BIONIC_CALL DispatchStaticGuestCallback(const void* guest_entry,
             translated.instruction_entries.size());
         if (publication == 0) {
             shadow = nullptr;
-            return invoke_published() ? 0 : -1;
+            return 0;
         }
         release_shadow();
-        return publication == 1 && invoke_published() ? 0 : -1;
+        return publication == 1 ? 0 : publication;
     } catch (...) {
         release_shadow();
         return -1;
     }
+}
+
+int BIONIC_CALL DispatchStaticGuestCallback(const void* guest_entry,
+                                           size_t code_size,
+                                           void* argument) noexcept {
+    if (!guest_entry || !code_size) return -1;
+    auto* entry = winand_guest_jit_call_begin(guest_entry);
+    if (!entry) {
+        // Test and embedding callers may register a static image range without
+        // going through libdl's symbol registry. They still use the same
+        // translator, publication registry, and generation lease.
+        if (PrepareStaticGuestFunction(guest_entry, code_size) != 0) return -1;
+        entry = winand_guest_jit_call_begin(guest_entry);
+        if (!entry) return -1;
+    }
+    using Callback = void (BIONIC_CALL *)(void*);
+    struct CallEnd final {
+        ~CallEnd() { winand_guest_jit_call_end(); }
+    } call_end;
+    reinterpret_cast<Callback>(entry)(argument);
+    return 0;
 }
 
 } // namespace winand::guest

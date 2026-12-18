@@ -134,6 +134,83 @@ void decodes_indirect_memory_control_flow_targets() {
             "GS indirect call effective address was decoded incorrectly");
 }
 
+struct TargetReadFixture {
+    uint64_t expected_address;
+    uint64_t target;
+    bool readable = true;
+};
+
+bool read_indirect_target(uint64_t guest_address, uint64_t& target, void* context) {
+    const auto& fixture = *static_cast<const TargetReadFixture*>(context);
+    if (!fixture.readable || guest_address != fixture.expected_address) return false;
+    target = fixture.target;
+    return true;
+}
+
+void resolves_indirect_targets_with_guest_register_and_segment_state() {
+    using namespace winand::guest;
+    GuestRegisterContext registers{};
+    uint64_t target = 0;
+    std::string error;
+
+    constexpr uint64_t register_call_pc = 0x10000000;
+    constexpr std::array<uint8_t, 2> register_call{0xff, 0xd0}; // call rax
+    const auto decoded_register_call = DecodeGuestInstruction(
+        register_call, register_call_pc);
+    registers.general[0] = 0x7fff12345678;
+    require(ResolveGuestIndirectBranchTarget(decoded_register_call, registers,
+                0, 0, nullptr, nullptr, target, error) &&
+            target == registers.general[0],
+            "register indirect call did not resolve from guest register state");
+
+    constexpr uint64_t gs_call_pc = 0x11000000;
+    constexpr std::array<uint8_t, 8> gs_call{
+        0x65, 0xff, 0x14, 0x25, 0xd8, 0x01, 0x00, 0x00};
+    const auto decoded_gs_call = DecodeGuestInstruction(gs_call, gs_call_pc);
+    TargetReadFixture gs_fixture{0x1001d8, 0x7fff00112233};
+    require(ResolveGuestIndirectBranchTarget(decoded_gs_call, registers,
+                0, 0x100000, read_indirect_target, &gs_fixture, target, error) &&
+            target == gs_fixture.target,
+            "GS indirect call did not use the guest GS base");
+
+    auto stale_gs_metadata = decoded_gs_call;
+    stale_gs_metadata.indirect_control_flow_operand->displacement += 8;
+    require(!ResolveGuestIndirectBranchTarget(stale_gs_metadata, registers,
+                0, 0x100000, read_indirect_target, &gs_fixture, target, error) &&
+            target == 0 && !error.empty(),
+            "indirect-call target resolution trusted stale operand metadata");
+
+    constexpr uint64_t addr32_call_pc = 0x12000000;
+    constexpr std::array<uint8_t, 6> fs_addr32_call{
+        0x67, 0x64, 0xff, 0x54, 0x4b, 0x10}; // call fs:[ebx+ecx*2+0x10]
+    const auto decoded_addr32_call = DecodeGuestInstruction(
+        fs_addr32_call, addr32_call_pc);
+    registers.general[3] = 0xfffffff0;
+    registers.general[1] = 0x18;
+    TargetReadFixture addr32_fixture{0x1030, 0x7fff44556677};
+    require(ResolveGuestIndirectBranchTarget(decoded_addr32_call, registers,
+                0x1000, 0, read_indirect_target, &addr32_fixture, target, error) &&
+            target == addr32_fixture.target,
+            "32-bit FS indirect-call addressing did not wrap before adding FS base");
+
+    constexpr uint64_t rip_call_pc = 0x13000000;
+    constexpr std::array<uint8_t, 6> rip_call{
+        0xff, 0x15, 0x20, 0, 0, 0}; // call qword ptr [rip+0x20]
+    const auto decoded_rip_call = DecodeGuestInstruction(rip_call, rip_call_pc);
+    TargetReadFixture rip_fixture{rip_call_pc + rip_call.size() + 0x20,
+                                  0x7fff8899aabb};
+    require(ResolveGuestIndirectBranchTarget(decoded_rip_call, registers,
+                0, 0, read_indirect_target, &rip_fixture, target, error) &&
+            target == rip_fixture.target,
+            "RIP-relative indirect call did not use the guest instruction address");
+
+    gs_fixture.readable = false;
+    require(!ResolveGuestIndirectBranchTarget(decoded_gs_call, registers,
+                0, 0x100000, read_indirect_target, &gs_fixture, target, error) &&
+            target == 0 && !error.empty(),
+            "unreadable indirect-call target was not rejected");
+}
+
 void decodes_rip_relative_memory_targets() {
     constexpr uint64_t base = 0x10000000;
     constexpr std::array<uint8_t, 7> code{
@@ -416,6 +493,7 @@ int main() {
     preserves_ignored_segment_override_prefixes();
     identifies_indirect_calls_and_jumps_without_targets();
     decodes_indirect_memory_control_flow_targets();
+    resolves_indirect_targets_with_guest_register_and_segment_state();
     decodes_rip_relative_memory_targets();
     decodes_segmented_register_indexed_mov_operands();
     rejects_invalid_and_truncated_streams();

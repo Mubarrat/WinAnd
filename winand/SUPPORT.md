@@ -73,8 +73,14 @@ Guest executable mappings made through Bionic `mmap`/`mprotect` are
 non-executable in the Windows process. An execute transition requires the
 configured translator, and published source mappings remain non-executable;
 only the translated shadow is executable through the lease API. The custom
-static ELF loader and other mapping producers are not yet covered by this
-boundary, and general entrypoint dispatch remains incomplete.
+static ELF loader's executable mappings are not yet covered by this boundary.
+Registered static function symbols can be prepared lazily through the shared
+translator when a caller requests a lease, but process entry, initializers,
+indirect calls/jumps, hidden or unregistered entries, ART entry dispatch, and
+general cross-generation control flow remain outside the universal path. The
+current Windows build compiled the runtime changes; focused ELF execution,
+Bionic, decoder, and translator tests pass. The full build still stops at the
+unsupported indirect call in ART's `libart.so`.
 ## Offline native preparation
 
 The native C++ executable exposes `aot-plan` and `fips-plan`. AOSP staging runs
@@ -546,7 +552,9 @@ attached ViewRootImpl creates/updates a SurfaceControl and BLASTBufferQueue
 during traversal; WinAnd's WindowSession does not provide a compositor-backed
 SurfaceControl or producer. This fallback does not create a native Android
 InputChannel or a real WindowManager/Surface path and does not provide direct
-GPU rendering. The full Windows Debug CTest suite passes 61/61. Full
+GPU rendering. The latest documented full Windows Debug CTest run, on
+2026-12-16, passed 73/78; `art_interaction` passed, while the first-frame,
+JIT, AOT, GPU interaction, and Binder gates remained failing. Full
 ActivityThread binding/lifecycle and complete display/window services remain
 incomplete.
 See the [NT namespace and Binder design](../docs/design/2-nt-namespace-binder.md)
@@ -576,7 +584,8 @@ changed software-frame fingerprint, and records a newer Choreographer
 traversal updates a SurfaceControl and its BLASTBufferQueue; the current
 WindowSession has no compositor-backed SurfaceControl or producer. The
 software fallback does not verify normal Android surface attachment or direct
-GPU rendering. The full Windows Debug CTest suite passes 61/61.
+GPU rendering. The latest documented full Windows Debug CTest run, on
+2026-12-16, passed 73/78; see the roadmap for the failed gate names.
 Earlier captures showed a null ServiceManager result caused by
 an incorrectly encoded Android 17 `Service` AIDL typed-object envelope. The
 statsd APEX staging includes

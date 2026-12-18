@@ -183,8 +183,9 @@ for that GC mode.
 ## Current priorities
 
 1. **Replace the detached input fallback with Android window/input contracts.**
-   The full Windows Debug CTest suite passes 61/61, and Breezy's click gate
-   records a newer Choreographer `doFrame` after opening SearchActivity.
+   The latest documented full Windows Debug CTest run, on 2026-12-16, passed
+   73/78; the software `art_interaction` gate records a newer Choreographer
+   `doFrame` after opening SearchActivity.
    The broker now has an independently tested desktop Section/Event channel
    and task/window state model, but the framework calls are not wired into it.
    Input still dispatches directly to DecorView because the broker's
@@ -245,9 +246,9 @@ for that GC mode.
 
 ### Universal dynamic-code execution (WUGE)
 
-WUGE is implemented only as a partial foundation. WinAnd assigns process-local
-identities to shared disk/memfd views and ashmem descriptor aliases, tracks
-code-range generations, snapshots code through its publication API, stores
+WUGE is estimated at 40% across its 15 architecture invariants. WinAnd assigns
+process-local identities to shared disk/memfd views and ashmem descriptor
+aliases, tracks code-range generations, snapshots code through its publication API, stores
 translated RX shadows, and exposes lease-based entry helpers. The
 decoder/translator supports selected x86-64 instruction forms and fails closed
 on unsupported forms. These facilities do
@@ -259,10 +260,14 @@ Registered static ELF callback functions are translated once into the common
 published-shadow registry and invoked under a generation-aware execution
 lease; the callback registry pins the owning image. The callback adapter now
 uses the nested call-scope API, and the Windows translator regression verifies
-its dispatch and guest-visible result. Unsupported instructions
-and unregistered hidden callbacks fail closed. This narrow callback adapter
-does not route ordinary ELF entrypoints or other callbacks through the
-universal dispatcher.
+its dispatch and guest-visible result. Static function symbols now carry a
+typed lazy-preparer callback so a lease request can publish their shadow
+through the common translator; focused Windows ELF execution and translator
+tests pass. Process entry and initializers still bypass the dispatcher.
+Unsupported instructions and unregistered hidden callbacks fail closed.
+Indirect calls/jumps still fail closed, and registered symbol ranges do not
+cover every hidden entry or direct cross-generation branch, so the universal
+dispatcher remains incomplete.
 The lease API also exposes a nested call scope that resolves and enters a
 registered target, keeping its shadow pinned until the paired end call. It is
 not yet wired into translated guest call sites; Android exception unwinding

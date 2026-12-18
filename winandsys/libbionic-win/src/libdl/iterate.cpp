@@ -29,6 +29,7 @@ struct Image {
     struct GuestFunction {
         uintptr_t begin;
         size_t size;
+        winand_guest_image_code_preparer preparer;
         winand_guest_image_callback_dispatcher dispatcher;
     };
     mutable std::vector<GuestFunction> guest_functions;
@@ -93,10 +94,11 @@ unsigned long long unloads = 0;
 
 extern "C" BIONIC_API int winand_register_guest_image_function(
     const void* image_base, const void* guest_entry, size_t code_size,
+    winand_guest_image_code_preparer preparer,
     winand_guest_image_callback_dispatcher dispatcher) {
     const auto base = reinterpret_cast<uintptr_t>(image_base);
     const auto begin = reinterpret_cast<uintptr_t>(guest_entry);
-    if (!base || !begin || !code_size || !dispatcher ||
+    if (!base || !begin || !code_size || !preparer || !dispatcher ||
         code_size > UINTPTR_MAX - begin)
         return -1;
     try {
@@ -120,10 +122,12 @@ extern "C" BIONIC_API int winand_register_guest_image_function(
             const auto duplicate = std::ranges::find_if(owner->guest_functions,
                 [&](const auto& function) { return function.begin == begin; });
             if (duplicate != owner->guest_functions.end()) {
-                if (duplicate->size != code_size || duplicate->dispatcher != dispatcher)
+                if (duplicate->size != code_size || duplicate->preparer != preparer ||
+                    duplicate->dispatcher != dispatcher)
                     return -1;
             } else {
-                owner->guest_functions.push_back({begin, code_size, dispatcher});
+                owner->guest_functions.push_back(
+                    {begin, code_size, preparer, dispatcher});
             }
         }
         if (winand_register_guest_image_code_range(
@@ -131,7 +135,7 @@ extern "C" BIONIC_API int winand_register_guest_image_function(
             std::lock_guard lock(images_mutex);
             std::erase_if(owner->guest_functions, [&](const auto& function) {
                 return function.begin == begin && function.size == code_size &&
-                    function.dispatcher == dispatcher;
+                    function.preparer == preparer && function.dispatcher == dispatcher;
             });
             return -1;
         }
@@ -139,6 +143,29 @@ extern "C" BIONIC_API int winand_register_guest_image_function(
     } catch (const std::bad_alloc&) {
         return -1;
     }
+}
+
+extern "C" BIONIC_API int winand_prepare_guest_image_code(const void* guest_entry) {
+    const auto entry = reinterpret_cast<uintptr_t>(guest_entry);
+    if (!entry) return -1;
+    std::shared_ptr<const Image> owner;
+    Image::GuestFunction function{};
+    {
+        std::lock_guard lock(images_mutex);
+        for (const auto& image : images) {
+            const auto found = std::ranges::find_if(image->guest_functions,
+                [entry](const auto& item) {
+                    return entry >= item.begin && entry - item.begin < item.size;
+                });
+            if (found == image->guest_functions.end()) continue;
+            owner = image;
+            function = *found;
+            break;
+        }
+    }
+    if (!owner) return -1;
+    return function.preparer(reinterpret_cast<const void*>(function.begin),
+                             function.size);
 }
 
 extern "C" BIONIC_API int winand_dispatch_guest_image_callback(

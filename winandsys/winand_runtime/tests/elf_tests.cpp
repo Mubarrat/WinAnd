@@ -87,13 +87,42 @@ static void check_deferred_initializers(const winand::PackageFile& dependency) {
     winand::elf::Image image(dependency.bytes(), {}, {}, {}, {},
                             winand::elf::Image::Initialization::deferred);
     const auto* value = static_cast<const int*>(image.FindSymbol("fixture_dependency_value"));
-    if (!value || *value != 0) throw std::runtime_error("Deferred image initialized before publication");
+    auto* reader = image.FindSymbol("fixture_dependency_read");
+    if (!value || !reader || *value != 0)
+        throw std::runtime_error("Deferred image initialized before publication");
+
+    // A static ELF function registered by libdl must be lazily translated by
+    // the generation-aware entry API on its first call. Its shadow reads the
+    // same relocated data address while the original function bytes remain
+    // the authoritative source for later generations.
+    auto* reader_shadow = winand_guest_jit_call_begin(reader);
+    if (!reader_shadow || reader_shadow == reader)
+        throw std::runtime_error("Static ELF function did not enter a translated generation");
+    using Reader = int (__attribute__((sysv_abi)) *)();
+    const auto read_value = reinterpret_cast<Reader>(reader_shadow);
+    {
+        struct CallEnd final {
+            ~CallEnd() { winand_guest_jit_call_end(); }
+        } call_end;
+        if (read_value() != 0)
+            throw std::runtime_error("Static ELF shadow did not read the current data value");
+    }
 
     // Act
     image.Initialize();
 
     // Assert
     if (*value != 19) throw std::runtime_error("Deferred ELF constructor did not execute");
+    reader_shadow = winand_guest_jit_call_begin(reader);
+    if (!reader_shadow)
+        throw std::runtime_error("Static ELF shadow was unavailable after initialization");
+    {
+        struct CallEnd final {
+            ~CallEnd() { winand_guest_jit_call_end(); }
+        } call_end;
+        if (reinterpret_cast<Reader>(reader_shadow)() != 19)
+            throw std::runtime_error("Static ELF shadow did not observe initialized data");
+    }
 }
 
 static void check_process_entry(const std::filesystem::path& executable_path) {

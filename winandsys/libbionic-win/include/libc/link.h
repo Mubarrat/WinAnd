@@ -96,9 +96,13 @@ BIONIC_API bool winand_guest_jit_active_shadow_location(uintptr_t translated_pc,
     uintptr_t* translated_offset);
 typedef int (BIONIC_CALL *winand_guest_image_callback_dispatcher)(
     const void* guest_entry, size_t code_size, void* argument);
+typedef int (BIONIC_CALL *winand_guest_image_code_preparer)(
+    const void* guest_entry, size_t code_size);
 BIONIC_API int winand_register_guest_image_function(
     const void* image_base, const void* guest_entry, size_t code_size,
+    winand_guest_image_code_preparer preparer,
     winand_guest_image_callback_dispatcher dispatcher);
+BIONIC_API int winand_prepare_guest_image_code(const void* guest_entry);
 BIONIC_API int winand_dispatch_guest_image_callback(
     const void* image_owner, const void* guest_entry, void* argument);
 BIONIC_API bool winand_guest_pc_for_shadow(uintptr_t pc, uintptr_t* guest_pc,

@@ -2126,6 +2126,62 @@ void wuge_static_image_code_uses_generation_leases() {
     VirtualFree(guest, 0, MEM_RELEASE);
 }
 
+void wuge_nested_guest_calls_keep_distinct_generations_leased() {
+    constexpr size_t length = 4096;
+    struct Mapping final {
+        int fd = -1;
+        unsigned char* writable = nullptr;
+        unsigned char* executable = nullptr;
+    } first, second;
+    const auto create = [length](Mapping& mapping, const char* name,
+                           unsigned char result) {
+        mapping.fd = memfd_create(name, MFD_CLOEXEC);
+        require(mapping.fd >= 0 && ftruncate(mapping.fd, length) == 0);
+        mapping.writable = static_cast<unsigned char*>(mmap(nullptr, length,
+            PROT_READ | PROT_WRITE, MAP_SHARED, mapping.fd, 0));
+        mapping.executable = static_cast<unsigned char*>(mmap(nullptr, length,
+            PROT_READ | PROT_EXEC, MAP_SHARED, mapping.fd, 0));
+        require(mapping.writable != MAP_FAILED && mapping.executable != MAP_FAILED);
+        const unsigned char function[] = {0xb8, result, 0, 0, 0, 0xc3};
+        std::memcpy(mapping.writable, function, sizeof(function));
+        require(winand_guest_jit_publish_code(mapping.executable,
+            sizeof(function), sizeof(function)) != 0);
+    };
+
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+    create(first, "wuge-first-generation", 11);
+    create(second, "wuge-second-generation", 29);
+    winand_guest_code_identity first_identity{};
+    winand_guest_code_identity second_identity{};
+    require(winand_guest_jit_query(first.executable, 6, &first_identity) == 0 &&
+        winand_guest_jit_query(second.executable, 6, &second_identity) == 0 &&
+        first_identity.object_id != second_identity.object_id &&
+        first_identity.object_generation != 0 && second_identity.object_generation != 0);
+
+    auto* first_entry = winand_guest_jit_call_begin(first.executable);
+    require(first_entry != nullptr);
+    using Function = int (BIONIC_CALL *)();
+    const auto first_function = reinterpret_cast<Function>(first_entry);
+    require(first_function() == 11);
+
+    auto* second_entry = winand_guest_jit_call_begin(second.executable);
+    require(second_entry != nullptr);
+    const auto second_function = reinterpret_cast<Function>(second_entry);
+    require(second_function() == 29);
+    winand_guest_jit_call_end();
+
+    // Re-entering the outer generation after the nested lease has ended
+    // verifies that the active lease stack was restored in LIFO order.
+    require(first_function() == 11);
+    winand_guest_jit_call_end();
+
+    require(munmap(first.writable, length) == 0 &&
+        munmap(first.executable, length) == 0 && close(first.fd) == 0 &&
+        munmap(second.writable, length) == 0 &&
+        munmap(second.executable, length) == 0 && close(second.fd) == 0);
+    winand_guest_jit_set_translator(nullptr);
+}
+
 void wuge_jit_partial_invalidation_preserves_unaffected_ranges() {
     constexpr size_t page = 4096;
     constexpr size_t length = page * 2;
@@ -2729,6 +2785,7 @@ int main(int argc, char** argv) {
         wuge_guest_write_fault_invalidates_and_resumes();
         wuge_jit_publication_translates_only_instruction_prefix();
         wuge_static_image_code_uses_generation_leases();
+        wuge_nested_guest_calls_keep_distinct_generations_leased();
         wuge_jit_partial_invalidation_preserves_unaffected_ranges();
         wuge_jit_execution_leases_drain_before_invalidation();
         wuge_jit_lease_lives_while_pthread_destructor_is_reachable();

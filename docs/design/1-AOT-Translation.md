@@ -4,8 +4,10 @@
 
 WUGE's external goal is universal execution and coherence for Android x86-64
 guest code, whether loaded from ELF or generated or modified at runtime. Static
-ELF preparation is implemented for documented instruction forms; dynamic-code
-translation, publication, invalidation, and execution protection are partial.
+ELF preparation is implemented for documented instruction forms. Overall WUGE
+completion is estimated at 40%; dynamic-code translation, publication,
+invalidation, and execution protection remain incomplete as described in
+[the WUGE invariant estimates](6-Unified-Guest-Execution.md#architecture-conformance-estimates).
 The experimental ART inline detour was removed because it returned an
 out-of-cache shadow without ART metadata or execution-lifetime integration. No
 ART publication adapter is active. ART JIT requests fail explicitly until
@@ -62,6 +64,26 @@ same-size translated ELF. For `libcrypto.so`, staging then verifies the
 original BoringCrypto HMAC and emits a binary FIPS plan. If preparation fails,
 the existing published system tree stays in place. Convenience copies receive
 their matching binary sidecars. Unsupported decoded forms fail preparation.
+
+The native-plan cache identity includes the staged source ELF, preparation
+policy, worker script, and the `winand_native_prep` executable hash. Rebuilding
+the preparer therefore invalidates cached plans for that staging generation;
+those plans must be regenerated before the complete prepared tree can be
+published. This explains longer staging after translator changes, but no
+before-and-after timing has been captured for the latest run. Interrupted-run
+receipts now include the per-library preparation policy hash as well as source
+and sidecar digests, so an old receipt cannot republish outputs under a new
+policy. Cache identity must not be relaxed to reuse outputs produced by
+different translation code.
+The latest reported run stopped at
+`apex/com.android.art/lib64/libart.so`, virtual address `0x22c9e1`, on
+`65 ff 14 25 d8 01 00 00` (`call gs:[0x1d8]`). The decoded instruction is an
+indirect guest call; current preparation rejects it because there is no
+generation-aware target resolver and call/return lease protocol. Staging this
+image cannot complete until that WUGE path is implemented. Do not treat the
+error as an unsupported-but-safe exception or publish a framework bundle from
+an incomplete prepared tree.
+
 The Cygwin-based EROFS extractor is checked for its adjacent `cygwin1.dll`;
 Windows `STATUS_DLL_INIT_FAILED` (`0xc0000142`) is retried up to two times to
 recover from transient child-process startup failures on CI runners. Other
@@ -271,7 +293,7 @@ method ranges require target `oatdump` metadata, and ART currently remains in
 ART's own OatFileAssistant remains responsible for rejecting stale DEX,
 boot-image, and class-loader-context metadata before the linker callback.
 
-### First-launch app OAT generation (partially implemented)
+### First-launch app OAT generation (50% implemented)
 
 App OAT generation belongs to the installed WinAndSys runtime, not the
 `winand` package-building CLI. WinAndSys now selects the Android-target

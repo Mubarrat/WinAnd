@@ -3425,8 +3425,16 @@ extern "C" BIONIC_API void* winand_guest_jit_call_begin(const void* guest_entry)
     winand_guest_code_identity identity{};
     if (winand_guest_jit_acquire_guest_entry(guest_entry, &identity,
             &execution->lease) != 0) {
-        delete execution;
-        return nullptr;
+        // A static ELF target may have an exact registered symbol range but
+        // no published shadow yet. Ask the owning image to publish that range
+        // through the same translator, then resolve and lease its generation.
+        // Dynamic ranges and unregistered addresses fail closed here.
+        if (winand_prepare_guest_image_code(guest_entry) != 0 ||
+            winand_guest_jit_acquire_guest_entry(guest_entry, &identity,
+                &execution->lease) != 0) {
+            delete execution;
+            return nullptr;
+        }
     }
     auto* shadow_entry = winand_guest_jit_lease_entry(&execution->lease, guest_entry);
     if (!shadow_entry) {

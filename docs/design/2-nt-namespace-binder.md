@@ -2,7 +2,10 @@
 
 ## Status
 
-**Partially implemented.** WinAndSys starts a user-mode broker lazily when
+Percentages are engineering-completeness estimates for the stated scope, not
+test-pass rates.
+
+**Overall implementation estimate: 65%.** WinAndSys starts a user-mode broker lazily when
 guest code opens a Binder device. Windows tests cover Android 17 kernel Parcel
 headers and Service AIDL return objects, ServiceManager registration and
 lookup, cross-process synchronous transactions with Binder object translation,
@@ -33,8 +36,10 @@ gate launches the location-search Activity, presents a changed software frame,
 and records a newer post-input Choreographer `doFrame`. A host wake bug let the
 Looper worker consume a notification intended for the frame worker because
 they shared a condition variable with different predicates; frame requests
-and acknowledgements now wake all waiters. The gate passed three consecutive
-focused runs, and the current Windows Debug CTest suite passes 61/61.
+and acknowledgements now wake all waiters. The interaction gate passed three
+consecutive runs in its then-current configuration. The latest documented
+full Windows Debug CTest run, on 2026-12-16, passed 73/78; the README records
+the distinct source-only result.
 The renderer constructs `ViewRootImpl`, obtains its `AttachInfo`, and
 dispatches DecorView attachment before drawing into a software Canvas. This
 fallback reads Bitmap pixels to CPU memory and uploads them to D3D. It does not
@@ -68,16 +73,16 @@ GPU rendering and complete display/window support also remain unimplemented.
 | Area | Current state |
 | --- | --- |
 | Guest Binder device | `libbionic-win.dll` accepts the three Binder device paths, answers `BINDER_VERSION` and supported startup configuration ioctls, maps a read-only 1 MiB section, and sends bounded `BINDER_WRITE_READ` records to the broker. |
-| Content service | Partially implemented. The per-runtime `content` service decodes the AOSP `IContentService` observer registration and unregistration transactions with typed Parcel values and returns normal AIDL replies. Observer subscriptions are not retained, and provider change notifications are not delivered. |
+| Content service | **40% implemented.** The per-runtime `content` service decodes the AOSP `IContentService` observer registration and unregistration transactions with typed Parcel values and returns normal AIDL replies. Observer subscriptions are not retained, and provider change notifications are not delivered. |
 | Binder command handling | The broker validates a supported subset of x86-64 `BC_*` command sizes and object offsets. Handle 0 supports descriptor and PING transactions plus `getService`, `checkService`, `getService2`, `checkService2`, `addService`, `listServices`, `registerForNotifications`, `unregisterForNotifications`, and `isDeclared`. Notification callbacks are retained per caller and receive `IServiceCallback.onRegistration` when a matching service is registered. Unknown services return null. Other handles route synchronous transactions to their owning Windows process; Binder and handle objects are translated at process boundaries. Registered death recipients receive `BR_DEAD_BINDER`, and failed peers return `BR_DEAD_REPLY`. SurfaceComposer creates per-caller client Binder identities and limited null-parent layer identities; it does not maintain compositor state or create a producer. Binder FD objects are implemented for the SurfaceComposer BitTube channel; general descriptor transfer and the remaining ServiceManager methods are unsupported. AIDL one-way dispatch does not emit a reply header. The current service subset also answers `IWindowManager.hideTransientBars`, `setRecentsVisibility`, and `hasNavigationBar` at their declared AOSP transaction numbers, plus an empty `IActivityManager.getHistoricalProcessExitReasons` list. These are explicit compatibility replies, not a complete `system_server` implementation. |
 | Shared transport | Binder uses a versioned per-runtime control Section plus per-client request/reply Section and Events. Desktop state/input now also has a fixed-size per-client Section queue protected by a named mutex, with request/event and backpressure Events, generation-bound object names, sequence and payload validation, pointer-move coalescing, and broker-retained replies under event-queue backpressure. Cross-process tests cover ordering, concurrent senders, full queues, abandoned mutexes, and client exit. The broker exits after five seconds without attached clients; a later client elects and starts a replacement broker. |
 | App configuration and graphics policy | Implemented in the existing per-app JSONC config. A valid `--config <file>` overrides automatic discovery; otherwise the working-directory app config takes precedence over the config beside the app, and its `parent` chain supplies inherited values. Saving changes only the selected string value and preserves comments and existing formatting. New config files use tabs. `graphics.renderer` accepts `gpu` or `software` and defaults to `gpu`; unavailable GPU support falls back to software. |
-| Android native linker namespaces | Partially implemented in `libbionic-win.dll` and the ART bridge. Namespace creation/linking and `android_dlopen_ext` are routed through the active runtime backend; isolated namespace search roots translate guest `/mnt/<drive>/...` paths to host paths, exported system/APEX namespaces are supported, and linked SONAMEs are restricted to declared links. Backend registration is process-wide so ART worker threads can use it, while `dlerror()` state remains thread-local. Other Android namespace flags and permitted absolute paths beyond the supported guest-drive mapping are not fully implemented. |
+| Android native linker namespaces | **70% implemented** in `libbionic-win.dll` and the ART bridge. Namespace creation/linking and `android_dlopen_ext` are routed through the active runtime backend; isolated namespace search roots translate guest `/mnt/<drive>/...` paths to host paths, exported system/APEX namespaces are supported, and linked SONAMEs are restricted to declared links. Backend registration is process-wide so ART worker threads can use it, while `dlerror()` state remains thread-local. Other Android namespace flags and permitted absolute paths beyond the supported guest-drive mapping are not fully implemented. |
 | App data and SQLite file locks | App data is package-scoped under `%LOCALAPPDATA%\\WinAnd\\data\\<package>` by default, or under `WINAND_DATA\\<package>` when set. Startup creates `files`, `cache`, `code_cache`, `databases`, `no_backup`, and `shared_prefs` before building the app context. `ApplicationInfo.dataDir` is `/data/user/0/<package>`, and the VFS maps it through the configured data mount. `realpath()` translates canonical host paths back to their guest mount when the target remains within that mount, preventing host `/mnt/<drive>` aliases from leaking into app data paths. Bionic `open` accepts `O_LARGEFILE`, `O_NOFOLLOW`, `O_CLOEXEC`, and `O_DIRECTORY`; `F_SETLK`/`F_SETLKW` use process-scoped Windows byte-range locks. `F_GETLK` currently reports no conflict because Windows does not expose the conflicting Linux lock owner/type through this backend. DevTools confirms WorkManager and Breezy Weather database initialization pass the previous lock failure. |
-| Observed startup and rendering state | The latest Windows Debug CTest run passes 61/61. `art_first_frame` and `art_interaction` pass; the latter launches Breezy Weather's location-search Activity, presents a changed software frame, and records a newer post-input Choreographer `doFrame`. DecorView attachment still uses a constructed `ViewRootImpl`'s `AttachInfo`, bypassing the normal `WindowManager`/`Surface` pipeline. The broker's WindowSession still supplies no native InputChannel. |
+| Observed startup and rendering state | The latest documented full Windows Debug CTest run, on 2026-12-16, passed 73/78. `art_interaction` passed in that run and launches Breezy Weather's location-search Activity, presents a changed software frame, and records a newer post-input Choreographer `doFrame`. The first-frame, JIT, AOT, GPU interaction, and Binder gates failed in that run. DecorView attachment still uses a constructed `ViewRootImpl`'s `AttachInfo`, bypassing the normal `WindowManager`/`Surface` pipeline. The broker's WindowSession still supplies no native InputChannel. |
 | Runtime identity and private namespace | Implemented in the `winandsys_ipc` C++ support target: it resolves the directory path, derives the SHA-256 alias, creates/opens a user-SID private namespace, and writes/verifies RuntimeInfo. Namespace initialization is deferred until the guest first opens `/dev/binder`, `/dev/hwbinder`, or `/dev/vndbinder`. |
-| Out-of-process broker | Partially implemented. Release builds install `winandsys.exe`; Binder open starts or attaches to one broker for the selected runtime, registers a client slot, and uses bounded Section/Event request and reply records. Broker startup, per-runtime isolation, parent/child exchange, service registry, peer transaction, Binder object transfer, peer death, and death notifications have Windows tests. Crash recovery during broker initialization and concurrent Binder dispatch have not been verified. |
-| APK Activity launch | Partially implemented. Packaged builds retain package ID, launcher Activity, and AndroidX Startup initializer names; startup extracts APKs, creates the app class loader, invokes the app component factory hook, creates package-scoped app data directories, and creates an app `ContextImpl` and Application object. AndroidX Startup completes four initializers after skipping `ProcessLifecycleInitializer`. Breezy Weather's launcher Activity is created and resumed; a software DecorView frame is uploaded to the Win32 host window. Direct Android GPU rendering, real Android `WindowManager`/`Surface` integration, display-listener reliability, continued frame scheduling, and live input remain incomplete. |
+| Out-of-process broker | **80% implemented.** Release builds install `winandsys.exe`; Binder open starts or attaches to one broker for the selected runtime, registers a client slot, and uses bounded Section/Event request and reply records. Broker startup, per-runtime isolation, parent/child exchange, service registry, peer transaction, Binder object transfer, peer death, and death notifications have Windows tests. Crash recovery during broker initialization and concurrent Binder dispatch have not been verified. |
+| APK Activity launch | **55% implemented.** Packaged builds retain package ID, launcher Activity, and AndroidX Startup initializer names; startup extracts APKs, creates the app class loader, invokes the app component factory hook, creates package-scoped app data directories, and creates an app `ContextImpl` and Application object. AndroidX Startup completes four initializers after skipping `ProcessLifecycleInitializer`. Breezy Weather's launcher Activity is created and resumed; a software DecorView frame is uploaded to the Win32 host window. Direct Android GPU rendering, real Android `WindowManager`/`Surface` integration, display-listener reliability, continued frame scheduling, and live input remain incomplete. |
 
 The design is driven by the observed service lookup and by the requirement for
 IPC between Android apps running in separate Windows processes. It also allows
@@ -358,11 +363,11 @@ subsequent values correctly, including consecutive strings. The JobScheduler
 raw hook is limited to `JobInfo`/`JobWorkItem` Parcelable inputs and observer
 Binder objects. Other service raw hooks remain for opaque Parcelable or
 Binder-object arguments not yet modeled by the typed Parcel reader. These are
-partial compatibility handlers, not complete or fully validated AIDL
+limited compatibility handlers, not complete or fully validated AIDL
 implementations.
 `IActivityTaskManager.getActivityClientController` retains a specialized reply
 path because the returned Binder handle requires an object-offset table. These
-services are partial; they do not implement the full Android service or window
+services implement only a subset of the full Android service or window
 system.
 
 The IPC protocol must validate every offset, length, object type, handle, and
@@ -407,22 +412,22 @@ Implement in reviewable steps:
 1. **Namespace and identity:** implemented; canonical path helper, SHA-256
    alias, SID boundary, explicit ACLs, versioned RuntimeInfo, and same-user
    cross-process tests are in the module. Namespace creation is lazy.
-2. **Broker bootstrap:** partially implemented; per-runtime process
+2. **Broker bootstrap (80%):** per-runtime process
    start/attach, readiness handshake, idle shutdown, restart after idle exit,
    and path isolation work. Crash recovery during startup and structured
    diagnostics remain.
 3. **Intent endpoint:** bounded Section/Event queue, package endpoint
    registration, warm relaunch handoff, and a Windows client API.
-4. **Binder transport:** partially implemented and covered for the supported
+4. **Binder transport (65%):** covered for the supported
    command subset. Remaining work includes file-descriptor object transfer,
    complete reference accounting, missing driver commands and ioctls, and
    multithread dispatch stress coverage.
-5. **Framework milestone:** partially implemented; typed built-in display
+5. **Framework milestone (30%):** typed built-in display
    service handlers now answer the observed system-context queries. Add the
    remaining display/window services, lifecycle dispatch, and app-specific
    services from runtime traces.
 
-Each stage retains explicit partial status until its tests pass on Windows.
+Each stage's estimate must be revised only when its stated evidence changes.
 
 Android app data uses the same host root as the Bionic `/data/user/0` and
 `/data/data` mounts: `WINAND_DATA`, or `%LOCALAPPDATA%\WinAnd\data` when the

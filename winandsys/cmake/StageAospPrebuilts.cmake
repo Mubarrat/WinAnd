@@ -474,6 +474,9 @@ if(PREPARE_NATIVE AND NOT prepared_cache_hit)
     set(bionic_provided_libraries libc.so libm.so libdl.so libdl_android.so
         libstatspull.so libstatssocket.so)
     set(jobs 0)
+    set(native_elf_count 0)
+    set(native_plan_cache_hits 0)
+    set(native_receipt_cache_hits 0)
     file(MAKE_DIRECTORY "${work}/jobs")
     set(ENV{WINAND_STAGE_WORK} "${work}")
     set(ENV{WINAND_STAGE_PREP} "${NATIVE_PREP}")
@@ -501,31 +504,44 @@ rule prepare
         file(READ "${library}" elf_magic LIMIT 7 HEX)
         file(READ "${library}" elf_machine OFFSET 18 LIMIT 2 HEX)
         if(elf_magic STREQUAL "7f454c46020101" AND elf_machine STREQUAL "3e00")
+            math(EXPR native_elf_count "${native_elf_count} + 1")
             winand_restore_native_plan_cache("${library}" "${native_plan_cache}"
                 "${library_plan_policy}" native_plan_cache_hit)
             if(native_plan_cache_hit)
+                math(EXPR native_plan_cache_hits "${native_plan_cache_hits} + 1")
                 continue()
             endif()
             string(SHA256 receipt_id "${library}")
             set(receipt "${work}/receipts/${receipt_id}")
             if(EXISTS "${receipt}")
                 file(READ "${receipt}" saved_digests)
-                native_receipt("${library}" current_digests)
+                winand_native_plan_receipt("${library}" "${library_plan_policy}"
+                    current_digests)
                 if(saved_digests STREQUAL current_digests)
                     winand_store_native_plan_cache("${library}" "${native_plan_cache}"
                         "${library_plan_policy}")
+                    math(EXPR native_receipt_cache_hits
+                        "${native_receipt_cache_hits} + 1")
                     continue()
                 endif()
                 file(REMOVE "${receipt}")
             endif()
             math(EXPR jobs "${jobs} + 1")
             file(WRITE "${work}/jobs/${jobs}" "${library}")
+            file(WRITE "${work}/jobs/${jobs}.policy" "${library_plan_policy}")
             file(RELATIVE_PATH relative_library "${work}/staged" "${library}")
             string(REPLACE "$" "$$" relative_library "${relative_library}")
             file(APPEND "${work}/prepare.ninja"
                 "build job${jobs}: prepare\n  job = ${jobs}\n  library = ${relative_library}\n")
         endif()
     endforeach()
+    math(EXPR native_plan_rebuilds
+        "${native_elf_count} - ${native_plan_cache_hits} - ${native_receipt_cache_hits}")
+    message(STATUS
+        "AOSP native plans: ${native_elf_count} ELF files; "
+        "${native_plan_cache_hits} cache hits; "
+        "${native_receipt_cache_hits} recovered receipts; "
+        "${native_plan_rebuilds} to prepare")
     if(jobs GREATER 0)
         cmake_host_system_information(RESULT cores QUERY NUMBER_OF_LOGICAL_CORES)
         cmake_host_system_information(RESULT available_ram QUERY AVAILABLE_PHYSICAL_MEMORY)

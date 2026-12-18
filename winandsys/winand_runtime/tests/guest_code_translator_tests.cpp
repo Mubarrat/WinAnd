@@ -1623,6 +1623,19 @@ void published_dynamic_syscall_uses_the_guest_syscall_gateway() {
 
 volatile LONG lease_guest_state = 0;
 
+struct IndirectTargetReaderFixture {
+    uint64_t expected_address;
+    uint64_t target;
+};
+
+bool read_indirect_target_fixture(uint64_t guest_address, uint64_t& target,
+                                  void* context) {
+    const auto& fixture = *static_cast<const IndirectTargetReaderFixture*>(context);
+    if (guest_address != fixture.expected_address) return false;
+    target = fixture.target;
+    return true;
+}
+
 void invoke_published_guest_code_holds_lease_until_return() {
     constexpr size_t code_length = 28;
     const int fd = memfd_create("wuge-dispatch-lease", MFD_CLOEXEC);
@@ -1723,6 +1736,152 @@ void invoke_published_guest_code_holds_lease_until_return() {
     require(close(fd) == 0);
 }
 
+void indirect_call_operand_resolves_and_leases_current_generation() {
+    constexpr size_t page_size = 4096;
+    constexpr std::array<uint8_t, 6> target_code{
+        0xb8, 73, 0, 0, 0, 0xc3}; // mov eax, 73; ret
+    const int fd = memfd_create("wuge-indirect-call-target", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, page_size) == 0);
+    auto* writable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && executable != MAP_FAILED);
+    std::copy(target_code.begin(), target_code.end(), writable);
+
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeToShadow);
+    require(winand_guest_jit_publish(executable, target_code.size()) != 0);
+    winand_guest_jit_set_translator(nullptr);
+
+    constexpr std::array<uint8_t, 2> indirect_call_bytes{0xff, 0xd3}; // call rbx
+    const auto indirect_call = winand::guest::DecodeGuestInstruction(
+        indirect_call_bytes, 0x14000000);
+    winand::guest::GuestRegisterContext registers{};
+    registers.general[3] = reinterpret_cast<uintptr_t>(executable);
+    std::string error;
+    using GuestFunction = int (__attribute__((sysv_abi)) *)();
+    {
+        winand::guest::GuestIndirectCallScope call;
+        require(winand::guest::BeginGuestIndirectCall(
+            indirect_call, registers, 0, 0, nullptr, nullptr, call, error) &&
+            error.empty() && call.entry() != nullptr);
+        require(reinterpret_cast<GuestFunction>(call.entry())() == 73);
+    }
+
+    constexpr std::array<uint8_t, 8> gs_indirect_call_bytes{
+        0x65, 0xff, 0x14, 0x25, 0xd8, 0x01, 0x00, 0x00};
+    const auto gs_indirect_call = winand::guest::DecodeGuestInstruction(
+        gs_indirect_call_bytes, 0x15000000);
+    IndirectTargetReaderFixture target_fixture{
+        0x100001d8, reinterpret_cast<uintptr_t>(executable)};
+    {
+        winand::guest::GuestIndirectCallScope call;
+        require(winand::guest::BeginGuestIndirectCall(
+            gs_indirect_call, registers, 0, 0x10000000,
+            read_indirect_target_fixture, &target_fixture, call, error) &&
+            error.empty() && call.entry() != nullptr);
+        require(reinterpret_cast<GuestFunction>(call.entry())() == 73);
+    }
+
+    require(winand_guest_jit_invalidate(executable, target_code.size()) != 0);
+    winand::guest::GuestIndirectCallScope stale_call;
+    require(!winand::guest::BeginGuestIndirectCall(
+        indirect_call, registers, 0, 0, nullptr, nullptr, stale_call, error) &&
+        !stale_call && !error.empty());
+    require(munmap(writable, page_size) == 0);
+    require(munmap(executable, page_size) == 0);
+    require(close(fd) == 0);
+}
+
+void indirect_call_scope_keeps_target_leased_until_return() {
+    constexpr size_t page_size = 4096;
+    constexpr size_t function_size = 28;
+    const int fd = memfd_create("wuge-indirect-call-lease", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, page_size) == 0);
+    auto* writable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && executable != MAP_FAILED);
+
+    std::array<uint8_t, function_size> code{
+        0x48, 0xb8,                         // movabs rax, &lease_guest_state
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0xb9, 1, 0, 0, 0,                   // mov ecx, 1
+        0x87, 0x08,                         // xchg dword ptr [rax], ecx
+        0x83, 0x38, 2,                      // wait: cmp dword ptr [rax], 2
+        0x75, 0xfb,                         // jne wait
+        0xb8, 73, 0, 0, 0,                 // mov eax, 73
+        0xc3};                              // ret
+    const auto state_address = reinterpret_cast<uint64_t>(&lease_guest_state);
+    std::memcpy(code.data() + 2, &state_address, sizeof(state_address));
+    std::copy(code.begin(), code.end(), writable);
+    InterlockedExchange(&lease_guest_state, 0);
+
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeToShadow);
+    require(winand_guest_jit_publish(executable, code.size()) != 0);
+    winand_guest_jit_set_translator(nullptr);
+
+    constexpr std::array<uint8_t, 2> indirect_call_bytes{0xff, 0xd3};
+    const auto indirect_call = winand::guest::DecodeGuestInstruction(
+        indirect_call_bytes, 0x16000000);
+    winand::guest::GuestRegisterContext registers{};
+    registers.general[3] = reinterpret_cast<uintptr_t>(executable);
+    std::atomic<bool> call_started = false;
+    std::atomic<bool> call_finished = false;
+    int result = 0;
+    std::thread caller([&] {
+        winand::guest::GuestIndirectCallScope call;
+        std::string error;
+        if (!winand::guest::BeginGuestIndirectCall(indirect_call, registers,
+                0, 0, nullptr, nullptr, call, error)) {
+            call_finished.store(true, std::memory_order_release);
+            return;
+        }
+        call_started.store(true, std::memory_order_release);
+        using GuestFunction = int (__attribute__((sysv_abi)) *)();
+        result = reinterpret_cast<GuestFunction>(call.entry())();
+        call_finished.store(true, std::memory_order_release);
+    });
+    while (!call_started.load(std::memory_order_acquire) &&
+           !call_finished.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    require(call_started.load(std::memory_order_acquire) &&
+        InterlockedCompareExchange(&lease_guest_state, 0, 0) == 1);
+
+    std::atomic<bool> invalidation_started = false;
+    std::atomic<bool> invalidation_finished = false;
+    uint64_t invalidation_generation = 0;
+    std::thread invalidator([&] {
+        invalidation_started.store(true, std::memory_order_release);
+        invalidation_generation = winand_guest_jit_invalidate(
+            executable, code.size());
+        invalidation_finished.store(true, std::memory_order_release);
+    });
+    while (!invalidation_started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    require(!invalidation_finished.load(std::memory_order_acquire));
+
+    InterlockedExchange(&lease_guest_state, 2);
+    caller.join();
+    invalidator.join();
+    require(call_finished.load(std::memory_order_acquire) && result == 73 &&
+        invalidation_generation != 0 &&
+        invalidation_finished.load(std::memory_order_acquire));
+
+    winand::guest::GuestIndirectCallScope stale_call;
+    std::string error;
+    require(!winand::guest::BeginGuestIndirectCall(indirect_call, registers,
+            0, 0, nullptr, nullptr, stale_call, error) &&
+        !stale_call && !error.empty());
+    require(munmap(writable, page_size) == 0);
+    require(munmap(executable, page_size) == 0);
+    require(close(fd) == 0);
+}
+
 void static_guest_callback_uses_scoped_generation_dispatch() {
     constexpr size_t code_size = 7;
     auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096,
@@ -1732,6 +1891,8 @@ void static_guest_callback_uses_scoped_generation_dispatch() {
         0xc7, 0x07, 42, 0, 0, 0, // mov dword ptr [rdi], 42
         0xc3};
     std::memcpy(guest, code.data(), code.size());
+    std::array<uint8_t, code_size> authoritative_source{};
+    std::copy_n(guest, code_size, authoritative_source.begin());
     DWORD previous = 0;
     require(::VirtualProtect(guest, 4096, PAGE_EXECUTE_READ, &previous) != FALSE);
 
@@ -1742,8 +1903,18 @@ void static_guest_callback_uses_scoped_generation_dispatch() {
     require(winand_register_guest_image_code_range(guest, guest, code_size) == 0);
 
     int result = 0;
+    require(winand::guest::PrepareStaticGuestFunction(guest, code_size) == 0);
+    require(std::memcmp(guest, authoritative_source.data(), code_size) == 0);
+    require(winand::guest::PrepareStaticGuestFunction(guest, code_size) == 0);
+    winand_guest_code_identity identity{};
+    winand_guest_code_lease lease{};
+    require(winand_guest_jit_acquire_guest_entry(guest, &identity, &lease) == 0);
+    require(identity.object_id != 0 && identity.object_generation != 0);
+    require(winand_guest_jit_lease_entry(&lease, guest) != guest);
+    winand_guest_jit_release(&lease);
     require(winand::guest::DispatchStaticGuestCallback(guest, code_size, &result) == 0);
     require(result == 42);
+    require(std::memcmp(guest, authoritative_source.data(), code_size) == 0);
 
     winand_unregister_image(guest);
     require(::VirtualFree(guest, 0, MEM_RELEASE) != FALSE);
@@ -1774,6 +1945,8 @@ int main() {
         file_writes_invalidate_published_code_before_mutation();
         published_dynamic_syscall_uses_the_guest_syscall_gateway();
         invoke_published_guest_code_holds_lease_until_return();
+        indirect_call_operand_resolves_and_leases_current_generation();
+        indirect_call_scope_keeps_target_leased_until_return();
         static_guest_callback_uses_scoped_generation_dispatch();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "guest code translator test failed: %s\n", error.what());

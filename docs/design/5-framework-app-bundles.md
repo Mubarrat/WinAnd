@@ -2,8 +2,10 @@
 
 This document describes the two-tier canonical snapshot system that replaces
 per-launch ELF loading for the staged framework libraries and, conditionally,
-for APK native libraries. It records what is **implemented**, what is
-**partial**, and what is **not supported**.
+for APK native libraries. Current engineering-completeness estimates are 65%
+for framework snapshot generation/restoration and 75% for APK native-library
+bundling. These are scope estimates, not test-pass rates; the latest AOSP
+staging attempt remains blocked by an unsupported indirect ART call.
 
 ## Overview
 
@@ -178,7 +180,7 @@ sidecars from the launch path. The `ctest` round-trip test in
 `winand_elf_tests` proves restored images are byte/symbol/behavior-identical
 to cold loads.
 
-## Limitations (partial / not supported)
+## Remaining work and unsupported behavior
 
 - The framework bundle covers the `libart.so` + `libandroid_runtime.so`
   dependency closure (253 images). Libraries first reached by later lazy

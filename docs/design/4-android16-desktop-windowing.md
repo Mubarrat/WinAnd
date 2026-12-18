@@ -2,7 +2,10 @@
 
 ## Review status
 
-**Partially implemented.** The Breezy software frame-loop baseline and the
+Percentages are engineering-completeness estimates for the stated scope, not
+test-pass rates.
+
+**Overall implementation estimate: 40%.** The Breezy software frame-loop baseline and the
 opt-in direct HWUI/D3D11 frame and resize gates pass. The broker owns a tested
 in-memory task/window state model and a bounded,
 cross-process Section/Event channel with mutex-protected queues. Binder
@@ -309,7 +312,7 @@ readbacks/copies of rendered pixels.
 2. **Task/display authority:** add tested display, task, Activity-stack, and
    window state; route launches and same-process Activity transitions through
    it. Prove two independent app tasks retain separate identities and state.
-3. **Section/Event protocol:** implemented partially for desktop state/input
+3. **Section/Event protocol (60%):** implemented for desktop state/input
    records. The per-client Section queue, mutex, request/event/backpressure
    Events, sequence and payload validation, pointer-move coalescing, and
    cross-process failure tests pass. Framework input and task calls still need
@@ -329,7 +332,7 @@ readbacks/copies of rendered pixels.
    benchmarks, and failure/restart tests for broker, shell, app, and GPU device.
 
 Each milestone updates the README, support guide, roadmap, and affected design
-pages with implemented/partial/planned status based on tests that actually ran.
+pages with completion estimates and evidence from tests that actually ran.
 
 ## References
 

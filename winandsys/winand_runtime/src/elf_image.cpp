@@ -1183,6 +1183,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             if (!symbol.size) continue;
             if (winand_register_guest_image_function(memory_, symbol.address,
                     static_cast<size_t>(symbol.size),
+                    &winand::guest::PrepareStaticGuestFunction,
                     &winand::guest::DispatchStaticGuestCallback) != 0)
                 throw std::runtime_error(std::format(
                     "Cannot register WUGE ELF callback function {} at {:#x} ({} bytes)",
@@ -1527,6 +1528,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                 if (!symbol.size) continue;
                 if (winand_register_guest_image_function(memory_, symbol.address,
                         static_cast<size_t>(symbol.size),
+                        &winand::guest::PrepareStaticGuestFunction,
                         &winand::guest::DispatchStaticGuestCallback) != 0)
                     throw std::runtime_error(std::format(
                         "Cannot register WUGE ELF callback function {} at {:#x} ({} bytes)",

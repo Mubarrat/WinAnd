@@ -1,5 +1,23 @@
 cmake_minimum_required(VERSION 3.24)
 
+function(winand_native_plan_receipt source_file policy_identity result_variable)
+    if(NOT EXISTS "${source_file}" OR IS_DIRECTORY "${source_file}")
+        message(FATAL_ERROR "Native plan receipt source is missing: ${source_file}")
+    endif()
+    string(SHA256 policy_hash "${policy_identity}")
+    set(digests "policy\t${policy_hash}\n")
+    foreach(suffix IN ITEMS "" .winand-tls.bin .winand-syscalls.bin
+                            .winand-syscalls.elf .winand-fips.bin)
+        if(EXISTS "${source_file}${suffix}")
+            file(SHA256 "${source_file}${suffix}" digest)
+        else()
+            set(digest "missing")
+        endif()
+        string(APPEND digests "${digest}\t${suffix}\n")
+    endforeach()
+    set(${result_variable} "${digests}" PARENT_SCOPE)
+endfunction()
+
 function(winand_native_plan_cache_key source_file policy_identity result_variable)
     if(NOT EXISTS "${source_file}" OR IS_DIRECTORY "${source_file}")
         message(FATAL_ERROR "Native plan cache source is missing: ${source_file}")

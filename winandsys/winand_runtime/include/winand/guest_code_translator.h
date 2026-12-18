@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
+#include "libc/guest_code_identity.h"
 #include "export.h"
 #include "winand/guest_instruction_translation.h"
 
@@ -57,8 +59,42 @@ int TranslatePublishedGuestCodeToShadow(void* guest_code, void* shadow_buffer,
     size_t shadow_capacity, size_t source_length,
     size_t* translated_length) noexcept;
 
+// Resolve an indirect guest CALL/JMP operand from an explicit guest context,
+// then acquire and enter the target's current published generation. A
+// successful call scope releases its lease when the scope leaves on the same
+// thread. The scope is not movable and must not outlive the current thread.
+class GuestIndirectCallScope final {
+public:
+    GuestIndirectCallScope() = default;
+    ~GuestIndirectCallScope();
+    GuestIndirectCallScope(const GuestIndirectCallScope&) = delete;
+    GuestIndirectCallScope& operator=(const GuestIndirectCallScope&) = delete;
+    GuestIndirectCallScope(GuestIndirectCallScope&&) = delete;
+    GuestIndirectCallScope& operator=(GuestIndirectCallScope&&) = delete;
+
+    void* entry() const noexcept { return entry_; }
+    explicit operator bool() const noexcept { return entry_ != nullptr; }
+
+private:
+    friend bool BeginGuestIndirectCall(
+        const DecodedInstruction&, const GuestRegisterContext&,
+        uint64_t, uint64_t, GuestIndirectTargetReader, void*,
+        GuestIndirectCallScope&, std::string&);
+    void* entry_ = nullptr;
+    uint32_t owner_thread_ = 0;
+};
+
+bool BeginGuestIndirectCall(
+    const DecodedInstruction& instruction,
+    const GuestRegisterContext& registers,
+    uint64_t guest_fs_base, uint64_t guest_gs_base,
+    GuestIndirectTargetReader read_target, void* reader_context,
+    GuestIndirectCallScope& scope, std::string& error);
+
 // Execute a statically loaded ELF function through the same WUGE translator
 // used for published dynamic guest code. The caller holds the owning image.
+int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
+                                           size_t code_size) noexcept;
 int BIONIC_CALL DispatchStaticGuestCallback(const void* guest_entry,
                                            size_t code_size,
                                            void* argument) noexcept;

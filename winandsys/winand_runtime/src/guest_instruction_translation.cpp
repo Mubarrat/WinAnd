@@ -29,6 +29,22 @@ std::string instruction_bytes(const DecodedInstruction& instruction) {
     return output.str();
 }
 
+bool same_indirect_operand(const IndirectControlFlowOperand& left,
+                           const IndirectControlFlowOperand& right) noexcept {
+    return left.operand_index == right.operand_index &&
+        left.is_memory == right.is_memory &&
+        left.register_index == right.register_index &&
+        left.base_register == right.base_register &&
+        left.index_register == right.index_register &&
+        left.scale == right.scale &&
+        left.address_width_bits == right.address_width_bits &&
+        left.segment_override == right.segment_override &&
+        left.displacement == right.displacement &&
+        left.displacement_offset == right.displacement_offset &&
+        left.displacement_size == right.displacement_size &&
+        left.instruction_pointer_relative == right.instruction_pointer_relative;
+}
+
 void emit32(std::vector<uint8_t>& code, uint32_t value) {
     for (unsigned shift = 0; shift < 32; shift += 8)
         code.push_back(static_cast<uint8_t>(value >> shift));
@@ -553,6 +569,90 @@ bool ClassifyGuestInstruction(const DecodedInstruction& instruction,
         if (!TranslateGuestSegmentInstruction(instruction, result.segment, error))
             return false;
         result.kind = GuestInstructionKind::segment;
+    }
+    return true;
+}
+
+bool ResolveGuestIndirectBranchTarget(
+        const DecodedInstruction& instruction,
+        const GuestRegisterContext& registers,
+        uint64_t guest_fs_base, uint64_t guest_gs_base,
+        GuestIndirectTargetReader read_target, void* reader_context,
+        uint64_t& target, std::string& error) {
+    target = 0;
+    error.clear();
+    if (!instruction.length ||
+        instruction.length > DecodedInstruction::kMaximumLength) {
+        error = "indirect branch instruction length is invalid";
+        return false;
+    }
+    DecodedInstruction verified;
+    try {
+        verified = DecodeGuestInstruction(
+            std::span<const uint8_t>(instruction.bytes.data(), instruction.length),
+            instruction.guest_address);
+    } catch (const std::exception&) {
+        error = "indirect branch instruction bytes cannot be decoded";
+        return false;
+    }
+    const bool operand_metadata_matches =
+        instruction.indirect_control_flow_operand &&
+        verified.indirect_control_flow_operand &&
+        same_indirect_operand(*instruction.indirect_control_flow_operand,
+                              *verified.indirect_control_flow_operand);
+    if (verified.is_call != instruction.is_call ||
+        verified.is_indirect_branch != instruction.is_indirect_branch ||
+        !operand_metadata_matches || !verified.is_indirect_branch ||
+        !verified.indirect_control_flow_operand ||
+        (!verified.is_call && !verified.is_unconditional_branch)) {
+        error = "indirect branch bytes and decoded operand metadata disagree";
+        return false;
+    }
+
+    const auto& operand = *verified.indirect_control_flow_operand;
+    if (!operand.is_memory) {
+        if (operand.register_index >= registers.general.size()) {
+            error = "indirect branch register is outside the guest register file";
+            return false;
+        }
+        target = registers.general[operand.register_index];
+        return true;
+    }
+
+    if (!read_target ||
+        (operand.address_width_bits != 32 && operand.address_width_bits != 64) ||
+        (operand.base_register != 0xff && operand.base_register >= registers.general.size()) ||
+        (operand.index_register != 0xff &&
+            (operand.index_register >= registers.general.size() ||
+             operand.index_register == 4)) ||
+        (operand.scale != 1 && operand.scale != 2 &&
+         operand.scale != 4 && operand.scale != 8)) {
+        error = "indirect branch memory operand has unsupported address metadata";
+        return false;
+    }
+
+    uint64_t effective_offset = static_cast<uint64_t>(operand.displacement);
+    if (operand.instruction_pointer_relative) {
+        effective_offset += instruction.guest_address + instruction.length;
+    } else if (operand.base_register != 0xff) {
+        effective_offset += registers.general[operand.base_register];
+    }
+    if (operand.index_register != 0xff) {
+        effective_offset += registers.general[operand.index_register] * operand.scale;
+    }
+    if (operand.address_width_bits == 32)
+        effective_offset = static_cast<uint32_t>(effective_offset);
+
+    uint64_t guest_address = effective_offset;
+    if (operand.segment_override == SegmentRegister::fs)
+        guest_address += guest_fs_base;
+    else if (operand.segment_override == SegmentRegister::gs)
+        guest_address += guest_gs_base;
+
+    if (!read_target(guest_address, target, reader_context)) {
+        target = 0;
+        error = "cannot read the indirect branch target from guest memory";
+        return false;
     }
     return true;
 }

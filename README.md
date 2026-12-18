@@ -154,10 +154,13 @@ finish on their immutable shadow.
 Shared disk/memfd aliases use file identity, and shared ashmem aliases use a
 per-object WinAnd identity. Host writes outside WinAnd and other mutation
 paths remain unobserved. Registered static ELF callbacks now enter translated
-shadows through the scoped generation-lease path, but ordinary static ELF
-entrypoints and initializers still bypass generation-aware dispatch. Complete
-alias write tracking, runtime metadata integration, and safe reclamation are
-incomplete.
+shadows through the scoped generation-lease path. Registered function symbols
+can be prepared lazily through that same translator when an entry lease is
+requested. Static ELF process entry and initializers still bypass generation
+dispatch pending the complete indirect-control-flow path. The current Windows
+build compiled these paths, and focused ELF execution, Bionic, decoder, and
+translator tests pass. Complete alias write tracking, runtime metadata
+integration, and safe reclamation are also incomplete.
 The lease API also provides a nested call scope that pins a resolved shadow
 through an ordinary return. The registered callback regression passes; no
 guest call-site thunk uses it yet, and Android exception unwinding is not
@@ -299,9 +302,11 @@ provide ART-safe invalidation and reclamation. ART JIT requests fail explicitly
 until those contracts are integrated.
 The Bionic mapping layer strips host execute permission from guest source
 pages and permits execute transitions only through the configured translator.
-This does not yet cover the custom static ELF loader, so universal WUGE entry
-dispatch is not implemented. See the [roadmap](docs/ROADMAP.md) for current
-status and limitations.
+The custom static ELF loader and all of its executable mappings are not yet
+covered by that non-executable-source boundary. Static entry and initializer
+calls now request a leased shadow, and the ELF integration test passes, but
+indirect cross-generation control flow remains unsupported. See the
+[roadmap](docs/ROADMAP.md) for current status and limitations.
 
 
 ## Repository layout
