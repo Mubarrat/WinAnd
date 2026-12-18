@@ -586,7 +586,7 @@ public:
     }
 
     // Attaches the capture sink after construction (used by app capture,
-    // which first restores the prebuilt framework bundle without a sink).
+    // which first restores the generated framework bundle without a sink).
     void SetSnapshotSink(SnapshotSink* sink) { snapshot_sink_ = sink; }
 
     bool FrameworkBundleRestored() const { return bundle_restored_; }
@@ -3564,9 +3564,9 @@ extern "C" __declspec(dllexport) int WINAPI WinAndRunGuestElfProcessV1(
 //   app_lib_count > 0, the APK libraries in the disjoint app arena with TLS
 //   IDs continuing the framework sequence) and write both bundles.
 // - framework_output == nullptr (app_lib_count > 0 only): restore the
-//   prebuilt system/framework-bundle.bin captured at staging time and
+//   generated system/framework-bundle.bin captured at build time and
 //   capture ONLY the APK libraries. The framework graph is never recaptured
-//   per app; if the prebuilt bundle is unavailable or stale, capture fails
+//   per app; if the generated bundle is unavailable or stale, capture fails
 //   and the caller falls back to pristine loading.
 extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
     const wchar_t* system_root,
@@ -3602,7 +3602,7 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
         std::sort(dirs.begin() + 3, dirs.end());
 
         ArtLibraries::SnapshotSink sink;
-        // App-only mode: no sink at construction, so the prebuilt framework
+        // App-only mode: no sink at construction, so the generated framework
         // bundle opens and restores normally; the sink attaches afterwards
         // for the APK libraries only.
         std::unique_ptr<ArtLibraries> libraries_owner;
@@ -3649,8 +3649,8 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
             libraries.Load(art, false); // ensures eager restore has run
             if (!libraries.FrameworkBundleRestored())
                 return Fail(error, error_capacity,
-                    L"The prebuilt framework bundle is unavailable or stale; "
-                    L"regenerate it during WinAndSys staging.",
+                    L"The generated framework bundle is unavailable or stale; "
+                    L"build WinAndSys framework capture before app capture.",
                     ERROR_FILE_NOT_FOUND);
             sink.canonical_base = winand::elf::kAppBundleCanonicalBase;
             sink.cursor = 0;

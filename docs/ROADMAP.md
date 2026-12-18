@@ -26,9 +26,11 @@ Windows TLS API helper and bind it through WATLS005, while Windows FS/GS bases
 remain unchanged. Older WATLS plans must be regenerated. Fused syscalls use
 direct-call bridges, while standalone sites retain VEH dispatch. BoringCrypto
 plans include mode-specific integrity hashes. Staging validates the pinned
-Android 17 image and extracts the distributed canonical
-`framework-bundle.bin` snapshot restored at a fixed guest arena with recorded
-fixups (293-image closure); APK-to-EXE builds embed prepared application-native artifacts and,
+Android 17 image and captures a canonical WFB1 v5 `framework-bundle.bin` with
+`winand_aot_worker`. The generated cache lives under
+`build/winand/winandsys/bin/android` and is copied into the staged system tree;
+it is not tracked or fetched as a source artifact. The snapshot is restored at
+a fixed guest arena with recorded fixups; APK-to-EXE builds embed prepared application-native artifacts and,
 when the package has native libraries, a conditional `WINANDAB` app bundle
 in a disjoint arena. Packaged startup loads supported x86-64 APK libraries
 through the ELF loader, from the app bundle when present. See

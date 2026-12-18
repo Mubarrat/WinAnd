@@ -260,35 +260,30 @@ add_custom_command(OUTPUT "${aosp_notice_marker}"
     DEPENDS "${aosp_stamp}" "${aosp_notice_script}"
     VERBATIM)
 list(APPEND aosp_bin_files "${aosp_notice_marker}")
-# Canonical framework bundle: a distributed, post-relocation,
-# pre-initializer snapshot for the pinned Android 17 image. The build verifies
-# the source image and license notice provenance, then checks the archive and
-# bundle digests before publishing it into the staged system tree.
+# Capture the canonical framework snapshot from this build's staged image.
+# The generated bundle lives only in the build tree, alongside the staged
+# Android libraries. The system-tree copy is used by app preparation/runtime.
+set(aosp_framework_bundle_cache "${aosp_bin}/framework-bundle.bin")
 set(aosp_framework_bundle "${aosp_stage}/framework-bundle.bin")
-set(aosp_framework_bundle_archive
-    "${CMAKE_CURRENT_LIST_DIR}/../prebuilt/framework-bundle.bin.7z")
-set(aosp_framework_bundle_manifest
-    "${CMAKE_CURRENT_LIST_DIR}/../prebuilt/framework-bundle.manifest.cmake")
-set(aosp_framework_bundle_notice
-    "${CMAKE_CURRENT_LIST_DIR}/../prebuilt/NOTICE.xml.gz")
 set(aosp_framework_bundle_script
-    "${CMAKE_CURRENT_LIST_DIR}/InstallFrameworkBundle.cmake")
-add_custom_command(OUTPUT "${aosp_framework_bundle}"
+    "${CMAKE_CURRENT_LIST_DIR}/CaptureFrameworkBundle.cmake")
+add_custom_command(OUTPUT "${aosp_framework_bundle_cache}"
     COMMAND "${CMAKE_COMMAND}"
-        "-DARCHIVE=${aosp_framework_bundle_archive}"
-        "-DMANIFEST=${aosp_framework_bundle_manifest}"
-        "-DNOTICE_FILE=${aosp_framework_bundle_notice}"
+        "-DWORKER=$<TARGET_FILE:winand_aot_worker>"
         "-DSYSTEM_ROOT=${aosp_stage}"
-        "-DSEVEN_ZR=${aosp_tools}/7zr.exe"
-        "-DOUTPUT=${aosp_framework_bundle}"
+        "-DOUTPUT=${aosp_framework_bundle_cache}"
         -P "${aosp_framework_bundle_script}"
-    DEPENDS "${aosp_stamp}" "${aosp_framework_bundle_archive}"
-        "${aosp_framework_bundle_manifest}" "${aosp_framework_bundle_notice}"
+    DEPENDS "${aosp_stamp}" ${aosp_bin_files} winand_aot_worker
         "${aosp_framework_bundle_script}"
-        "${aosp_tools}/7zr.exe"
-    COMMENT "Installing the validated distributed Android 17 framework bundle"
+    COMMENT "Capturing the Android framework bundle into the WinAndSys build cache"
+    USES_TERMINAL
     VERBATIM)
-list(APPEND aosp_bin_files "${aosp_framework_bundle}")
+add_custom_command(OUTPUT "${aosp_framework_bundle}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${aosp_framework_bundle_cache}" "${aosp_framework_bundle}"
+    DEPENDS "${aosp_framework_bundle_cache}"
+    VERBATIM)
+list(APPEND aosp_bin_files "${aosp_framework_bundle_cache}" "${aosp_framework_bundle}")
 add_custom_target(aosp_prebuilts ALL DEPENDS "${aosp_stamp}" ${aosp_bin_files})
 add_test(NAME winandsys.aosp_extraction_cache_key
     COMMAND "${CMAKE_COMMAND}"

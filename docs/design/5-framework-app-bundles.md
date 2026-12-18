@@ -21,7 +21,7 @@ Two bundles exist:
 
 | Bundle | Where it lives | Built when | Contents |
 | --- | --- | --- | --- |
-| `framework-bundle.bin` | staged system tree (`system/framework-bundle.bin`) | extracted from the distributed bundle in `winandsys/prebuilt/` after AOSP image provenance validation | ART + framework library graph (293 images for pinned Android 17 build `17087704`) |
+| `framework-bundle.bin` | build cache at `build/winand/winandsys/bin/android/framework-bundle.bin`, copied to staged system tree | captured by `winand_aot_worker` from the validated staged Android image and prepared libraries | ART + framework library graph; image set depends on staged image contents and capture success |
 | app bundle (`WINANDAB` section) | host `.exe` overlay between the `WINANDEX` and `WINANDPK` footers | `winand app build` / `winand app install`, only if the package has `lib/x86_64/*.so` | The APK's native libraries |
 
 Pure Java/Kotlin APKs (no `lib/x86_64/*.so`) get no app bundle; the `.exe`
@@ -95,25 +95,22 @@ Restoring is eager and ordered, by design:
 Any failure marks the bundle unusable and the caller falls back to pristine
 ELF loading; a partially restored image is never published.
 
-## Distributed framework bundle
+## Build-local framework bundle
 
-Normal builds do not capture the framework graph. They extract
-`winandsys/prebuilt/framework-bundle.bin.7z` and verify the archive hash,
-expanded bundle hash and size, pinned system image hash, prepared-generation
-key, and Android notice hash against `framework-bundle.manifest.cmake`. A system image or native preparation generation that does not
-match the bundle's Android 17 provenance fails staging; CMake does not create
-a machine-specific replacement. The source archive is 36 MB and expands to
-the 142 MB WFB1 bundle used at runtime. Its accompanying `NOTICE.xml.gz` is
-the license notice for the pinned AOSP image.
+The build captures the framework graph after AOSP staging and native
+preparation complete. `winand_aot_worker --capture-bundle` writes a temporary
+WFB1 v5 file, and CMake validates its header and size before publishing it to
+`build/winand/winandsys/bin/android/framework-bundle.bin`. That generated file
+is the build cache: Ninja reruns capture when the staged-image stamp, worker,
+or capture script changes. CMake copies the cached file into
+`build/winand/winandsys/system/framework-bundle.bin` for runtime and app
+preparation. Release installation uses that generated staged copy.
 
-The current archive in this checkout is WFB1 v4, while the runtime now accepts
-WFB1 v5 only. It must be regenerated from the matching staged Android image
-after the WATLS005 runtime is built before the distributed archive is usable.
-
-Regenerating the distributed bundle is a maintainer operation. The capture
-worker can create one from the exact pinned image and prepared libraries, but
-updating the distributed bundle also requires updating its manifest and notice
-file together. The normal build only installs the validated prebuilt bundle.
+No framework snapshot, compressed archive, or snapshot manifest is stored in
+the source tree. The bundle is a build output, not source code. A build that
+cannot capture a complete supported bundle fails instead of substituting a
+checked-in snapshot. AOSP notices come from the validated staged image and
+remain managed by the existing notice-copy step.
 
 ## Application bundle capture
 
@@ -121,15 +118,15 @@ Capture is driven by `WinAndCaptureBundleV1` in `winand_art_bridge.dll`,
 exposed through:
 
 - `winand_aot_worker.exe --capture-bundle <system> <framework-out>
-  [app-out <count> <libs...>]` — maintainer tool for producing a new
-  distributed framework snapshot; normal CMake staging does not call it.
+  [app-out <count> <libs...>]` — used by CMake to create the build-local
+  framework snapshot. The same command can also produce app snapshots.
 - `winand_native_prep.exe capture-bundle ...` — used by `winand app build`
   (which loads the bridge DLL dynamically to avoid a build cycle with the
   unwinder prepared-plan target). App capture runs in app-only mode
-  (`framework-out` = `-`): it **restores** the prebuilt staging
+  (`framework-out` = `-`): it **restores** the generated staging
   `framework-bundle.bin` and captures only the APK libraries, continuing
   the framework TLS sequence. The framework graph is never recaptured per
-  app. If the prebuilt bundle is missing or stale, capture fails with a
+  app. If the generated bundle is missing or stale, capture fails with a
   clear error and the package is built without `WINANDAB` (pristine
   loading) instead of silently recapturing. The required runtime files
   (`winand_art_bridge.dll`, `libbionic-win.dll`, `winand_framework.dll`,
@@ -181,9 +178,10 @@ to cold loads.
   restore (capture records the in-segment phdr offset when present);
   affected images would fail CFI owner lookup and abort — none of the
   staged framework images have this shape today.
-- The distributed archive currently contains WFB1 v4, while the runtime
-  requires WFB1 v5. Staging correctly rejects it until the maintainer recaptures
-  and republishes the bundle from the matching prepared Android image.
+- Framework capture is a Windows build step and requires the staged image,
+  prepared libraries, and a successfully built `winand_aot_worker`. Capture or
+  WFB1 v5 validation failure stops the prepared build; there is no source-tree
+  bundle fallback.
 - The bundle is an integrity mechanism (SHA-256 of manifest, payloads, and
   original ELFs), not a signature: it detects corruption and staleness, it
   does not authenticate provenance.

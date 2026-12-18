@@ -119,14 +119,13 @@ is never rebound for guest TLS. `%gs` guest accesses use prepared thunks while
 Windows GS remains the TEB base. Packed TLS plans use WATLS005 and bind the
 API helper at load time.
 AOSP staging validates the pinned image and preparation generation, then
-extracts the distributed canonical `framework-bundle.bin` snapshot from
-`winandsys/prebuilt/` (post-relocation, pre-initializer images at fixed guest
-arena bases with a recorded fixup table). Normal builds do not recapture it.
-The distributed candidate is currently WFB1 v4; the in-progress runtime
-accepts WFB1 v5 only, so the archive must be regenerated before that runtime
-can use it.
-Launch memory-maps and restores it instead of re-running relocation or
-translation, with automatic pristine fallback on any source mismatch.
+captures a canonical WFB1 v5 `framework-bundle.bin` with the build's
+`winand_aot_worker`. The generated cache lives at
+`build/winand/winandsys/bin/android/framework-bundle.bin`; CMake copies it into
+the staged system tree for runtime and app preparation. The generated bundle
+is not stored in or fetched from the source tree. Launch memory-maps and
+restores it instead of re-running relocation or translation, with automatic
+pristine fallback on any source mismatch.
 AOSP libc/libm are provided by `libbionic-win.dll`
 and are not loaded as guest ELF files. See the
 [native translation design](docs/design/1-AOT-Translation.md) for limits and
