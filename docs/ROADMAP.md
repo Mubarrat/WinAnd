@@ -256,6 +256,10 @@ not yet form the architecture's universal execution path: static ELF entries,
 ART quick entries, indirect JMP, and all other guest entrypoints do not resolve
 through one generation-aware dispatcher. Dynamic near CALL/RET sites now emit
 generation-aware dispatch gates, including GS-based indirect CALL resolution.
+Dynamic indirect JMP dispatch now resolves a target only to a verified
+instruction entry inside the currently leased shadow generation; cross-
+generation tail jumps fail closed until lease transfer and return/unwind
+semantics are implemented.
 Writable aliases are not
 completely observed, and leases do not cover every execution or return path.
 Registered static ELF callback functions are translated once into the common
@@ -318,8 +322,9 @@ emission; prepared and legacy ELF TLS records share their segment classifier
 and emitter. Native syscall preparation now decodes only syscall and system
 transition candidates, preserving the separate TLS scan's Nterp recovery.
 This still does not provide whole-code admission or ART integration. Dynamic
-indirect CALL is generation-aware, but the AOT prepared plan does not encode
-CALL/RET gates and indirect JMP remains unsupported. Full AOSP staging fails
+indirect CALL and same-generation indirect JMP dispatch are generation-aware,
+but the AOT prepared plan does not encode control-flow gates and cross-
+generation indirect JMP remains unsupported. Full AOSP staging fails
 closed at `libart.so:0x22c9e1` when the TLS planner encounters an ART GS-relative
 indirect CALL; the instruction cannot be treated as a TLS load or skipped.
 

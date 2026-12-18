@@ -108,7 +108,7 @@ typedef int (*winand_guest_jit_translator)(void* guest_code,
     size_t* translated_length);
 BIONIC_API void winand_guest_jit_set_translator(
     winand_guest_jit_translator translator);
-// Registers the runtime dispatcher used by CALL/RET trap sites emitted by
+// Registers the runtime dispatcher used by CALL/JMP/RET trap sites emitted by
 // the publication translator. The callback runs on the faulting guest thread
 // and must only operate on the supplied host CONTEXT and guest metadata.
 BIONIC_API void winand_guest_jit_set_control_flow_dispatcher(
@@ -116,6 +116,10 @@ BIONIC_API void winand_guest_jit_set_control_flow_dispatcher(
 BIONIC_API int winand_guest_jit_record_control_flow_site(
     size_t instruction_offset, size_t shadow_offset,
     size_t instruction_length, uint8_t control_flow_kind);
+// Resolves an instruction target only within the currently executing,
+// generation-pinned shadow. Returns nullptr unless the target is a verified
+// instruction entry owned by that active lease.
+BIONIC_API void* winand_guest_jit_current_shadow_entry(const void* guest_entry);
 BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t length);
 BIONIC_API bool winand_guest_jit_handle_write_fault(const void* address);
 BIONIC_API uint64_t winand_guest_jit_generation(const void* code, size_t length);

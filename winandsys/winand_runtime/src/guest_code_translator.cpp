@@ -693,6 +693,25 @@ int DispatchGuestControlFlow(uintptr_t guest_pc,
             return 1;
         }
 
+        if (kind == GuestControlFlowKind::indirect_jump &&
+            decoded.is_indirect_branch && decoded.is_unconditional_branch &&
+            !decoded.is_call) {
+            const auto* const thread = winand_guest_thread_state_peek();
+            if (!thread) return 0;
+            const auto registers = guest_registers_from_context(cpu);
+            uint64_t target = 0;
+            std::string error;
+            if (!ResolveGuestIndirectBranchTarget(decoded, registers,
+                    thread->guest_fs_base, thread->guest_gs_base,
+                    read_guest_call_target, nullptr, target, error))
+                return 0;
+            auto* const entry = winand_guest_jit_current_shadow_entry(
+                reinterpret_cast<const void*>(static_cast<uintptr_t>(target)));
+            if (!entry) return 0;
+            cpu.Rip = reinterpret_cast<uintptr_t>(entry);
+            return 1;
+        }
+
         if (kind == GuestControlFlowKind::return_from_call && decoded.is_return) {
             constexpr size_t kReturnAddressSize = sizeof(uintptr_t);
             if (cpu.Rsp > UINTPTR_MAX - kReturnAddressSize) return 0;

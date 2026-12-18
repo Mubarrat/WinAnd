@@ -310,6 +310,32 @@ void translates_call_and_return_to_generation_dispatch_sites() {
             !translated.pc_map[1].linear);
 }
 
+void translates_indirect_jump_to_generation_dispatch_site() {
+    constexpr uint64_t guest_base = 0x100000;
+    constexpr uint64_t shadow_base = 0x200000;
+    constexpr std::array<uint8_t, 4> code{0xff, 0xe0, 0x90, 0xc3}; // jmp rax
+    const auto decoded = winand::guest::DecodeGuestCode(code, guest_base);
+    winand::guest::GuestInstructionSemantics semantics{};
+    std::string classification_error;
+    require(decoded[0].is_indirect_branch && decoded[0].is_unconditional_branch &&
+            winand::guest::ClassifyGuestInstruction(decoded[0], semantics,
+                classification_error) &&
+            semantics.kind == winand::guest::GuestInstructionKind::control_flow);
+    const auto translated = winand::guest::TranslatePublishedGuestCode(
+        code, nullptr, guest_base, shadow_base);
+    require(translated.control_flow_sites.size() == 2 &&
+            translated.control_flow_sites[0].instruction_offset == 0 &&
+            translated.control_flow_sites[0].shadow_offset == 0 &&
+            translated.control_flow_sites[0].kind ==
+                winand::guest::GuestControlFlowKind::indirect_jump &&
+            translated.control_flow_sites[1].instruction_offset == 3 &&
+            translated.control_flow_sites[1].kind ==
+                winand::guest::GuestControlFlowKind::return_from_call &&
+            translated.bytes.size() == 5 && translated.bytes[0] == 0x0f &&
+            translated.bytes[1] == 0x0b && translated.bytes[2] == 0x90 &&
+            translated.pc_map.size() == 3 && !translated.pc_map[0].linear);
+}
+
 void routes_absolute_fs_moves_through_guest_state() {
     constexpr std::array<uint8_t, 10> code{
         0x64, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0xc3};
@@ -677,10 +703,14 @@ void lowers_supported_guest_gs_operations_to_shadow_thunks() {
     require(translated_indirect_call.control_flow_sites.size() == 2 &&
         translated_indirect_call.control_flow_sites[0].kind ==
             winand::guest::GuestControlFlowKind::call);
-    require_rejected([&] {
-        (void)winand::guest::TranslatePublishedGuestCode(
+    const auto translated_indirect_jump =
+        winand::guest::TranslatePublishedGuestCode(
             indirect_jump, test_teb_tls_displacement);
-    });
+    require(translated_indirect_jump.control_flow_sites.size() == 2 &&
+        translated_indirect_jump.control_flow_sites[0].kind ==
+            winand::guest::GuestControlFlowKind::indirect_jump &&
+        translated_indirect_jump.control_flow_sites[1].kind ==
+            winand::guest::GuestControlFlowKind::return_from_call);
 }
 
 void translates_guest_rsp_as_a_gs_store_source() {
@@ -2087,6 +2117,41 @@ void published_gs_call_dispatches_across_generations_and_returns() {
             close(caller_fd) == 0 && close(callee_fd) == 0);
 }
 
+void published_indirect_jump_stays_in_its_leased_generation() {
+    constexpr size_t page_size = 4096;
+    constexpr size_t function_size = 18;
+    const int fd = memfd_create("wuge-indirect-jump", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, page_size) == 0);
+    auto* writable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && executable != MAP_FAILED);
+
+    std::array<uint8_t, function_size> code{
+        0x48, 0xb8,                         // movabs rax, target
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0xff, 0xe0,                         // jmp rax
+        0xb8, 73, 0, 0, 0,                 // target: mov eax, 73
+        0xc3};                              // ret to host adapter
+    const uint64_t target = reinterpret_cast<uintptr_t>(executable) + 12;
+    std::memcpy(code.data() + 2, &target, sizeof(target));
+    std::copy(code.begin(), code.end(), writable);
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeToShadow);
+    require(winand_guest_jit_publish(executable, code.size()) != 0);
+    winand_guest_jit_set_translator(nullptr);
+
+    auto* const entry = winand_guest_jit_call_begin(executable);
+    require(entry != nullptr);
+    using GuestFunction = int (__attribute__((sysv_abi)) *)();
+    const int result = reinterpret_cast<GuestFunction>(entry)();
+    winand_guest_jit_call_end();
+    require(result == 73);
+    require(munmap(writable, page_size) == 0 &&
+        munmap(executable, page_size) == 0 && close(fd) == 0);
+}
+
 void static_guest_callback_uses_scoped_generation_dispatch() {
     constexpr size_t code_size = 7;
     auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096,
@@ -2142,6 +2207,7 @@ int main() {
         publication_cache_tracks_translated_instruction_prefix();
         standalone_translation_does_not_publish_thunk_metadata();
         translates_call_and_return_to_generation_dispatch_sites();
+        translates_indirect_jump_to_generation_dispatch_site();
         guest_segment_base_operations_use_guest_thread_state();
         routes_absolute_fs_moves_through_guest_state();
         relocates_pc_relative_data_references_for_shadow_code();
@@ -2163,6 +2229,7 @@ int main() {
         indirect_call_scope_keeps_target_leased_until_return();
         active_generation_call_completes_during_invalidation();
         published_gs_call_dispatches_across_generations_and_returns();
+        published_indirect_jump_stays_in_its_leased_generation();
         static_guest_callback_uses_scoped_generation_dispatch();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "guest code translator test failed: %s\n", error.what());

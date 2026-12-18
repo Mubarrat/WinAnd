@@ -78,6 +78,7 @@ EXPORTS
     winand_guest_jit_set_translator
     winand_guest_jit_set_control_flow_dispatcher
     winand_guest_jit_record_control_flow_site
+    winand_guest_jit_current_shadow_entry
     winand_guest_jit_invalidate
     winand_guest_jit_handle_write_fault
     winand_guest_jit_generation

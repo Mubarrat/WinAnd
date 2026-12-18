@@ -741,8 +741,9 @@ bool EmitGuestControlFlowInstruction(const DecodedInstruction& decoded,
         error = "guest control-flow kind does not match its decoded instruction";
         return false;
     }
-    if (kind == GuestControlFlowKind::indirect_jump) {
-        error = "indirect guest jump dispatch is not implemented";
+    if (kind == GuestControlFlowKind::indirect_jump &&
+        !decoded.indirect_control_flow_operand) {
+        error = "guest indirect jump target is not a supported near operand";
         return false;
     }
     if (kind == GuestControlFlowKind::call &&

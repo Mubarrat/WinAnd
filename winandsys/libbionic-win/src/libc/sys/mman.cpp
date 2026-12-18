@@ -3250,9 +3250,11 @@ extern "C" BIONIC_API int winand_guest_jit_record_control_flow_site(
         size_t instruction_length, uint8_t control_flow_kind) {
     auto* context = active_translation_context;
     constexpr uint8_t kCall = 1;
+    constexpr uint8_t kIndirectJump = 2;
     constexpr uint8_t kReturn = 3;
     if (!context || !context->object_id ||
-        (control_flow_kind != kCall && control_flow_kind != kReturn) ||
+        (control_flow_kind != kCall && control_flow_kind != kIndirectJump &&
+         control_flow_kind != kReturn) ||
         !instruction_length || instruction_length > 15 ||
         instruction_offset >= context->instruction_length ||
         instruction_length > context->instruction_length - instruction_offset ||
@@ -3895,6 +3897,40 @@ extern "C" BIONIC_API void* winand_guest_jit_guest_return(
         shadow_offset;
     winand_guest_jit_call_end();
     return shadow_return;
+}
+
+extern "C" BIONIC_API void* winand_guest_jit_current_shadow_entry(
+        const void* guest_entry) {
+    auto* const active = active_guest_code_execution;
+    const auto target = reinterpret_cast<uintptr_t>(guest_entry);
+    if (!active || !active->entered || !target ||
+        active->owner_thread != ::GetCurrentThreadId() ||
+        target < active->guest_begin || target - active->guest_begin >= active->length ||
+        target - active->guest_begin > UINT64_MAX - active->source_backing_offset) {
+        errno = EACCES;
+        return nullptr;
+    }
+    const uint64_t backing_offset = active->source_backing_offset +
+        (target - active->guest_begin);
+    if (backing_offset < active->shadow->source_backing_begin ||
+        backing_offset - active->shadow->source_backing_begin > SIZE_MAX) {
+        errno = EACCES;
+        return nullptr;
+    }
+    const size_t source_offset = static_cast<size_t>(
+        backing_offset - active->shadow->source_backing_begin);
+    if (!std::binary_search(active->shadow->instruction_entries.begin(),
+            active->shadow->instruction_entries.end(), source_offset)) {
+        errno = EACCES;
+        return nullptr;
+    }
+    size_t shadow_offset = 0;
+    if (!map_backing_offset_to_shadow(*active->shadow, backing_offset,
+            shadow_offset) || shadow_offset >= active->shadow->length) {
+        errno = EACCES;
+        return nullptr;
+    }
+    return static_cast<unsigned char*>(active->shadow->address) + shadow_offset;
 }
 
 extern "C" BIONIC_API int winand_guest_jit_guest_root_return(
