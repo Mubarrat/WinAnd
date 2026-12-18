@@ -1160,7 +1160,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
                                      (segment.flags & 2) ? PAGE_READWRITE : PAGE_READONLY;
             if (!VirtualProtect(base + start, static_cast<size_t>(length), protection, &previous))
                 throw std::runtime_error("Cannot protect ELF load segment");
-            if (!guest_path.empty() && segment.file_size) {
+            if (segment.file_size) {
                 const auto mapped_start = reinterpret_cast<std::uintptr_t>(base + start);
                 const auto backed_length = RoundUp(segment.address + segment.file_size, page) - start;
                 regions.push_back({mapped_start, mapped_start + backed_length,
@@ -1184,7 +1184,10 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
             if (winand_register_guest_image_function(memory_, symbol.address,
                     static_cast<size_t>(symbol.size),
                     &winand::guest::DispatchStaticGuestCallback) != 0)
-                throw std::runtime_error("Cannot register WUGE ELF callback function");
+                throw std::runtime_error(std::format(
+                    "Cannot register WUGE ELF callback function {} at {:#x} ({} bytes)",
+                    symbol.name, reinterpret_cast<std::uintptr_t>(symbol.address),
+                    symbol.size));
         }
         if (profile) {
             const auto done = ::GetTickCount64();
@@ -1525,7 +1528,10 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                 if (winand_register_guest_image_function(memory_, symbol.address,
                         static_cast<size_t>(symbol.size),
                         &winand::guest::DispatchStaticGuestCallback) != 0)
-                    throw std::runtime_error("Cannot register WUGE ELF callback function");
+                    throw std::runtime_error(std::format(
+                        "Cannot register WUGE ELF callback function {} at {:#x} ({} bytes)",
+                        symbol.name, reinterpret_cast<std::uintptr_t>(symbol.address),
+                        symbol.size));
             }
         }
         // Register trap PCs only once the code is executable and flushed, so

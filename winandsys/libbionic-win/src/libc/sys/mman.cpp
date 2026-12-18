@@ -401,6 +401,7 @@ void commit_dynamic_syscall_traps(const DynamicTranslationContext& context,
 }
 
 bool currently_executable(uintptr_t start, size_t length);
+bool currently_immutable_readable(uintptr_t start, size_t length);
 int fail(int error);
 uint64_t publish_guest_code_locked(Mapping& mapping, uintptr_t start, size_t length,
                                    size_t instruction_length, bool require_executable,
@@ -1281,7 +1282,9 @@ std::vector<bionic::vfs::MappingRegion> bionic::vfs::mapping_regions() {
     for (const auto& [address, mapping] : mappings) regions.push_back(mapping.region);
     for (const auto& [base, image] : loaded_images) {
         (void)base;
-        regions.insert(regions.end(), image.regions.begin(), image.regions.end());
+        for (const auto& region : image.regions) {
+            if (!region.path.empty()) regions.push_back(region);
+        }
     }
     std::ranges::sort(regions, {}, &MappingRegion::start);
     return regions;
@@ -1328,7 +1331,8 @@ int winand_register_image(const void* base, const char* path,
                 0, 0, false, path});
         }
         std::lock_guard lock(mapping_mutex);
-        return loaded_images.try_emplace(base, std::move(image)).second ? 0 : -1;
+        const bool inserted = loaded_images.try_emplace(base, std::move(image)).second;
+        return inserted ? 0 : -1;
     } catch (const std::bad_alloc&) {
         return -1;
     }
@@ -1343,24 +1347,40 @@ int winand_register_guest_image_code_range(const void* image_base,
     try {
         std::lock_guard lock(mapping_mutex);
         const auto image = loaded_images.find(image_base);
-        if (image == loaded_images.end()) return -1;
+        if (image == loaded_images.end()) {
+            std::fprintf(stderr, "[WinAnd WUGE] static code registration has no image %p\n",
+                image_base);
+            return -1;
+        }
         const auto segment = std::ranges::find_if(image->second.regions,
             [begin, code_size](const auto& region) {
                 return begin >= region.start && begin < region.end &&
                     code_size <= region.end - begin;
             });
-        if (segment == image->second.regions.end()) return -1;
+        if (segment == image->second.regions.end()) {
+            std::fprintf(stderr,
+                "[WinAnd WUGE] static code range %p+%zu is outside file-backed image regions\n",
+                guest_entry, code_size);
+            return -1;
+        }
         const auto end = begin + code_size;
         const auto duplicate = std::ranges::find_if(image->second.code_ranges,
             [begin, end](const StaticImageCodeRange& range) {
                 return range.begin == begin && range.end == end;
             });
         if (duplicate != image->second.code_ranges.end()) return 0;
-        if (std::ranges::any_of(image->second.code_ranges,
-                [begin, end](const StaticImageCodeRange& range) {
-                    return range.begin < end && begin < range.end;
-                }))
+        const auto overlapping = std::ranges::find_if(image->second.code_ranges,
+            [begin, end](const StaticImageCodeRange& range) {
+                return range.begin < end && begin < range.end;
+            });
+        if (overlapping != image->second.code_ranges.end()) {
+            std::fprintf(stderr,
+                "[WinAnd WUGE] static code range %p+%zu overlaps registered range %#llx-%#llx\n",
+                guest_entry, code_size,
+                static_cast<unsigned long long>(overlapping->begin),
+                static_cast<unsigned long long>(overlapping->end));
             return -1;
+        }
         image->second.code_ranges.push_back({begin, end,
             static_cast<uint64_t>(begin - base)});
         return 0;
@@ -1403,7 +1423,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code(
         shadow_region.AllocationBase != shadow_address ||
         shadow_region.Protect != PAGE_EXECUTE_READ ||
         shadow_allocation_size > shadow_region.RegionSize ||
-        !currently_executable(guest_begin, source_size))
+        !currently_immutable_readable(guest_begin, source_size))
         return -1;
 
     try {
@@ -2570,6 +2590,25 @@ bool currently_executable(uintptr_t start, size_t length) {
             protection != PAGE_EXECUTE_READWRITE && protection != PAGE_EXECUTE_WRITECOPY)
             return false;
         const uintptr_t region_end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+        if (region_end <= cursor) return false;
+        cursor = std::min(region_end, end);
+    }
+    return true;
+}
+
+bool currently_immutable_readable(uintptr_t start, size_t length) {
+    if (!start || !length || length > UINTPTR_MAX - start) return false;
+    const uintptr_t end = start + length;
+    for (uintptr_t cursor = start; cursor < end;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &info, sizeof(info)) ||
+            info.State != MEM_COMMIT)
+            return false;
+        const DWORD protection = info.Protect & 0xff;
+        if (protection != PAGE_READONLY && protection != PAGE_EXECUTE_READ)
+            return false;
+        const uintptr_t region_end = reinterpret_cast<uintptr_t>(info.BaseAddress) +
+            info.RegionSize;
         if (region_end <= cursor) return false;
         cursor = std::min(region_end, end);
     }
