@@ -119,6 +119,8 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
         decoded.segment_base_width = static_cast<uint8_t>(operands[0].size);
     }
     decoded.is_call = instruction.meta.category == ZYDIS_CATEGORY_CALL;
+    decoded.is_far_control_flow = instruction.meta.branch_type ==
+        ZYDIS_BRANCH_TYPE_FAR;
     decoded.is_conditional_branch = instruction.meta.category == ZYDIS_CATEGORY_COND_BR;
     decoded.is_unconditional_branch = instruction.meta.category == ZYDIS_CATEGORY_UNCOND_BR;
     decoded.is_return = instruction.meta.category == ZYDIS_CATEGORY_RET;
@@ -316,7 +318,7 @@ std::vector<DecodedInstruction> DecodeGuestCode(std::span<const uint8_t> bytes,
 
 void ValidateGuestControlFlowTargets(
         std::span<const DecodedInstruction> instructions, uint64_t guest_base,
-        size_t code_size) {
+        size_t code_size, bool allow_external_calls) {
     if (instructions.empty() || !code_size ||
         code_size > std::numeric_limits<uint64_t>::max() - guest_base)
         throw DecodeError("invalid decoded guest control-flow range");
@@ -338,6 +340,9 @@ void ValidateGuestControlFlowTargets(
     for (const auto& instruction : instructions) {
         if (!instruction.direct_control_flow_target) continue;
         const uint64_t target = *instruction.direct_control_flow_target;
+        if (allow_external_calls && instruction.is_call &&
+            (target < guest_base || target >= range_end))
+            continue;
         if (target < guest_base || target >= range_end ||
             !std::binary_search(boundaries.begin(), boundaries.end(), target)) {
             std::ostringstream message;

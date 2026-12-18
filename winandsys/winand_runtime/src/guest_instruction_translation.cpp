@@ -557,6 +557,24 @@ bool ClassifyGuestInstruction(const DecodedInstruction& instruction,
         result.kind = GuestInstructionKind::syscall;
         return true;
     }
+    // Guest calls and returns cross immutable shadow generations through the
+    // dispatcher. Classify them before FS/GS memory operations so an indirect
+    // call such as CALL GS:[disp32] is not mistaken for an ordinary TLS load.
+    if (instruction.is_call) {
+        result.kind = GuestInstructionKind::control_flow;
+        result.control_flow = GuestControlFlowKind::call;
+        return true;
+    }
+    if (instruction.is_return) {
+        result.kind = GuestInstructionKind::control_flow;
+        result.control_flow = GuestControlFlowKind::return_from_call;
+        return true;
+    }
+    if (instruction.is_indirect_branch && instruction.is_unconditional_branch) {
+        result.kind = GuestInstructionKind::control_flow;
+        result.control_flow = GuestControlFlowKind::indirect_jump;
+        return true;
+    }
     if (instruction.has_ignored_fs_gs_override &&
         !instruction.is_segment_base_instruction &&
         instruction.segment_accesses.empty()) {
@@ -601,9 +619,11 @@ bool ResolveGuestIndirectBranchTarget(
         same_indirect_operand(*instruction.indirect_control_flow_operand,
                               *verified.indirect_control_flow_operand);
     if (verified.is_call != instruction.is_call ||
+        verified.is_far_control_flow != instruction.is_far_control_flow ||
         verified.is_indirect_branch != instruction.is_indirect_branch ||
         !operand_metadata_matches || !verified.is_indirect_branch ||
         !verified.indirect_control_flow_operand ||
+        verified.is_far_control_flow ||
         (!verified.is_call && !verified.is_unconditional_branch)) {
         error = "indirect branch bytes and decoded operand metadata disagree";
         return false;
@@ -695,9 +715,54 @@ bool EmitGuestInstruction(const DecodedInstruction& decoded,
         case GuestInstructionKind::segment:
             return EmitGuestSegmentInstruction(semantics.segment, site_address,
                 thunk_address, helper_address, result, error);
+        case GuestInstructionKind::control_flow:
+            return EmitGuestControlFlowInstruction(decoded, semantics.control_flow,
+                result, error);
     }
     error = "invalid guest instruction semantic kind";
     return false;
+}
+
+bool EmitGuestControlFlowInstruction(const DecodedInstruction& decoded,
+                                     GuestControlFlowKind kind,
+                                     GuestSegmentTranslation& result,
+                                     std::string& error) {
+    result = {};
+    error.clear();
+    const bool matches = kind == GuestControlFlowKind::call
+        ? decoded.is_call
+        : kind == GuestControlFlowKind::indirect_jump
+            ? decoded.is_indirect_branch && decoded.is_unconditional_branch &&
+                !decoded.is_call
+            : kind == GuestControlFlowKind::return_from_call
+                ? decoded.is_return : false;
+    if (!matches || decoded.is_far_control_flow || decoded.length == 0 ||
+        decoded.length > decoded.bytes.size()) {
+        error = "guest control-flow kind does not match its decoded instruction";
+        return false;
+    }
+    if (kind == GuestControlFlowKind::indirect_jump) {
+        error = "indirect guest jump dispatch is not implemented";
+        return false;
+    }
+    if (kind == GuestControlFlowKind::call &&
+        !decoded.direct_control_flow_target &&
+        !decoded.indirect_control_flow_operand) {
+        error = "guest call target is not a supported near control-flow operand";
+        return false;
+    }
+    if (kind == GuestControlFlowKind::return_from_call &&
+        !((decoded.length == 1 && decoded.bytes[0] == 0xc3) ||
+          (decoded.length == 3 && decoded.bytes[0] == 0xc2))) {
+        error = "guest return instruction form is unsupported";
+        return false;
+    }
+    const size_t replacement_length = (std::max)(size_t{2},
+        static_cast<size_t>(decoded.length));
+    result.replacement.assign(replacement_length, 0x90);
+    result.replacement[0] = 0x0f;
+    result.replacement[1] = 0x0b;
+    return true;
 }
 
 bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,

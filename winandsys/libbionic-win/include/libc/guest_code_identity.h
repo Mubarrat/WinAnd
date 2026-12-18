@@ -17,6 +17,17 @@ typedef struct winand_guest_code_lease {
     void* opaque;
 } winand_guest_code_lease;
 
+typedef struct winand_guest_control_flow_site {
+    size_t instruction_offset;
+    size_t shadow_offset;
+    size_t instruction_length;
+    uint8_t kind;
+} winand_guest_control_flow_site;
+
+typedef int (*winand_guest_control_flow_dispatcher)(uintptr_t guest_pc,
+    const uint8_t* original_instruction, size_t instruction_length,
+    uint8_t control_flow_kind, void* host_context);
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -76,6 +87,9 @@ BIONIC_API void winand_guest_jit_call_end(void);
 BIONIC_API void* winand_guest_jit_guest_call_begin(const void* guest_entry,
     const void* guest_return_pc);
 BIONIC_API void* winand_guest_jit_guest_return(const void* guest_return_pc);
+// Completes an outer guest entry whose RET returns to its host adapter. The
+// lease remains owned by the adapter's call scope and is released there.
+BIONIC_API int winand_guest_jit_guest_root_return(const void* host_return_pc);
 // Release any call scopes left on this Bionic thread after its guest
 // destructors have run. This is thread-exit cleanup, not exception unwinding.
 BIONIC_API void winand_guest_jit_cleanup_thread(void);

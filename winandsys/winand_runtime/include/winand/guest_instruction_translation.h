@@ -37,6 +37,13 @@ enum class GuestInstructionKind : uint8_t {
     syscall,
     breakpoint,
     segment,
+    control_flow,
+};
+
+enum class GuestControlFlowKind : uint8_t {
+    call = 1,
+    indirect_jump = 2,
+    return_from_call = 3,
 };
 
 // Producer-independent semantic description for one translated segment
@@ -72,6 +79,7 @@ struct GuestSegmentTranslation final {
 struct GuestInstructionSemantics final {
     GuestInstructionKind kind = GuestInstructionKind::ordinary;
     GuestShadowInstruction segment{};
+    GuestControlFlowKind control_flow = GuestControlFlowKind::call;
 };
 
 struct GuestRegisterContext final {
@@ -129,5 +137,13 @@ bool EmitGuestInstruction(const DecodedInstruction& decoded,
                           uintptr_t helper_address,
                           GuestSegmentTranslation& result,
                           std::string& error);
+
+// Replaces guest CALL/RET instructions with a registered shadow UD2 dispatch
+// site. RET may expand from one byte to two; callers must record the resulting
+// guest-to-shadow mapping before publication.
+bool EmitGuestControlFlowInstruction(const DecodedInstruction& decoded,
+                                     GuestControlFlowKind kind,
+                                     GuestSegmentTranslation& result,
+                                     std::string& error);
 
 } // namespace winand::guest

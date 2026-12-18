@@ -287,8 +287,15 @@ leased entry uses that lease's guest alias, which avoids reporting the alias
 used at publication when execution entered through another shared mapping.
 The PC-map format also accepts explicit shadow-only continuation spans. They
 map generated return/dispatch bytes to a guest PC boundary without claiming
-source bytes, and source-entry lookup skips them. This is metadata support for
-future call-site dispatch stubs; no such stub is emitted or enabled yet.
+source bytes, and source-entry lookup skips them. The dynamic translator emits
+registered `UD2` gates for near guest CALL and RET instructions. Publication
+records their source and shadow offsets transactionally; the VEH dispatches a
+CALL through guest-state target resolution and a generation lease, then maps a
+RET's guest-stack return PC back into the retained caller shadow before
+releasing the callee. Windows regressions cover nested calls across code
+objects, GS-based indirect CALL, return-PC validation, and an active nested call
+completing while invalidation waits. Indirect JMP, exception unwinding, and
+cross-generation conditional branches remain unsupported.
 Dynamic segment-base thunk mappings remain pending until their owning shadow
 range is activated, and are removed with that shadow on rollback or reclaim.
 Leases that enter code are thread-affine and nested entries must unwind in
@@ -396,20 +403,24 @@ describe this subset as end-to-end or runtime-independent JIT support.
 
 The shared decoder records the target operand for indirect `CALL` and `JMP`
 instructions, including register, base/index/scale, displacement, RIP-relative,
-and FS/GS segment details. The dynamic translator still rejects publication
-before exposing a shadow generation because it has no generation-aware target
-resolver. This includes indirect calls through GS; lowering such a call to a
-raw host call would bypass target identity, lease acquisition, and retirement
-checks. Direct branches within one decoded range remain valid; direct
-cross-range branches are rejected by target validation.
-`RET` remains usable for a leased entry returning to its caller, while guest
-stack inspection and complete unwind metadata remain unsupported. The Bionic
-lease layer now has an explicit guest-call pair: `winand_guest_jit_guest_call_begin`
-records the guest return PC while acquiring a callee generation, and
-`winand_guest_jit_guest_return` validates and resolves that PC in the retained
-caller lease before releasing the callee. This provides the lifetime and
-guest-PC lookup primitive for a future translated CALL/RET bridge; it does not
-perform stack manipulation or enter the returned shadow itself.
+and FS/GS segment details. Near CALL and RET instructions in a published
+dynamic range are replaced with registered `UD2` gates. The dispatcher resolves
+direct or indirect CALL targets, including `call gs:[disp32]`, from the guest
+register snapshot and guest FS/GS state; it leases the current target
+generation, writes the guest return PC to the guest stack, and redirects to the
+callee shadow. RET dispatch validates the guest stack return PC against the
+retained caller generation, redirects to the caller shadow, and releases the
+callee lease. A root guest return is handed back to the native adapter.
+
+This execution path is narrower than universal control-flow support. Indirect
+JMP is still rejected, direct branches outside the decoded range are rejected,
+and guest exceptions, tail calls, cross-generation conditional branches,
+and complete unwind metadata are not integrated. The AOT preparation path also
+does not yet encode CALL/RET sites in its prepared plan: full AOSP staging still
+fails closed when its TLS scan encounters the GS-relative ART call at
+`libart.so:0x22c9e1`. That failure must be resolved by the common translation
+and dispatch architecture, not by treating the call as a TLS load or skipping
+it.
 
 The shared semantic library now has a pure operand resolver for register,
 memory, RIP-relative, and FS/GS-based indirect targets. It consumes an explicit
@@ -432,12 +443,10 @@ rejection, correct guest-PC resolution into a retained caller shadow, and
 callee lease release across separate caller and callee code objects. A
 concurrent image retirement also remains blocked while the callee lease is
 active and completes after return. The focused Windows decoder, translator,
-and Bionic tests pass. No adapter is yet
-emitted at guest CALL/RET sites, so guest stack push/pop behavior, exception,
-tail-jump, or machine-level cross-generation return dispatch are not
-integrated. Therefore it does
-not wire indirect guest control flow into execution, and the AOSP `libart.so`
-gate remains blocked.
+and Bionic tests pass. The dynamic CALL/RET gates are now wired; indirect JMP,
+exception, tail-jump, and AOT plan integration remain open, so this does not
+provide universal guest control-flow dispatch and the AOSP `libart.so` gate
+remains blocked.
 
 ### WUGE-009 entry-path audit
 
@@ -448,7 +457,7 @@ gate remains blocked.
 | ART VM startup | [`art_vm_startup.cpp`](../../winandsys/winand_runtime/src/art_vm_startup.cpp) resolves `JNI_CreateJavaVM` and `registerFrameworkNatives` through the typed `InvokeGuestCodeEntry` dispatcher, which holds a generation lease through each call. | ART entrypoints still lack ART metadata adaptation; JNI/JavaVM function-table calls, ELF initializers, and process entry are not all routed through WUGE. ART JIT remains rejected. |
 | Published Bionic JIT callbacks | `pthread_setspecific` records a source identity and lease; cleanup resolves the leased shadow entry. | Covered only when the callback range has already been published by WUGE. |
 | Static ELF pthread callbacks | The loader registers visible function-symbol ranges and a typed preparer; dispatch can lazily publish a shadow through the common translator and enter it through the generation lease API. The focused ELF execution test passes. | Functions requiring syscall, segment thunks, indirect calls, or unavailable boundaries still fail closed. |
-| Dynamic indirect calls and jumps | The translator rejects them. The shared resolver handles explicit guest context; the Bionic guest-call lease pair records a guest return PC, resolves it through the still-leased caller generation, and releases the callee only after resolution. Windows regressions cover stale-target rejection and return-PC mapping. | No emitted dispatch gate uses these APIs; guest stack push/pop, exception cleanup, tail-jump lease retention, and cross-generation return protocol are not integrated. |
+| Dynamic indirect calls and jumps | Published dynamic ranges emit generation-aware `UD2` gates for near CALL and RET, including indirect CALL through guest FS/GS state. The dispatcher resolves and leases the target, applies guest CALL stack semantics, maps RET through the retained caller generation, and releases the callee. Windows regressions cover GS CALL resolution, stale targets, nested code objects, return-PC mapping, and invalidation while a nested call is active. | Indirect JMP, tail-jump lease transfer, exception cleanup, cross-generation conditional branches, and AOT prepared-plan integration are not implemented. |
 | Exception/signal redirection | The SIGSEGV path resumes the exact translated RIP when the handler leaves guest RIP unchanged. | Redirecting to a different guest PC is rejected because the dispatcher cannot acquire a target generation and preserve its metadata. |
 
 This audit records current bypasses; it is not a compatibility exception.
@@ -494,10 +503,10 @@ verification evidence. The normative requirements in
 | WUGE-006 Shared aliases resolve to consistent backing identities | 55% | Shared disk/memfd views use volume/file identity and backing offsets; shared ashmem aliases carry a per-object WinAnd identity. Windows regressions cover duplicated ashmem aliases, equal object identity/offset/generation, invalidation propagation, and private memfd views with independent identities and generation survival. A new regression maps the same memfd through a duplicated descriptor and requires its published identity and backing offset to match the original view; it has not been built or run. Cross-process identity/coherence is not covered; `fork()` remains unsupported. |
 | WUGE-007 Published code cannot be modified without invalidation | 55% | Known writable aliases, including ashmem aliases, are sealed by touched page. A guest write fault withdraws the full backing page from publication, blocks new leases, preserves active immutable shadows and their shadow-owned syscall traps, restores guest write permission, and retries the original instruction. Windows regressions execute a store and rewritten syscall through a sealed alias, verify publication withdrawal and shadow retention, and verify a leased writer can progress while external invalidation waits without taking the mapping lock in the VEH. `libbionic-win.all` passed with these tests. Bionic VFS `write`, `pwrite`, `sendfile`, and `ftruncate` invalidate mapped file-backed objects before mutation; a dormant lease is barred from entering after retirement, while already admitted immutable-shadow execution may finish. The updated VFS regression passed through all four mutation cases. Host writes outside WinAnd and mappings not created by Bionic remain unobservable. |
 | WUGE-008 Publication is atomic and rejects incomplete translation | 45% | The generic publisher snapshots, validates decoded direct branch targets within its range, translates, inserts the code record under the mapping lock, then activates shadow-PC and thunk metadata; thunk metadata registration is now accepted only from the active publication transaction, so standalone translator calls cannot mutate that registry. Failures remove pending metadata and restore alias write permissions. Producer-proven instruction reachability, ART/runtime metadata, generation-aware entry across producers, and a single registry transaction across every producer remain incomplete. |
-| WUGE-009 All guest entrypoints use generation-aware dispatch | 10% | `InvokePublishedGuestCode`, `InvokeGuestCodeEntry`, lease APIs, and published Bionic JIT pthread-key callbacks use shadows. ART startup now invokes the registered `JNI_CreateJavaVM` and `registerFrameworkNatives` exports through the typed dispatcher; the focused translator regression verifies a typed static entry returns through the dispatcher. This does not prove those large ART symbols can be fully translated: unsupported instructions still fail closed. Registered static ELF symbols carry a typed lazy-preparer callback; the ELF execution regression exercises first-entry publication. Bionic now exposes a guest-call lease pair that records a guest return PC, resolves it through the retained caller generation, and releases the callee after resolution; a Windows regression covers this lifetime/PC-map step. No translated guest call-site thunk uses the pair. Process entry and initializers still bypass the dispatcher. Guest stack manipulation, exception cleanup, tail-jump and cross-generation return handling, ART quick entrypoints, JNI/JavaVM function-table calls, hidden callbacks, and other guest entry paths remain incomplete. Full AOSP staging still rejects GS-relative ART quick-entrypoint indirect calls in `libart.so`. |
+| WUGE-009 All guest entrypoints use generation-aware dispatch | 12% | `InvokePublishedGuestCode`, `InvokeGuestCodeEntry`, lease APIs, and published Bionic JIT pthread-key callbacks use shadows. ART startup now invokes the registered `JNI_CreateJavaVM` and `registerFrameworkNatives` exports through the typed dispatcher; the focused translator regression verifies a typed static entry returns through the dispatcher. This does not prove those large ART symbols can be fully translated: unsupported instructions still fail closed. Registered static ELF symbols carry a typed lazy-preparer callback; the ELF execution regression exercises first-entry publication. Bionic now exposes a guest-call lease pair that records a guest return PC, resolves it through the retained caller generation, and releases the callee after resolution; a Windows regression covers this lifetime/PC-map step. The dynamic translator now emits CALL/RET dispatch gates using the pair, with Windows coverage for guest stack behavior, caller-PC mapping, nested generations, and invalidation. Process entry and initializers still bypass the dispatcher. Guest stack behavior beyond near CALL/RET, exception cleanup, indirect JMP/tail-jump and cross-generation return handling, ART quick entrypoints, JNI/JavaVM function-table calls, hidden callbacks, and other guest entry paths remain incomplete. Full AOSP staging still rejects GS-relative ART quick-entrypoint indirect calls in `libart.so`. |
 | WUGE-010 Stale generations cannot receive new leases | 55% | Identity, generation, publication state, and instruction-entry boundaries are checked by the lease API. Acquired leases pin their shadow, and first-entry admission now linearizes against generation-gate closure so a dormant lease cannot start after retirement. The Windows VFS regression verifies a dormant lease cannot enter after `pwrite`, `sendfile`, `write`, or `ftruncate` retires its generation. A pthread-key destructor lease also pins its shadow while stored, but first entry is rejected after retirement and cleanup releases the lease. Not every guest entry uses this API, so universal enforcement remains incomplete. |
-| WUGE-011 Shadow code is not reclaimed while reachable | 30% | Participating lease owners retain shadows, including published Bionic JIT pthread-key callbacks while stored and during invocation. Static callback execution retains a published shadow through its execution lease, while the callback registry pins its owning image. Source changes add typed lazy preparation for registered static symbols; new Windows regressions cover its ELF registration route, nested calls holding leases on distinct code generations, and a guest-call lease that blocks callee-image retirement until its guest return resolves into the retained caller. Process entry and initializer calls remain direct. No generated guest call sites use the scopes yet. Unregistered direct entries, untracked indirect returns/links, other callbacks, Android exceptions, and stack-walk recovery remain uncovered. |
-| WUGE-012 Guest instruction and ABI semantics are preserved | 30% | Tests exercise selected FS/GS, syscall, INT3 signal-context, atomic, control-flow, and ABI cases; broad differential and adversarial coverage is missing. |
+| WUGE-011 Shadow code is not reclaimed while reachable | 33% | Participating lease owners retain shadows, including published Bionic JIT pthread-key callbacks while stored and during invocation. Static callback execution retains a published shadow through its execution lease, while the callback registry pins its owning image. Source changes add typed lazy preparation for registered static symbols; new Windows regressions cover its ELF registration route, nested calls holding leases on distinct code generations, and a guest-call lease that blocks callee-image retirement until its guest return resolves into the retained caller. Process entry and initializer calls remain direct. Dynamic CALL/RET gates retain caller and callee shadows through dispatch. Unregistered direct entries, indirect JMP/tail links, other callbacks, Android exceptions, and stack-walk recovery remain uncovered. |
+| WUGE-012 Guest instruction and ABI semantics are preserved | 32% | Tests exercise selected FS/GS, syscall, INT3 signal-context, atomic, and ABI cases. Dynamic CALL/RET translation and dispatch tests cover guest stack updates, GS-based targets, return-PC mapping, and active nested calls during invalidation; indirect JMP, exceptions, and broad differential/adversarial coverage remain missing. |
 | WUGE-013 Runtime metadata remains correct | 20% (ART metadata: 0%) | Published shadow ranges retain source identity, backing offset, generation, and source-to-shadow mappings; the current source change adds mapped registration for expanded instruction spans and maps syscall sites, entry leases, thunk attribution, and PC-relative references through those spans. This change is not yet built or runtime-verified. Lease-aware alias lookup and unchanged-RIP SIGSEGV resumption are tested. ART CodeInfo, stack maps, safepoints, root locations, deoptimization, stack walking, and redirected guest-PC dispatch are not integrated. |
 | WUGE-014 Runtime adapters do not introduce independent translators | 45% | Prepared AOT, direct ELF, dynamic FS/GS operations, and the fixed-slot ELF FS adapter share the common classifier/emitter; AOT preparation, static ELF loading, and dynamic publication share exact syscall classification and UD2 emission. The fixed-slot helper now validates its legacy record shape and delegates translation instead of generating machine code. Plan formats, trap registration, full-code admission, and ART integration remain adapter-specific. |
 | WUGE-015 AOT and runtime translation obey the same semantics | 35% | AOT preparation, static ELF loading, and dynamic publication use the same syscall classifier and UD2 emitter; AOT preparation, static loading, and dynamic publication use the same FS/GS semantic classifier and emitter, with loader revalidation for prepared records. Full instruction coverage and a comprehensive cross-path equivalence suite are missing. |

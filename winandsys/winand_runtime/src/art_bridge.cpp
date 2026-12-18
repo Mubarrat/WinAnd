@@ -2643,11 +2643,16 @@ struct GuestJitTranslatorRegistration {
     void Install() noexcept {
         winand_guest_jit_set_translator(
             winand::guest::TranslatePublishedGuestCodeToShadow);
+        winand_guest_jit_set_control_flow_dispatcher(
+            winand::guest::DispatchGuestControlFlow);
         installed = true;
     }
 
     ~GuestJitTranslatorRegistration() {
-        if (installed) winand_guest_jit_set_translator(nullptr);
+        if (installed) {
+            winand_guest_jit_set_control_flow_dispatcher(nullptr);
+            winand_guest_jit_set_translator(nullptr);
+        }
     }
 };
 

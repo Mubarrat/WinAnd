@@ -185,7 +185,22 @@ void guest_segment_base_operations_use_guest_thread_state() {
 }
 
 uint8_t* make_dynamic_executable_shadow(uint8_t* source, size_t length) {
-    require(length <= SIZE_MAX / 2);
+    // These helper snippets exercise FS/GS thunk semantics in isolation. Keep
+    // their final host return outside the guest translator: production guest
+    // CALL/RET instructions are tested through published generation dispatch.
+    size_t return_offset = length;
+    for (size_t index = 0; index < length; ++index) {
+        if (source[index] == 0xc3) {
+            return_offset = index;
+            break;
+        }
+    }
+    if (return_offset != length) {
+        require(std::all_of(source + return_offset + 1, source + length,
+            [](uint8_t byte) { return byte == 0x90; }));
+    }
+    const size_t translated_source_length = return_offset;
+    require(length <= (SIZE_MAX / 2));
     const size_t shadow_capacity = length * 2;
     auto* shadow = static_cast<uint8_t*>(::VirtualAlloc(
         nullptr, shadow_capacity, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -194,8 +209,11 @@ uint8_t* make_dynamic_executable_shadow(uint8_t* source, size_t length) {
     std::memcpy(shadow, original.data(), length);
     size_t translated_length = 0;
     require(winand::guest::TranslatePublishedGuestCodeToShadow(
-        source, shadow, shadow_capacity, length, &translated_length) == 0);
-    require(translated_length >= length && translated_length <= shadow_capacity);
+        source, shadow, shadow_capacity, translated_source_length,
+        &translated_length) == 0);
+    require(translated_length >= translated_source_length &&
+            translated_length <= shadow_capacity);
+    if (return_offset != length) shadow[translated_length++] = 0xc3;
     require(std::equal(original.begin(), original.end(), source));
     DWORD previous = 0;
     require(::VirtualProtect(shadow, translated_length, PAGE_EXECUTE_READ, &previous) != FALSE);
@@ -265,17 +283,46 @@ uint32_t test_teb_tls_displacement(uint32_t guest_offset) {
     return guest_offset <= 88 && guest_offset % 8 == 0 ? 0x1500 + guest_offset : 0;
 }
 
+void translates_call_and_return_to_generation_dispatch_sites() {
+    constexpr uint64_t guest_base = 0x100000;
+    constexpr uint64_t shadow_base = 0x200000;
+    constexpr std::array<uint8_t, 9> code{
+        0x65, 0xff, 0x14, 0x25, 0xd8, 0x01, 0x00, 0x00, // call gs:[0x1d8]
+        0xc3};
+    const auto translated = winand::guest::TranslatePublishedGuestCode(
+        code, nullptr, guest_base, shadow_base);
+    require(translated.bytes.size() == 10 &&
+            translated.control_flow_sites.size() == 2 &&
+            translated.control_flow_sites[0].instruction_offset == 0 &&
+            translated.control_flow_sites[0].shadow_offset == 0 &&
+            translated.control_flow_sites[0].kind ==
+                winand::guest::GuestControlFlowKind::call &&
+            translated.control_flow_sites[1].instruction_offset == 8 &&
+            translated.control_flow_sites[1].shadow_offset == 8 &&
+            translated.control_flow_sites[1].instruction_length == 1 &&
+            translated.control_flow_sites[1].kind ==
+                winand::guest::GuestControlFlowKind::return_from_call &&
+            translated.bytes[0] == 0x0f && translated.bytes[1] == 0x0b &&
+            translated.bytes[8] == 0x0f && translated.bytes[9] == 0x0b &&
+            translated.pc_map.size() == 2 &&
+            translated.pc_map[1].shadow_length == 2 &&
+            translated.pc_map[1].guest_length == 1 &&
+            !translated.pc_map[1].linear);
+}
+
 void routes_absolute_fs_moves_through_guest_state() {
     constexpr std::array<uint8_t, 10> code{
         0x64, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0xc3};
     const auto translated = winand::guest::TranslatePublishedGuestCode(
         code, test_teb_tls_displacement);
     require(translated.translated_thread_accesses == 0);
-    require(translated.bytes.size() == code.size());
+    require(translated.bytes.size() == code.size() + 1);
     require(translated.shadow_instructions.size() == 1 &&
             translated.shadow_instructions[0].uses_guest_fs_base &&
             translated.shadow_instructions[0].displacement == 0x58 &&
-            std::equal(code.begin(), code.end(), translated.bytes.begin()));
+            std::equal(code.begin(), code.end() - 1, translated.bytes.begin()) &&
+            translated.bytes[code.size() - 1] == 0x0f &&
+            translated.bytes[code.size()] == 0x0b);
 
     constexpr std::array<uint8_t, 10> extended_register_code{
         0x64, 0x4c, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0xc3};
@@ -284,8 +331,9 @@ void routes_absolute_fs_moves_through_guest_state() {
     require(extended.translated_thread_accesses == 0 &&
             extended.shadow_instructions.size() == 1 &&
             extended.shadow_instructions[0].uses_guest_fs_base &&
-            std::equal(extended_register_code.begin(), extended_register_code.end(),
-                       extended.bytes.begin()));
+            std::equal(extended_register_code.begin(),
+                       extended_register_code.end() - 1, extended.bytes.begin()) &&
+            extended.bytes[9] == 0x0f && extended.bytes[10] == 0x0b);
 
     constexpr std::array<uint8_t, 19> two_tls_slots{
         0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
@@ -293,13 +341,14 @@ void routes_absolute_fs_moves_through_guest_state() {
     const auto translated_slots = winand::guest::TranslatePublishedGuestCode(
         two_tls_slots, test_teb_tls_displacement);
     require(translated_slots.translated_thread_accesses == 0);
-    require(translated_slots.bytes.size() == two_tls_slots.size());
+    require(translated_slots.bytes.size() == two_tls_slots.size() + 1);
     require(translated_slots.shadow_instructions.size() == 2 &&
             translated_slots.shadow_instructions[0].uses_guest_fs_base &&
             translated_slots.shadow_instructions[1].uses_guest_fs_base &&
-            std::equal(two_tls_slots.begin(), two_tls_slots.end(),
+            std::equal(two_tls_slots.begin(), two_tls_slots.end() - 1,
                        translated_slots.bytes.begin()) &&
-            translated_slots.bytes[18] == 0xc3);
+            translated_slots.bytes[18] == 0x0f &&
+            translated_slots.bytes[19] == 0x0b);
 }
 
 void relocates_pc_relative_data_references_for_shadow_code() {
@@ -426,7 +475,8 @@ void rejects_unsupported_guest_operations_before_publishing_bytes() {
 
     constexpr std::array<uint8_t, 1> simple{0xc3};
     const auto unchanged = winand::guest::TranslatePublishedGuestCode(simple, nullptr);
-    require(unchanged.bytes.size() == simple.size() && unchanged.bytes[0] == simple[0] &&
+    require(unchanged.bytes.size() == simple.size() + 1 &&
+            unchanged.bytes[0] == 0x0f && unchanged.bytes[1] == 0x0b &&
             unchanged.translated_thread_accesses == 0);
 
     constexpr std::array<uint8_t, 9> valid_fs_load{
@@ -454,7 +504,8 @@ void lowers_supported_guest_gs_operations_to_shadow_thunks() {
         !translated.shadow_instructions[1].uses_guest_fs_base &&
         translated.shadow_instructions[1].instruction_length == 9 &&
         translated.shadow_instructions[1].operation == 2 &&
-        std::equal(code.begin(), code.end(), translated.bytes.begin()));
+        std::equal(code.begin(), code.end() - 1, translated.bytes.begin()) &&
+        translated.bytes[18] == 0x0f && translated.bytes[19] == 0x0b);
 
     constexpr std::array<uint8_t, 9> gs_store{
         0x65, 0x48, 0x89, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00};
@@ -572,7 +623,9 @@ void lowers_supported_guest_gs_operations_to_shadow_thunks() {
         gs_compare, test_teb_tls_displacement);
     require(compared.shadow_instructions.size() == 1 &&
         compared.shadow_instructions[0].operation == 4 &&
-        std::equal(gs_compare.begin(), gs_compare.end(), compared.bytes.begin()));
+        std::equal(gs_compare.begin(), gs_compare.end() - 1,
+                   compared.bytes.begin()) &&
+        compared.bytes[12] == 0x0f && compared.bytes[13] == 0x0b);
 
     constexpr std::array<uint8_t, 10> gs_compare_register{
         0x65, 0x48, 0x39, 0x0c, 0x25, 0, 0, 0, 0, 0xc3};
@@ -608,17 +661,22 @@ void lowers_supported_guest_gs_operations_to_shadow_thunks() {
 
     constexpr std::array<uint8_t, 9> gs_call{
         0x65, 0xff, 0x14, 0x25, 0, 0, 0, 0, 0xc3};
-    require_rejected([&] {
-        (void)winand::guest::TranslatePublishedGuestCode(
-            gs_call, test_teb_tls_displacement);
-    });
+    const auto translated_gs_call = winand::guest::TranslatePublishedGuestCode(
+        gs_call, test_teb_tls_displacement);
+    require(translated_gs_call.control_flow_sites.size() == 2 &&
+        translated_gs_call.control_flow_sites[0].kind ==
+            winand::guest::GuestControlFlowKind::call &&
+        translated_gs_call.control_flow_sites[1].kind ==
+            winand::guest::GuestControlFlowKind::return_from_call);
 
     constexpr std::array<uint8_t, 3> indirect_call{0xff, 0xd0, 0xc3};
     constexpr std::array<uint8_t, 3> indirect_jump{0xff, 0xe0, 0xc3};
-    require_rejected([&] {
-        (void)winand::guest::TranslatePublishedGuestCode(
+    const auto translated_indirect_call =
+        winand::guest::TranslatePublishedGuestCode(
             indirect_call, test_teb_tls_displacement);
-    });
+    require(translated_indirect_call.control_flow_sites.size() == 2 &&
+        translated_indirect_call.control_flow_sites[0].kind ==
+            winand::guest::GuestControlFlowKind::call);
     require_rejected([&] {
         (void)winand::guest::TranslatePublishedGuestCode(
             indirect_jump, test_teb_tls_displacement);
@@ -962,7 +1020,7 @@ void dynamic_syscalls_are_rewritten_and_reported_to_the_publication_layer() {
         0xb8, 39, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3};
     const auto translated = winand::guest::TranslatePublishedGuestCode(
         code, test_teb_tls_displacement);
-    require(translated.bytes.size() == code.size());
+    require(translated.bytes.size() == code.size() + 1);
     require(translated.bytes[5] == 0x0f && translated.bytes[6] == 0x0b);
     require(translated.syscall_sites.size() == 1 && translated.syscall_sites[0] == 5);
 
@@ -981,8 +1039,10 @@ void dynamic_syscalls_are_rewritten_and_reported_to_the_publication_layer() {
     constexpr std::array<uint8_t, 2> int3{0xcc, 0xc3};
     const auto translated_int3 = winand::guest::TranslatePublishedGuestCode(
         int3, test_teb_tls_displacement);
-    require(translated_int3.bytes.size() == int3.size());
-    require(translated_int3.bytes[0] == 0xcc && translated_int3.bytes[1] == 0xc3);
+    require(translated_int3.bytes.size() == int3.size() + 1);
+    require(translated_int3.bytes[0] == 0xcc &&
+            translated_int3.bytes[1] == 0x0f &&
+            translated_int3.bytes[2] == 0x0b);
 
     constexpr std::array<uint8_t, 3> sysenter{0x0f, 0x34, 0xc3};
     require_rejected([&] {
@@ -997,7 +1057,7 @@ void short_fs_instruction_expands_and_maps_following_guest_pc() {
         0xc3};
     const auto translated = winand::guest::TranslatePublishedGuestCode(
         source, nullptr, 0x100000, 0x200000);
-    require(translated.bytes.size() == 6);
+    require(translated.bytes.size() == 7);
     require(translated.pc_map.size() == 2);
     require(translated.pc_map[0].shadow_offset == 0 &&
             translated.pc_map[0].shadow_length == 5 &&
@@ -1005,10 +1065,10 @@ void short_fs_instruction_expands_and_maps_following_guest_pc() {
             translated.pc_map[0].guest_length == 4 &&
             !translated.pc_map[0].linear);
     require(translated.pc_map[1].shadow_offset == 5 &&
-            translated.pc_map[1].shadow_length == 1 &&
+            translated.pc_map[1].shadow_length == 2 &&
             translated.pc_map[1].guest_offset == 4 &&
             translated.pc_map[1].guest_length == 1 &&
-            translated.pc_map[1].linear);
+            !translated.pc_map[1].linear);
 
     constexpr std::array<uint8_t, 12> syscall_after_short_fs{
         0x66, 0x64, 0x89, 0x21, // four-byte FS store expands to five shadow bytes
@@ -1017,7 +1077,7 @@ void short_fs_instruction_expands_and_maps_following_guest_pc() {
         0xc3};
     const auto relocated = winand::guest::TranslatePublishedGuestCode(
         syscall_after_short_fs, nullptr, 0x300000, 0x400000);
-    require(relocated.bytes.size() == syscall_after_short_fs.size() + 1);
+    require(relocated.bytes.size() == syscall_after_short_fs.size() + 2);
     require(relocated.syscall_sites.size() == 1 &&
             relocated.syscall_sites.front() == 9);
     require(relocated.pc_map.size() == 4);
@@ -1031,10 +1091,12 @@ void short_fs_instruction_expands_and_maps_following_guest_pc() {
         0xc3};
     const auto branched = winand::guest::TranslatePublishedGuestCode(
         branch_over_short_fs, nullptr, 0x500000, 0x600000);
-    require(branched.bytes.size() == 8 &&
+    require(branched.bytes.size() == 9 &&
             branched.bytes[0] == 0xeb && branched.bytes[1] == 5 &&
             branched.pc_map.back().shadow_offset == 7 &&
-            branched.pc_map.back().guest_offset == 6);
+            branched.pc_map.back().guest_offset == 6 &&
+            branched.pc_map.back().shadow_length == 2 &&
+            !branched.pc_map.back().linear);
 }
 
 void published_expanded_code_maps_syscall_and_executes_from_lease() {
@@ -1305,11 +1367,16 @@ void publication_translates_shared_alias_before_exposure() {
     std::copy(unresolved_indirect_call.begin(), unresolved_indirect_call.end(), writable);
     winand_guest_jit_set_translator(
         winand::guest::TranslatePublishedGuestCodeToShadow);
-    require(winand_guest_jit_publish(executable, unresolved_indirect_call.size()) == 0);
+    const auto call_generation = winand_guest_jit_publish(
+        executable, unresolved_indirect_call.size());
     winand_guest_jit_set_translator(nullptr);
+    require(call_generation != 0);
     require(std::equal(unresolved_indirect_call.begin(), unresolved_indirect_call.end(),
                        executable));
-    require(winand_guest_jit_query(executable, unresolved_indirect_call.size(), &identity) == -1);
+    require(winand_guest_jit_query(executable, unresolved_indirect_call.size(),
+            &identity) == 0 && identity.object_generation == call_generation);
+    require(winand_guest_jit_invalidate(executable,
+        unresolved_indirect_call.size()) != 0);
 
     // Invalidation is range-scoped: a non-overlapping range advances the
     // mapping epoch without retiring the still-current published bytes.
@@ -1884,6 +1951,142 @@ void indirect_call_scope_keeps_target_leased_until_return() {
     require(close(fd) == 0);
 }
 
+void active_generation_call_completes_during_invalidation() {
+    constexpr size_t page_size = 4096;
+    constexpr size_t function_size = 38;
+    const int fd = memfd_create("wuge-active-call-invalidation", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, page_size) == 0);
+    auto* writable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && executable != MAP_FAILED);
+
+    std::array<uint8_t, function_size> code{
+        0x48, 0xb8,                         // movabs rax, &lease_guest_state
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0xb9, 1, 0, 0, 0,                   // mov ecx, 1
+        0x87, 0x08,                         // xchg dword ptr [rax], ecx
+        0x83, 0x38, 2,                      // wait: cmp dword ptr [rax], 2
+        0x75, 0xfb,                         // jne wait
+        0xe8, 5, 0, 0, 0,                   // call callee at guest offset 32
+        0xc3,                               // ret to the host adapter
+        0x90, 0x90, 0x90, 0x90,
+        0xb8, 73, 0, 0, 0, 0xc3};          // callee: mov eax, 73; ret
+    const auto state_address = reinterpret_cast<uint64_t>(&lease_guest_state);
+    std::memcpy(code.data() + 2, &state_address, sizeof(state_address));
+    std::copy(code.begin(), code.end(), writable);
+    InterlockedExchange(&lease_guest_state, 0);
+
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeToShadow);
+    require(winand_guest_jit_publish(executable, code.size()) != 0);
+    winand_guest_jit_set_translator(nullptr);
+
+    std::atomic<bool> caller_started = false;
+    std::atomic<bool> caller_finished = false;
+    std::atomic<bool> invalidator_started = false;
+    std::atomic<bool> invalidator_finished = false;
+    int result = 0;
+    uint64_t invalidation_generation = 0;
+    std::thread caller([&] {
+        auto* const entry = winand_guest_jit_call_begin(executable);
+        if (!entry) {
+            caller_finished.store(true, std::memory_order_release);
+            return;
+        }
+        caller_started.store(true, std::memory_order_release);
+        using GuestFunction = int (__attribute__((sysv_abi)) *)();
+        result = reinterpret_cast<GuestFunction>(entry)();
+        winand_guest_jit_call_end();
+        caller_finished.store(true, std::memory_order_release);
+    });
+    while (InterlockedCompareExchange(&lease_guest_state, 0, 0) != 1 &&
+           !caller_finished.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    require(caller_started.load(std::memory_order_acquire) &&
+        InterlockedCompareExchange(&lease_guest_state, 0, 0) == 1);
+
+    std::thread invalidator([&] {
+        invalidator_started.store(true, std::memory_order_release);
+        invalidation_generation = winand_guest_jit_invalidate(
+            executable, code.size());
+        invalidator_finished.store(true, std::memory_order_release);
+    });
+    while (!invalidator_started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    require(!invalidator_finished.load(std::memory_order_acquire));
+
+    // The caller is now inside an active guest generation while retirement is
+    // waiting. Its same-generation CALL must resolve and return without needing
+    // the registry lock held by the retirement path.
+    InterlockedExchange(&lease_guest_state, 2);
+    caller.join();
+    invalidator.join();
+    require(caller_finished.load(std::memory_order_acquire) && result == 73 &&
+        invalidation_generation != 0 &&
+        invalidator_finished.load(std::memory_order_acquire));
+    require(munmap(writable, page_size) == 0 &&
+        munmap(executable, page_size) == 0 && close(fd) == 0);
+}
+
+void published_gs_call_dispatches_across_generations_and_returns() {
+    constexpr size_t page_size = 4096;
+    constexpr std::array<uint8_t, 6> callee_source{
+        0xb8, 73, 0, 0, 0, 0xc3}; // mov eax, 73; ret
+    constexpr std::array<uint8_t, 9> caller_source{
+        0x65, 0xff, 0x14, 0x25, 0xd8, 0x01, 0x00, 0x00, // call gs:[0x1d8]
+        0xc3};
+    const int caller_fd = memfd_create("wuge-control-flow-caller", MFD_CLOEXEC);
+    const int callee_fd = memfd_create("wuge-control-flow-callee", MFD_CLOEXEC);
+    require(caller_fd >= 0 && callee_fd >= 0 &&
+        ftruncate(caller_fd, page_size) == 0 &&
+        ftruncate(callee_fd, page_size) == 0);
+    auto* caller_writable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, caller_fd, 0));
+    auto* caller_executable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, caller_fd, 0));
+    auto* callee_writable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, callee_fd, 0));
+    auto* callee_executable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, callee_fd, 0));
+    require(caller_writable != MAP_FAILED && caller_executable != MAP_FAILED &&
+        callee_writable != MAP_FAILED && callee_executable != MAP_FAILED);
+    std::copy(caller_source.begin(), caller_source.end(), caller_writable);
+    std::copy(callee_source.begin(), callee_source.end(), callee_writable);
+    const uintptr_t target = reinterpret_cast<uintptr_t>(callee_executable);
+    std::memcpy(caller_writable + 0x1d8, &target, sizeof(target));
+
+    auto* const thread = winand_guest_thread_state_current();
+    require(thread != nullptr);
+    const auto previous_gs = thread->guest_gs_base;
+    winand_set_guest_gs_base(reinterpret_cast<uintptr_t>(caller_executable));
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeToShadow);
+    require(winand_guest_jit_publish(callee_executable,
+                callee_source.size()) != 0 &&
+            winand_guest_jit_publish(caller_executable,
+                caller_source.size()) != 0);
+
+    auto* const caller_entry = winand_guest_jit_call_begin(caller_executable);
+    require(caller_entry != nullptr);
+    using GuestFunction = int (__attribute__((sysv_abi)) *)();
+    const int result = reinterpret_cast<GuestFunction>(caller_entry)();
+    winand_guest_jit_call_end();
+    require(result == 73);
+
+    winand_guest_jit_set_translator(nullptr);
+    winand_set_guest_gs_base(previous_gs);
+    require(winand_guest_jit_invalidate(caller_executable, page_size) != 0 &&
+            winand_guest_jit_invalidate(callee_executable, page_size) != 0);
+    require(munmap(caller_writable, page_size) == 0 &&
+            munmap(caller_executable, page_size) == 0 &&
+            munmap(callee_writable, page_size) == 0 &&
+            munmap(callee_executable, page_size) == 0 &&
+            close(caller_fd) == 0 && close(callee_fd) == 0);
+}
+
 void static_guest_callback_uses_scoped_generation_dispatch() {
     constexpr size_t code_size = 7;
     auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096,
@@ -1934,8 +2137,11 @@ int main() {
     try {
         require(::SetEnvironmentVariableW(
             L"WINAND_DISABLE_TEB_ANCHOR_FAST_PATH", L"1") != FALSE);
+        winand_guest_jit_set_control_flow_dispatcher(
+            winand::guest::DispatchGuestControlFlow);
         publication_cache_tracks_translated_instruction_prefix();
         standalone_translation_does_not_publish_thunk_metadata();
+        translates_call_and_return_to_generation_dispatch_sites();
         guest_segment_base_operations_use_guest_thread_state();
         routes_absolute_fs_moves_through_guest_state();
         relocates_pc_relative_data_references_for_shadow_code();
@@ -1955,6 +2161,8 @@ int main() {
         invoke_published_guest_code_holds_lease_until_return();
         indirect_call_operand_resolves_and_leases_current_generation();
         indirect_call_scope_keeps_target_leased_until_return();
+        active_generation_call_completes_during_invalidation();
+        published_gs_call_dispatches_across_generations_and_returns();
         static_guest_callback_uses_scoped_generation_dispatch();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "guest code translator test failed: %s\n", error.what());

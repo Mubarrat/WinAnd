@@ -76,6 +76,8 @@ EXPORTS
     winand_guest_jit_record_shadow_pc_map
     winand_guest_jit_record_instruction_entries
     winand_guest_jit_set_translator
+    winand_guest_jit_set_control_flow_dispatcher
+    winand_guest_jit_record_control_flow_site
     winand_guest_jit_invalidate
     winand_guest_jit_handle_write_fault
     winand_guest_jit_generation
@@ -86,6 +88,7 @@ EXPORTS
     winand_guest_jit_call_end
     winand_guest_jit_guest_call_begin
     winand_guest_jit_guest_return
+    winand_guest_jit_guest_root_return
     winand_guest_jit_cleanup_thread
     winand_guest_jit_publish_image_code
     winand_guest_jit_lease_entry

@@ -2107,7 +2107,7 @@ void wuge_static_image_code_uses_generation_leases() {
     const winand_guest_pc_map_entry pc_map{0, code_size, 0, code_size, 1, 0};
     const size_t instruction_entries[] = {0, 5};
     require(winand_guest_jit_publish_image_code(guest, code_size, shadow, 4096,
-        code_size, &pc_map, 1, instruction_entries, 2) == 0);
+        code_size, &pc_map, 1, instruction_entries, 2, nullptr, 0) == 0);
 
     auto* outer_entry = winand_guest_jit_call_begin(guest);
     require(outer_entry != nullptr);
@@ -2224,11 +2224,11 @@ void wuge_guest_call_return_resolves_guest_pc_in_caller_generation() {
     require(winand_guest_jit_publish_image_code(caller_guest, code_size,
         caller_shadow, 4096,
         code_size, &pc_map, 1, instruction_entries,
-        ARRAYSIZE(instruction_entries)) == 0);
+        ARRAYSIZE(instruction_entries), nullptr, 0) == 0);
     require(winand_guest_jit_publish_image_code(callee_guest, code_size,
         callee_shadow, 4096,
         code_size, &pc_map, 1, instruction_entries,
-        ARRAYSIZE(instruction_entries)) == 0);
+        ARRAYSIZE(instruction_entries), nullptr, 0) == 0);
 
     auto* caller_entry = static_cast<unsigned char*>(
         winand_guest_jit_call_begin(caller_guest));

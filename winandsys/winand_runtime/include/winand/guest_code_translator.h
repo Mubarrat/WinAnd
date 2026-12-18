@@ -15,6 +15,13 @@ using GuestFsSlotResolver = uint32_t (*)(uint32_t guest_offset);
 
 using DynamicShadowInstruction = GuestShadowInstruction;
 
+struct DynamicControlFlowSite final {
+    size_t instruction_offset = 0;
+    size_t shadow_offset = 0;
+    uint8_t instruction_length = 0;
+    GuestControlFlowKind kind = GuestControlFlowKind::call;
+};
+
 struct GuestPcMapEntry final {
     size_t shadow_offset = 0;
     size_t shadow_length = 0;
@@ -31,6 +38,9 @@ struct DynamicTranslation final {
     std::vector<uint8_t> bytes;
     size_t translated_thread_accesses = 0;
     std::vector<size_t> syscall_sites;
+    // CALL/RET traps are registered against these source and shadow offsets
+    // before a translated generation becomes executable.
+    std::vector<DynamicControlFlowSite> control_flow_sites;
     // Source offsets that begin decoded instructions. Only these offsets may
     // be used as externally supplied guest entrypoints after publication.
     std::vector<size_t> instruction_entries;
@@ -40,8 +50,9 @@ struct DynamicTranslation final {
 
 // Translate supported FS/GS memory operations through GuestThreadState:
 // absolute and based/indexed register MOV, absolute TEST, immediate store and
-// compare, and absolute locked dword compare-exchange. Indirect calls and jumps
-// are rejected until a generation-aware target dispatcher is available.
+// compare, and absolute locked dword compare-exchange. CALL/RET instructions
+// use generation-aware dispatch traps; indirect jumps remain rejected until
+// their tail-transfer and lifetime semantics are implemented.
 // The four RDFSBASE/WRFSBASE/RDGSBASE/WRGSBASE instructions use the shared
 // guest-state thunk emitter. SYSCALL is replaced with UD2 and recorded for
 // the shared guest syscall gateway. Unsupported segment forms fail closed.
@@ -91,6 +102,13 @@ bool BeginGuestIndirectCall(
     uint64_t guest_fs_base, uint64_t guest_gs_base,
     GuestIndirectTargetReader read_target, void* reader_context,
     GuestIndirectCallScope& scope, std::string& error);
+
+// VEH callback for publication-registered CALL/RET trap sites. It decodes the
+// authoritative source instruction, resolves guest TLS/memory operands, and
+// updates the Windows x64 CONTEXT only after acquiring the target generation.
+int DispatchGuestControlFlow(uintptr_t guest_pc,
+    const uint8_t* original_instruction, size_t instruction_length,
+    uint8_t control_flow_kind, void* host_context) noexcept;
 
 // Execute a statically loaded ELF function through the same WUGE translator
 // used for published dynamic guest code. The caller holds the owning image.

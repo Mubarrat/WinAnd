@@ -79,6 +79,7 @@ struct DecodedInstruction {
     bool is_guest_system_transition = false;
     bool is_ud2 = false;
     bool is_call = false;
+    bool is_far_control_flow = false;
     bool is_conditional_branch = false;
     bool is_unconditional_branch = false;
     bool is_indirect_branch = false;
@@ -117,7 +118,7 @@ std::vector<DecodedInstruction> DecodeGuestCode(std::span<const uint8_t> bytes,
 // generation-aware dispatcher link and are rejected by this range validator.
 void ValidateGuestControlFlowTargets(
     std::span<const DecodedInstruction> instructions, uint64_t guest_base,
-    size_t code_size);
+    size_t code_size, bool allow_external_calls = false);
 
 // Decode one complete instruction record. Rejects a byte span that contains
 // zero or multiple instructions; useful for validating externally supplied

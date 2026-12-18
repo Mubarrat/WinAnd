@@ -253,8 +253,10 @@ translated RX shadows, and exposes lease-based entry helpers. The
 decoder/translator supports selected x86-64 instruction forms and fails closed
 on unsupported forms. These facilities do
 not yet form the architecture's universal execution path: static ELF entries,
-ART quick entries, indirect guest calls, and all other guest entrypoints do not
-resolve through one generation-aware dispatcher. Writable aliases are not
+ART quick entries, indirect JMP, and all other guest entrypoints do not resolve
+through one generation-aware dispatcher. Dynamic near CALL/RET sites now emit
+generation-aware dispatch gates, including GS-based indirect CALL resolution.
+Writable aliases are not
 completely observed, and leases do not cover every execution or return path.
 Registered static ELF callback functions are translated once into the common
 published-shadow registry and invoked under a generation-aware execution
@@ -265,20 +267,20 @@ typed lazy-preparer callback so a lease request can publish their shadow
 through the common translator; focused Windows ELF execution and translator
 tests pass. Process entry and initializers still bypass the dispatcher.
 Unsupported instructions and unregistered hidden callbacks fail closed.
-Indirect calls/jumps still fail closed, and registered symbol ranges do not
-cover every hidden entry or direct cross-generation branch, so the universal
+Indirect JMP still fails closed, and registered symbol ranges do not cover
+every hidden entry or direct cross-generation branch, so the universal
 dispatcher remains incomplete.
 The lease API also exposes a nested call scope that resolves and enters a
 registered target, keeping its shadow pinned until the paired end call. A
 guest CALL/RET lease protocol records the guest return PC, validates and maps
 that PC in the caller's retained generation, and releases the callee only
-after resolving the caller shadow PC. A Windows regression covers nested entry
-across separate caller and callee code objects, wrong-return rejection, and
-caller-PC resolution. No generated guest CALL/RET stubs use the protocol yet;
-concurrent callee-image retirement waits for the guest-call frame and completes
-after return. Android exception unwinding and machine-level cross-generation
-return dispatch remain uncovered. Bionic thread exit drains abandoned call
-scopes after thread destructors and key callbacks.
+after resolving the caller shadow PC. Dynamic CALL/RET gates now use this
+protocol. Windows regressions cover GS-based indirect CALL, nested entry across
+separate caller and callee code objects, wrong-return rejection, caller-PC
+resolution, and invalidation while a nested call is active. Indirect JMP,
+tail-call lease transfer, Android exception unwinding, and cross-generation
+conditional branches remain uncovered. Bionic thread exit drains abandoned
+call scopes after thread destructors and key callbacks.
 
 Regular-file mutations through Bionic VFS now invalidate published code for
 matching mapped file objects before `write`, `pwrite`, `sendfile`,
@@ -315,10 +317,11 @@ rejected. AOT preparation and dynamic publication share UD2 syscall-site
 emission; prepared and legacy ELF TLS records share their segment classifier
 and emitter. Native syscall preparation now decodes only syscall and system
 transition candidates, preserving the separate TLS scan's Nterp recovery.
-This still does not provide whole-code admission, generation-aware indirect
-dispatch, or ART integration. Full AOSP staging exposes two GS-relative ART
-quick-entrypoint calls in `libart.so` that fail closed until WUGE has a
-generation-aware indirect-call path.
+This still does not provide whole-code admission or ART integration. Dynamic
+indirect CALL is generation-aware, but the AOT prepared plan does not encode
+CALL/RET gates and indirect JMP remains unsupported. Full AOSP staging fails
+closed at `libart.so:0x22c9e1` when the TLS planner encounters an ART GS-relative
+indirect CALL; the instruction cannot be treated as a TLS load or skipped.
 
 The next implementation work follows WUGE's required invariants:
 

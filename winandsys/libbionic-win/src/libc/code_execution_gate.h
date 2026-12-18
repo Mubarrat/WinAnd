@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace bionic::libc {
 
@@ -24,6 +25,28 @@ public:
                     return false;
                 }
                 generation = observed_generation;
+                return true;
+            }
+        }
+    }
+
+    // A call dispatched from an already leased generation is part of that
+    // in-flight execution. It may extend the lease across a closed gate only
+    // when it keeps the same gate epoch; external entry remains rejected.
+    bool acquire_nested(uint64_t expected_generation,
+                        uint64_t& generation) noexcept {
+        if (generation_.load(std::memory_order_acquire) != expected_generation)
+            return false;
+        auto observed = state_.load(std::memory_order_acquire);
+        for (;;) {
+            if ((observed & count_mask) == count_mask) return false;
+            if (state_.compare_exchange_weak(observed, observed + 1,
+                    std::memory_order_acquire, std::memory_order_relaxed)) {
+                if (generation_.load(std::memory_order_acquire) != expected_generation) {
+                    release();
+                    return false;
+                }
+                generation = expected_generation;
                 return true;
             }
         }
@@ -72,6 +95,22 @@ public:
         return owner;
     }
 
+    void wait_for_executions() noexcept {
+        auto observed = state_.load(std::memory_order_acquire);
+        while (observed & count_mask) {
+            state_.wait(observed, std::memory_order_acquire);
+            observed = state_.load(std::memory_order_acquire);
+        }
+    }
+
+    void wait_until_open() noexcept {
+        auto observed = state_.load(std::memory_order_acquire);
+        while (observed & closed_bit) {
+            state_.wait(observed, std::memory_order_acquire);
+            observed = state_.load(std::memory_order_acquire);
+        }
+    }
+
     bool close_and_preserve_active() noexcept {
         const auto previous = state_.fetch_or(closed_bit, std::memory_order_acq_rel);
         return !(previous & closed_bit);
@@ -88,6 +127,12 @@ public:
     bool has_pending_write_fault() const noexcept {
         return (state_.load(std::memory_order_acquire) & pending_write_bit) != 0;
     }
+
+    uint64_t current_generation() const noexcept {
+        return generation_.load(std::memory_order_acquire);
+    }
+
+    std::mutex& retirement_mutex() noexcept { return retirement_mutex_; }
 
     void clear_pending_write_fault() noexcept {
         state_.fetch_and(~pending_write_bit, std::memory_order_release);
@@ -107,6 +152,7 @@ private:
     static constexpr uint64_t count_mask = pending_write_bit - 1;
     std::atomic<uint64_t> state_{0};
     std::atomic<uint64_t> generation_{1};
+    std::mutex retirement_mutex_;
 };
 
 } // namespace bionic::libc

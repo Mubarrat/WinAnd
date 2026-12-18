@@ -282,6 +282,9 @@ bool RelocatePcRelativeReferences(std::vector<uint8_t>& output,
         return false;
     };
     for (const auto& instruction : instructions) {
+        // CALL instructions are replaced by dispatcher traps, which consume
+        // their original relative target from the authoritative source bytes.
+        if (instruction.is_call) continue;
         const auto instruction_offset = instruction.guest_address - guest_base;
         const GuestPcMapEntry* location = nullptr;
         for (const auto& entry : pc_map) {
@@ -359,12 +362,14 @@ static DynamicTranslation TranslatePublishedGuestCodeImpl(
     (void)resolve_slot;
 
     const auto decoded = DecodeGuestCode(code, guest_base);
-    ValidateGuestControlFlowTargets(decoded, guest_base, code.size());
+    ValidateGuestControlFlowTargets(decoded, guest_base, code.size(), true);
     DynamicTranslation result;
     std::vector<GuestInstructionSemantics> semantics;
     std::vector<size_t> shadow_offsets;
+    std::vector<size_t> shadow_lengths;
     semantics.reserve(decoded.size());
     shadow_offsets.reserve(decoded.size());
+    shadow_lengths.reserve(decoded.size());
     size_t translated_size = 0;
     const auto append_pc_map = [&](GuestPcMapEntry entry) {
         if (entry.linear && !result.pc_map.empty()) {
@@ -382,22 +387,30 @@ static DynamicTranslation TranslatePublishedGuestCodeImpl(
     for (const auto& instruction : decoded) {
         const size_t offset = static_cast<size_t>(instruction.guest_address - guest_base);
         result.instruction_entries.push_back(offset);
-        if (instruction.is_indirect_branch)
-            throw std::runtime_error(
-                "indirect guest calls and jumps require generation-aware dispatch");
         GuestInstructionSemantics item{};
         std::string error;
         if (!ClassifyGuestInstruction(instruction, item, error))
             throw std::runtime_error(error);
+        GuestSegmentTranslation flow_replacement;
+        if (item.kind == GuestInstructionKind::control_flow &&
+            !EmitGuestControlFlowInstruction(instruction, item.control_flow,
+                flow_replacement, error))
+            throw std::runtime_error(error);
         const size_t shadow_length = item.kind == GuestInstructionKind::segment
-            ? item.segment.replacement_length : instruction.length;
+            ? item.segment.replacement_length
+            : item.kind == GuestInstructionKind::control_flow
+                ? flow_replacement.replacement.size() : instruction.length;
         if (!shadow_length || translated_size > SIZE_MAX - shadow_length)
             throw std::runtime_error("translated guest code size overflows");
         shadow_offsets.push_back(translated_size);
-        const bool linear = item.kind != GuestInstructionKind::segment &&
-            item.kind != GuestInstructionKind::syscall;
+        shadow_lengths.push_back(shadow_length);
+        const bool linear = item.kind == GuestInstructionKind::ordinary ||
+            item.kind == GuestInstructionKind::breakpoint;
         append_pc_map({translated_size, shadow_length, offset,
                        instruction.length, linear});
+        if (item.kind == GuestInstructionKind::control_flow)
+            result.control_flow_sites.push_back({offset, translated_size,
+                instruction.length, item.control_flow});
         if (item.kind == GuestInstructionKind::syscall)
             result.syscall_sites.push_back(offset);
         if (item.kind == GuestInstructionKind::segment) {
@@ -426,6 +439,19 @@ static DynamicTranslation TranslatePublishedGuestCodeImpl(
         const auto& instruction = decoded[index];
         const auto& item = semantics[index];
         const auto shadow_offset = shadow_offsets[index];
+        if (item.kind == GuestInstructionKind::control_flow) {
+            GuestSegmentTranslation emitted{};
+            std::string error;
+            if (!EmitGuestControlFlowInstruction(instruction,
+                    item.control_flow, emitted, error) ||
+                emitted.replacement.size() != shadow_lengths[index])
+                throw std::runtime_error(error.empty()
+                    ? "guest control-flow dispatcher emitted an invalid trap"
+                    : error);
+            std::copy(emitted.replacement.begin(), emitted.replacement.end(),
+                result.bytes.begin() + static_cast<std::ptrdiff_t>(shadow_offset));
+            continue;
+        }
         if (item.kind == GuestInstructionKind::syscall) {
             GuestSegmentTranslation emitted{};
             std::string error;
@@ -502,6 +528,13 @@ static int translate_published_guest_code_to_shadow(void* guest_code, void* shad
         std::memcpy(destination, translated.bytes.data(), translated.bytes.size());
         for (const auto site : translated.syscall_sites) {
             if (winand_guest_jit_record_syscall_site(site) != 0) return -1;
+        }
+        for (const auto& site : translated.control_flow_sites) {
+            if (winand_guest_jit_record_control_flow_site(
+                    site.instruction_offset, site.shadow_offset,
+                    site.instruction_length,
+                    static_cast<uint8_t>(site.kind)) != 0)
+                return -1;
         }
         // The producer must hold its code publication lock while this callback
         // runs. Recheck the immutable source after staging metadata.
@@ -580,6 +613,121 @@ GuestIndirectCallScope::~GuestIndirectCallScope() {
     owner_thread_ = 0;
 }
 
+namespace {
+
+bool read_guest_call_target(uint64_t address, uint64_t& target,
+                            void*) noexcept {
+    SIZE_T bytes_read = 0;
+    return ::ReadProcessMemory(::GetCurrentProcess(),
+        reinterpret_cast<const void*>(static_cast<uintptr_t>(address)),
+        &target, sizeof(target), &bytes_read) != FALSE &&
+        bytes_read == sizeof(target);
+}
+
+bool read_guest_stack_word(uintptr_t address, uintptr_t& value) noexcept {
+    SIZE_T bytes_read = 0;
+    return ::ReadProcessMemory(::GetCurrentProcess(),
+        reinterpret_cast<const void*>(address), &value, sizeof(value),
+        &bytes_read) != FALSE && bytes_read == sizeof(value);
+}
+
+bool write_guest_stack_word(uintptr_t address, uintptr_t value) noexcept {
+    SIZE_T bytes_written = 0;
+    return ::WriteProcessMemory(::GetCurrentProcess(),
+        reinterpret_cast<void*>(address), &value, sizeof(value),
+        &bytes_written) != FALSE && bytes_written == sizeof(value);
+}
+
+GuestRegisterContext guest_registers_from_context(const CONTEXT& cpu) noexcept {
+    GuestRegisterContext registers{};
+    registers.general = {cpu.Rax, cpu.Rcx, cpu.Rdx, cpu.Rbx,
+        cpu.Rsp, cpu.Rbp, cpu.Rsi, cpu.Rdi, cpu.R8, cpu.R9, cpu.R10,
+        cpu.R11, cpu.R12, cpu.R13, cpu.R14, cpu.R15};
+    return registers;
+}
+
+} // namespace
+
+int DispatchGuestControlFlow(uintptr_t guest_pc,
+        const uint8_t* original_instruction, size_t instruction_length,
+        uint8_t control_flow_kind, void* host_context) noexcept {
+    if (!guest_pc || !original_instruction || !instruction_length ||
+        instruction_length > DecodedInstruction::kMaximumLength || !host_context)
+        return 0;
+    auto& cpu = *static_cast<CONTEXT*>(host_context);
+    try {
+        const auto decoded = DecodeGuestInstruction(
+            std::span<const uint8_t>(original_instruction, instruction_length),
+            guest_pc);
+        if (decoded.length != instruction_length) return 0;
+        const auto kind = static_cast<GuestControlFlowKind>(control_flow_kind);
+        if (kind == GuestControlFlowKind::call && decoded.is_call) {
+            if (guest_pc > UINTPTR_MAX - decoded.length || cpu.Rsp < sizeof(uintptr_t))
+                return 0;
+            uint64_t target = 0;
+            if (decoded.direct_control_flow_target) {
+                target = *decoded.direct_control_flow_target;
+            } else {
+                const auto* const thread = winand_guest_thread_state_peek();
+                if (!thread) return 0;
+                const auto registers = guest_registers_from_context(cpu);
+                std::string error;
+                if (!ResolveGuestIndirectBranchTarget(decoded, registers,
+                        thread->guest_fs_base, thread->guest_gs_base,
+                        read_guest_call_target, nullptr, target, error))
+                    return 0;
+            }
+            auto* const entry = winand_guest_jit_guest_call_begin(
+                reinterpret_cast<const void*>(static_cast<uintptr_t>(target)),
+                reinterpret_cast<const void*>(guest_pc + decoded.length));
+            if (!entry) return 0;
+            const uintptr_t guest_stack = static_cast<uintptr_t>(cpu.Rsp) -
+                sizeof(uintptr_t);
+            if (!write_guest_stack_word(guest_stack,
+                    static_cast<uintptr_t>(guest_pc + decoded.length))) {
+                winand_guest_jit_call_end();
+                return 0;
+            }
+            cpu.Rsp = guest_stack;
+            cpu.Rip = reinterpret_cast<uintptr_t>(entry);
+            return 1;
+        }
+
+        if (kind == GuestControlFlowKind::return_from_call && decoded.is_return) {
+            constexpr size_t kReturnAddressSize = sizeof(uintptr_t);
+            if (cpu.Rsp > UINTPTR_MAX - kReturnAddressSize) return 0;
+            size_t stack_adjustment = kReturnAddressSize;
+            if (instruction_length == 3 && original_instruction[0] == 0xc2) {
+                const uint16_t immediate = static_cast<uint16_t>(
+                    original_instruction[1] |
+                    (static_cast<uint16_t>(original_instruction[2]) << 8));
+                stack_adjustment += immediate;
+            }
+            if (cpu.Rsp > UINTPTR_MAX - stack_adjustment) return 0;
+            uintptr_t guest_return_pc = 0;
+            if (!read_guest_stack_word(static_cast<uintptr_t>(cpu.Rsp),
+                    guest_return_pc))
+                return 0;
+            auto* destination = winand_guest_jit_guest_return(
+                reinterpret_cast<const void*>(guest_return_pc));
+            if (destination) {
+                cpu.Rsp += stack_adjustment;
+                cpu.Rip = reinterpret_cast<uintptr_t>(destination);
+                return 1;
+            }
+            if (!winand_guest_jit_guest_root_return(
+                    reinterpret_cast<const void*>(guest_return_pc)))
+                return 0;
+            cpu.Rsp += stack_adjustment;
+            cpu.Rip = guest_return_pc;
+            return 1;
+        }
+    } catch (...) {
+        return 0;
+    }
+    return 0;
+}
+
 int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
                                           size_t code_size) noexcept {
     if (!guest_entry || !code_size || code_size > 1024 * 1024) return -1;
@@ -607,9 +755,10 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
         bytes.assign(source, source + code_size);
         auto translated = TranslatePublishedGuestCode(bytes, nullptr,
             reinterpret_cast<uintptr_t>(guest_entry), reinterpret_cast<uintptr_t>(shadow));
-        // This adapter has no generation-aware cross-image branch resolver or
-        // syscall entry context. Reject those forms rather than executing them.
-        if (!translated.syscall_sites.empty() || !translated.shadow_instructions.empty()) {
+        // Static callback preparation shares the dynamic translator but does
+        // not provide a guest syscall context or static syscall-site plan.
+        if (!translated.syscall_sites.empty() ||
+            !translated.shadow_instructions.empty()) {
             release_shadow();
             return -1;
         }
@@ -630,10 +779,18 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
                 static_cast<uint8_t>(entry.linear),
                 static_cast<uint8_t>(entry.continuation)});
         }
+        std::vector<winand_guest_control_flow_site> control_flow_sites;
+        control_flow_sites.reserve(translated.control_flow_sites.size());
+        for (const auto& site : translated.control_flow_sites) {
+            control_flow_sites.push_back({site.instruction_offset,
+                site.shadow_offset, site.instruction_length,
+                static_cast<uint8_t>(site.kind)});
+        }
         const int publication = winand_guest_jit_publish_image_code(guest_entry,
             code_size, shadow, allocation_size, translated.bytes.size(),
             pc_map.data(), pc_map.size(), translated.instruction_entries.data(),
-            translated.instruction_entries.size());
+            translated.instruction_entries.size(), control_flow_sites.data(),
+            control_flow_sites.size());
         if (publication == 0) {
             shadow = nullptr;
             return 0;
