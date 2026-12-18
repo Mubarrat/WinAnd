@@ -1,6 +1,7 @@
 #include <windows.h>
 #include "art_vm_startup.h"
 #include "art_guest_paths.h"
+#include "winand/invoke_published_guest_code.h"
 
 #include "encoding.h"
 #include "libc/stdlib.h"
@@ -2328,7 +2329,8 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
     void* vm = nullptr;
     void* env = nullptr;
     const auto start = ::GetTickCount64();
-    const int result = reinterpret_cast<Create>(entry)(&vm, &env, &args);
+    const int result = winand::guest::InvokeGuestCodeEntry(
+        reinterpret_cast<Create>(entry), &vm, &env, &args);
     std::fprintf(stderr, "[WinAnd ART] JNI_CreateJavaVM: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - start));
     std::fflush(stderr);
     if (result != 0 || !vm || !env)
@@ -2348,7 +2350,8 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
         }
         using Register = int (BIONIC_CALL *)(void*);
         const auto registration_start = ::GetTickCount64();
-        const int registered = reinterpret_cast<Register>(register_framework)(env);
+        const int registered = winand::guest::InvokeGuestCodeEntry(
+            reinterpret_cast<Register>(register_framework), env);
         std::fprintf(stderr, "[WinAnd ART] registerFrameworkNatives: %llu ms\n", static_cast<unsigned long long>(::GetTickCount64() - registration_start));
         std::fflush(stderr);
         registration_result = L" registerFrameworkNatives returned " + std::to_wstring(registered) + L".";

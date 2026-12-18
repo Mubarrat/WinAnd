@@ -261,7 +261,7 @@ add_executable(winand_art_vm_session_tests
     src/art_vm_startup.cpp)
 winand_apply_defaults(winand_art_vm_session_tests)
 target_include_directories(winand_art_vm_session_tests PRIVATE
-    src "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include"
+    src include "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include"
     "${PROJECT_SOURCE_DIR}/common/include")
 target_link_libraries(winand_art_vm_session_tests PRIVATE libbionic-win winand_common)
 add_test(NAME winand_runtime.art_vm_session COMMAND winand_art_vm_session_tests)

@@ -1916,6 +1916,12 @@ void static_guest_callback_uses_scoped_generation_dispatch() {
     require(result == 42);
     require(std::memcmp(guest, authoritative_source.data(), code_size) == 0);
 
+    using GuestCallback = void (BIONIC_CALL *)(void*);
+    result = 0;
+    winand::guest::InvokeGuestCodeEntry(
+        reinterpret_cast<GuestCallback>(guest), &result);
+    require(result == 42);
+
     winand_unregister_image(guest);
     require(::VirtualFree(guest, 0, MEM_RELEASE) != FALSE);
 }

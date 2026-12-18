@@ -90,6 +90,32 @@ private:
     winand_guest_code_lease lease_{};
 };
 
+// Resolve a registered guest entry to its current shadow generation and keep
+// that generation leased for the full typed call. This is for entries whose
+// complete source range is registered with the WUGE image or publication
+// registry; it does not make an unregistered function pointer safe.
+template <typename Function, typename... Args>
+decltype(auto) InvokeGuestCodeEntry(Function function, Args&&... args) {
+    static_assert(std::is_pointer_v<Function> &&
+                  std::is_function_v<std::remove_pointer_t<Function>>,
+                  "function must be a typed guest function pointer");
+    static_assert(!std::is_reference_v<std::invoke_result_t<Function, Args...>>,
+                  "guest functions invoked under a lease cannot return references");
+    if (!function)
+        throw std::invalid_argument("Guest function entry is null");
+
+    auto* entry = winand_guest_jit_call_begin(
+        reinterpret_cast<const void*>(function));
+    if (!entry)
+        throw std::runtime_error("Guest function has no dispatchable code generation");
+
+    struct CallEnd final {
+        ~CallEnd() { winand_guest_jit_call_end(); }
+    } call_end;
+    return std::invoke(reinterpret_cast<Function>(entry),
+                       std::forward<Args>(args)...);
+}
+
 // Invoke a typed entry within the exact published range while its generation
 // is leased. Return values must be values or void. Reference returns are
 // rejected because they could outlive the code lease.
