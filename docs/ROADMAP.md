@@ -246,7 +246,7 @@ for that GC mode.
 
 ### Universal dynamic-code execution (WUGE)
 
-WUGE is estimated at 40% across its 15 architecture invariants. WinAnd assigns
+WUGE is estimated at 42% across its 15 architecture invariants. WinAnd assigns
 process-local identities to shared disk/memfd views and ashmem descriptor
 aliases, tracks code-range generations, snapshots code through its publication API, stores
 translated RX shadows, and exposes lease-based entry helpers. The
