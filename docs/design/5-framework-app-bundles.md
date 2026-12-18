@@ -106,11 +106,22 @@ or capture script changes. CMake copies the cached file into
 `build/winand/winandsys/system/framework-bundle.bin` for runtime and app
 preparation. Release installation uses that generated staged copy.
 
-No framework snapshot, compressed archive, or snapshot manifest is stored in
-the source tree. The bundle is a build output, not source code. A build that
+The adjacent build-only `.manifest` binds the bundle size and SHA-256 to the
+staged image SHA-256, staged build metadata, AOSP preparation generation,
+WFB1 format version, capture script, and hashes of the worker and runtime
+capture dependencies. A cache hit requires both a matching identity and a
+valid bundle digest/header. If the image or preparation generation changes,
+capture must succeed for the new key before the build can stage or install a
+replacement. An older cached artifact is retained only for rollback and is
+not accepted as the current generation. These local hashes detect staleness
+and corruption; they are not publisher signatures.
+
+No framework snapshot, compressed archive, or cache manifest is stored in the
+source tree. The bundle is a build output, not source code. A build that
 cannot capture a complete supported bundle fails instead of substituting a
 checked-in snapshot. AOSP notices come from the validated staged image and
-remain managed by the existing notice-copy step.
+remain managed by the existing notice-copy step; Release installation includes
+the staged `system/etc/NOTICE.xml.gz` alongside the framework bundle.
 
 ## Application bundle capture
 

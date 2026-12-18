@@ -265,15 +265,25 @@ list(APPEND aosp_bin_files "${aosp_notice_marker}")
 # Android libraries. The system-tree copy is used by app preparation/runtime.
 set(aosp_framework_bundle_cache "${aosp_bin}/framework-bundle.bin")
 set(aosp_framework_bundle "${aosp_stage}/framework-bundle.bin")
+set(aosp_framework_bundle_manifest "${aosp_framework_bundle_cache}.manifest")
 set(aosp_framework_bundle_script
     "${CMAKE_CURRENT_LIST_DIR}/CaptureFrameworkBundle.cmake")
 add_custom_command(OUTPUT "${aosp_framework_bundle_cache}"
+        "${aosp_framework_bundle_manifest}"
     COMMAND "${CMAKE_COMMAND}"
         "-DWORKER=$<TARGET_FILE:winand_aot_worker>"
+        "-DBRIDGE=$<TARGET_FILE:winand_art_bridge>"
+        "-DBIONIC=$<TARGET_FILE:libbionic-win>"
+        "-DFRAMEWORK=$<TARGET_FILE:winand_framework>"
+        "-DUNWINDER=${CMAKE_CURRENT_BINARY_DIR}/bin/android/libwinand-unwind.so"
+        "-DUNWINDER_PLAN=${CMAKE_CURRENT_BINARY_DIR}/bin/android/libwinand-unwind.so.winand-tls.bin"
         "-DSYSTEM_ROOT=${aosp_stage}"
         "-DOUTPUT=${aosp_framework_bundle_cache}"
         -P "${aosp_framework_bundle_script}"
     DEPENDS "${aosp_stamp}" ${aosp_bin_files} winand_aot_worker
+        winand_art_bridge libbionic-win winand_framework
+        "${CMAKE_CURRENT_BINARY_DIR}/bin/android/libwinand-unwind.so"
+        "${CMAKE_CURRENT_BINARY_DIR}/bin/android/libwinand-unwind.so.winand-tls.bin"
         "${aosp_framework_bundle_script}"
     COMMENT "Capturing the Android framework bundle into the WinAndSys build cache"
     USES_TERMINAL
@@ -283,8 +293,19 @@ add_custom_command(OUTPUT "${aosp_framework_bundle}"
         "${aosp_framework_bundle_cache}" "${aosp_framework_bundle}"
     DEPENDS "${aosp_framework_bundle_cache}"
     VERBATIM)
-list(APPEND aosp_bin_files "${aosp_framework_bundle_cache}" "${aosp_framework_bundle}")
+list(APPEND aosp_bin_files "${aosp_framework_bundle_cache}"
+    "${aosp_framework_bundle_manifest}" "${aosp_framework_bundle}")
 add_custom_target(aosp_prebuilts ALL DEPENDS "${aosp_stamp}" ${aosp_bin_files})
+add_executable(winand_framework_bundle_capture_test_worker
+    "${CMAKE_CURRENT_LIST_DIR}/../winand_runtime/tests/framework_bundle_capture_worker.cpp")
+winand_apply_defaults(winand_framework_bundle_capture_test_worker)
+add_test(NAME winandsys.framework_bundle_capture_cache
+    COMMAND "${CMAKE_COMMAND}"
+        "-DCMAKE_COMMAND=${CMAKE_COMMAND}"
+        "-DWORKER=$<TARGET_FILE:winand_framework_bundle_capture_test_worker>"
+        "-DCAPTURE_SCRIPT=${CMAKE_CURRENT_LIST_DIR}/CaptureFrameworkBundle.cmake"
+        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/framework-bundle-capture-test"
+        -P "${CMAKE_CURRENT_LIST_DIR}/../tests/framework_bundle_capture_test.cmake")
 add_test(NAME winandsys.aosp_extraction_cache_key
     COMMAND "${CMAKE_COMMAND}"
         "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/aosp-extraction-cache-key-test"
