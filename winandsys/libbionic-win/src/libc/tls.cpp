@@ -1,4 +1,5 @@
 #include "libc/tls.h"
+#include "libc/guest_code_identity.h"
 #include "libc/link.h"
 #include "libc/sys/random.h"
 #include "libc/stdlib.h"
@@ -437,6 +438,7 @@ namespace bionic { void cleanup_pthread_keys(); }
 void winand_cleanup_guest_thread() {
     bionic::finalize_thread_destructors();
     bionic::cleanup_pthread_keys();
+    winand_guest_jit_cleanup_thread();
     // Clear the lookup anchor before thread exit or reinitialization. The
     // thread-local object itself is reclaimed with its owning host thread.
     (void)guest_anchor_write(nullptr);

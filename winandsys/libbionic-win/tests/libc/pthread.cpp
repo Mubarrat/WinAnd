@@ -2079,6 +2079,11 @@ void wuge_jit_publication_translates_only_instruction_prefix() {
     winand_guest_jit_set_translator(nullptr);
 }
 
+void* BIONIC_CALL begin_and_abandon_guest_call(void* argument) {
+    require(winand_guest_jit_call_begin(argument) != nullptr);
+    return nullptr;
+}
+
 void wuge_static_image_code_uses_generation_leases() {
     constexpr size_t code_size = 6;
     auto* guest = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
@@ -2113,6 +2118,10 @@ void wuge_static_image_code_uses_generation_leases() {
     require(reinterpret_cast<int (BIONIC_CALL *)()>(outer_entry)() == 42);
     winand_guest_jit_call_end();
     require(winand_guest_jit_call_begin(guest + code_size) == nullptr);
+
+    pthread_t thread{};
+    require(pthread_create(&thread, nullptr, begin_and_abandon_guest_call, guest) == 0);
+    require(pthread_join(thread, nullptr) == 0);
     winand_unregister_image(guest);
     VirtualFree(guest, 0, MEM_RELEASE);
 }

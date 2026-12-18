@@ -68,6 +68,9 @@ BIONIC_API void winand_guest_jit_release(winand_guest_code_lease* lease);
 // the acquiring thread. Failure returns nullptr without entering guest code.
 BIONIC_API void* winand_guest_jit_call_begin(const void* guest_entry);
 BIONIC_API void winand_guest_jit_call_end(void);
+// Release any call scopes left on this Bionic thread after its guest
+// destructors have run. This is thread-exit cleanup, not exception unwinding.
+BIONIC_API void winand_guest_jit_cleanup_thread(void);
 
 // Invalidation (declared in libc/sys/mman.h) withdraws only overlapping
 // published ranges. It reopens a sealed alias page only when no retained

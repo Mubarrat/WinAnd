@@ -264,7 +264,9 @@ universal dispatcher.
 The lease API also exposes a nested call scope that resolves and enters a
 registered target, keeping its shadow pinned until the paired end call. It is
 not yet wired into translated guest call sites; Android exception unwinding
-and cross-generation return paths remain uncovered.
+and cross-generation return paths remain uncovered. Bionic thread exit drains
+any abandoned call scopes after thread destructors and key callbacks, verified
+by a Windows regression that exits while holding a guest-call lease.
 
 Regular-file mutations through Bionic VFS now invalidate published code for
 matching mapped file objects before `write`, `pwrite`, `sendfile`,

@@ -162,7 +162,8 @@ incomplete.
 The lease API also provides a nested call scope that pins a resolved shadow
 through an ordinary return. The registered callback regression passes; no
 guest call-site thunk uses it yet, and Android exception unwinding is not
-covered.
+covered. Abandoned scopes are released at Bionic thread exit after guest
+destructors and pthread-key callbacks run.
 The experimental ART `CommitCode` detour has been removed because it did not
 register shadow code with ART or satisfy ART's metadata and execution-lifetime
 contracts. A configured ART JIT request now fails explicitly until those WUGE

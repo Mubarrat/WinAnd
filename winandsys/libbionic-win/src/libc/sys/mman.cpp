@@ -3456,6 +3456,14 @@ extern "C" BIONIC_API void winand_guest_jit_call_end(void) {
     delete execution;
 }
 
+extern "C" BIONIC_API void winand_guest_jit_cleanup_thread(void) {
+    while (active_guest_call_execution) {
+        auto* const previous = active_guest_call_execution;
+        winand_guest_jit_call_end();
+        if (active_guest_call_execution == previous) break;
+    }
+}
+
 extern "C" BIONIC_API bool winand_guest_jit_active_shadow_location(
         uintptr_t translated_pc, uintptr_t* guest_pc, uint64_t* source_object_id,
         uint64_t* source_backing_offset, uint64_t* source_generation,
