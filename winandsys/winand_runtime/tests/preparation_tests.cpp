@@ -406,9 +406,21 @@ void CheckPreparation(wchar_t **argv) {
 
         const auto indirect_gs_call=root/"indirect-gs-call.so";
         BuildElf(indirect_gs_call,clang,linker,false,false,false,false,true);
-        Require(Run(native_prep,{L"aot-plan",indirect_gs_call.wstring(),L"--objdump",decoder.wstring()})!=0 &&
-                !fs::exists(indirect_gs_call.wstring()+L".winand-tls.bin"),
-                "Native AOT preparation accepted indirect GS control flow without generation dispatch");
+        Require(Run(native_prep,{L"aot-plan",indirect_gs_call.wstring(),L"--objdump",decoder.wstring()})==0,
+                "Native AOT preparation failed to encode indirect GS control flow into WATLS006");
+        const auto indirect_gs_tls=Read(indirect_gs_call.wstring()+L".winand-tls.bin");
+        Require(indirect_gs_tls.size()>=120 &&
+                std::memcmp(indirect_gs_tls.data(),"WATLS006",8)==0,
+                "Native AOT preparation did not emit WATLS006 for indirect GS control flow");
+        uint32_t indirect_gs_cf_count=0;
+        std::memcpy(&indirect_gs_cf_count,indirect_gs_tls.data()+16,sizeof(indirect_gs_cf_count));
+        Require(indirect_gs_cf_count==1,
+                "Native AOT preparation did not record exactly one control-flow site");
+        const auto cf_offset=indirect_gs_tls.size()-32;
+        const auto cf_kind=static_cast<unsigned char>(indirect_gs_tls[cf_offset+8]);
+        const auto cf_flags=static_cast<unsigned char>(indirect_gs_tls[cf_offset+10]);
+        Require(cf_kind==1 && cf_flags==0x02,
+                "Native AOT preparation recorded unexpected control-flow kind or GS flag");
 
         const auto linux_int80=root/"linux-int80.so";
         BuildElf(linux_int80,clang,linker,false,false,false,false,false,true);

@@ -200,6 +200,169 @@ void rejects_missing_or_unexpected_translated_syscall_images() {
     });
 }
 
+struct Watls006Fixture {
+    std::array<char, 8> original{char(0x64), char(0x48), char(0x8b), char(0x04),
+                                 char(0x25), char(0x58), 0, 0};
+    std::array<char, 8> translated{char(0x65), char(0x48), char(0x8b), char(0x04),
+                                   char(0x25), char(0x58), 0x15, 0};
+    std::vector<char> plan;
+
+    explicit Watls006Fixture(
+        std::vector<winand::runtime::PreparedControlFlowRecord> cf_records) {
+        constexpr std::size_t kHeader = winand::runtime::Watls006Traits::kHeaderSize;
+        constexpr std::size_t kTls = winand::runtime::Watls006Traits::kTlsRecordSize;
+        constexpr std::size_t kCf = winand::runtime::Watls006Traits::kControlFlowRecordSize;
+        plan.assign(kHeader + kTls + 8 + cf_records.size() * kCf, 0);
+        std::memcpy(plan.data(), "WATLS006", 8);
+        write_u32(plan, 8, 1);
+        write_u32(plan, 12, 1);
+        write_u32(plan, 16, static_cast<uint32_t>(cf_records.size()));
+        write_u32(plan, 20, 0);
+        put_hash(plan, 24, original);
+        put_hash(plan, 56, translated);
+
+        auto record = std::span<char>(plan).subspan(kHeader, kTls);
+        write_u64(record, 0, 0x1000);
+        write_u64(record, 8, 0x2000);
+        record[16] = 1;
+        record[17] = 6;
+        record[18] = 32;
+        record[19] = 0;
+        record[20] = 0;
+        std::memcpy(record.data() + 21, original.data(), original.size());
+        std::memcpy(record.data() + 36, translated.data(), translated.size());
+        std::fill(record.begin() + 51, record.begin() + 83, char(0x90));
+        record[307] = 16;
+        record[308] = 1;
+        std::fill(record.begin() + 51 + 16, record.begin() + 51 + 16 + 8, 0);
+        write_u64(plan, kHeader + kTls, 0x3000);
+
+        for (std::size_t i = 0; i < cf_records.size(); ++i) {
+            std::memcpy(plan.data() + kHeader + kTls + 8 + i * kCf,
+                        &cf_records[i], kCf);
+        }
+        RehashPayload();
+    }
+
+    void RehashPayload() {
+        constexpr std::size_t kHeader = winand::runtime::Watls006Traits::kHeaderSize;
+        put_hash(plan, 88, std::span<const char>(plan).subspan(kHeader));
+    }
+};
+
+winand::runtime::PreparedControlFlowRecord MakeGsIndirectCall(uint64_t address) {
+    winand::runtime::PreparedControlFlowRecord record{};
+    record.address = address;
+    record.kind = static_cast<uint8_t>(winand::runtime::PreparedControlFlowKind::call);
+    record.instruction_size = 9;
+    record.flags = winand::runtime::PreparedControlFlowSite::kGsOverrideFlag;
+    // call qword ptr gs:[0x1d8]
+    record.original = {0x65, 0xff, 0x14, 0x25, 0xd8, 0x01, 0x00, 0x00, 0x00};
+    return record;
+}
+
+void parses_watls006_with_gs_indirect_call() {
+    Watls006Fixture fixture({MakeGsIndirectCall(0x4000)});
+    const auto parsed = winand::runtime::ParsePackedTlsPlan(
+        fixture.plan, fixture.original, fixture.translated);
+    require(parsed.format_version == 6);
+    require(parsed.patches.size() == 1);
+    require(parsed.syscall_sites == std::vector<uint64_t>{0x3000});
+    require(parsed.control_flow_sites.size() == 1);
+    const auto& cf = parsed.control_flow_sites[0];
+    require(cf.address == 0x4000);
+    require(cf.kind == winand::runtime::PreparedControlFlowKind::call);
+    require(cf.instruction_size == 9);
+    require(cf.has_gs_override() && !cf.has_fs_override());
+}
+
+void rejects_malformed_watls006_control_flow_records() {
+    {
+        Watls006Fixture fixture({MakeGsIndirectCall(0x4000)});
+        write_u32(fixture.plan, 20, 1); // non-zero reserved header field
+        require_rejected([&] {
+            (void)winand::runtime::ParsePackedTlsPlan(
+                fixture.plan, fixture.original, fixture.translated);
+        });
+    }
+    {
+        auto bad = MakeGsIndirectCall(0x4000);
+        bad.kind = 0;
+        Watls006Fixture fixture({bad});
+        require_rejected([&] {
+            (void)winand::runtime::ParsePackedTlsPlan(
+                fixture.plan, fixture.original, fixture.translated);
+        });
+    }
+    {
+        auto bad = MakeGsIndirectCall(0x4000);
+        bad.instruction_size = 16;
+        Watls006Fixture fixture({bad});
+        require_rejected([&] {
+            (void)winand::runtime::ParsePackedTlsPlan(
+                fixture.plan, fixture.original, fixture.translated);
+        });
+    }
+    {
+        auto bad = MakeGsIndirectCall(0x4000);
+        bad.flags = winand::runtime::PreparedControlFlowSite::kAllowedFlagsMask;
+        Watls006Fixture fixture({bad});
+        require_rejected([&] {
+            (void)winand::runtime::ParsePackedTlsPlan(
+                fixture.plan, fixture.original, fixture.translated);
+        });
+    }
+    {
+        auto bad = MakeGsIndirectCall(0x4000);
+        bad.reserved[2] = 1;
+        Watls006Fixture fixture({bad});
+        require_rejected([&] {
+            (void)winand::runtime::ParsePackedTlsPlan(
+                fixture.plan, fixture.original, fixture.translated);
+        });
+    }
+    {
+        auto bad = MakeGsIndirectCall(0x4000);
+        bad.padding = 1;
+        Watls006Fixture fixture({bad});
+        require_rejected([&] {
+            (void)winand::runtime::ParsePackedTlsPlan(
+                fixture.plan, fixture.original, fixture.translated);
+        });
+    }
+    {
+        auto bad = MakeGsIndirectCall(0x4000);
+        bad.original[14] = 0x90; // non-zero trailing byte past instruction_size
+        Watls006Fixture fixture({bad});
+        require_rejected([&] {
+            (void)winand::runtime::ParsePackedTlsPlan(
+                fixture.plan, fixture.original, fixture.translated);
+        });
+    }
+    {
+        Watls006Fixture fixture({MakeGsIndirectCall(0x4000), MakeGsIndirectCall(0x4005)});
+        require_rejected([&] {
+            (void)winand::runtime::ParsePackedTlsPlan(
+                fixture.plan, fixture.original, fixture.translated);
+        });
+    }
+    {
+        Watls006Fixture fixture({MakeGsIndirectCall(0x1002)}); // overlaps TLS patch [0x1000, 0x1006)
+        require_rejected([&] {
+            (void)winand::runtime::ParsePackedTlsPlan(
+                fixture.plan, fixture.original, fixture.translated);
+        });
+    }
+    {
+        Watls006Fixture fixture({MakeGsIndirectCall(0x4000)});
+        const auto truncated = std::span<const char>(fixture.plan).first(fixture.plan.size() - 1);
+        require_rejected([&] {
+            (void)winand::runtime::ParsePackedTlsPlan(
+                truncated, fixture.original, fixture.translated);
+        });
+    }
+}
+
 } // namespace
 
 int main() {
@@ -211,6 +374,8 @@ int main() {
         rejects_records_without_api_lookup();
         rejects_stale_hashes_truncated_payload_and_malformed_lookup_records();
         rejects_missing_or_unexpected_translated_syscall_images();
+        parses_watls006_with_gs_indirect_call();
+        rejects_malformed_watls006_control_flow_records();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "unexpected parser exception: %s\n", error.what());
         return 2;

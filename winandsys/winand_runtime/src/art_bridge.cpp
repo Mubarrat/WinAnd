@@ -294,6 +294,9 @@ std::optional<winand::runtime::PackedTlsPlan> ReadPackedTls(const std::filesyste
         file.bytes(), original.bytes,
         translated ? std::optional<std::span<const char>>(translated->bytes()) : std::nullopt,
         plan_timings ? &plan_timings->hash : nullptr);
+    if (!result.control_flow_sites.empty())
+        throw std::runtime_error(
+            "Prepared guest control-flow sites are not yet wired to the static ELF runtime dispatcher");
     if (plan_timings) {
         const auto elapsed = PlanClock::now() - parse_started;
         const auto hashed = plan_timings->hash - hash_before;

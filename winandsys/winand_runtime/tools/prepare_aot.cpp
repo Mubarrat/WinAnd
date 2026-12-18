@@ -1,4 +1,5 @@
 #include "native_preparation.h"
+#include "prepared_tls_plan.h"
 #include "package_file.h"
 #include "guest_fips.h"
 #include "guest_fs_patch.h"
@@ -64,14 +65,26 @@ static Site MakeSite(uint64_t address, uint64_t offset, std::span<const char> by
 }
 
 static uint64_t ParseHex(std::string_view);
-static std::pair<std::vector<Site>, std::vector<Site>> Analyze(
+struct ControlFlowSite {
+    Site site;
+    winand::runtime::PreparedControlFlowKind kind =
+        winand::runtime::PreparedControlFlowKind::call;
+    uint8_t flags = 0;
+};
+struct AnalysisResult {
+    std::vector<Site> gs;
+    std::vector<Site> syscalls;
+    std::vector<ControlFlowSite> control_flow;
+};
+static AnalysisResult Analyze(
     std::string_view, std::span<const char>, const std::vector<Segment>&,
     const std::wstring&, const fs::path&, bool);
 static void AnalyzeDecodedLine(std::string_view, std::span<const char>,
                                const std::vector<Segment>&, const std::wstring&,
                                const fs::path&, SiteMap&, SiteMap&,
                                const std::vector<std::pair<uint64_t, uint64_t>>*,
-                               std::vector<Site>* sequential_sites = nullptr);
+                               std::vector<Site>* sequential_sites = nullptr,
+                               std::vector<ControlFlowSite>* control_flow_sites = nullptr);
 static std::pair<std::vector<Site>, std::vector<Site>> FinishAnalysis(
     SiteMap&&, SiteMap&&);
 
@@ -391,7 +404,8 @@ static uint64_t MappedImageEnd(std::span<const char> image) {
 
 static std::vector<char> PackAotTls(std::span<const char> image, std::span<const Site> gs,
                                     std::span<const Site> fs_sites,
-                                    std::span<const char> translated) {
+                                    std::span<const char> translated,
+                                    std::span<const ControlFlowSite> control_flow = {}) {
     const auto segments = ExecutableSegments(image);
     const uint64_t end = MappedImageEnd(image);
     struct Candidate { const Site* site; bool fs; bool segment_base; };
@@ -484,14 +498,68 @@ static std::vector<char> PackAotTls(std::span<const char> image, std::span<const
     }
     std::ranges::sort(ranges);
     for (size_t i=1;i<ranges.size();++i) Need(ranges[i-1].second<=ranges[i].first,"overlapping FS/GS sites");
-    std::vector<char> payload(records.size()*sizeof(TlsRecord));
-    if (!payload.empty()) std::memcpy(payload.data(),records.data(),payload.size());
+    std::vector<ControlFlowSite> sorted_cf(control_flow.begin(), control_flow.end());
+    std::ranges::sort(sorted_cf, [](const ControlFlowSite& left, const ControlFlowSite& right) {
+        return left.site.address < right.site.address;
+    });
+    std::vector<winand::runtime::PreparedControlFlowRecord> cf_records;
+    cf_records.reserve(sorted_cf.size());
+    uint64_t previous_cf_end = 0;
+    for (const auto& entry : sorted_cf) {
+        const auto& site = entry.site;
+        Need(site.size >= 1 && site.size <= 15, "invalid prepared control-flow instruction size");
+        Need(entry.flags == 0 ||
+             entry.flags == winand::runtime::PreparedControlFlowSite::kFsOverrideFlag ||
+             entry.flags == winand::runtime::PreparedControlFlowSite::kGsOverrideFlag,
+             "invalid prepared control-flow segment flags");
+        Need(cf_records.empty() || site.address >= previous_cf_end,
+             "overlapping prepared control-flow sites");
+        const bool mapped = std::ranges::any_of(segments, [&](const Segment& s) {
+            return s.begin <= site.address && site.address + site.size <= s.end &&
+                site.offset == s.offset + site.address - s.begin;
+        });
+        Need(mapped && std::equal(site.bytes.begin(), site.bytes.begin() + site.size,
+                                  reinterpret_cast<const unsigned char*>(image.data() + site.offset)),
+             "prepared control-flow source bytes do not match ELF");
+        const uint64_t cf_end = site.address + site.size;
+        for (const auto& [tls_begin, tls_end] : ranges) {
+            Need(cf_end <= tls_begin || tls_end <= site.address,
+                 "prepared control-flow site overlaps a prepared TLS site");
+        }
+        winand::runtime::PreparedControlFlowRecord record{};
+        record.address = site.address;
+        record.kind = static_cast<uint8_t>(entry.kind);
+        record.instruction_size = site.size;
+        record.flags = entry.flags;
+        std::copy(site.bytes.begin(), site.bytes.begin() + site.size, record.original.begin());
+        cf_records.push_back(record);
+        previous_cf_end = cf_end;
+    }
+
+    const std::size_t tls_payload_size = records.size() * sizeof(TlsRecord);
+    const std::size_t cf_payload_size =
+        cf_records.size() * sizeof(winand::runtime::PreparedControlFlowRecord);
+    std::vector<char> payload(tls_payload_size + cf_payload_size);
+    if (tls_payload_size) std::memcpy(payload.data(), records.data(), tls_payload_size);
+    if (cf_payload_size)
+        std::memcpy(payload.data() + tls_payload_size, cf_records.data(), cf_payload_size);
     const auto source_hash=Sha256Bytes(image), translated_hash=Sha256Bytes(translated), payload_hash=Sha256Bytes(payload);
     std::vector<char> output;
-    output.insert(output.end(),{'W','A','T','L','S','0','0','5'});
-    const uint32_t count=static_cast<uint32_t>(records.size()), syscalls=0;
-    output.insert(output.end(),reinterpret_cast<const char*>(&count),reinterpret_cast<const char*>(&count)+4);
-    output.insert(output.end(),reinterpret_cast<const char*>(&syscalls),reinterpret_cast<const char*>(&syscalls)+4);
+    const uint32_t count = static_cast<uint32_t>(records.size());
+    const uint32_t syscalls = 0;
+    if (cf_records.empty()) {
+        output.reserve(winand::runtime::Watls005Traits::kHeaderSize + payload.size());
+        winand::runtime::Watls005Traits::Magic::AppendTo(output);
+        winand::runtime::AppendLittleEndian(output, count);
+        winand::runtime::AppendLittleEndian(output, syscalls);
+    } else {
+        output.reserve(winand::runtime::Watls006Traits::kHeaderSize + payload.size());
+        winand::runtime::Watls006Traits::Magic::AppendTo(output);
+        winand::runtime::AppendLittleEndian(output, count);
+        winand::runtime::AppendLittleEndian(output, syscalls);
+        winand::runtime::AppendLittleEndian(output, static_cast<uint32_t>(cf_records.size()));
+        winand::runtime::AppendLittleEndian(output, uint32_t{0});
+    }
     for (const auto* hash : {&source_hash,&translated_hash,&payload_hash})
         output.insert(output.end(),reinterpret_cast<const char*>(hash->data()),reinterpret_cast<const char*>(hash->data()+hash->size()));
     output.insert(output.end(),payload.begin(),payload.end());
@@ -614,14 +682,14 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder, const fs::path
     WriteAtomic(snapshot,decoder_image);
     const bool boot_oat = elf.extension() == L".oat";
     const bool oat_elf = elf.extension() == L".odex" || boot_oat;
-    std::pair<std::vector<Site>, std::vector<Site>> analysis;
+    AnalysisResult analysis;
     std::vector<Site> oat_fs_sites;
     std::string output;
     if (oat_elf) {
         SiteMap syscalls, fs_map;
         syscalls.reserve(1024);
         fs_map.reserve(1024);
-        analysis.first.reserve(65536);
+        analysis.gs.reserve(65536);
         oat_fs_sites.reserve(1024);
         Need(!oatdump.empty(), "Android OAT planning requires method-bounded oatdump output");
         std::ifstream dump(oatdump, std::ios::binary);
@@ -651,13 +719,14 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder, const fs::path
                     address >= ranges[range_index].second) return;
                 AnalyzeDecodedLine(line, image, segments, decoder, snapshot, fs_map, syscalls,
                                    &ranges,
-                                   &analysis.first);
+                                   &analysis.gs,
+                                   &analysis.control_flow);
                 AnalyzeFsDecodedLine(line, image, segments, fs_map, &oat_fs_sites);
             });
-        analysis.second.reserve(syscalls.size());
-        for (auto& [_, site] : syscalls) analysis.second.push_back(std::move(site));
-        std::ranges::sort(analysis.second, {}, &Site::address);
-        std::ranges::sort(analysis.first, {}, &Site::address);
+        analysis.syscalls.reserve(syscalls.size());
+        for (auto& [_, site] : syscalls) analysis.syscalls.push_back(std::move(site));
+        std::ranges::sort(analysis.syscalls, {}, &Site::address);
+        std::ranges::sort(analysis.gs, {}, &Site::address);
         std::ranges::sort(oat_fs_sites, {}, &Site::address);
     } else {
         output = Run(decoder, {L"-d", snapshot.wstring()}, {},
@@ -665,14 +734,14 @@ static void PrepareAot(const fs::path& elf, std::wstring decoder, const fs::path
         analysis = Analyze(output, image, segments, decoder, snapshot,
                            elf.filename()==L"libart.so");
     }
-    auto& gs_sites = analysis.first;
-    [[maybe_unused]] auto& unused_syscalls = analysis.second;
+    auto& gs_sites = analysis.gs;
+    [[maybe_unused]] auto& unused_syscalls = analysis.syscalls;
     auto fs_sites = oat_elf ? std::move(oat_fs_sites) : AnalyzeFs(output,image,segments);
     if (oat_elf) std::cerr << "ART OAT TLS candidates: " << gs_sites.size() + fs_sites.size() << '\n';
     const auto syscall_result=winand::cli::PrepareApkSyscalls(image,{});
     const std::span<const char> translated=syscall_result.executable.empty() ?
         std::span<const char>(image) : std::span<const char>(syscall_result.executable);
-    const auto tls=PackAotTls(image,gs_sites,fs_sites,translated);
+    const auto tls=PackAotTls(image,gs_sites,fs_sites,translated,analysis.control_flow);
     const fs::path syscalls_path=elf.wstring()+L".winand-syscalls.bin";
     const fs::path syscall_image=elf.wstring()+L".winand-syscalls.elf";
     const fs::path tls_path=elf.wstring()+L".winand-tls.bin";
@@ -1101,7 +1170,8 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
                                const std::wstring& decoder, const fs::path& snapshot,
                                SiteMap& gs, SiteMap& syscalls,
                                const winand::cli::ElfFunctionRanges* code_ranges,
-                               std::vector<Site>* sequential_sites) {
+                               std::vector<Site>* sequential_sites,
+                               std::vector<ControlFlowSite>* control_flow_sites) {
     const bool segment_base_candidate = HasSegmentBaseMnemonic(line);
     const bool software_interrupt_candidate =
         winand::guest::ContainsGuestSoftwareInterruptMnemonic(line);
@@ -1165,10 +1235,12 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
         syscall = semantics.kind == winand::guest::GuestInstructionKind::syscall;
         Need(decoded[0].is_syscall == syscall,
              "LLVM syscall text does not match shared WUGE instruction semantics");
+        const bool control_flow =
+            semantics.kind == winand::guest::GuestInstructionKind::control_flow;
         const bool segment_base = decoded[0].is_segment_base_instruction;
         const bool gs_memory_access = std::ranges::any_of(decoded[0].segment_accesses,
             [](const auto& access) { return access.segment == winand::guest::SegmentRegister::gs; });
-        if (!syscall && !gs_memory_access && !segment_base) return;
+        if (!syscall && !control_flow && !gs_memory_access && !segment_base) return;
         std::optional<uint64_t> fileoff;
         for (const auto &s : segments)
             if (address >= s.begin && address <= s.end && code.size() <= s.end - address) {
@@ -1191,6 +1263,42 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
             }
         Need(fileoff.has_value(), "decoded instruction outside executable ELF");
         Site site = MakeSite(address, *fileoff, code, std::move(instruction));
+        if (control_flow) {
+            uint8_t flags = 0;
+            for (const auto& access : decoded[0].segment_accesses) {
+                if (access.segment == winand::guest::SegmentRegister::fs)
+                    flags |= winand::runtime::PreparedControlFlowSite::kFsOverrideFlag;
+                else if (access.segment == winand::guest::SegmentRegister::gs)
+                    flags |= winand::runtime::PreparedControlFlowSite::kGsOverrideFlag;
+            }
+            if (decoded[0].indirect_control_flow_operand &&
+                decoded[0].indirect_control_flow_operand->segment_override) {
+                const auto seg = *decoded[0].indirect_control_flow_operand->segment_override;
+                flags |= seg == winand::guest::SegmentRegister::fs
+                    ? winand::runtime::PreparedControlFlowSite::kFsOverrideFlag
+                    : winand::runtime::PreparedControlFlowSite::kGsOverrideFlag;
+            }
+            Need(flags != winand::runtime::PreparedControlFlowSite::kAllowedFlagsMask,
+                 "conflicting FS/GS overrides on prepared control-flow instruction");
+            Need(control_flow_sites != nullptr,
+                 "prepared control-flow site output is unavailable");
+            winand::runtime::PreparedControlFlowKind cf_kind{};
+            switch (semantics.control_flow) {
+                case winand::guest::GuestControlFlowKind::call:
+                    cf_kind = winand::runtime::PreparedControlFlowKind::call;
+                    break;
+                case winand::guest::GuestControlFlowKind::indirect_jump:
+                    cf_kind = winand::runtime::PreparedControlFlowKind::indirect_jump;
+                    break;
+                case winand::guest::GuestControlFlowKind::return_from_call:
+                    cf_kind = winand::runtime::PreparedControlFlowKind::return_from_call;
+                    break;
+                default:
+                    throw std::runtime_error("unsupported prepared control-flow kind");
+            }
+            control_flow_sites->push_back({std::move(site), cf_kind, flags});
+            return;
+        }
         if (sequential_sites && !syscall) {
             if (!sequential_sites->empty() && sequential_sites->back().address >= address) {
                 Need(sequential_sites->back().address == address &&
@@ -1315,11 +1423,12 @@ static bool NeedsSoftwareInterruptFunctionRanges(std::string_view text) noexcept
     return false;
 }
 
-static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view text, std::span<const char> image,
-                                                               const std::vector<Segment> &segments,
-                                                               const std::wstring &decoder, const fs::path &snapshot,
-                                                               bool recover_nterp) {
+static AnalysisResult Analyze(std::string_view text, std::span<const char> image,
+                              const std::vector<Segment> &segments,
+                              const std::wstring &decoder, const fs::path &snapshot,
+                              bool recover_nterp) {
     SiteMap gs, syscalls;
+    std::vector<ControlFlowSite> control_flow;
     winand::cli::ElfFunctionRanges code_ranges;
     if (NeedsSoftwareInterruptFunctionRanges(text))
         code_ranges = winand::cli::ReadElfFunctionRanges(decoder, snapshot);
@@ -1329,7 +1438,7 @@ static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view 
         const auto line = text.substr(pos, e == text.npos ? text.size() - pos : e - pos);
         pos = e == text.npos ? text.size() : e + 1;
         AnalyzeDecodedLine(line, image, segments, decoder, snapshot, gs, syscalls,
-            code_ranges.empty() ? nullptr : &code_ranges);
+            code_ranges.empty() ? nullptr : &code_ranges, nullptr, &control_flow);
     }
 
     // Recover GS loads whose prefix bytes are swallowed into a neighboring
@@ -1386,7 +1495,8 @@ static std::pair<std::vector<Site>, std::vector<Site>> Analyze(std::string_view 
         }
     }
     }
-    return FinishAnalysis(std::move(gs), std::move(syscalls));
+    auto finished = FinishAnalysis(std::move(gs), std::move(syscalls));
+    return {std::move(finished.first), std::move(finished.second), std::move(control_flow)};
 }
 
 static void WriteAtomic(const fs::path &destination, std::span<const char> bytes) {

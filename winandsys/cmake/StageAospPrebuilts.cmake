@@ -546,7 +546,7 @@ rule prepare
         cmake_host_system_information(RESULT cores QUERY NUMBER_OF_LOGICAL_CORES)
         cmake_host_system_information(RESULT available_ram QUERY AVAILABLE_PHYSICAL_MEMORY)
         # Reserve 2 GiB for the host and budget 3 GiB per decoder.
-        math(EXPR workers "${cores} / 2")
+        math(EXPR workers "${cores}")
         math(EXPR memory_workers "(${available_ram} - 2048) / 3072")
         if(memory_workers LESS workers)
             set(workers "${memory_workers}")
