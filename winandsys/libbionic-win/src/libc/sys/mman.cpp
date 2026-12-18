@@ -1631,7 +1631,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code(
             if (!site.instruction_length || site.instruction_length > 15 ||
                 site.instruction_offset >= source_size ||
                 site.instruction_length > source_size - site.instruction_offset ||
-                (site.kind != 1 && site.kind != 3) ||
+                (site.kind != 1 && site.kind != 2 && site.kind != 3) ||
                 !std::binary_search(instruction_entries,
                     instruction_entries + instruction_entry_count,
                     site.instruction_offset) ||

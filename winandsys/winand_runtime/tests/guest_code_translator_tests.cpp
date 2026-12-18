@@ -2204,13 +2204,18 @@ void published_indirect_jump_transfers_lease_across_generations() {
 }
 
 void static_guest_callback_uses_scoped_generation_dispatch() {
-    constexpr size_t code_size = 7;
+    constexpr size_t code_size = 19;
     auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     require(guest != nullptr);
-    constexpr std::array<uint8_t, code_size> code{
+    std::array<uint8_t, code_size> code{
+        0x48, 0xb8,             // movabs rax, guest_entry + 12
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0xff, 0xe0,             // jmp rax
         0xc7, 0x07, 42, 0, 0, 0, // mov dword ptr [rdi], 42
         0xc3};
+    const uint64_t target = reinterpret_cast<uintptr_t>(guest) + 12;
+    std::memcpy(code.data() + 2, &target, sizeof(target));
     std::memcpy(guest, code.data(), code.size());
     std::array<uint8_t, code_size> authoritative_source{};
     std::copy_n(guest, code_size, authoritative_source.begin());
