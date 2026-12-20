@@ -1330,6 +1330,153 @@ void wuge_exec_generation_tracks_executable_mappings() {
     // `code` was consumed by the mremap sequence above.
 }
 
+void wuge_mremap_shrink_retires_removed_published_tail() {
+    constexpr size_t page_size = 4096;
+    constexpr size_t mapping_size = page_size * 2;
+    auto* code = static_cast<unsigned char*>(mmap(nullptr, mapping_size,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(code != MAP_FAILED && code != nullptr);
+    std::memset(code, 0x90, mapping_size);
+
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+    require(mprotect(code, page_size, PROT_READ | PROT_EXEC) == 0);
+    require(mprotect(code + page_size, page_size, PROT_READ | PROT_EXEC) == 0);
+    winand_guest_code_identity prefix_identity{};
+    winand_guest_code_identity tail_identity{};
+    require(winand_guest_jit_query(code, page_size, &prefix_identity) == 0);
+    require(winand_guest_jit_query(code + page_size, page_size, &tail_identity) == 0);
+    require(prefix_identity.object_id == tail_identity.object_id &&
+        prefix_identity.backing_offset + page_size == tail_identity.backing_offset);
+    winand_guest_code_lease prefix_lease{};
+    winand_guest_code_lease tail_lease{};
+    require(winand_guest_jit_acquire(code, 16, &prefix_identity, &prefix_lease) == 0);
+    require(winand_guest_jit_acquire(code + page_size, 16, &tail_identity, &tail_lease) == 0);
+    auto* const prefix_shadow = winand_guest_jit_lease_entry(&prefix_lease, code);
+    auto* const tail_shadow = winand_guest_jit_lease_entry(&tail_lease, code + page_size);
+    require(prefix_shadow != nullptr && tail_shadow != nullptr);
+    winand_guest_jit_release(&prefix_lease);
+    winand_guest_jit_release(&tail_lease);
+
+    require(mremap(code, mapping_size, page_size, 0) == code);
+    require(winand_guest_shadow_location_for_pc(reinterpret_cast<uintptr_t>(prefix_shadow),
+        nullptr, nullptr, nullptr, nullptr, nullptr));
+    require(!winand_guest_shadow_location_for_pc(reinterpret_cast<uintptr_t>(tail_shadow),
+        nullptr, nullptr, nullptr, nullptr, nullptr));
+    require(winand_guest_jit_query(code, page_size, &prefix_identity) == 0);
+    require(winand_guest_jit_query(code + page_size, 1, &tail_identity) == -1);
+
+    // The removed tail's sealed-page record must be detached, while the
+    // surviving prefix remains sealed until its own publication is retired.
+    require(mprotect(code, page_size, PROT_READ | PROT_WRITE) == 0);
+    require(!winand_guest_shadow_location_for_pc(reinterpret_cast<uintptr_t>(prefix_shadow),
+        nullptr, nullptr, nullptr, nullptr, nullptr));
+    require(munmap(code, page_size) == 0);
+    winand_guest_jit_set_translator(nullptr);
+}
+
+void wuge_partial_munmap_retires_exact_shared_backing_range() {
+    constexpr size_t page_size = 4096;
+    constexpr size_t mapping_size = page_size * 2;
+    const int fd = memfd_create("wuge-unmap-retirement", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, static_cast<int64_t>(mapping_size)) == 0);
+    auto* writable = static_cast<unsigned char*>(mmap(nullptr, mapping_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<unsigned char*>(mmap(nullptr, mapping_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    auto* executable_alias = static_cast<unsigned char*>(mmap(nullptr, mapping_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && executable != MAP_FAILED &&
+        executable_alias != MAP_FAILED);
+    std::memset(writable, 0x90, mapping_size);
+
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+    require(winand_guest_jit_publish(executable, page_size) != 0);
+    require(winand_guest_jit_publish(executable + page_size, page_size) != 0);
+    winand_guest_code_identity identity{};
+    winand_guest_code_identity tail_identity{};
+    require(winand_guest_jit_query(executable_alias, page_size, &identity) == 0);
+    require(winand_guest_jit_query(executable_alias + page_size, page_size, &tail_identity) == 0);
+    winand_guest_code_lease first_lease{};
+    winand_guest_code_lease second_lease{};
+    require(winand_guest_jit_acquire(executable_alias, 16, &identity, &first_lease) == 0);
+    require(winand_guest_jit_acquire(executable_alias + page_size, 16,
+        &tail_identity, &second_lease) == 0);
+    auto* const first_shadow = winand_guest_jit_lease_entry(&first_lease, executable_alias);
+    auto* const second_shadow = winand_guest_jit_lease_entry(
+        &second_lease, executable_alias + page_size);
+    require(first_shadow != nullptr && second_shadow != nullptr);
+    winand_guest_jit_release(&first_lease);
+    winand_guest_jit_release(&second_lease);
+
+    // A full unmap of one executable alias retires both backing intervals,
+    // even though another executable alias still maps the same memfd.
+    require(munmap(executable, mapping_size) == 0);
+    require(winand_guest_jit_query(executable_alias, page_size, &identity) == -1);
+    require(winand_guest_jit_query(executable_alias + page_size, page_size, &identity) == -1);
+    require(!winand_guest_shadow_location_for_pc(reinterpret_cast<uintptr_t>(first_shadow),
+        nullptr, nullptr, nullptr, nullptr, nullptr));
+    require(!winand_guest_shadow_location_for_pc(reinterpret_cast<uintptr_t>(second_shadow),
+        nullptr, nullptr, nullptr, nullptr, nullptr));
+    MEMORY_BASIC_INFORMATION first_page{};
+    MEMORY_BASIC_INFORMATION second_page{};
+    require(VirtualQuery(writable, &first_page, sizeof(first_page)) != 0 &&
+        first_page.Protect == PAGE_READWRITE);
+    require(VirtualQuery(writable + page_size, &second_page, sizeof(second_page)) != 0 &&
+        second_page.Protect == PAGE_READWRITE);
+
+    require(munmap(executable_alias, mapping_size) == 0 &&
+        munmap(writable, mapping_size) == 0 && close(fd) == 0);
+
+    // Anonymous mappings support prefix and suffix unmaps. The surviving
+    // published portion remains resolvable while the removed portion does not.
+    auto* prefix_case = static_cast<unsigned char*>(mmap(nullptr, mapping_size,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(prefix_case != MAP_FAILED && prefix_case != nullptr);
+    std::memset(prefix_case, 0x90, mapping_size);
+    require(mprotect(prefix_case, page_size, PROT_READ | PROT_EXEC) == 0);
+    require(mprotect(prefix_case + page_size, page_size, PROT_READ | PROT_EXEC) == 0);
+    require(winand_guest_jit_query(prefix_case, page_size, &identity) == 0);
+    winand_guest_code_identity prefix_tail_identity{};
+    require(winand_guest_jit_query(prefix_case + page_size, page_size,
+        &prefix_tail_identity) == 0);
+    winand_guest_code_lease prefix_tail_lease{};
+    require(winand_guest_jit_acquire(prefix_case + page_size, 16,
+        &prefix_tail_identity, &prefix_tail_lease) == 0);
+    auto* const prefix_tail_shadow = winand_guest_jit_lease_entry(
+        &prefix_tail_lease, prefix_case + page_size);
+    require(prefix_tail_shadow != nullptr);
+    winand_guest_jit_release(&prefix_tail_lease);
+    require(munmap(prefix_case, page_size) == 0);
+    require(winand_guest_shadow_location_for_pc(
+        reinterpret_cast<uintptr_t>(prefix_tail_shadow), nullptr, nullptr, nullptr, nullptr, nullptr));
+    require(winand_guest_jit_query(prefix_case + page_size, page_size, &identity) == 0);
+    require(munmap(prefix_case + page_size, page_size) == 0);
+
+    auto* suffix_case = static_cast<unsigned char*>(mmap(nullptr, mapping_size,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(suffix_case != MAP_FAILED && suffix_case != nullptr);
+    std::memset(suffix_case, 0x90, mapping_size);
+    require(mprotect(suffix_case, page_size, PROT_READ | PROT_EXEC) == 0);
+    require(mprotect(suffix_case + page_size, page_size, PROT_READ | PROT_EXEC) == 0);
+    require(winand_guest_jit_query(suffix_case, page_size, &identity) == 0);
+    winand_guest_code_identity suffix_tail_identity{};
+    require(winand_guest_jit_query(suffix_case + page_size, page_size,
+        &suffix_tail_identity) == 0);
+    winand_guest_code_lease suffix_tail_lease{};
+    require(winand_guest_jit_acquire(suffix_case + page_size, 16,
+        &suffix_tail_identity, &suffix_tail_lease) == 0);
+    auto* const suffix_tail_shadow = winand_guest_jit_lease_entry(
+        &suffix_tail_lease, suffix_case + page_size);
+    require(suffix_tail_shadow != nullptr);
+    winand_guest_jit_release(&suffix_tail_lease);
+    require(munmap(suffix_case + page_size, page_size) == 0);
+    require(!winand_guest_shadow_location_for_pc(
+        reinterpret_cast<uintptr_t>(suffix_tail_shadow), nullptr, nullptr, nullptr, nullptr, nullptr));
+    require(winand_guest_jit_query(suffix_case, page_size, &identity) == 0);
+    require(munmap(suffix_case, page_size) == 0);
+    winand_guest_jit_set_translator(nullptr);
+}
+
 void wuge_fixed_mapping_transition_advances_generation() {
     constexpr size_t length = 4096;
     void* reservation = mmap(nullptr, length, PROT_NONE,
@@ -3024,6 +3171,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--wuge-jit-identity") {
         wuge_gate_rejects_entry_after_retirement();
         wuge_fixed_mapping_transition_advances_generation();
+        wuge_mremap_shrink_retires_removed_published_tail();
+        wuge_partial_munmap_retires_exact_shared_backing_range();
         wuge_jit_publication_requires_a_translator();
         wuge_jit_publication_seals_partial_boundary_pages();
         wuge_jit_publication_invalidates_executable_aliases();
@@ -3076,6 +3225,8 @@ int main(int argc, char** argv) {
     wuge_exec_generation_tracks_executable_mappings();
     wuge_gate_rejects_entry_after_retirement();
     wuge_fixed_mapping_transition_advances_generation();
+    wuge_mremap_shrink_retires_removed_published_tail();
+    wuge_partial_munmap_retires_exact_shared_backing_range();
     wuge_jit_publication_requires_a_translator();
     wuge_jit_publication_seals_partial_boundary_pages();
     wuge_jit_publication_invalidates_executable_aliases();
