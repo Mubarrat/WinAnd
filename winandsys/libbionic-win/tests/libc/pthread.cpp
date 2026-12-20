@@ -2176,6 +2176,28 @@ void wuge_static_image_code_uses_generation_leases() {
     require(winand_register_guest_image_code_range(guest, guest, code_size) == 0);
     require(winand_register_guest_image_code_range(
         guest, guest + second_offset, code_size) == 0);
+    constexpr size_t mutated_offset = 2 * code_size;
+    const winand_guest_pc_map_entry pc_map{0, code_size, 0, code_size, 1, 0};
+    const size_t instruction_entries[] = {0, 5};
+    std::memcpy(guest + mutated_offset, first_code, sizeof(first_code));
+    require(winand_register_guest_image_code_range(
+        guest, guest + mutated_offset, code_size) == 0);
+
+    // Registration captures the authoritative source bytes. A later host-side
+    // mutation must make publication fail even if the caller supplies a shadow
+    // translated from the modified bytes.
+    require(VirtualProtect(guest, 4096, PAGE_EXECUTE_READWRITE, &previous) != 0);
+    guest[mutated_offset + 1] ^= 1;
+    require(VirtualProtect(guest, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    auto* mutated_shadow = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(mutated_shadow != nullptr);
+    std::memcpy(mutated_shadow, guest + mutated_offset, code_size);
+    require(VirtualProtect(mutated_shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    require(winand_guest_jit_publish_image_code(guest + mutated_offset, code_size,
+        mutated_shadow, 4096, code_size, &pc_map, 1,
+        instruction_entries, 2, nullptr, 0) == -1);
+    require(VirtualFree(mutated_shadow, 0, MEM_RELEASE) != 0);
 
     auto* first_shadow = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -2186,14 +2208,25 @@ void wuge_static_image_code_uses_generation_leases() {
     std::memcpy(second_shadow, second_code, sizeof(second_code));
     require(VirtualProtect(first_shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
     require(VirtualProtect(second_shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
-    const winand_guest_pc_map_entry pc_map{0, code_size, 0, code_size, 1, 0};
-    const size_t instruction_entries[] = {0, 5};
     require(winand_guest_jit_publish_image_code(guest, code_size,
         first_shadow, 4096, code_size, &pc_map, 1,
         instruction_entries, 2, nullptr, 0) == 0);
     require(winand_guest_jit_publish_image_code(guest + second_offset, code_size,
         second_shadow, 4096, code_size, &pc_map, 1,
         instruction_entries, 2, nullptr, 0) == 0);
+
+    // Re-publishing an already-owned source range with a different shadow is
+    // not an idempotent success: the existing source-to-shadow association
+    // must remain unique.
+    auto* duplicate_shadow = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(duplicate_shadow != nullptr);
+    std::memcpy(duplicate_shadow, first_code, sizeof(first_code));
+    require(VirtualProtect(duplicate_shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    require(winand_guest_jit_publish_image_code(guest, code_size,
+        duplicate_shadow, 4096, code_size, &pc_map, 1,
+        instruction_entries, 2, nullptr, 0) == -1);
+    require(VirtualFree(duplicate_shadow, 0, MEM_RELEASE) != 0);
 
     auto* first_entry = winand_guest_jit_call_begin(guest);
     require(first_entry != nullptr);

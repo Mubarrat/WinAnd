@@ -219,6 +219,9 @@ struct StaticImageCodeRange {
     uintptr_t begin;
     uintptr_t end;
     uint64_t backing_begin;
+    // Immutable registration-time source snapshot. Static shadows may only
+    // publish while the guest image still matches this authoritative source.
+    std::vector<unsigned char> source_bytes;
 };
 
 struct StaticGuestImage {
@@ -1539,11 +1542,20 @@ int winand_register_guest_image_code_range(const void* image_base,
             return -1;
         }
         const auto end = begin + code_size;
+        if (!currently_immutable_readable(begin, code_size)) {
+            std::fprintf(stderr,
+                "[WinAnd WUGE] static code range %p+%zu is not immutable readable memory\n",
+                guest_entry, code_size);
+            return -1;
+        }
         const auto duplicate = std::ranges::find_if(image->second.code_ranges,
             [begin, end](const StaticImageCodeRange& range) {
                 return range.begin == begin && range.end == end;
             });
-        if (duplicate != image->second.code_ranges.end()) return 0;
+        if (duplicate != image->second.code_ranges.end())
+            return duplicate->source_bytes.size() == code_size &&
+                std::memcmp(duplicate->source_bytes.data(), guest_entry, code_size) == 0
+                ? 0 : -1;
         const auto overlapping = std::ranges::find_if(image->second.code_ranges,
             [begin, end](const StaticImageCodeRange& range) {
                 return range.begin < end && begin < range.end;
@@ -1556,8 +1568,13 @@ int winand_register_guest_image_code_range(const void* image_base,
                 static_cast<unsigned long long>(overlapping->end));
             return -1;
         }
-        image->second.code_ranges.push_back({begin, end,
-            static_cast<uint64_t>(begin - base)});
+        StaticImageCodeRange code_range{};
+        code_range.begin = begin;
+        code_range.end = end;
+        code_range.backing_begin = static_cast<uint64_t>(begin - base);
+        code_range.source_bytes.resize(code_size);
+        std::memcpy(code_range.source_bytes.data(), guest_entry, code_size);
+        image->second.code_ranges.push_back(std::move(code_range));
         return 0;
     } catch (const std::bad_alloc&) {
         return -1;
@@ -1652,8 +1669,12 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
             instruction_entries[0] != 0)
             return -1;
         for (size_t index = 0; index < instruction_entry_count; ++index) {
+            size_t mapped_offset = 0;
             if (instruction_entries[index] >= source_size ||
-                (index && instruction_entries[index - 1] >= instruction_entries[index]))
+                (index && instruction_entries[index - 1] >= instruction_entries[index]) ||
+                !map_guest_offset_to_shadow(copied_pc_map,
+                    instruction_entries[index], mapped_offset) ||
+                mapped_offset >= translated_size)
                 return -1;
         }
 
@@ -1715,7 +1736,11 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
             [guest_begin, source_size](const StaticImageCodeRange& range) {
                 return range.begin == guest_begin && range.end - range.begin == source_size;
             });
-        if (code_range == image->second.code_ranges.end()) return -1;
+        if (code_range == image->second.code_ranges.end() ||
+            code_range->source_bytes.size() != source_size ||
+            shadow->source_bytes != code_range->source_bytes ||
+            std::memcmp(code_range->source_bytes.data(), guest_entry, source_size) != 0)
+            return -1;
 
         auto& ranges = published_code_ranges[image->second.object_id];
         const auto existing = std::ranges::find_if(ranges,
@@ -1723,7 +1748,15 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
                 return range.begin == code_range->backing_begin &&
                     range.end == code_range->backing_begin + source_size;
             });
-        if (existing != ranges.end()) return 1;
+        if (existing != ranges.end()) {
+            // A duplicate request is idempotent only for the exact already
+            // published shadow and generation. Silently accepting a second
+            // shadow for the same source range would make publication order
+            // observable and could discard the caller's translated image.
+            return existing->shadow && existing->shadow->address == shadow_address &&
+                existing->generation == image->second.generation &&
+                existing->shadow->source_bytes == code_range->source_bytes ? 1 : -1;
+        }
         if (published_ranges_overlap(ranges, code_range->backing_begin,
                 code_range->backing_begin + source_size))
             return -1;

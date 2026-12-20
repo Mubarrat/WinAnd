@@ -606,11 +606,19 @@ allowed to proceed; a host-side writer encountering a concurrent retirement
 waits for that transaction to finish and then revalidates the mapping. File
 writes and truncation continue to invalidate mapped code before mutation.
 
+Static image code-range registration now retains an immutable registration-time
+byte snapshot. Static publication requires the submitted shadow source and the
+current image bytes to match that snapshot; a source mutation between
+registration and publication is rejected. This closes a gap in the static
+publication admission check, but it does not undo preparation-time writes made
+by the ELF loader before code-range registration.
+
 The Phase 3 regressions cover a single publication spanning multiple pages,
-partial invalidation, per-page alias protection restoration, and a host-side
-write fault that must wait for an overlapping retirement transaction. The
-Windows build and CTest suite must still be run on the supported Windows
-toolchain before these additions count as verified conformance.
+partial invalidation, per-page alias protection restoration, a host-side write
+fault that must wait for an overlapping retirement transaction, and static
+source mutation after code-range registration. The Windows build and CTest
+suite must still be run on the supported Windows toolchain before these
+additions count as verified conformance.
 
 ### Phase 4 — atomic publication transaction
 
@@ -629,13 +637,17 @@ executable allocation.
 
 The static publication regression now publishes two adjacent source ranges
 from one image and executes both independently, checking that each entry
-resolves to its own shadow generation. Direct branch targets are validated
-against decoded instruction boundaries before translation. Publication
-failures remain fail-closed, and a shadow is activated only after its registry
-and control-flow metadata are staged.
+resolves to its own shadow generation. Re-publication of an existing source
+range is idempotent only when it names the exact already-published shadow and
+generation; a different shadow for the same range is rejected. Every declared
+instruction entry must map into the translated PC map. Direct branch targets
+are validated against decoded instruction boundaries before translation.
+Publication failures remain fail-closed, and a shadow is activated only after
+its registry and control-flow metadata are staged.
 
-These changes are not yet built or runtime-tested. They do not establish 100%
-WUGE-008 conformance. The producer-facing
+These changes are not yet built or runtime-tested. The new static source-snapshot,
+duplicate-publication, and instruction-entry checks therefore remain
+unverified. They do not establish 100% WUGE-008 conformance. The producer-facing
 instruction-reachability contract is not yet proven for every code producer;
 ART JIT remains rejected; runtime-specific metadata is not attached by every
 adapter; and deterministic failure injection at each transaction boundary is
