@@ -79,6 +79,11 @@ BIONIC_API void winand_guest_jit_release(winand_guest_code_lease* lease);
 // the acquiring thread. Failure returns nullptr without entering guest code.
 BIONIC_API void* winand_guest_jit_call_begin(const void* guest_entry);
 BIONIC_API void winand_guest_jit_call_end(void);
+// Return the current thread's nested dispatcher depth. Exception boundaries
+// capture this before entering guest code and use cleanup_to_depth so a fault
+// releases only frames created inside that boundary, not its caller's lease.
+BIONIC_API size_t winand_guest_jit_call_depth(void);
+BIONIC_API void winand_guest_jit_cleanup_to_depth(size_t depth);
 // Guest CALL/RET dispatch protocol. The guest return PC is recorded separately
 // from the host shadow address so guest stack contents remain guest-visible.
 // guest_return resolves it in the still-leased caller generation, then drops

@@ -4280,12 +4280,28 @@ extern "C" BIONIC_API void winand_guest_jit_call_end(void) {
     delete execution;
 }
 
-extern "C" BIONIC_API void winand_guest_jit_cleanup_thread(void) {
-    while (active_guest_call_execution) {
+extern "C" BIONIC_API size_t winand_guest_jit_call_depth(void) {
+    size_t depth = 0;
+    for (auto* execution = active_guest_call_execution; execution;
+         execution = execution->previous) {
+        if (depth == SIZE_MAX) return SIZE_MAX;
+        ++depth;
+    }
+    return depth;
+}
+
+extern "C" BIONIC_API void winand_guest_jit_cleanup_to_depth(size_t depth) {
+    size_t current = winand_guest_jit_call_depth();
+    while (current > depth) {
         auto* const previous = active_guest_call_execution;
         winand_guest_jit_call_end();
         if (active_guest_call_execution == previous) break;
+        --current;
     }
+}
+
+extern "C" BIONIC_API void winand_guest_jit_cleanup_thread(void) {
+    winand_guest_jit_cleanup_to_depth(0);
 }
 
 extern "C" BIONIC_API bool winand_guest_jit_active_shadow_location(

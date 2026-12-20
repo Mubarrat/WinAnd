@@ -10,6 +10,7 @@
 #include <new>
 #include "libc/unistd.h"
 #include "libc/errno.h"
+#include "libc/guest_code_identity.h"
 
 bool winand_is_guest_code(uintptr_t pc) noexcept;
 using StackCallback = void (BIONIC_CALL *)(void*);
@@ -72,17 +73,52 @@ struct SignalCall {
     const bionic_sigaction& action;
     bionic_siginfo_t& info;
     bionic_ucontext_t* context;
+    bool succeeded = true;
 };
 
 void BIONIC_CALL invoke_signal(void* argument) {
-    const auto& call = *static_cast<SignalCall*>(argument);
+    auto& call = *static_cast<SignalCall*>(argument);
+    const auto handler = (call.action.sa_flags & BIONIC_SA_SIGINFO)
+        ? reinterpret_cast<const void*>(call.action.sa_sigaction)
+        : reinterpret_cast<const void*>(call.action.sa_handler);
+
+    // Signal actions may be supplied by native host-side tests/adapters, but a
+    // handler whose address belongs to the Android guest must never be called
+    // at its source address. Resolve it through the generation gate and retain
+    // the lease for the complete callback, including nested guest calls.
+    if (winand_is_guest_code(reinterpret_cast<uintptr_t>(handler))) {
+        const size_t caller_depth = winand_guest_jit_call_depth();
+        auto* const shadow = winand_guest_jit_call_begin(handler);
+        if (!shadow) {
+            call.succeeded = false;
+            return;
+        }
+        __try {
+            if (call.action.sa_flags & BIONIC_SA_SIGINFO)
+                reinterpret_cast<void (BIONIC_CALL *)(int, bionic_siginfo_t*, void*)>(shadow)(
+                    call.signal, &call.info, call.context);
+            else
+                reinterpret_cast<void (BIONIC_CALL *)(int)>(shadow)(call.signal);
+            winand_guest_jit_call_end();
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            // SEH does not run ordinary C++ scope guards. A guest signal
+            // handler that faults cannot leave its nested generation leases
+            // pinned on this Bionic thread.
+            winand_guest_jit_cleanup_to_depth(caller_depth);
+            call.succeeded = false;
+        }
+        return;
+    }
+
+    // Host callbacks are retained for the native runtime boundary. This path
+    // is not used for addresses classified as guest executable code.
     if (call.action.sa_flags & BIONIC_SA_SIGINFO)
         call.action.sa_sigaction(call.signal, &call.info, call.context);
     else
         call.action.sa_handler(call.signal);
 }
 
-void call_action(int signal, const bionic_sigaction& action, bionic_siginfo_t& info,
+bool call_action(int signal, const bionic_sigaction& action, bionic_siginfo_t& info,
                  bionic_ucontext_t* context) {
     const auto before = blocked;
     blocked |= action.sa_mask;
@@ -98,6 +134,7 @@ void call_action(int signal, const bionic_sigaction& action, bionic_siginfo_t& i
         invoke_signal(&call);
     }
     blocked = (context ? context->uc_sigmask : before) & ~unblockable;
+    return call.succeeded;
 }
 
 void fill_software_info(int signal, bionic_siginfo_t& info) {
@@ -146,7 +183,10 @@ int deliver_software_signal(bionic_siginfo_t info) {
         }
         if (static_cast<unsigned>(action.sa_flags) & BIONIC_SA_RESETHAND) actions[signal] = {};
     }
-    call_action(signal, action, info, nullptr);
+    if (!call_action(signal, action, info, nullptr)) {
+        errno = 14; // EFAULT: guest signal handler could not be dispatched safely.
+        return -1;
+    }
     return 0;
 }
 
@@ -239,8 +279,9 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     }
 
     handling = true;
-    call_action(signal, action, info, &guest);
+    const bool handler_succeeded = call_action(signal, action, info, &guest);
     handling = false;
+    if (!handler_succeeded) return EXCEPTION_CONTINUE_SEARCH;
 
     // An unchanged guest PC means resume the precise translated instruction
     // that faulted. Redirecting to an arbitrary guest PC requires the WUGE

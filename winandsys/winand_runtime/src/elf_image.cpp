@@ -170,6 +170,7 @@ int capture_initializer_fault(InitializerFault* fault, const EXCEPTION_RECORD* r
 }
 
 bool run_initializer(const void* guest_initializer, InitializerFault* fault) {
+    const size_t caller_depth = winand_guest_jit_call_depth();
     // Initializer addresses come from the guest ELF image. Resolve them through
     // the same generation-aware dispatcher as every other registered static
     // ELF callback; calling the mapped guest address directly bypasses the
@@ -189,7 +190,7 @@ bool run_initializer(const void* guest_initializer, InitializerFault* fault) {
     } __except(capture_initializer_fault(fault, GetExceptionInformation()->ExceptionRecord)) {
         // SEH bypasses normal C++ scope cleanup. Retire every nested guest-call
         // lease on this thread before the loader reports the initializer fault.
-        winand_guest_jit_cleanup_thread();
+        winand_guest_jit_cleanup_to_depth(caller_depth);
         return false;
     }
 }

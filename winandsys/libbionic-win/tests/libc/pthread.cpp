@@ -1687,6 +1687,59 @@ void wuge_shadow_int3_delivers_sigtrap_and_resumes_after_instruction() {
     require(munmap(code, length) == 0);
 }
 
+volatile int guest_signal_dispatch_value = 0;
+
+void wuge_guest_signal_callback_uses_generation_dispatch() {
+    constexpr size_t length = 4096;
+    constexpr uint32_t expected = 0x6a31b72d;
+    auto* code = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(code != MAP_FAILED && code != nullptr);
+
+    // movabs rax, &guest_signal_dispatch_value
+    // mov dword ptr [rax], expected
+    // ret
+    unsigned char instructions[17]{0x48, 0xb8};
+    const auto destination = reinterpret_cast<uint64_t>(&guest_signal_dispatch_value);
+    std::memcpy(instructions + 2, &destination, sizeof(destination));
+    instructions[10] = 0xc7;
+    instructions[11] = 0x00;
+    std::memcpy(instructions + 12, &expected, sizeof(expected));
+    instructions[16] = 0xc3;
+    std::memcpy(code, instructions, sizeof(instructions));
+
+    require(winand_register_guest_jit_code_range(code, length) == 0);
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+    require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
+
+    guest_signal_dispatch_value = 0;
+    bionic_sigaction action{}, previous{};
+    action.sa_flags = BIONIC_SA_SIGINFO;
+    action.sa_sigaction = reinterpret_cast<decltype(action.sa_sigaction)>(code);
+    require(sigaction(10, &action, &previous) == 0);
+    require(bionic_raise(10) == 0);
+    require(guest_signal_dispatch_value == static_cast<int>(expected));
+
+    require(sigaction(10, &previous, nullptr) == 0);
+    require(winand_guest_jit_invalidate(code, length) != 0);
+
+    // The address remains guest-owned but its publication has been withdrawn.
+    // Signal delivery must fail rather than fall back to the source address.
+    guest_signal_dispatch_value = 0x1234;
+    bionic_sigaction unpublished_action{}, saved_action{};
+    unpublished_action.sa_flags = BIONIC_SA_SIGINFO;
+    unpublished_action.sa_sigaction = reinterpret_cast<decltype(unpublished_action.sa_sigaction)>(code);
+    require(sigaction(10, &unpublished_action, &saved_action) == 0);
+    errno = 0;
+    require(bionic_raise(10) == -1 && errno == 14);
+    require(guest_signal_dispatch_value == 0x1234);
+    require(sigaction(10, &saved_action, nullptr) == 0);
+
+    winand_unregister_guest_jit_code_range(code, length);
+    winand_guest_jit_set_translator(nullptr);
+    require(munmap(code, length) == 0);
+}
+
 void wuge_shadow_fault_reports_guest_pc_and_resumes_shadow() {
     constexpr size_t length = 4096;
     auto* code = static_cast<unsigned char*>(mmap(nullptr, length,
@@ -2426,6 +2479,8 @@ void wuge_nested_guest_calls_keep_distinct_generations_leased() {
 
     auto* first_entry = winand_guest_jit_call_begin(first.executable);
     require(first_entry != nullptr);
+    const size_t caller_depth = winand_guest_jit_call_depth();
+    require(caller_depth == 1);
     using Function = int (BIONIC_CALL *)();
     const auto first_function = reinterpret_cast<Function>(first_entry);
     require(first_function() == 11);
@@ -2433,8 +2488,18 @@ void wuge_nested_guest_calls_keep_distinct_generations_leased() {
     auto* second_entry = winand_guest_jit_call_begin(second.executable);
     require(second_entry != nullptr);
     const auto second_function = reinterpret_cast<Function>(second_entry);
+    require(winand_guest_jit_call_depth() == caller_depth + 1);
     require(second_function() == 29);
     winand_guest_jit_call_end();
+    require(winand_guest_jit_call_depth() == caller_depth);
+
+    // Exception cleanup is scoped to the nested callback boundary. It must
+    // release nested leases without dropping the still-active caller lease.
+    require(winand_guest_jit_call_begin(second.executable) != nullptr);
+    require(winand_guest_jit_call_depth() == caller_depth + 1);
+    winand_guest_jit_cleanup_to_depth(caller_depth);
+    require(winand_guest_jit_call_depth() == caller_depth);
+    require(first_function() == 11);
 
     // Re-entering the outer generation after the nested lease has ended
     // verifies that the active lease stack was restored in LIFO order.
@@ -3186,6 +3251,7 @@ int main(int argc, char** argv) {
         wuge_jit_partial_invalidation_preserves_unaffected_ranges();
         wuge_jit_execution_leases_drain_before_invalidation();
         wuge_jit_lease_lives_while_pthread_destructor_is_reachable();
+        wuge_guest_signal_callback_uses_generation_dispatch();
         wuge_shadow_fault_reports_guest_pc_and_resumes_shadow();
         wuge_shadow_int3_delivers_sigtrap_and_resumes_after_instruction();
         wuge_shadow_pc_map_reconstructs_expanded_source_offsets();
@@ -3200,6 +3266,7 @@ int main(int argc, char** argv) {
     guest_signal_mask_defers_software_delivery_until_unblocked();
     directed_signals_wake_a_guest_thread_waiting_with_sigwaitinfo();
     guest_signal_handler_runs_on_its_registered_alternate_stack();
+    wuge_guest_signal_callback_uses_generation_dispatch();
     guest_syscall_dispatch_wakes_futex_waiters_and_reports_errors();
     guest_futex_requeues_waiters_to_the_target_word();
     guest_resource_queries_report_windows_cpu_time_and_identity();
