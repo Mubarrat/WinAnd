@@ -1,5 +1,6 @@
 #include "elf_image.h"
 #include "guest_fips.h"
+#include "guest_execution_admission_test_helpers.h"
 #include "package_file.h"
 
 #include <windows.h>
@@ -256,7 +257,8 @@ BORINGSSL_bcm_text_hash:
                     shared ? L"-Wl,--strip-all" : L"-Wl,--discard-none", L"-o", path.wstring(), source.wstring()}) == 0,
         "Could not build preparation ELF");
     auto bytes = Read(path);
-    const winand::elf::Image mapped(bytes);
+    const winand::elf::Image mapped(bytes,
+        winand::runtime::test::CreateVerifiedEmptyAdmission(bytes));
     const auto address = [&](const char *symbol) {
         const auto *pointer = mapped.FindSymbol(symbol);
         winand::elf::Image::AddressInfo info{};
@@ -356,7 +358,7 @@ void CheckPreparation(wchar_t **argv) {
                 "Native binary AOT preparation failed");
         const auto tls=Read(library.wstring()+L".winand-tls.bin");
         const auto syscalls=Read(library.wstring()+L".winand-syscalls.bin");
-        const bool plans_valid = tls.starts_with("WATLS005") && tls.size()==112+3*309 &&
+        const bool plans_valid = tls.starts_with("WATLS007") && tls.size()==128+3*309 &&
                 static_cast<unsigned char>(tls[8])==3 &&
                 (static_cast<unsigned char>(tls[112+308])&1)!=0 &&
                 static_cast<unsigned char>(tls[112+307])!=0 &&
@@ -389,7 +391,7 @@ void CheckPreparation(wchar_t **argv) {
         Require(Run(native_prep,{L"aot-plan",nterp_boundary.wstring(),L"--objdump",decoder.wstring()})==0,
                 "Native AOT preparation failed to recover a GS instruction after overlapping prefix bytes");
         const auto nterp_tls=Read(nterp_boundary.wstring()+L".winand-tls.bin");
-        Require(nterp_tls.starts_with("WATLS005") && nterp_tls.size()>112+3*309,
+        Require(nterp_tls.starts_with("WATLS007") && nterp_tls.size()>128+3*309,
                 "Native AOT preparation did not retain the recovered Nterp GS load");
         bool prepared_addr32_gs_push=false;
         for (size_t record=112; record+309<=nterp_tls.size(); record+=309) {
@@ -407,11 +409,11 @@ void CheckPreparation(wchar_t **argv) {
         const auto indirect_gs_call=root/"indirect-gs-call.so";
         BuildElf(indirect_gs_call,clang,linker,false,false,false,false,true);
         Require(Run(native_prep,{L"aot-plan",indirect_gs_call.wstring(),L"--objdump",decoder.wstring()})==0,
-                "Native AOT preparation failed to encode indirect GS control flow into WATLS006");
+                "Native AOT preparation failed to encode indirect GS control flow into WATLS007");
         const auto indirect_gs_tls=Read(indirect_gs_call.wstring()+L".winand-tls.bin");
         Require(indirect_gs_tls.size()>=120 &&
-                std::memcmp(indirect_gs_tls.data(),"WATLS006",8)==0,
-                "Native AOT preparation did not emit WATLS006 for indirect GS control flow");
+                std::memcmp(indirect_gs_tls.data(),"WATLS007",8)==0,
+                "Native AOT preparation did not emit WATLS007 for indirect GS control flow");
         uint32_t indirect_gs_cf_count=0;
         std::memcpy(&indirect_gs_cf_count,indirect_gs_tls.data()+16,sizeof(indirect_gs_cf_count));
         Require(indirect_gs_cf_count==1,
@@ -439,7 +441,7 @@ void CheckPreparation(wchar_t **argv) {
         Require(Run(native_prep,{L"aot-plan",host_segment_base.wstring(),L"--objdump",decoder.wstring()})==0,
                 "Native AOT preparation failed to translate guest WRFSBASE into guest-owned state");
         const auto segment_base_plan=Read(host_segment_base.wstring()+L".winand-tls.bin");
-        Require(segment_base_plan.starts_with("WATLS005") && segment_base_plan.size()>=112+309,
+        Require(segment_base_plan.starts_with("WATLS007") && segment_base_plan.size()>=128+309,
                 "Native AOT preparation omitted its segment-base translation record");
         const auto segment_base_count=static_cast<uint32_t>(
             static_cast<unsigned char>(segment_base_plan[8]) |
@@ -526,7 +528,8 @@ void CheckPreparation(wchar_t **argv) {
 
         const winand::PackageFile source(library);
         const auto image=source.bytes();
-        const winand::elf::Image mapped(image);
+        const winand::elf::Image mapped(image,
+            winand::runtime::test::CreateVerifiedEmptyAdmission(image));
         const auto* hash_pointer=mapped.FindSymbol("BORINGSSL_bcm_text_hash");
         winand::elf::Image::AddressInfo info{};
         Require(hash_pointer && mapped.DescribeAddress(hash_pointer,info),"Missing FIPS hash fixture symbol");

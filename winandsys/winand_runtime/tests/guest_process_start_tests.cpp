@@ -2,6 +2,7 @@
 #include "elf_image.h"
 #include "package_file.h"
 #include "prepared_tls_plan.h"
+#include "guest_execution_admission_test_helpers.h"
 
 #include <Windows.h>
 #include <immintrin.h>
@@ -9,9 +10,11 @@
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <utility>
 #include <filesystem>
 
 namespace {
@@ -154,7 +157,23 @@ int RunGuestChild(const std::filesystem::path& executable,
         winand::PackageFile tls_plan_file(tls_plan_path);
         const auto tls_plan = winand::runtime::ParsePackedTlsPlan(
             tls_plan_file.bytes(), file.bytes());
-        winand::elf::Image image(file.bytes(),
+        auto syscall_plan_path = executable;
+        syscall_plan_path += L".winand-syscalls.bin";
+        winand::PackageFile syscall_plan_file(syscall_plan_path);
+        auto syscall_image_path = executable;
+        syscall_image_path += L".winand-syscalls.elf";
+        std::optional<winand::PackageFile> translated_syscall_image;
+        if (std::filesystem::exists(syscall_image_path))
+            translated_syscall_image.emplace(syscall_image_path);
+        const auto translated_bytes = translated_syscall_image
+            ? std::optional<std::span<const char>>(translated_syscall_image->bytes())
+            : std::nullopt;
+        const auto executable_bytes = translated_syscall_image
+            ? translated_syscall_image->bytes() : file.bytes();
+        auto admission = winand::runtime::test::CreateAdmission(
+            file.bytes(), tls_plan_file.bytes(), syscall_plan_file.bytes(),
+            translated_bytes, executable_bytes);
+        winand::elf::Image image(executable_bytes, std::move(admission),
             [bionic](std::string_view name) -> void* {
                 if (name == "__libc_init")
                     return reinterpret_cast<void*>(GetProcAddress(bionic, "__libc_init"));

@@ -1,4 +1,5 @@
 #include "elf_image.h"
+#include "guest_execution_admission_test_helpers.h"
 
 #include <Windows.h>
 
@@ -32,7 +33,8 @@ int main(int argc, char** argv) {
     try {
         Check(argc == 2, "Usage: winand_guest_abi_bridge_tests fixture.so");
         const auto bytes = ReadFile(argv[1]);
-        winand::elf::Image image(bytes, [](std::string_view symbol) -> void* {
+        winand::elf::Image image(bytes, winand::runtime::test::CreateVerifiedEmptyAdmission(bytes),
+            [](std::string_view symbol) -> void* {
             if (symbol == "winand_egl_abi_probe")
                 return reinterpret_cast<void*>(&WinAndEglAbiProbe);
             return nullptr;

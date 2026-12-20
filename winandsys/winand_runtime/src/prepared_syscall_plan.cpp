@@ -146,6 +146,8 @@ PreparedSyscallPlan ParsePreparedSyscallPlan(
         throw std::runtime_error("Prepared guest syscall plan does not match the original ELF");
 
     PreparedSyscallPlan result;
+    result.source_sha256 = original_digest;
+    result.executable_coverage_verified = true;
     const bool has_records = total_records != 0;
     if (!has_records) {
         if (translated || !digest_matches(plan, 88, original_digest))

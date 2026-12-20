@@ -22,11 +22,11 @@ and based/indexed FS register `MOV` loads/stores also use guest-owned state, and
 unsupported dynamic forms fail closed instead of aliasing Windows TEB slots.
 `arch_prctl` GET/SET operations use guest segment state and advance its
 generation. Prepared AOT and load-time static FS/GS thunks call the documented
-Windows TLS API helper and bind it through WATLS005, while Windows FS/GS bases
+Windows TLS API helper and bind it through WATLS007, while Windows FS/GS bases
 remain unchanged. Older WATLS plans must be regenerated. Fused syscalls use
 direct-call bridges, while standalone sites retain VEH dispatch. BoringCrypto
 plans include mode-specific integrity hashes. Staging validates the pinned
-Android 17 image and captures a canonical WFB1 v6 `framework-bundle.bin` with
+Android 17 image and captures a canonical WFB1 v7 `framework-bundle.bin` with
 `winand_aot_worker`. The generated cache lives under
 `build/winand/winandsys/bin/android` and is copied into the staged system tree;
 it is not tracked or fetched as a source artifact. The snapshot is restored at

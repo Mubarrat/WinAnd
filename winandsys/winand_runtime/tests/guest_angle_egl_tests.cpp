@@ -1,6 +1,7 @@
 #include "angle_egl_bridge.h"
 #include "art_guest_symbol_resolver.h"
 #include "elf_image.h"
+#include "guest_execution_admission_test_helpers.h"
 
 #include <d3d11.h>
 #include <d3d11_4.h>
@@ -114,7 +115,8 @@ int main(int argc, char** argv) {
                   bionic, &bridge) == nullptr,
               "ANGLE guest resolver accepted an unsupported GLES import");
         const auto dependency_bytes = ReadFile(argv[2]);
-        winand::elf::Image graphics_dependency(dependency_bytes);
+        winand::elf::Image graphics_dependency(dependency_bytes,
+            winand::runtime::test::CreateVerifiedEmptyAdmission(dependency_bytes));
         const std::array<const winand::elf::Image*, 1> graphics_dependencies{
             &graphics_dependency};
         Check(!winand::runtime::ShouldUseAngleProviderForImporter("libhwui.so", false),
@@ -137,7 +139,9 @@ int main(int argc, char** argv) {
                   graphics_dependencies, false, bionic, &bridge, true) == nullptr,
               "GPU provider policy silently mixed an unsupported GLES import from a guest library");
         const auto bytes = ReadFile(argv[1]);
-        winand::elf::Image image(bytes, [&](std::string_view symbol) {
+        winand::elf::Image image(bytes,
+            winand::runtime::test::CreateVerifiedEmptyAdmission(bytes),
+            [&](std::string_view symbol) {
             return winand::runtime::ResolveArtGuestSymbol(symbol, {}, symbol == "memcpy",
                 bionic, &bridge);
         });

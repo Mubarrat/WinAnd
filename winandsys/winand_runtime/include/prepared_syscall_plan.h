@@ -2,6 +2,7 @@
 
 #include "elf_image.h"
 
+#include <array>
 #include <optional>
 #include <span>
 #include <vector>
@@ -13,6 +14,8 @@ struct PreparedSyscallPlan {
         winand::elf::Image::SyscallEncoding::prepared;
     std::vector<uint64_t> sites;
     std::vector<winand::elf::Image::FusedSyscallSite> fused_sites;
+    std::array<unsigned char, 32> source_sha256{};
+    bool executable_coverage_verified = false;
 };
 
 // Validates the v3 packed header and guest system-instruction policy,

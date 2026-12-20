@@ -226,7 +226,10 @@ add_dependencies(winand_runtime_tests winand_runtime_test_dependencies)
 add_test(NAME winand_runtime.framework_handoff
     COMMAND winand_runtime_tests "$<TARGET_FILE_DIR:winand_engine_fixture>")
 
-add_library(winand_elf STATIC src/elf_image.cpp src/elf_bundle.cpp)
+add_library(winand_elf STATIC
+    src/elf_image.cpp src/elf_bundle.cpp
+    src/prepared_tls_plan.cpp src/prepared_syscall_plan.cpp
+    src/guest_execution_admission.cpp)
 winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
@@ -314,7 +317,6 @@ add_test(NAME winand_runtime.app_oat_inputs COMMAND winand_runtime_app_oat_input
 
 add_executable(winand_guest_process_start_tests
     tests/guest_process_start_tests.cpp
-    src/prepared_tls_plan.cpp
     src/guest_process_start.cpp)
 winand_apply_defaults(winand_guest_process_start_tests)
 target_include_directories(winand_guest_process_start_tests PRIVATE src include
@@ -341,6 +343,16 @@ target_link_libraries(winand_runtime_prepared_syscall_plan_tests PRIVATE bcrypt)
 add_test(NAME winand_runtime.prepared_syscall_plan
     COMMAND winand_runtime_prepared_syscall_plan_tests)
 
+add_executable(winand_runtime_guest_execution_admission_tests
+    tests/guest_execution_admission_tests.cpp)
+winand_apply_defaults(winand_runtime_guest_execution_admission_tests)
+target_include_directories(winand_runtime_guest_execution_admission_tests PRIVATE
+    include tests "${PROJECT_SOURCE_DIR}/common/include")
+target_link_libraries(winand_runtime_guest_execution_admission_tests PRIVATE
+    winand_elf winand_common bcrypt)
+add_test(NAME winand_runtime.guest_execution_admission
+    COMMAND winand_runtime_guest_execution_admission_tests)
+
 add_executable(winand_runtime_prepared_tls_plan_tests
     tests/prepared_tls_plan_tests.cpp src/prepared_tls_plan.cpp)
 winand_apply_defaults(winand_runtime_prepared_tls_plan_tests)
@@ -353,8 +365,7 @@ add_test(NAME winand_runtime.prepared_tls_plan
 add_library(winand_art_bridge SHARED src/art_bridge.cpp src/art_input_dispatcher.cpp
     src/art_software_renderer.cpp src/app_config.cpp src/app_oat_cache.cpp
     src/app_dex_file.cpp src/app_oat_inputs.cpp src/guest_process_start.cpp src/guest_fips.cpp
-    src/art_runtime_properties.cpp src/art_vm_startup.cpp src/angle_egl_bridge.cpp
-    src/prepared_syscall_plan.cpp src/prepared_tls_plan.cpp)
+    src/art_runtime_properties.cpp src/art_vm_startup.cpp src/angle_egl_bridge.cpp)
 winand_apply_defaults(winand_art_bridge)
 target_link_libraries(winand_art_bridge PRIVATE winand_elf winand_framework winand_common
     winandsys_ipc libbionic-win winand_guest_code_translator bcrypt version)
@@ -601,8 +612,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
         add_custom_target(winand_guest_abi_bridge_fixture DEPENDS "${guest_abi_bridge_fixture}")
         add_executable(winand_guest_abi_bridge_tests tests/guest_abi_bridge_tests.cpp)
         winand_apply_defaults(winand_guest_abi_bridge_tests)
-        target_include_directories(winand_guest_abi_bridge_tests PRIVATE include)
-        target_link_libraries(winand_guest_abi_bridge_tests PRIVATE winand_elf)
+        target_include_directories(winand_guest_abi_bridge_tests PRIVATE include "${PROJECT_SOURCE_DIR}/common/include")
+        target_link_libraries(winand_guest_abi_bridge_tests PUBLIC winand_common PRIVATE winand_elf)
         add_dependencies(winand_guest_abi_bridge_tests winand_guest_abi_bridge_fixture)
         add_test(NAME winand_runtime.guest_abi_bridge
             COMMAND winand_guest_abi_bridge_tests "${guest_abi_bridge_fixture}")
@@ -644,7 +655,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
                 "${WINAND_ANGLE_PACKAGE_ROOT}/include" "${CMAKE_CURRENT_BINARY_DIR}")
             target_compile_definitions(winand_engine_fixture PRIVATE
                 WINAND_TEST_ANGLE WINAND_ANGLE_HWUI)
-            target_link_libraries(winand_engine_fixture PRIVATE libbionic-win)
+            target_link_libraries(winand_engine_fixture PRIVATE libbionic-win winand_elf)
             add_dependencies(winand_engine_fixture winand_guest_angle_egl_fixture)
             add_test(NAME winand_runtime.guest_angle_window
                 COMMAND winand_framework_tests --direct "$<TARGET_FILE_DIR:winand_engine_fixture>"
@@ -655,11 +666,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
                 src/angle_egl_bridge.cpp)
             winand_apply_defaults(winand_guest_angle_egl_tests)
             target_include_directories(winand_guest_angle_egl_tests PRIVATE include src
+                "${PROJECT_SOURCE_DIR}/common/include"
                 "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include"
                 "${WINAND_ANGLE_PACKAGE_ROOT}/include"
                 "${CMAKE_CURRENT_BINARY_DIR}")
             target_compile_definitions(winand_guest_angle_egl_tests PRIVATE WINAND_ANGLE_HWUI)
-            target_link_libraries(winand_guest_angle_egl_tests PRIVATE winand_elf libbionic-win d3d11 dcomp)
+            target_link_libraries(winand_guest_angle_egl_tests PUBLIC winand_common PRIVATE winand_elf libbionic-win d3d11 dcomp)
             add_dependencies(winand_guest_angle_egl_tests winand_guest_angle_egl_fixture
                 winand_guest_angle_provider_fixture)
             add_test(NAME winand_runtime.guest_angle_egl

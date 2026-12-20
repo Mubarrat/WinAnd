@@ -4,10 +4,13 @@
 
 #ifdef WINAND_TEST_ELF_ENGINE
 #include "elf_image.h"
+#include "guest_execution_admission_test_helpers.h"
 #include <memory>
 #endif
 #ifdef WINAND_TEST_ANGLE
 #include "angle_egl_bridge.h"
+#include "elf_image.h"
+#include "guest_execution_admission_test_helpers.h"
 #include "art_guest_symbol_resolver.h"
 #include <filesystem>
 #include <fstream>
@@ -81,7 +84,9 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t*, std::uint
                 if (!input) return 98;
                 const std::vector<char> bytes{std::istreambuf_iterator<char>(input), {}};
                 direct.bridge = std::make_unique<winand::runtime::AngleEglBridge>(guest->argv[1]);
-                direct.image = std::make_unique<winand::elf::Image>(bytes, [](std::string_view symbol) {
+                direct.image = std::make_unique<winand::elf::Image>(bytes,
+                    winand::runtime::test::CreateVerifiedEmptyAdmission(bytes),
+                    [](std::string_view symbol) {
                     return winand::runtime::ResolveArtGuestSymbol(symbol, {}, symbol == "memcpy",
                         GetModuleHandleW(L"libbionic-win.dll"), direct.bridge.get());
                 });
@@ -109,7 +114,10 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t*, std::uint
         try {
             const bool preview = guest->argc == 1 && std::wstring_view(guest->argv[0]) == L"--preview";
             *session = new NativeGuest{winand::elf::Image(
-                {static_cast<const char*>(package.data), static_cast<size_t>(package.size)}, ResolveBionic),
+                {static_cast<const char*>(package.data), static_cast<size_t>(package.size)},
+                winand::runtime::test::CreateVerifiedEmptyAdmission(
+                    {static_cast<const char*>(package.data), static_cast<size_t>(package.size)}),
+                ResolveBionic),
                 false, preview, 0, 0, {}, 0};
             return 0;
         } catch (...) {

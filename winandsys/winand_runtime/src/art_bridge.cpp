@@ -19,6 +19,7 @@
 #include "guest_fips.h"
 #include "prepared_syscall_plan.h"
 #include "prepared_tls_plan.h"
+#include "guest_execution_admission.h"
 #include "encoding.h"
 #include "package_file.h"
 #include "config.h"
@@ -275,8 +276,9 @@ struct OriginalElf {
     }
 };
 
-std::optional<winand::runtime::PackedTlsPlan> ReadPackedTls(const std::filesystem::path& path,
-    const OriginalElf& original) {
+std::optional<winand::runtime::PackedTlsPlan> ReadPackedTls(
+    const std::filesystem::path& path, const OriginalElf& original,
+    std::vector<char>& packed_plan_bytes) {
     auto sidecar = [&](const wchar_t* suffix) {
         auto result = path;
         result += suffix;
@@ -285,6 +287,7 @@ std::optional<winand::runtime::PackedTlsPlan> ReadPackedTls(const std::filesyste
     const auto binary = sidecar(L".winand-tls.bin");
     if (!std::filesystem::exists(binary)) return {};
     const MappedPlan file(binary);
+    packed_plan_bytes.assign(file.bytes().begin(), file.bytes().end());
     const auto parse_started = plan_timings ? PlanClock::now() : PlanClock::time_point{};
     const auto hash_before = plan_timings ? plan_timings->hash : PlanClock::duration{};
     auto executable = sidecar(L".winand-syscalls.elf");
@@ -294,6 +297,9 @@ std::optional<winand::runtime::PackedTlsPlan> ReadPackedTls(const std::filesyste
         file.bytes(), original.bytes,
         translated ? std::optional<std::span<const char>>(translated->bytes()) : std::nullopt,
         plan_timings ? &plan_timings->hash : nullptr);
+    if (!result.validation.IsExecutionAdmissible())
+        throw std::runtime_error(
+            "Guest ELF preparation lacks WATLS007 source-bound executable coverage; rerun native preparation");
     if (!result.control_flow_sites.empty())
         throw std::runtime_error(
             "Prepared guest control-flow sites are not yet wired to the static ELF runtime dispatcher");
@@ -308,7 +314,9 @@ std::optional<winand::runtime::PackedTlsPlan> ReadPackedTls(const std::filesyste
 winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
     const std::filesystem::path& path, const OriginalElf& source,
     std::optional<winand::PackageFile>& prepared, std::span<const char>& executable,
-    std::vector<uint64_t>& sites, std::vector<winand::elf::Image::FusedSyscallSite>& fused) {
+    std::vector<uint64_t>& sites, std::vector<winand::elf::Image::FusedSyscallSite>& fused,
+    std::vector<char>& syscall_plan_bytes,
+    std::optional<std::span<const char>>& translated_syscall_image) {
     auto plan_path = path;
     plan_path += L".winand-syscalls.bin";
     auto image_path = path;
@@ -320,11 +328,12 @@ winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
             "Guest ELF has no syscall coverage plan; rerun native preparation");
     }
     const MappedPlan plan(plan_path);
+    syscall_plan_bytes.assign(plan.bytes().begin(), plan.bytes().end());
     if (std::filesystem::exists(image_path)) prepared.emplace(image_path);
-    const auto translated = prepared
+    translated_syscall_image = prepared
         ? std::optional<std::span<const char>>(prepared->bytes()) : std::nullopt;
     auto parsed = winand::runtime::ParsePreparedSyscallPlan(
-        plan.bytes(), source.bytes, translated, sites);
+        plan.bytes(), source.bytes, translated_syscall_image, sites);
     executable = prepared ? prepared->bytes() : source.bytes;
     sites = std::move(parsed.sites);
     fused = std::move(parsed.fused_sites);
@@ -799,6 +808,13 @@ public:
                 path.filename().wstring());
             return false;
         }
+        if (!entry_image.capture.admission.IsValid() ||
+            !entry_image.capture.admission.MatchesSourceDigest(digest)) {
+            RecordDiagnostic(L"bundle.admission.invalid", L"elf.loading", L"warning",
+                L"Bundle execution admission does not match the staged source; using pristine ELF loading",
+                path.filename().wstring());
+            return false;
+        }
         return true;
     }
 
@@ -814,6 +830,9 @@ public:
             bool uses_bionic, std::int64_t& tls_delta,
             std::uint64_t preassigned_tls_module, bool flush_immediate = true) {
         const std::string filename = path.filename().string();
+        if (!entry_image.capture.admission.IsValid() ||
+            !entry_image.capture.admission.MatchesSourceDigest(entry_image.original_sha256))
+            throw std::runtime_error("Cannot restore ELF snapshot without matching WUGE admission provenance");
         const std::uint64_t canonical = data.canonical_base +
             entry_image.canonical_offset;
         // Per-image resolution memo: bundle fixups repeat each imported
@@ -843,7 +862,7 @@ public:
             return std::nullopt;
         };
         std::unique_ptr<winand::elf::Image> image{new winand::elf::Image(
-            entry_image.guest_path, entry_image.capture, canonical, resolve, resolve_tls,
+            entry_image.guest_path, entry_image.capture, entry_image.original_sha256, canonical, resolve, resolve_tls,
             winand::elf::Image::Initialization::deferred, true,
             entry_image.capture.tls_module_id, tls_delta, {},
             preassigned_tls_module, flush_immediate)};
@@ -1549,21 +1568,25 @@ private:
             const OriginalElf original{file.bytes(), {}};
             TranslationSites sites;
             std::vector<winand::elf::Image::PreparedTlsPatch> tls;
-            if (auto packed = missing_ ? std::nullopt : ReadPackedTls(path, original)) {
+            std::vector<char> packed_tls_plan;
+            if (auto packed = ReadPackedTls(path, original, packed_tls_plan)) {
                 sites.gs = std::move(packed->gs_sites);
                 sites.fs = std::move(packed->fs_sites);
                 sites.syscalls = std::move(packed->syscall_sites);
                 tls = std::move(packed->patches);
-            } else if (!missing_) {
+            } else {
                 auto binary_plan = path;
                 binary_plan += L".winand-tls.bin";
-                throw std::runtime_error("Missing packed guest TLS plan: " + binary_plan.string());
+                throw std::runtime_error("Missing packed guest TLS admission plan: " + binary_plan.string());
             }
             std::optional<winand::PackageFile> prepared;
             auto executable = file.bytes();
             std::vector<winand::elf::Image::FusedSyscallSite> fused_syscalls;
+            std::vector<char> syscall_plan_bytes;
+            std::optional<std::span<const char>> translated_syscall_image;
             const auto syscall_encoding = ReadPreparedSyscalls(path, original, prepared,
-                executable, sites.syscalls, fused_syscalls);
+                executable, sites.syscalls, fused_syscalls, syscall_plan_bytes,
+                translated_syscall_image);
             bool syscall_direct = true;
             const auto fips_image = ReadPreparedFips(path, original, executable, sites, tls,
                 fused_syscalls, syscall_encoding, syscall_direct);
@@ -1572,6 +1595,9 @@ private:
                 RecordDiagnostic(L"guest.fips.expected.prepared", L"elf.loading", L"information",
                     L"Verified translated BoringCrypto integrity reference (not FIPS validated)", path.filename().wstring());
             }
+            auto admission = winand::runtime::GuestExecutionAdmissionFactory::Create(
+                packed_tls_plan, syscall_plan_bytes, original.bytes,
+                translated_syscall_image, executable, !fips_image.empty());
             if (profile) {
                 const auto plan_done = ::GetTickCount64();
                 const auto name = winand::encode_text(path.filename().wstring(), winand::Encoding::Utf8);
@@ -1626,6 +1652,7 @@ private:
                     snapshot_sink_->canonical_offsets.at(path);
             }
             auto image = std::make_unique<winand::elf::Image>(executable,
+                std::move(admission),
                 [&](std::string_view symbol) -> void* {
                     return ResolveGuestSymbol(symbol, dependencies, uses_bionic,
                         path.filename().string());

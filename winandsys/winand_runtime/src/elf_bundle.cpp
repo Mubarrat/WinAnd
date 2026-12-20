@@ -16,9 +16,10 @@ namespace {
 constexpr char kMagic[4] = {'W', 'F', 'B', '1'};
 // v3 appends shadow-PC thunk sites; v4 removes Windows TLS-vector fixups;
 // v5 binds generated guest-state thunks through the documented TLS API;
-// v6 carries private local ELF code ranges for lazy WUGE dispatch.
-constexpr std::uint32_t kFormatVersion = 6;
-constexpr std::uint32_t kMinReadableVersion = 6;
+// v6 carries private local ELF code ranges for lazy WUGE dispatch; v7 binds
+// every snapshot to a source- and policy-validated execution admission.
+constexpr std::uint32_t kFormatVersion = 7;
+constexpr std::uint32_t kMinReadableVersion = 7;
 constexpr std::uint32_t kHeaderSize = 128;
 constexpr std::uint64_t kAlignment = 64 * 1024;
 
@@ -96,6 +97,14 @@ std::array<unsigned char, 32> BundleSha256(std::span<const char> bytes) {
     return digest;
 }
 
+bool GuestExecutionAdmission::MatchesExecutable(std::span<const char> bytes) const noexcept {
+    try {
+        return IsValid() && BundleSha256(bytes) == executable_sha256_;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool WriteFrameworkBundle(const BundleData& bundle,
                           const std::filesystem::path& output_path,
                           std::wstring& error) {
@@ -105,6 +114,9 @@ bool WriteFrameworkBundle(const BundleData& bundle,
             Writer manifest;
             for (size_t index = 0; index < bundle.images.size(); ++index) {
                 const auto& image = bundle.images[index];
+                if (!image.capture.admission.IsValid() ||
+                    !image.capture.admission.MatchesSourceDigest(image.original_sha256))
+                    throw std::runtime_error("Framework bundle image lacks source-bound WUGE admission");
                 manifest.Str(image.name);
                 manifest.Str(image.guest_path);
                 manifest.Raw(image.original_sha256.data(), 32);
@@ -180,6 +192,15 @@ bool WriteFrameworkBundle(const BundleData& bundle,
                     manifest.U64(thunk.thunk_offset);
                     manifest.U64(thunk.thunk_size);
                 }
+                manifest.U32(image.capture.admission.PolicyVersion());
+                manifest.U32(image.capture.admission.TlsFormatVersion());
+                manifest.U32(image.capture.admission.SyscallPlanVersion());
+                manifest.U32(image.capture.admission.CoverageFlags());
+                manifest.Raw(image.capture.admission.SourceSha256().data(), 32);
+                manifest.Raw(image.capture.admission.ExecutableSha256().data(), 32);
+                manifest.Raw(image.capture.admission.TlsPayloadSha256().data(), 32);
+                manifest.Raw(image.capture.admission.TlsPlanSha256().data(), 32);
+                manifest.Raw(image.capture.admission.SyscallPlanSha256().data(), 32);
                 manifest.U64(payload_offsets[index]);
                 manifest.U64(image.capture.segment_bytes.size());
             }
@@ -508,6 +529,28 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
                 thunk.thunk_size = m.U64();
                 image.capture.thunk_sites.push_back(thunk);
             }
+            image.capture.admission.policy_version_ = m.U32();
+            image.capture.admission.tls_format_version_ = m.U32();
+            image.capture.admission.syscall_plan_version_ = m.U32();
+            image.capture.admission.coverage_flags_ = m.U32();
+            m.Need(32);
+            std::memcpy(image.capture.admission.source_sha256_.data(), m.base + m.pos, 32);
+            m.pos += 32;
+            m.Need(32);
+            std::memcpy(image.capture.admission.executable_sha256_.data(), m.base + m.pos, 32);
+            m.pos += 32;
+            m.Need(32);
+            std::memcpy(image.capture.admission.tls_payload_sha256_.data(), m.base + m.pos, 32);
+            m.pos += 32;
+            m.Need(32);
+            std::memcpy(image.capture.admission.tls_plan_sha256_.data(), m.base + m.pos, 32);
+            m.pos += 32;
+            m.Need(32);
+            std::memcpy(image.capture.admission.syscall_plan_sha256_.data(), m.base + m.pos, 32);
+            m.pos += 32;
+            if (!image.capture.admission.IsValid() ||
+                !image.capture.admission.MatchesSourceDigest(image.original_sha256))
+                throw std::runtime_error("Framework bundle WUGE admission provenance is invalid");
             const auto payload_offset = m.U64();
             const auto payload_size = m.U64();
             if (payload_offset > view_size_ ||

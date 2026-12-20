@@ -1,4 +1,5 @@
 #include "elf_bundle.h"
+#include "guest_execution_admission_test_helpers.h"
 #include "elf_image.h"
 #include "encoding.h"
 #include "package_file.h"
@@ -65,6 +66,11 @@ static int BIONIC_CALL inspect_program_headers(dl_phdr_info* info, size_t size, 
     return -1;
 }
 
+static winand::elf::GuestExecutionAdmission AdmitForTest(
+    std::span<const char> bytes) {
+    return winand::runtime::test::CreateVerifiedEmptyAdmission(bytes);
+}
+
 static void check_program_header_iteration(const winand::PackageFile& dependency) {
     // Arrange
     char path[] = "/apex/fixture/lib64/elf_dependency.so";
@@ -72,7 +78,7 @@ static void check_program_header_iteration(const winand::PackageFile& dependency
     // Act
     int loaded;
     {
-        const winand::elf::Image image(dependency.bytes(), {}, {}, path);
+        const winand::elf::Image image(dependency.bytes(), AdmitForTest(dependency.bytes()), {}, {}, path);
         loaded = dl_iterate_phdr(inspect_program_headers, path);
     }
     const int unloaded = dl_iterate_phdr(inspect_program_headers, path);
@@ -84,7 +90,7 @@ static void check_program_header_iteration(const winand::PackageFile& dependency
 
 static void check_deferred_initializers(const winand::PackageFile& dependency) {
     // Arrange
-    winand::elf::Image image(dependency.bytes(), {}, {}, {}, {},
+    winand::elf::Image image(dependency.bytes(), AdmitForTest(dependency.bytes()), {}, {}, {}, {},
                             winand::elf::Image::Initialization::deferred);
     const auto* value = static_cast<const int*>(image.FindSymbol("fixture_dependency_value"));
     auto* reader = image.FindSymbol("fixture_dependency_read");
@@ -127,8 +133,8 @@ static void check_deferred_initializers(const winand::PackageFile& dependency) {
 
 static void check_process_entry(const std::filesystem::path& executable_path) {
     const winand::PackageFile executable(executable_path);
-    const winand::elf::Image image(executable.bytes(), {}, {}, "/system/bin/guest-fixture",
-        {}, winand::elf::Image::Initialization::deferred);
+    const winand::elf::Image image(executable.bytes(), AdmitForTest(executable.bytes()), {}, {},
+        "/system/bin/guest-fixture", {}, winand::elf::Image::Initialization::deferred);
     const auto entry = reinterpret_cast<std::uintptr_t>(image.EntryPoint());
     const auto phdr = reinterpret_cast<std::uintptr_t>(image.ProgramHeaders());
     const auto base = reinterpret_cast<std::uintptr_t>(image.MappingBase());
@@ -148,7 +154,7 @@ static void check_parallel_image_mapping(const winand::PackageFile& dependency) 
         workers[index] = std::jthread([&, index] {
             try {
                 const auto path = "/apex/fixture/lib64/parallel_" + std::to_string(index) + ".so";
-                images[index] = std::make_unique<winand::elf::Image>(dependency.bytes(),
+                images[index] = std::make_unique<winand::elf::Image>(dependency.bytes(), AdmitForTest(dependency.bytes()),
                     winand::elf::Image::ResolveFunction{}, winand::elf::Image::LoadDependency{},
                     path, winand::elf::Image::ReportMissingImport{},
                     winand::elf::Image::Initialization::deferred);
@@ -365,7 +371,7 @@ static void check_thread_destructors_pin_guest_image(const winand::PackageFile& 
     // Act
     std::thread worker([&] {
         {
-            const winand::elf::Image image(dependency.bytes());
+            const winand::elf::Image image(dependency.bytes(), AdmitForTest(dependency.bytes()));
             address = image.FindFunction("fixture_tls_destructor");
             const auto callback = reinterpret_cast<Destructor>(address);
             registered = callback && !register_destructor(callback, first_args, address) &&
@@ -401,7 +407,7 @@ static void check_pthread_destructor_pins_guest_image(const winand::PackageFile&
     void* address = nullptr;
     std::thread worker([&] {
         {
-            const winand::elf::Image image(dependency.bytes());
+            const winand::elf::Image image(dependency.bytes(), AdmitForTest(dependency.bytes()));
             address = image.FindFunction("fixture_tls_destructor");
             if (!address) throw std::runtime_error("Guest pthread destructor symbol is missing");
             DWORD previous = 0;
@@ -423,7 +429,7 @@ static void check_pthread_destructor_pins_guest_image(const winand::PackageFile&
 static void check_image_mapping_lifetime(const winand::PackageFile& dependency) {
     constexpr std::string_view path = "/apex/fixture/lib64/elf_dependency.so";
     {
-        const winand::elf::Image image(dependency.bytes(), {}, {}, path);
+        const winand::elf::Image image(dependency.bytes(), AdmitForTest(dependency.bytes()), {}, {}, path);
         check_proc_maps(path, true);
     }
     check_proc_maps(path, false);
@@ -432,7 +438,7 @@ static void check_image_mapping_lifetime(const winand::PackageFile& dependency) 
 static void check_dynamic_linker(const winand::PackageFile& dependency) {
     // Arrange
     constexpr std::string_view path = "/apex/fixture/lib64/elf_dependency.so";
-    winand::elf::Image image(dependency.bytes(), {}, {}, path);
+    winand::elf::Image image(dependency.bytes(), AdmitForTest(dependency.bytes()), {}, {}, path);
     const WinAndDlBackend backend{&image,
         [](void* context, const char* name, int) noexcept -> void* {
             return name && std::string_view(name) == "elf_dependency.so" ? context : nullptr;
@@ -543,8 +549,8 @@ static void check_missing_import_audit(const winand::PackageFile& file) {
     std::vector<std::string> missing;
 
     // Act
-    const winand::elf::Image audit(file.bytes(), {}, [](std::string_view) {}, {},
-        [&](std::string_view name) { missing.emplace_back(name); });
+    const winand::elf::Image audit(file.bytes(), AdmitForTest(file.bytes()), {},
+        [](std::string_view) {}, {}, [&](std::string_view name) { missing.emplace_back(name); });
 
     // Assert
     const std::vector<std::string> expected{"fixture_dependency_read", "fixture_dependency_tls",
@@ -561,9 +567,10 @@ static void check_guest_cpp_unwind(const wchar_t* fixture_path, const wchar_t* l
         return reinterpret_cast<void*>(GetProcAddress(bionic, std::string(name).c_str()));
     };
     const winand::PackageFile unwind_file(unwind_path);
-    const winand::elf::Image unwind(unwind_file.bytes(), resolve_bionic);
+    const winand::elf::Image unwind(unwind_file.bytes(), AdmitForTest(unwind_file.bytes()), resolve_bionic);
     const winand::PackageFile libcxx_file(libcxx_path);
-    const winand::elf::Image libcxx(libcxx_file.bytes(), [&](std::string_view name) -> void* {
+    const winand::elf::Image libcxx(libcxx_file.bytes(), AdmitForTest(libcxx_file.bytes()),
+        [&](std::string_view name) -> void* {
         if (auto* symbol = unwind.FindSymbol(name)) return symbol;
         return resolve_bionic(name);
     }, [](std::string_view name) {
@@ -571,7 +578,8 @@ static void check_guest_cpp_unwind(const wchar_t* fixture_path, const wchar_t* l
             throw std::runtime_error("Unexpected libc++ dependency");
     });
     const winand::PackageFile fixture_file(fixture_path);
-    const winand::elf::Image fixture(fixture_file.bytes(), [&](std::string_view name) -> void* {
+    const winand::elf::Image fixture(fixture_file.bytes(), AdmitForTest(fixture_file.bytes()),
+        [&](std::string_view name) -> void* {
         if (auto* symbol = libcxx.FindSymbol(name)) return symbol;
         return unwind.FindSymbol(name);
     }, [](std::string_view name) {
@@ -619,8 +627,8 @@ static void check_stack_guard_after_guest_callback(const winand::elf::Image& mod
 
 static std::vector<uint64_t> fixture_fs_sites(const winand::PackageFile& file,
                                               const winand::PackageFile& dependency_file) {
-    const winand::elf::Image dependency_symbols(dependency_file.bytes());
-    const winand::elf::Image symbols(file.bytes(),
+    const winand::elf::Image dependency_symbols(dependency_file.bytes(), AdmitForTest(dependency_file.bytes()));
+    const winand::elf::Image symbols(file.bytes(), AdmitForTest(file.bytes()),
         [&](std::string_view name) { return dependency_symbols.FindSymbol(name); },
         [](std::string_view name) {
             if (name != "elf_dependency.so")
@@ -678,12 +686,13 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
     Image::SnapshotCapture dependency_capture, main_capture;
     std::unique_ptr<Image> dependency;
     {
-        dependency.reset(new Image(dependency_file.bytes(), Image::ResolveFunction{},
+        dependency.reset(new Image(dependency_file.bytes(), AdmitForTest(dependency_file.bytes()),
+            Image::ResolveFunction{},
             Image::LoadDependency{}, "/apex/fixture/lib64/elf_dependency.so", {},
             Image::Initialization::deferred, {}, {}, {}, {}, {}, {}, {}, {}, true,
             capture_base, &dependency_capture));
     }
-    const Image module(main_file.bytes(),
+    const Image module(main_file.bytes(), AdmitForTest(main_file.bytes()),
         [&](std::string_view name) { return dependency->FindSymbol(name); },
         [&](std::string_view name) {
             if (name != "elf_dependency.so")
@@ -733,36 +742,50 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
                                  winand::encode_text(error, winand::Encoding::Utf8));
 
     {
+        auto without_admission = data;
+        without_admission.images.front().capture.admission = {};
+        const auto rejected_path = bundle_path.wstring() + L".without-admission";
+        std::wstring rejected_error;
+        if (winand::elf::WriteFrameworkBundle(without_admission, rejected_path, rejected_error)) {
+            std::error_code ignored;
+            std::filesystem::remove(rejected_path, ignored);
+            throw std::runtime_error("Framework bundle writer accepted an image without admission provenance");
+        }
+    }
+
+    {
         const winand::PackageFile written(bundle_path);
         std::uint32_t version = 0;
         if (written.bytes().size() < 8)
             throw std::runtime_error("Written framework bundle header is truncated");
         std::memcpy(&version, written.bytes().data() + 4, sizeof(version));
-        if (version != 6)
-            throw std::runtime_error("Framework bundle writer did not emit WFB1 version 6");
+        if (version != 7)
+            throw std::runtime_error("Framework bundle writer did not emit WFB1 version 7");
     }
 
-    // The v5 fixup contract binds API-backed guest-state lookup thunks.
+    // The v7 bundle contract carries source-bound WUGE execution admission.
     // Older bundle versions must be rebuilt from their source images instead
-    // of being silently restored under the new GuestThreadState contract.
+    // of being silently restored under the new admission contract.
     {
         const winand::PackageFile source(bundle_path);
-        std::vector<char> legacy(source.bytes().begin(), source.bytes().end());
-        const std::uint32_t legacy_version = 3;
-        std::memcpy(legacy.data() + 4, &legacy_version, sizeof(legacy_version));
-        const auto legacy_path = bundle_path.wstring() + L".v3";
-        struct LegacyCleanup {
-            std::filesystem::path path;
-            ~LegacyCleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); }
-        } legacy_cleanup{legacy_path};
-        std::ofstream output(legacy_path, std::ios::binary | std::ios::trunc);
-        output.write(legacy.data(), static_cast<std::streamsize>(legacy.size()));
-        output.close();
-        if (!output) throw std::runtime_error("Cannot write legacy bundle fixture");
-        winand::elf::FrameworkBundle legacy_bundle;
-        std::wstring legacy_error;
-        if (legacy_bundle.Open(legacy_path, legacy_error))
-            throw std::runtime_error("Framework bundle reader accepted obsolete v3 fixups");
+        for (const std::uint32_t legacy_version : {3u, 6u}) {
+            std::vector<char> legacy(source.bytes().begin(), source.bytes().end());
+            std::memcpy(legacy.data() + 4, &legacy_version, sizeof(legacy_version));
+            const auto legacy_path = bundle_path.wstring() +
+                (legacy_version == 3 ? L".v3" : L".v6");
+            struct LegacyCleanup {
+                std::filesystem::path path;
+                ~LegacyCleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+            } legacy_cleanup{legacy_path};
+            std::ofstream output(legacy_path, std::ios::binary | std::ios::trunc);
+            output.write(legacy.data(), static_cast<std::streamsize>(legacy.size()));
+            output.close();
+            if (!output) throw std::runtime_error("Cannot write legacy bundle fixture");
+            winand::elf::FrameworkBundle legacy_bundle;
+            std::wstring legacy_error;
+            if (legacy_bundle.Open(legacy_path, legacy_error))
+                throw std::runtime_error("Framework bundle reader accepted an obsolete pre-admission version");
+        }
     }
 
     winand::elf::FrameworkBundle bundle;
@@ -774,12 +797,19 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
     const auto* bundled_main = bundle.Find("elf_fixture.so");
     if (!bundled_main || bundled_main->capture.guest_code_ranges.size() !=
             main_capture.guest_code_ranges.size())
-        throw std::runtime_error("WFB1 v6 did not round-trip local WUGE code ranges");
+        throw std::runtime_error("WFB1 v7 did not round-trip local WUGE code ranges");
+    if (!bundled_main->capture.admission.IsValid() ||
+        !bundled_main->capture.admission.MatchesSourceDigest(bundled_main->original_sha256) ||
+        bundled_main->capture.admission.TlsPlanSha256() ==
+            std::array<unsigned char, 32>{} ||
+        bundled_main->capture.admission.SyscallPlanSha256() ==
+            std::array<unsigned char, 32>{})
+        throw std::runtime_error("WFB1 v7 did not preserve WUGE admission provenance");
     for (size_t index = 0; index < main_capture.guest_code_ranges.size(); ++index) {
         const auto& expected = main_capture.guest_code_ranges[index];
         const auto& actual = bundled_main->capture.guest_code_ranges[index];
         if (actual.offset != expected.offset || actual.size != expected.size)
-            throw std::runtime_error("WFB1 v6 changed a local WUGE code range");
+            throw std::runtime_error("WFB1 v7 changed a local WUGE code range");
     }
 
     std::int64_t tls_delta = INT64_MIN;
@@ -793,7 +823,8 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
             throw std::runtime_error("Cannot materialize test bundle image");
         if (winand::elf::BundleSha256(source) != entry->original_sha256)
             throw std::runtime_error("Test bundle original hash mismatch");
-        return std::make_unique<Image>(entry->guest_path, entry->capture, base,
+        return std::make_unique<Image>(entry->guest_path, entry->capture,
+            entry->original_sha256, base,
             std::move(resolve), std::move(resolve_tls),
             Image::Initialization::deferred, true,
             entry->capture.tls_module_id, tls_delta);
@@ -904,7 +935,7 @@ static void check_imported_dynamic_tls(const winand::elf::Image& module) {
 static void check_code_patch_execution(const winand::PackageFile& file) {
     using Image = winand::elf::Image;
     using Fixture = int (BIONIC_CALL *)();
-    const Image original(file.bytes());
+    const Image original(file.bytes(), AdmitForTest(file.bytes()));
     const auto function = original.FindFunction("elf_patch_fixture");
     Image::AddressInfo location{};
     if (!function || !original.DescribeAddress(function, location))
@@ -914,7 +945,7 @@ static void check_code_patch_execution(const winand::PackageFile& file) {
     const char expected[] = {char(0xb8), 17, 0, 0, 0};
     const char replacement[] = {char(0xb8), 42, 0, 0, 0};
     const Image::CodePatch patch{address, expected, replacement};
-    const Image translated(file.bytes(), {}, {}, {}, {},
+    const Image translated(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {},
         Image::Initialization::immediate, {}, {&patch, 1});
     const auto translated_function = translated.FindFunction("elf_patch_fixture");
     if (!translated_function || reinterpret_cast<Fixture>(translated_function)() != 42 ||
@@ -927,7 +958,7 @@ static void check_code_patch_rejection(const winand::PackageFile& file) {
     const char byte = 0;
     const Image::CodePatch patch{UINT64_MAX, {&byte, 1}, {&byte, 1}};
     try {
-        const Image rejected(file.bytes(), {}, {}, {}, {},
+        const Image rejected(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {},
             Image::Initialization::immediate, {}, {&patch, 1});
     } catch (const std::runtime_error& error) {
         if (std::string_view(error.what()) == "Invalid ELF code patch range") return;
@@ -939,7 +970,7 @@ static void check_code_patch_rejection(const winand::PackageFile& file) {
 static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
     using Image = winand::elf::Image;
     using Load = uintptr_t (BIONIC_CALL *)();
-    const Image original(file.bytes());
+    const Image original(file.bytes(), AdmitForTest(file.bytes()));
     const auto address = [&](const char* name) {
         const auto function = original.FindFunction(name);
         Image::AddressInfo location{};
@@ -959,7 +990,7 @@ static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
     bool indirect_call_rejected = false;
     try {
         const uint64_t indirect_call_site = address("elf_gs_call_fixture");
-        const Image rejected(file.bytes(), {}, {}, {}, {},
+        const Image rejected(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {},
             Image::Initialization::immediate, {}, {},
             std::span<const uint64_t>(&indirect_call_site, 1));
     } catch (const std::runtime_error& error) {
@@ -970,7 +1001,7 @@ static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
     if (!indirect_call_rejected)
         throw std::runtime_error("Legacy ELF loader accepted an undispatched indirect GS call");
     Image::SnapshotCapture capture;
-    const Image rewritten(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+    const Image rewritten(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {}, Image::Initialization::immediate,
         {}, {}, sites, {}, {}, Image::SyscallEncoding::original, {}, {}, true,
         std::nullopt, &capture);
     for (const auto site : sites) {
@@ -1064,14 +1095,14 @@ static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
 static void check_inline_syscall_execution(const winand::PackageFile& file) {
     using Image = winand::elf::Image;
     using Dup = int64_t (BIONIC_CALL *)(int);
-    const Image original(file.bytes());
+    const Image original(file.bytes(), AdmitForTest(file.bytes()));
     const auto function = original.FindFunction("elf_inline_dup_fixture");
     Image::AddressInfo location{};
     if (!function || !original.DescribeAddress(function, location))
         throw std::runtime_error("Could not locate inline syscall fixture");
     const uint64_t site = reinterpret_cast<uintptr_t>(function) -
         reinterpret_cast<uintptr_t>(location.base) + 5;
-    const Image rewritten(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+    const Image rewritten(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {}, Image::Initialization::immediate,
         {}, {}, {}, {&site, 1});
     const auto duplicate = reinterpret_cast<Dup>(rewritten.FindFunction("elf_inline_dup_fixture"));
     if (!duplicate || duplicate(-1) != -9)
@@ -1094,7 +1125,7 @@ static void check_inline_syscall_execution(const winand::PackageFile& file) {
         std::search(found + 1, prepared.end(), std::begin(sequence), std::end(sequence)) != prepared.end())
         throw std::runtime_error("Could not identify unique prepared syscall fixture bytes");
     found[6] = 0x0b;
-    const Image ahead_of_time(prepared, {}, {}, {}, {}, Image::Initialization::immediate,
+    const Image ahead_of_time(prepared, AdmitForTest(prepared), {}, {}, {}, {}, Image::Initialization::immediate,
         {}, {}, {}, {&site, 1}, {}, Image::SyscallEncoding::prepared);
     const auto prepared_duplicate = reinterpret_cast<Dup>(ahead_of_time.FindFunction("elf_inline_dup_fixture"));
     if (!prepared_duplicate || prepared_duplicate(-1) != -9)
@@ -1118,7 +1149,7 @@ static void check_inline_syscall_execution(const winand::PackageFile& file) {
     fused_bytes[6] = 0x0b;
     const Image::FusedSyscallSite fused_record{fused_site, 39};
     const auto load_fused = [&](bool direct) {
-        return Image(fused_prepared, {}, {}, {}, {}, Image::Initialization::immediate,
+        return Image(fused_prepared, AdmitForTest(fused_prepared), {}, {}, {}, {}, Image::Initialization::immediate,
                      {}, {}, {}, {}, {}, Image::SyscallEncoding::prepared, {}, {&fused_record, 1},
                      direct);
     };
@@ -1136,7 +1167,7 @@ static void check_inline_syscall_execution(const winand::PackageFile& file) {
         throw std::runtime_error("Fused syscall fallback did not dispatch getpid");
     const auto reject_sites = [&](std::span<const char> image, std::span<const uint64_t> sites) {
         try {
-            const Image invalid(image, {}, {}, {}, {}, Image::Initialization::immediate,
+            const Image invalid(image, AdmitForTest(image), {}, {}, {}, {}, Image::Initialization::immediate,
                 {}, {}, {}, sites, {}, Image::SyscallEncoding::prepared);
         } catch (const std::runtime_error& error) {
             if (std::string_view(error.what()) == "Invalid inline guest syscall site") return;
@@ -1163,7 +1194,7 @@ static void check_inline_syscall_execution(const winand::PackageFile& file) {
 
 static void check_prepared_tls_without_api_lookup_rejected(const winand::PackageFile& file) {
     using Image = winand::elf::Image;
-    const Image original(file.bytes());
+    const Image original(file.bytes(), AdmitForTest(file.bytes()));
     const auto function = original.FindFunction("elf_fs_guard_fixture");
     Image::AddressInfo location{};
     if (!function || !original.DescribeAddress(function, location))
@@ -1200,7 +1231,7 @@ static void check_prepared_tls_without_api_lookup_rejected(const winand::Package
     const uint64_t site = address;
     bool rejected = false;
     try {
-        const Image invalid(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+        const Image invalid(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {}, Image::Initialization::immediate,
             {}, {}, {}, {}, {&site, 1}, Image::SyscallEncoding::original, {&patch, 1});
     } catch (const std::runtime_error&) {
         rejected = true;
@@ -1213,7 +1244,7 @@ static void check_prepared_tls_without_api_lookup_rejected(const winand::Package
 static void check_prepared_tls_api_execution(const winand::PackageFile& file) {
     using Image = winand::elf::Image;
     using Load = uintptr_t (BIONIC_CALL *)();
-    const Image original(file.bytes());
+    const Image original(file.bytes(), AdmitForTest(file.bytes()));
     uint64_t end = 0;
     {
         const auto bytes = file.bytes();
@@ -1298,7 +1329,7 @@ static void check_prepared_tls_api_execution(const winand::PackageFile& file) {
     malformed_patches[4].expected_size = 16;
     bool malformed_length_rejected = false;
     try {
-        const Image invalid(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+        const Image invalid(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {}, Image::Initialization::immediate,
             {}, {}, gs_sites, {}, fs_sites, Image::SyscallEncoding::original,
             malformed_patches);
     } catch (const std::runtime_error&) {
@@ -1306,7 +1337,7 @@ static void check_prepared_tls_api_execution(const winand::PackageFile& file) {
     }
     if (!malformed_length_rejected)
         throw std::runtime_error("ELF loader accepted an oversized prepared TLS instruction");
-    const Image translated(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+    const Image translated(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {}, Image::Initialization::immediate,
         {}, {}, gs_sites, {}, fs_sites, Image::SyscallEncoding::original, patches);
     const auto guard = reinterpret_cast<Load>(translated.FindFunction("elf_fs_guard_fixture"));
     const auto segment_base = reinterpret_cast<Load>(
@@ -1365,7 +1396,7 @@ static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
     check_prepared_tls_api_execution(file);
     using Image = winand::elf::Image;
     using Load = uintptr_t (BIONIC_CALL *)();
-    const Image original(file.bytes());
+    const Image original(file.bytes(), AdmitForTest(file.bytes()));
     const auto address = [&](const char* name) {
         const auto function = original.FindFunction(name);
         Image::AddressInfo location{};
@@ -1376,7 +1407,7 @@ static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
     uint64_t sites[] = {address("elf_fs_guard_fixture"), address("elf_fs_self_fixture"),
         address("elf_fs_extended_fixture") + 3};
     std::ranges::sort(sites);
-    const Image translated(file.bytes(), {}, {}, {}, {}, Image::Initialization::immediate,
+    const Image translated(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {}, Image::Initialization::immediate,
         {}, {}, {}, {}, sites);
     const auto guard = reinterpret_cast<Load>(translated.FindFunction("elf_fs_guard_fixture"));
     const auto self = reinterpret_cast<Load>(translated.FindFunction("elf_fs_self_fixture"));
@@ -1461,12 +1492,13 @@ int wmain(int argc, wchar_t** argv) {
         check_parallel_image_mapping(dependency_file);
         std::unique_ptr<winand::elf::Image> dependency;
         const auto fs_sites = fixture_fs_sites(file, dependency_file);
-        const winand::elf::Image module(file.bytes(),
+        const winand::elf::Image module(file.bytes(), AdmitForTest(file.bytes()),
             [&](std::string_view name) { return dependency->FindSymbol(name); },
             [&](std::string_view name) {
                 if (name != "elf_dependency.so" || dependency)
                     throw std::runtime_error("Unexpected ELF dependency");
-                dependency = std::make_unique<winand::elf::Image>(dependency_file.bytes());
+                dependency = std::make_unique<winand::elf::Image>(dependency_file.bytes(),
+                    AdmitForTest(dependency_file.bytes()));
             }, {}, {}, winand::elf::Image::Initialization::immediate,
             [&](std::string_view name) { return dependency->FindTlsSymbol(name); },
             {}, {}, {}, fs_sites);
@@ -1477,7 +1509,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto result = answer ? answer(3, 5) : 0;
         bool truncated_rejected = false;
         try {
-            const winand::elf::Image invalid(file.bytes().first(24));
+            const winand::elf::Image invalid(file.bytes().first(24), {});
         } catch (const std::runtime_error&) {
             truncated_rejected = true;
         }

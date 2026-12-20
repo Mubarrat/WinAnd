@@ -38,6 +38,10 @@ public:
         if (plan.size() < Watls005Traits::kHeaderSize)
             throw std::runtime_error("Invalid packed guest TLS header");
 
+        if (Watls007Traits::Magic::Matches(plan)) {
+            return ParseFormat<Watls007Traits>(
+                plan, original, translated_syscall_image, hash_time);
+        }
         if (Watls006Traits::Magic::Matches(plan)) {
             return ParseFormat<Watls006Traits>(
                 plan, original, translated_syscall_image, hash_time);
@@ -47,7 +51,7 @@ public:
                 plan, original, translated_syscall_image, hash_time);
         }
         throw PlanValidationError(GuestPlanValidationStatus::unsupported_policy,
-            "Unsupported packed guest TLS plan; regenerate it with WATLS005 or WATLS006");
+            "Unsupported packed guest TLS plan; regenerate it with WATLS007");
     }
 
 private:
@@ -216,7 +220,7 @@ private:
             control_flow_count = ReadLittleEndian<std::uint32_t>(plan, 16);
             const auto reserved = ReadLittleEndian<std::uint32_t>(plan, 20);
             if (reserved != 0)
-                throw std::runtime_error("Invalid reserved field in WATLS006 header");
+                throw std::runtime_error("Invalid reserved field in WATLS006-WATLS007 header");
             if (control_flow_count > Traits::kMaxControlFlowRecords)
                 throw std::runtime_error("Invalid packed guest control-flow record count");
         }
@@ -244,6 +248,17 @@ private:
         }
         if (control_flow_size != after_syscalls)
             throw std::runtime_error("Invalid packed guest TLS payload size");
+
+        std::uint32_t policy_version = 0;
+        std::uint32_t coverage_flags = 0;
+        if constexpr (Traits::kHasAdmission) {
+            policy_version = ReadLittleEndian<std::uint32_t>(plan, 120);
+            coverage_flags = ReadLittleEndian<std::uint32_t>(plan, 124);
+            if (policy_version != kGuestExecutionAdmissionPolicyVersion ||
+                coverage_flags != kGuestExecutionCoverageVerified)
+                throw PlanValidationError(GuestPlanValidationStatus::unsupported_policy,
+                    "Packed guest TLS plan lacks the required WUGE executable-coverage attestation");
+        }
 
         const auto hash_started = std::chrono::steady_clock::now();
         const auto source_digest = ComputeSha256(original);
@@ -297,6 +312,8 @@ private:
         result.validation.translated_sha256 = translated_syscall_image
             ? translated_digest : source_digest;
         result.validation.payload_sha256 = payload_digest;
+        result.validation.policy_version = policy_version;
+        result.validation.coverage_flags = coverage_flags;
         return result;
     }
 };

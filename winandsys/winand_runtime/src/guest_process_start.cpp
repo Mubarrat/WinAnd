@@ -211,6 +211,10 @@ bool RunGuestElfProcess(winand::elf::Image& image,
                         const std::string& executable_path,
                         std::wstring& error) noexcept {
     error.clear();
+    if (!image.IsExecutionAdmitted()) {
+        error = L"The mapped ELF has no validated WUGE execution admission";
+        return false;
+    }
     if (!image.EntryPoint() || !image.ProgramHeaders() || !image.ProgramHeaderCount()) {
         error = L"The mapped ELF has no validated process entry metadata";
         return false;

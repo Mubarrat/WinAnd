@@ -152,6 +152,43 @@ void validated_empty_plan_is_distinct_from_an_unvalidated_default() {
         std::span<const char>(plan).subspan(Watls005Traits::kHeaderSize)));
 }
 
+void watls007_requires_source_bound_executable_coverage_attestation() {
+    using namespace winand::runtime;
+
+    std::array<char, Watls007Traits::kHeaderSize> plan{};
+    const std::array<char, 1> original{'x'};
+    std::memcpy(plan.data(), "WATLS007", 8);
+    put_hash(plan, Watls007Traits::kSourceDigestOffset, original);
+    put_hash(plan, Watls007Traits::kTranslatedDigestOffset, original);
+    put_hash(plan, Watls007Traits::kPayloadDigestOffset,
+             std::span<const char>(plan).subspan(Watls007Traits::kHeaderSize));
+    const auto write_u32 = [&](std::size_t offset, std::uint32_t value) {
+        std::memcpy(plan.data() + offset, &value, sizeof(value));
+    };
+    write_u32(120, kGuestExecutionAdmissionPolicyVersion);
+    write_u32(124, kGuestExecutionCoverageVerified);
+
+    const auto valid = TryParsePackedTlsPlan(plan, original);
+    require(valid.IsValid() && valid.validation.IsExecutionAdmissible());
+    require(valid.validation.format_version == Watls007Traits::kVersion);
+    require(valid.validation.policy_version == kGuestExecutionAdmissionPolicyVersion);
+    require(valid.validation.coverage_flags == kGuestExecutionCoverageVerified);
+
+    auto missing_coverage = plan;
+    const std::uint32_t no_coverage = 0;
+    std::memcpy(missing_coverage.data() + 124, &no_coverage, sizeof(no_coverage));
+    const auto rejected_coverage = TryParsePackedTlsPlan(missing_coverage, original);
+    require(!rejected_coverage.IsValid() &&
+            rejected_coverage.validation.status == GuestPlanValidationStatus::unsupported_policy);
+
+    auto unsupported_policy = plan;
+    const std::uint32_t next_policy = kGuestExecutionAdmissionPolicyVersion + 1;
+    std::memcpy(unsupported_policy.data() + 120, &next_policy, sizeof(next_policy));
+    const auto rejected_policy = TryParsePackedTlsPlan(unsupported_policy, original);
+    require(!rejected_policy.IsValid() &&
+            rejected_policy.validation.status == GuestPlanValidationStatus::unsupported_policy);
+}
+
 void parse_result_reports_failure_provenance_without_a_plan() {
     using namespace winand::runtime;
 
@@ -176,7 +213,7 @@ void parse_result_reports_failure_provenance_without_a_plan() {
             "malformed records did not produce an explicit invalid result");
 
     auto unsupported = fixture.plan;
-    std::memcpy(unsupported.data(), "WATLS007", 8);
+    std::memcpy(unsupported.data(), "WATLS008", 8);
     auto policy = TryParsePackedTlsPlan(
         unsupported, fixture.original, fixture.translated);
     require_message(!policy.IsValid() && !policy.plan &&
@@ -458,6 +495,7 @@ int main() {
     try {
         parses_api_plan_and_binds_translated_syscall_image();
         validated_empty_plan_is_distinct_from_an_unvalidated_default();
+        watls007_requires_source_bound_executable_coverage_attestation();
         parse_result_reports_failure_provenance_without_a_plan();
         parses_segment_base_api_flag();
         rejects_legacy_tls_record_without_api_lookup();

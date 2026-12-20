@@ -319,11 +319,13 @@ static Bytes DecoderSnapshot(std::span<const char> image) {
     return snapshot;
 }
 
-// WATLS005 records carry a process-local API-helper fixup and flags. The
+// WATLS007 records carry a process-local API-helper fixup and flags. The
 // helper address is bound by the loader; guest displacements remain part of
 // the hashed plan. Flag bit 0 requires the documented GuestThreadState lookup
 // helper, and bit 1 marks a segment-base instruction whose complete thunk is
-// verified against the shared emitter.
+// verified against the shared emitter. The WATLS007 header additionally
+// attests that the complete executable-section disassembly and WUGE policy
+// audit finished successfully for this exact source image.
 #pragma pack(push, 1)
 struct TlsRecord {
     uint64_t address, target;
@@ -547,21 +549,18 @@ static std::vector<char> PackAotTls(std::span<const char> image, std::span<const
     std::vector<char> output;
     const uint32_t count = static_cast<uint32_t>(records.size());
     const uint32_t syscalls = 0;
-    if (cf_records.empty()) {
-        output.reserve(winand::runtime::Watls005Traits::kHeaderSize + payload.size());
-        winand::runtime::Watls005Traits::Magic::AppendTo(output);
-        winand::runtime::AppendLittleEndian(output, count);
-        winand::runtime::AppendLittleEndian(output, syscalls);
-    } else {
-        output.reserve(winand::runtime::Watls006Traits::kHeaderSize + payload.size());
-        winand::runtime::Watls006Traits::Magic::AppendTo(output);
-        winand::runtime::AppendLittleEndian(output, count);
-        winand::runtime::AppendLittleEndian(output, syscalls);
-        winand::runtime::AppendLittleEndian(output, static_cast<uint32_t>(cf_records.size()));
-        winand::runtime::AppendLittleEndian(output, uint32_t{0});
-    }
+    output.reserve(winand::runtime::Watls007Traits::kHeaderSize + payload.size());
+    winand::runtime::Watls007Traits::Magic::AppendTo(output);
+    winand::runtime::AppendLittleEndian(output, count);
+    winand::runtime::AppendLittleEndian(output, syscalls);
+    winand::runtime::AppendLittleEndian(output, static_cast<uint32_t>(cf_records.size()));
+    winand::runtime::AppendLittleEndian(output, uint32_t{0});
     for (const auto* hash : {&source_hash,&translated_hash,&payload_hash})
         output.insert(output.end(),reinterpret_cast<const char*>(hash->data()),reinterpret_cast<const char*>(hash->data()+hash->size()));
+    winand::runtime::AppendLittleEndian(output,
+        winand::runtime::kGuestExecutionAdmissionPolicyVersion);
+    winand::runtime::AppendLittleEndian(output,
+        winand::runtime::kGuestExecutionCoverageVerified);
     output.insert(output.end(),payload.begin(),payload.end());
     return output;
 }
@@ -1012,29 +1011,46 @@ static void PrepareFips(const fs::path& elf, const fs::path &layout_path = {},
     fs::path tls_path=elf.wstring()+L".winand-tls.bin";
     winand::PackageFile tls_file(tls_path);
     const auto tls=tls_file.bytes();
-    Need(tls.size()>=112 && std::memcmp(tls.data(),"WATLS005",8)==0 &&
-         std::memcmp(tls.data()+16,Sha256Bytes(image).data(),32)==0,
-         "missing or stale packed TLS plan for BoringCrypto");
-    uint32_t count{}; std::memcpy(&count,tls.data()+8,4);
-    Need(tls.size()==112+static_cast<size_t>(count)*sizeof(TlsRecord),"invalid packed TLS plan size");
-    const auto tls_payload=std::span(tls.data()+112,tls.size()-112);
-    Need(ParseHash(tls,80)==Sha256Bytes(tls_payload),"packed TLS payload digest mismatch");
+    Need(tls.size()>=winand::runtime::Watls007Traits::kHeaderSize &&
+         std::memcmp(tls.data(),"WATLS007",8)==0 &&
+         std::memcmp(tls.data()+24,Sha256Bytes(image).data(),32)==0,
+         "missing or stale WATLS007 admission plan for BoringCrypto");
+    uint32_t count{}, syscall_count{}, control_flow_count{}, reserved{};
+    std::memcpy(&count,tls.data()+8,4);
+    std::memcpy(&syscall_count,tls.data()+12,4);
+    std::memcpy(&control_flow_count,tls.data()+16,4);
+    std::memcpy(&reserved,tls.data()+20,4);
+    Need(reserved==0 && syscall_count==0 &&
+         ReadLE(tls,120,4)==winand::runtime::kGuestExecutionAdmissionPolicyVersion &&
+         ReadLE(tls,124,4)==winand::runtime::kGuestExecutionCoverageVerified,
+         "BoringCrypto TLS plan lacks WUGE admission coverage");
+    const size_t tls_header_size=winand::runtime::Watls007Traits::kHeaderSize;
+    const size_t tls_records_size=static_cast<size_t>(count)*sizeof(TlsRecord);
+    const size_t control_flow_size=static_cast<size_t>(control_flow_count)*
+        sizeof(winand::runtime::PreparedControlFlowRecord);
+    Need(count<=winand::runtime::Watls007Traits::kMaxRecords &&
+         control_flow_count<=winand::runtime::Watls007Traits::kMaxControlFlowRecords &&
+         tls_records_size<=tls.size()-tls_header_size &&
+         control_flow_size==tls.size()-tls_header_size-tls_records_size,
+         "invalid WATLS007 plan size");
+    const auto tls_payload=std::span(tls.data()+tls_header_size,tls.size()-tls_header_size);
+    Need(ParseHash(tls,88)==Sha256Bytes(tls_payload),"packed TLS payload digest mismatch");
     std::vector<char> syscall_image(image.begin(),image.end());
     fs::path syscalls=elf.wstring()+L".winand-syscalls.elf";
     if (fs::exists(syscalls)) {
         winand::PackageFile translated(syscalls);
         Need(translated.bytes().size()==image.size() &&
-             std::memcmp(tls.data()+48,Sha256Bytes(translated.bytes()).data(),32)==0,
+             std::memcmp(tls.data()+56,Sha256Bytes(translated.bytes()).data(),32)==0,
              "translated syscall image digest mismatch");
         syscall_image.assign(translated.bytes().begin(),translated.bytes().end());
-    } else Need(std::memcmp(tls.data()+48,Sha256Bytes(image).data(),32)==0,
+    } else Need(std::memcmp(tls.data()+56,Sha256Bytes(image).data(),32)==0,
                 "unexpected translated syscall digest without syscall image");
     const auto fused=ReadFusedSites(elf,image,syscall_image);
     auto executable=DirectCallImage(image,syscall_image,fused,count);
     std::vector<char> hardware_fs_executable=executable;
     for (uint32_t i=0;i<count;++i) {
         TlsRecord record{};
-        std::memcpy(&record,tls.data()+112+static_cast<size_t>(i)*sizeof(TlsRecord),sizeof(record));
+        std::memcpy(&record,tls.data()+tls_header_size+static_cast<size_t>(i)*sizeof(TlsRecord),sizeof(record));
         Need(record.is_fs<=1 && record.instruction_size && record.instruction_size<=15,
              "invalid TLS record in BoringCrypto plan");
         const auto source=winand::elf::FipsFileRange(image,record.address,record.instruction_size,true);

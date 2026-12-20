@@ -25,6 +25,7 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <tuple>
 #include <vector>
 
@@ -561,7 +562,8 @@ std::vector<std::string> Image::NeededLibraries(Bytes bytes) {
     return ReadNeededLibraries(File(bytes));
 }
 
-Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependency,
+Image::Image(Bytes bytes, GuestExecutionAdmission admission,
+             ResolveFunction resolve, LoadDependency load_dependency,
              std::string_view guest_path, ReportMissingImport report_missing,
              Initialization initialization, ResolveTls resolve_tls,
              std::span<const CodePatch> code_patches,
@@ -570,7 +572,9 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
              std::span<const PreparedTlsPatch> prepared_tls,
              std::span<const FusedSyscallSite> fused_syscalls, bool syscall_direct,
              std::optional<std::uint64_t> preferred_base, SnapshotCapture* capture) :
-    path_(guest_path) {
+    admission_(std::move(admission)), path_(guest_path) {
+    if (!admission_.IsValid() || !admission_.MatchesExecutable(bytes))
+        throw std::runtime_error("ELF executable admission is missing or does not match the mapped bytes");
     const bool profile = !report_missing && ProfileElf();
     const bool cache_imports = !profile || !DisableProfiledImportCache();
     const auto start_time = profile ? ::GetTickCount64() : 0;
@@ -1371,6 +1375,7 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
         }
         initializers_ = std::move(initializers);
         if (capture) {
+            capture->admission = admission_;
             capture->capture_base = reinterpret_cast<std::uintptr_t>(base);
             capture->allocation_size = allocation_size;
             for (const auto& segment : file.segments) {
@@ -1452,13 +1457,16 @@ Image::Image(Bytes bytes, ResolveFunction resolve, LoadDependency load_dependenc
 }
 
 Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
+             const std::array<unsigned char, 32>& original_sha256,
              std::uint64_t restore_base, ResolveFunction resolve,
              ResolveTls resolve_tls, Initialization initialization,
              bool syscall_direct,
              std::uint64_t recorded_tls_module, std::int64_t& tls_delta,
              ReportMissingImport report_missing, std::uint64_t preassigned_tls_module,
              bool flush_immediate) :
-    path_(guest_path) {
+    admission_(snapshot.admission), path_(guest_path) {
+    if (!admission_.MatchesSourceDigest(original_sha256))
+        throw std::runtime_error("Framework snapshot WUGE admission does not match its original ELF digest");
     (void)resolve_tls;
     (void)report_missing;
     (void)syscall_direct;
@@ -1741,6 +1749,8 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
 }
 
 void Image::Initialize() {
+    if (!admission_.IsValid())
+        throw std::runtime_error("Cannot run ELF initializers without WUGE execution admission");
     if (initializers_.empty()) return;
     std::vector<std::uintptr_t> entries;
     entries.swap(initializers_);

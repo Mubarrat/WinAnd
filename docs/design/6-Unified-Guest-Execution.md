@@ -2,7 +2,7 @@
 
 WUGE's external goal is coherent execution of all supported Android x86-64
 code, including code generated or modified at runtime. Current evidence
-estimates implementation at 42% across WUGE-001 through WUGE-015. Selected
+estimates implementation at 43% across WUGE-001 through WUGE-015. Selected
 static translations, mapping identities, dynamic code publication, RX shadows,
 and explicit execution-lease APIs exist, but they do not form one universal
 translation and dispatch path. The experimental ART
@@ -78,7 +78,7 @@ Machine-code thunks for prepared, static, and dynamic FS/GS instructions call
 the documented `winand_guest_thread_state_current` helper. The helper uses the
 Windows TLS API to resolve the current thread's guest state; generated code
 saves guest-visible registers, flags, SIMD volatile state, and the red zone
-around the Windows ABI call. Prepared WATLS005 records carry a zero helper
+around the Windows ABI call. Prepared WATLS007 records carry a zero helper
 placeholder that the loader binds and validates. The inline TEB lookup remains
 an optional optimization for C++ lookup paths only; generated guest code does
 not depend on it.
@@ -128,9 +128,10 @@ matching segment generation. It preserves guest flags, the target/source
 register semantics, and the red zone. `SWAPGS`, RSP operands, and instruction
 forms too short for the in-place branch are rejected. Static ELF/AOT planning
 now emits the same segment-base thunk through the shared emitter, records the
-operation in WATLS005, and validates it again before binding the API helper.
-The loader rejects older WATLS records; prepared artifacts using Windows
-TLS-vector or inline-anchor encodings must be regenerated.
+operation in WATLS007, and validates it again before binding the API helper.
+WATLS005 and WATLS006 remain parseable for diagnostics and migration, but they
+do not establish execution admission; prepared artifacts using older
+Windows TLS-vector or inline-anchor encodings must be regenerated.
 This covers only these four instructions in the selected preparation and
 dynamic-publication paths. Dynamic guest GS supports selected absolute
 operations and 32-bit/64-bit register `MOV` loads/stores with base, index,
@@ -437,17 +438,19 @@ lease, and preserves the original guest return PC; an execution regression
 covers separate caller and target code objects. Unpublished or unregistered
 targets fail closed. Guest exceptions, cross-generation conditional branches,
 and complete unwind metadata are not integrated. Direct branches outside the
-decoded range are rejected. The AOT preparation path now emits a versioned
-`WATLS006` plan when an image contains decoded indirect control-flow sites
-(such as GS-relative indirect `CALL`/`JMP` instructions like
-`libart.so:0x22c9e1`). Those sites are routed into the `WATLS006` packed
-32-byte control-flow table instead of the TLS candidate list, keeping
-`WATLS005` backward-compatible for images without control-flow records.
-`ParsePackedTlsPlan` validates both formats using a compile-time NTTP/traits
-parser (`PlanMagic`, `TlsPlanFormatTraits`, `TlsPlanParser`), checking header
-reservations, SHA-256 digests, record bounds, mutually exclusive FS/GS flags,
-and non-overlap with TLS patches. The ART bridge fails closed when a loaded
-plan carries non-empty `control_flow_sites`, because runtime static ELF
+decoded range are rejected. AOT preparation emits WATLS007 for every prepared
+image. WATLS007 retains the TLS and packed 32-byte control-flow record layouts,
+including decoded indirect control-flow sites such as GS-relative indirect
+`CALL`/`JMP` instructions like `libart.so:0x22c9e1`; those sites remain in the
+control-flow table rather than the TLS candidate list. WATLS005 and WATLS006
+remain parseable for diagnostics and migration, but are not accepted as
+execution-admission evidence. `ParsePackedTlsPlan` validates the supported
+formats using a compile-time NTTP/traits parser (`PlanMagic`,
+`TlsPlanFormatTraits`, `TlsPlanParser`), checking header reservations,
+SHA-256 digests, record bounds, mutually exclusive FS/GS flags, and non-overlap
+with TLS patches. WATLS007 additionally binds the execution-admission policy
+version and coverage attestation. The ART bridge still fails closed when a
+loaded plan carries non-empty `control_flow_sites`, because runtime static ELF
 dispatch for prepared control-flow sites is not yet wired. Full AOSP
 `libart.so` staging therefore remains incomplete pending that runtime
 dispatcher integration.
@@ -515,10 +518,45 @@ validation remain required for optional stock ART artifact overrides. The
 legacy patched-artifact override is rejected. Removing source patches does not
 mean stock ART JIT has passed the correctness gates below.
 
+### Phase 2 — source-bound executable admission
+
+Phase 2 closes the WUGE-001 admission gap by making executable preparation
+provenance explicit and mandatory. A prepared image is no longer considered
+safe merely because its TLS or syscall preparation lists are empty: the
+preparation pipeline emits WATLS007 for every image, including images with no
+TLS patches or syscall sites. The format retains the existing TLS and packed
+control-flow record layouts and adds an admission-policy version and an
+explicit coverage attestation. WATLS005 and WATLS006 remain readable for
+migration and diagnostics, but neither format is sufficient to admit an image
+for execution.
+
+`GuestExecutionAdmission` binds the original ELF source digest, final
+executable digest, TLS payload digest, complete TLS-plan digest, syscall-plan
+digest, policy version, and coverage flags. Its factory validates the WATLS007
+plan and WASYSP03 syscall plan, requires both plans to refer to the same source,
+and verifies the executable identity before issuing the admission capability.
+The capability is invalid by default; callers cannot create a valid token by
+supplying empty preparation lists. `elf::Image` requires the capability at
+construction and checks it again before initialization and process entry.
+Snapshot capture retains the same provenance. WFB1 v7 serializes the admission
+fields and verifies them against the original ELF digest when writing and
+restoring a framework snapshot; older WFB versions are not accepted by this
+path.
+
+This is an integrity and provenance boundary, not a cryptographic signature.
+The coverage attestation is produced by the preparation pipeline and is not
+independently re-disassembled at runtime. The existing FIPS preparation path
+remains responsible for validating its translated image before admission.
+The new Windows admission, snapshot, and end-to-end runtime tests were added,
+but the Windows build and CTest suite were not run in the environment used to
+prepare this status update. WUGE-009 remains separate: mandatory admission does
+not itself route process entry, ELF initializers, or every callback through the
+generation-aware dispatcher.
+
 ### Architecture conformance estimates
 
 Each percentage estimates the implemented and evidenced requirements for its
-invariant. The 15 estimates have equal weight in the 42% aggregate. They are
+invariant. The 15 estimates have equal weight in the 43% aggregate. They are
 not test pass rates or claims of conformance; unbuilt or unverified changes do
 not count, and 100% requires the architecture's complete implementation and
 verification evidence. The normative requirements in
@@ -526,7 +564,7 @@ verification evidence. The normative requirements in
 
 | WUGE invariant | Completion estimate | Evidence and remaining requirement |
 | --- | --- | --- |
-| WUGE-001 Host FS/GS state is never modified by guest execution | 65% | The production ART loader requires a source-bound WATLS plan before loading ELF/OAT code; the plan emitter rewrites supported `RDFSBASE`/`WRFSBASE`/`RDGSBASE`/`WRGSBASE` operations and rejects `SWAPGS` or unsupported segment operations. Dynamic Bionic code uses the shared translator, and ART JIT requests fail before VM creation. `GuestFsScope` only synchronizes Bionic slots through Windows TLS APIs, while `GuestGsTranslationScope` only tracks translation depth. Source inspection found no host-runtime FS/GS base write instructions. Passing Windows tests `guest_code_translator`, `guest_segment_base_thunk`, `guest_fs_patch`, `guest_thread_state`, `guest_process_start`, `prepared_tls_plan`, `art_guest_oat_paths`, and `native_preparation` cover translated guest writes, plan validation, and prepared process entry; host-base readback is checked when FSGSBASE is available. Universal admission is still unproven: `elf::Image` can be constructed with the default empty preparation lists and immediate initialization, and no type distinguishes an intentionally verified empty plan from an omitted plan. Snapshot restore also needs its preparation provenance tied to the source. Direct initializers and process entry remain outside the common dispatcher (WUGE-009). |
+| WUGE-001 Host FS/GS state is never modified by guest execution | 85% | Every prepared ELF/OAT image now requires a source-bound WATLS007 plan before execution. The plan carries an explicit admission-policy version and coverage attestation; WATLS005/006 remain parseable for diagnostics but cannot authorize execution. `GuestExecutionAdmission` is created only after the TLS and syscall plans are parsed, their source digests agree, required coverage is present, and the final executable digest is bound. `elf::Image` construction and initialization reject a missing or mismatched admission token, including an omitted plan that would otherwise look like an empty preparation list. Snapshot capture retains the admission provenance, and WFB1 v7 serializes and validates the source, executable, TLS payload, TLS-plan, and syscall-plan digests before restore. The plan emitter rewrites supported `RDFSBASE`/`WRFSBASE`/`RDGSBASE`/`WRGSBASE` operations and rejects `SWAPGS` or unsupported segment operations. Dynamic Bionic code uses the shared translator, and ART JIT requests fail before VM creation. `GuestFsScope` only synchronizes Bionic slots through Windows TLS APIs, while `GuestGsTranslationScope` only tracks translation depth. Source inspection found no host-runtime FS/GS base write instructions. Existing Windows tests cover translated guest writes, plan parsing, and prepared process entry; the new admission and WFB1 v7 regressions were added but the Windows build/runtime suite was not run in this environment. The admission record is a source-bound integrity attestation, not a cryptographic signature, and its coverage claim is not independently re-disassembled at runtime. Direct initializers and process entry remain outside the common dispatcher (WUGE-009). |
 | WUGE-002 Guest FS/GS semantics use guest-owned state | 45% | `GuestThreadState` owns both bases; prepared and static thunks bind the documented TLS API helper, and the dynamic translator sends supported absolute and based/indexed FS/GS `MOV`, `MOVZX` word loads, word stores, and 32-bit `LOCK CMPXCHG` (including RSP-based addresses and supported RSP stores), absolute `TEST`, immediate store/compare, register compare, qword push, and the specific Nterp address-size load through guest state. Selected memory forms preserve 32-bit address-size semantics by wrapping the effective offset modulo 2^32 before adding the guest base; the new regression checks high register bits and wraparound, but remains unbuilt and unrun. Loads into RSP fail closed because the current thunk must retain its host stack. FS/GS override prefixes with no consuming memory operand are now decoded as ignored prefixes and preserved byte-for-byte; the regression has not been built or run. `arch_prctl` GET/SET advances generations. `GuestFsScope` treats `GuestThreadState` as authoritative for FS/GS bases across host callback boundaries while keeping the Bionic TCB/DTV slots separate; the passing Windows `guest_code_translator` regression writes guest bases through translated instructions, enters and leaves the callback scope, and verifies both values and generations persist. Unsupported decoded forms fail closed before publication/preparation. The dynamic callback supports capacity-bounded variable-size output and validates complete guest-to-shadow PC maps. Short forms such as `mov fs:[rcx], sp` expand to a five-byte shadow branch, with following entries and PC-relative references relocated through that map. Broader opcode support and universal entry coverage remain compatibility limits tracked under WUGE-004/009. Windows regressions also cover segment-base operations, FS/GS register MOV, dynamic FS TEST and qword push, indexed MOVZX and word stores, an RSP-based FS load, storing RSP through FS, and indexed locked CMPXCHG. |
 | WUGE-003 Guest Linux syscalls never execute directly on the host | 65% | WASYSP03 binds the preparation-time executable-code disassembly scan and decoded syscall records to the source ELF hash and system-instruction policy. Runtime validates each declared syscall site against executable bytes. Dynamic publication rewrites decoded syscalls to shadow-owned `UD2` sites before exposure and verifies both the source opcode and emitted trap bytes before registering each site; the VEH dispatches only for the matching shadow and source-generation lease, including while a retired shadow finishes after invalidation. The Windows `winand_runtime.guest_code_translator` test passes for a syscall reached from a secondary function entry in the same shadow allocation. Linux `INT 0x80`, `INT1`/`ICEBP`, `INTO`, `SYSENTER`, `SYSEXIT`, and `SYSRET` remain rejected. A one-byte `INT3` remains preserved and does not by itself require ELF function-range metadata; its registered shadow exception is delivered as guest `SIGTRAP`. Stock ART JIT and unadapted code sources are rejected before execution; universal source admission remains part of WUGE-004/009. |
 | WUGE-004 All guest code sources use one translation architecture | 40% | A producer-independent instruction classifier/emitter represents ordinary instructions, exact Linux `SYSCALL` sites, the byte-identical x86 `INT3` breakpoint instruction, rejected guest software interrupts and privileged system transitions, and supported FS/GS operations. Runtime decoding, APK preparation, and AOT preparation use shared classification rules. The shared emitter reclassifies each decoded instruction before emission and rejects stale or mismatched semantic records; malformed decoded lengths fail closed. Dynamic publication routes control-flow and syscall replacements through the common emitter, while APK/AOT syscall preparation and static ELF inline syscall rewriting use the shared UD2 gateway emitter. Prepared, legacy ELF, and fixed-slot ELF TLS paths use the shared FS/GS classifier/emitter. ELF plan validation and trap registration remain adapter-specific, full-code admission and ART code production are incomplete, and no universal dispatcher covers every source. An effective ART JIT request now fails before ART is mapped; the dynamic translator is registered only after that admission check and is removed when the ART session tears down. |
@@ -534,7 +572,7 @@ verification evidence. The normative requirements in
 | WUGE-006 Shared aliases resolve to consistent backing identities | 55% | Shared disk/memfd views use volume/file identity and backing offsets; shared ashmem aliases carry a per-object WinAnd identity. Windows regressions cover duplicated ashmem aliases, equal object identity/offset/generation, invalidation propagation, and private memfd views with independent identities and generation survival. A new regression maps the same memfd through a duplicated descriptor and requires its published identity and backing offset to match the original view; it has not been built or run. Cross-process identity/coherence is not covered; `fork()` remains unsupported. |
 | WUGE-007 Published code cannot be modified without invalidation | 55% | Known writable aliases, including ashmem aliases, are sealed by touched page. A guest write fault withdraws the full backing page from publication, blocks new leases, preserves active immutable shadows and their shadow-owned syscall traps, restores guest write permission, and retries the original instruction. Windows regressions execute a store and rewritten syscall through a sealed alias, verify publication withdrawal and shadow retention, and verify a leased writer can progress while external invalidation waits without taking the mapping lock in the VEH. `libbionic-win.all` passed with these tests. Bionic VFS `write`, `pwrite`, `sendfile`, and `ftruncate` invalidate mapped file-backed objects before mutation; a dormant lease is barred from entering after retirement, while already admitted immutable-shadow execution may finish. The updated VFS regression passed through all four mutation cases. Host writes outside WinAnd and mappings not created by Bionic remain unobservable. |
 | WUGE-008 Publication is atomic and rejects incomplete translation | 45% | The generic publisher snapshots, validates decoded direct branch targets within its range, translates, inserts the code record under the mapping lock, then activates shadow-PC and thunk metadata; thunk metadata registration is now accepted only from the active publication transaction, so standalone translator calls cannot mutate that registry. Failures remove pending metadata and restore alias write permissions. Producer-proven instruction reachability, ART/runtime metadata, generation-aware entry across producers, and a single registry transaction across every producer remain incomplete. |
-| WUGE-009 All guest entrypoints use generation-aware dispatch | 14% | `InvokePublishedGuestCode`, `InvokeGuestCodeEntry`, lease APIs, and published Bionic JIT pthread-key callbacks use shadows. ART startup invokes registered exports through the typed dispatcher, but large ART symbols remain subject to unsupported-instruction rejection. Static ELF exports and private local-symbol code ranges are registered for lazy preparation through the shared translator and generation-aware callback dispatcher; WFB1 v6 preserves local ranges across framework snapshot restore. Registration does not route all entrypoints: process entry, initializers, local ranges without usable symbol data, and other dynamic transfer sources remain gaps. Bionic guest-call leases retain and resolve the caller generation on return. Dynamic CALL/RET dispatch covers guest stack behavior, caller-PC mapping, nested generations, and invalidation. Dynamic indirect JMP transfers the active lease to verified published target generations, with a Windows execution regression across separate code objects. AOT preparation now encodes indirect control-flow sites in `WATLS006` instead of misclassifying them as TLS loads, and `winand_art_bridge` fails closed when those sites are present. Guest exception cleanup, cross-generation conditional branches, ART quick entrypoints, JNI/JavaVM function-table calls, hidden callbacks, runtime dispatch of prepared `WATLS006` control-flow sites, and full AOSP `libart.so` staging remain incomplete. |
+| WUGE-009 All guest entrypoints use generation-aware dispatch | 14% | `InvokePublishedGuestCode`, `InvokeGuestCodeEntry`, lease APIs, and published Bionic JIT pthread-key callbacks use shadows. ART startup invokes registered exports through the typed dispatcher, but large ART symbols remain subject to unsupported-instruction rejection. Static ELF exports and private local-symbol code ranges are registered for lazy preparation through the shared translator and generation-aware callback dispatcher; WFB1 v7 preserves local ranges and their admission provenance across framework snapshot restore. Registration does not route all entrypoints: process entry, initializers, local ranges without usable symbol data, and other dynamic transfer sources remain gaps. Bionic guest-call leases retain and resolve the caller generation on return. Dynamic CALL/RET dispatch covers guest stack behavior, caller-PC mapping, nested generations, and invalidation. Dynamic indirect JMP transfers the active lease to verified published target generations, with a Windows execution regression across separate code objects. AOT preparation emits WATLS007 for every prepared image and retains decoded indirect control-flow sites in its packed control-flow table; `winand_art_bridge` still fails closed when those sites are present because runtime static ELF dispatch for prepared control-flow sites is not wired. Guest exception cleanup, cross-generation conditional branches, ART quick entrypoints, JNI/JavaVM function-table calls, hidden callbacks, runtime dispatch of prepared control-flow sites, and full AOSP `libart.so` staging remain incomplete. |
 | WUGE-010 Stale generations cannot receive new leases | 55% | Identity, generation, publication state, and instruction-entry boundaries are checked by the lease API. Acquired leases pin their shadow, and first-entry admission linearizes against generation-gate closure so a dormant lease cannot start after retirement. Cross-generation tail transfer enters the target generation before releasing the active generation. VFS regressions cover dormant-lease rejection after file mutation. Not every guest entry uses this API, so universal enforcement remains incomplete. |
 | WUGE-011 Shadow code is not reclaimed while reachable | 35% | Participating lease owners retain shadows, including published Bionic JIT pthread-key callbacks and static callback execution. Guest CALL/RET keeps caller and callee shadows alive through return resolution. Dynamic cross-generation JMP replaces the active frame lease only after entering the target generation, preserving return reachability. Process entry and initializer calls remain direct. Unregistered entries, other callbacks, Android exceptions, and stack-walk recovery remain uncovered. |
 | WUGE-012 Guest instruction and ABI semantics are preserved | 34% | Tests exercise selected FS/GS, syscall, INT3, atomic, and ABI cases. Dynamic CALL/RET tests cover guest stack updates, GS-based targets, return-PC mapping, and invalidation. Published-code execution tests verify indirect JMP within one generation and across two code objects; the cross-generation target returns through the unchanged root guest frame. Exceptions and broad differential/adversarial coverage remain missing. |

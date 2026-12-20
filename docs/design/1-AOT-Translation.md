@@ -403,11 +403,12 @@ translator version, and source hash.
 
 `winand_native_prep.exe aot-plan <elf> --objdump <path>` uses LLVM objdump and
 the sibling `llvm-readobj.exe` to derive function extents from unwind metadata,
-then decodes the original x86-64 ELF and emits `.winand-tls.bin` (`WATLS005`).
-The loader rejects older
-WATLS plans because they do not resolve guest FS/GS semantics through the
-documented Windows TLS API; reprepare those artifacts before loading. The
-plan records the source ELF hash, translated syscall-image hash, payload hash,
+then decodes the original x86-64 ELF and emits `.winand-tls.bin` (`WATLS007`).
+The loader requires WATLS007 for execution admission. WATLS005/006 already
+encode the documented Windows TLS API thunks but lack the current
+executable-coverage admission record; WATLS001-004 also predate that thunk
+contract. Reprepare older artifacts before loading. The plan records the
+source ELF hash, translated syscall-image hash, payload hash,
 and fixed-width records for supported FS/GS memory sites and direct guest
 segment-base instructions. A record contains its virtual address, target
 thunk address, exact original and replacement bytes, a precompiled thunk, and
@@ -419,7 +420,10 @@ against the shared emitter before binding the documented
 `winand_guest_thread_state_current` helper. It does no thunk synthesis at load
 time.
 
-WATLS005 also marks preparation under the host-segment safety policy. The
+WATLS007 carries the source-bound executable-coverage admission record and
+policy version. WATLS005/006 remain parseable for diagnostics but cannot admit
+an ELF image for execution. The underlying host-segment safety analysis still
+rejects unsupported selector semantics. The
 disassembly pass routes explicit FS/GS selector-register operands through the
 shared decoder and rejects them because their guest selector semantics are not
 implemented. WATLS004 plans predate that check and are rejected so a cached
@@ -453,8 +457,10 @@ Guest entry scopes initialize Bionic TLS without changing Windows FS. Prepared
 FS and GS sites use thunks while Windows GS continues to address the TEB.
 Guest `RDFSBASE`, `WRFSBASE`, `RDGSBASE`, and `WRGSBASE` instructions are
 translated to guest-owned `GuestThreadState` access by the same thunk emitter
-used for dynamic publication. WATLS005 records identify these sites and the
+used for dynamic publication. WATLS007 records identify these sites and the
 loader validates and binds their API helper before applying the source branch.
+The plan's admission flag is emitted only after executable-section analysis
+completes and is bound to the original ELF digest and the plan payload digest.
 `SWAPGS` remains rejected because it has no user-mode guest semantics. Fused
 syscall sites use direct-call bridges and standalone
 sites retain `ud2` plus VEH dispatch. Startup diagnostics and `winand doctor
@@ -549,9 +555,10 @@ can see `ud2` in the loaded image where the original symbol file shows
 `syscall`. The runtime handles only registered guest trap addresses; other
 illegal instructions must retain their normal exception behavior.
 
-The runtime parses only policy-checked WATLS005 plans through a
-standalone validated parser. Direct CTest coverage includes rejection of
-legacy plans and missing API bindings, hashes, source/image binding,
+The runtime parses policy-checked WATLS005-WATLS007 plans through a
+standalone validated parser. Only WATLS007 can produce execution admission; older plans are rejected at the
+admission boundary. Direct CTest coverage includes rejection of legacy plans
+and missing API bindings, hashes, source/image binding,
 truncation, malformed helper fields, and invalid thunk sizes. The C++ prepared
 TLS fixture checks GS access and FS access after a simulated FS reset, and
 rejects an invalid fixup. Prepared syscall sidecars use a similarly isolated

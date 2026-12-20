@@ -42,7 +42,8 @@ template <std::uint32_t VersionValue,
           std::size_t HeaderBytes,
           std::size_t TlsRecordBytes,
           std::size_t ControlFlowRecordBytes,
-          bool SupportsControlFlow>
+          bool SupportsControlFlow,
+          bool SupportsAdmission = false>
 struct TlsPlanFormatTraits final {
     using Magic = MagicType;
     static constexpr std::uint32_t kVersion = VersionValue;
@@ -50,6 +51,7 @@ struct TlsPlanFormatTraits final {
     static constexpr std::size_t kTlsRecordSize = TlsRecordBytes;
     static constexpr std::size_t kControlFlowRecordSize = ControlFlowRecordBytes;
     static constexpr bool kHasControlFlow = SupportsControlFlow;
+    static constexpr bool kHasAdmission = SupportsAdmission;
     static constexpr std::size_t kDigestSize = 32;
     static constexpr std::size_t kMaxPayloadBytes = 256ULL * 1024ULL * 1024ULL;
     static constexpr std::size_t kMaxRecords = kMaxPayloadBytes / kTlsRecordSize;
@@ -61,7 +63,8 @@ struct TlsPlanFormatTraits final {
     static constexpr std::size_t kPayloadDigestOffset = kHasControlFlow ? 88 : 80;
 
     static_assert(Magic::kSize == 8, "WATLS magic must be 8 bytes");
-    static_assert(kHeaderSize == (kHasControlFlow ? 120 : 112),
+    static_assert(kHeaderSize == (kHasControlFlow ? 120 : 112) +
+                      (kHasAdmission ? 8 : 0),
                   "WATLS header size mismatch");
 };
 
@@ -70,6 +73,12 @@ using Watls005Traits = TlsPlanFormatTraits<
 
 using Watls006Traits = TlsPlanFormatTraits<
     6, PlanMagic<'W', 'A', 'T', 'L', 'S', '0', '0', '6'>, 120, 309, 32, true>;
+
+inline constexpr std::uint32_t kGuestExecutionAdmissionPolicyVersion = 1;
+inline constexpr std::uint32_t kGuestExecutionCoverageVerified = 1;
+
+using Watls007Traits = TlsPlanFormatTraits<
+    7, PlanMagic<'W', 'A', 'T', 'L', 'S', '0', '0', '7'>, 128, 309, 32, true, true>;
 
 enum class PreparedControlFlowKind : std::uint8_t {
     call = 1,
@@ -155,11 +164,20 @@ struct GuestPlanValidation final {
     std::array<std::uint8_t, 32> source_sha256{};
     std::array<std::uint8_t, 32> translated_sha256{};
     std::array<std::uint8_t, 32> payload_sha256{};
+    std::uint32_t policy_version = 0;
+    std::uint32_t coverage_flags = 0;
 
     [[nodiscard]] constexpr bool IsValid() const noexcept {
         return status == GuestPlanValidationStatus::valid &&
             (format_version == Watls005Traits::kVersion ||
-             format_version == Watls006Traits::kVersion);
+             format_version == Watls006Traits::kVersion ||
+             format_version == Watls007Traits::kVersion);
+    }
+
+    [[nodiscard]] constexpr bool IsExecutionAdmissible() const noexcept {
+        return IsValid() && format_version == Watls007Traits::kVersion &&
+            policy_version == kGuestExecutionAdmissionPolicyVersion &&
+            coverage_flags == kGuestExecutionCoverageVerified;
     }
 };
 
@@ -189,10 +207,11 @@ static_assert(
 	GuestPlanValidation{}.status ==
 	GuestPlanValidationStatus::not_validated);
 
-// Validates policy-checked WATLS005/WATLS006 framing and hashes, decodes
+// Validates policy-checked WATLS005-WATLS007 framing and hashes, decodes
 // fixed-width records, and binds the plan to the optional same-size
 // syscall-translated ELF image. WATLS006 extends WATLS005 with a verified,
-// non-overlapping table of prepared control-flow sites (e.g., GS-relative
+// non-overlapping table of prepared control-flow sites; WATLS007 adds the
+// source-bound executable-coverage admission policy (e.g., GS-relative
 // indirect CALL/JMP) that must be dispatched through WUGE rather than treated
 // as TLS memory accesses. Legacy plans (WATLS001-004) are rejected.
 // Status-returning validation boundary for callers that need to distinguish an

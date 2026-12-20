@@ -11,7 +11,76 @@
 #include <string_view>
 #include <vector>
 
+namespace winand::runtime {
+class GuestExecutionAdmissionFactory;
+}
+
 namespace winand::elf {
+
+class FrameworkBundle;
+
+// A capability proving that preparation audited this exact source image under
+// the current WUGE admission policy and that the executable bytes passed to
+// Image are the exact authorized output of that preparation.
+class GuestExecutionAdmission final {
+public:
+    GuestExecutionAdmission() = default;
+
+    [[nodiscard]] constexpr bool IsValid() const noexcept {
+        return policy_version_ == 1 && tls_format_version_ == 7 &&
+            syscall_plan_version_ == 3 && coverage_flags_ == 1 &&
+            HasDigest(source_sha256_) && HasDigest(executable_sha256_) &&
+            HasDigest(tls_payload_sha256_) && HasDigest(tls_plan_sha256_) &&
+            HasDigest(syscall_plan_sha256_);
+    }
+
+    [[nodiscard]] bool MatchesSourceDigest(
+        const std::array<unsigned char, 32>& digest) const noexcept {
+        return IsValid() && source_sha256_ == digest;
+    }
+
+    [[nodiscard]] bool MatchesExecutable(std::span<const char> bytes) const noexcept;
+    [[nodiscard]] const std::array<unsigned char, 32>& SourceSha256() const noexcept {
+        return source_sha256_;
+    }
+    [[nodiscard]] const std::array<unsigned char, 32>& ExecutableSha256() const noexcept {
+        return executable_sha256_;
+    }
+    [[nodiscard]] const std::array<unsigned char, 32>& TlsPayloadSha256() const noexcept {
+        return tls_payload_sha256_;
+    }
+    [[nodiscard]] const std::array<unsigned char, 32>& TlsPlanSha256() const noexcept {
+        return tls_plan_sha256_;
+    }
+    [[nodiscard]] const std::array<unsigned char, 32>& SyscallPlanSha256() const noexcept {
+        return syscall_plan_sha256_;
+    }
+    [[nodiscard]] std::uint32_t PolicyVersion() const noexcept { return policy_version_; }
+    [[nodiscard]] std::uint32_t TlsFormatVersion() const noexcept { return tls_format_version_; }
+    [[nodiscard]] std::uint32_t SyscallPlanVersion() const noexcept { return syscall_plan_version_; }
+    [[nodiscard]] std::uint32_t CoverageFlags() const noexcept { return coverage_flags_; }
+
+private:
+    [[nodiscard]] static constexpr bool HasDigest(
+        const std::array<unsigned char, 32>& digest) noexcept {
+        for (const auto byte : digest)
+            if (byte != 0) return true;
+        return false;
+    }
+
+    friend class winand::runtime::GuestExecutionAdmissionFactory;
+    friend class FrameworkBundle;
+
+    std::uint32_t policy_version_ = 0;
+    std::uint32_t tls_format_version_ = 0;
+    std::uint32_t syscall_plan_version_ = 0;
+    std::uint32_t coverage_flags_ = 0;
+    std::array<unsigned char, 32> source_sha256_{};
+    std::array<unsigned char, 32> executable_sha256_{};
+    std::array<unsigned char, 32> tls_payload_sha256_{};
+    std::array<unsigned char, 32> tls_plan_sha256_{};
+    std::array<unsigned char, 32> syscall_plan_sha256_{};
+};
 
 // Resolve a defined local ELF function from the original file's section
 // symbol table against an already mapped image. This is intended for
@@ -129,9 +198,11 @@ public:
         std::uint64_t tls_module_id = 0;  // builder-process ID, frozen in manifest
         // Import names by symbol-table index, for kHostFunction fixups.
         std::vector<std::string> import_names;
+        GuestExecutionAdmission admission;
     };
     static std::vector<std::string> NeededLibraries(std::span<const char> bytes);
-    explicit Image(std::span<const char> file, ResolveFunction resolve = {},
+    explicit Image(std::span<const char> file, GuestExecutionAdmission admission,
+                   ResolveFunction resolve = {},
                    LoadDependency load_dependency = {}, std::string_view guest_path = {},
                    ReportMissingImport report_missing = {},
                    Initialization initialization = Initialization::immediate,
@@ -155,6 +226,7 @@ public:
     // bundle (INT64_MIN = unknown; derived from this image's own
     // registration when the image has TLS); on exit the effective delta.
     Image(std::string_view guest_path, const SnapshotCapture& snapshot,
+          const std::array<unsigned char, 32>& original_sha256,
           std::uint64_t restore_base, ResolveFunction resolve,
           ResolveTls resolve_tls, Initialization initialization,
           bool syscall_direct, std::uint64_t recorded_tls_module,
@@ -177,6 +249,9 @@ public:
     std::optional<TlsSymbol> FindTlsSymbol(std::string_view name) const;
     void* MappingBase() const noexcept { return memory_; }
     std::uint64_t MappingSize() const noexcept { return memory_size_; }
+    [[nodiscard]] bool IsExecutionAdmitted() const noexcept {
+        return admission_.IsValid();
+    }
     struct AddressInfo {
         const char* path;
         void* base;
@@ -199,6 +274,7 @@ private:
     };
     void* memory_ = nullptr;
     std::uint64_t memory_size_ = 0;
+    GuestExecutionAdmission admission_{};
     void* entry_point_ = nullptr;
     void* program_headers_ = nullptr;
     std::uint16_t program_header_entry_size_ = 0;
