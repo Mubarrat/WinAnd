@@ -169,15 +169,26 @@ int capture_initializer_fault(InitializerFault* fault, const EXCEPTION_RECORD* r
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-bool run_initializer(Init initializer, InitializerFault* fault) {
+bool run_initializer(const void* guest_initializer, InitializerFault* fault) {
+    // Initializer addresses come from the guest ELF image. Resolve them through
+    // the same generation-aware dispatcher as every other registered static
+    // ELF callback; calling the mapped guest address directly bypasses the
+    // immutable shadow and its execution lease.
+    auto* const shadow_entry = winand_guest_jit_call_begin(guest_initializer);
+    if (!shadow_entry) {
+        fault->code = ERROR_INVALID_ADDRESS;
+        fault->instruction = reinterpret_cast<uintptr_t>(guest_initializer);
+        fault->accessed = 0;
+        return false;
+    }
+
     __try {
-        initializer();
+        reinterpret_cast<Init>(shadow_entry)();
+        winand_guest_jit_call_end();
         return true;
     } __except(capture_initializer_fault(fault, GetExceptionInformation()->ExceptionRecord)) {
-        // An initializer can fault while executing a lazily translated static
-        // ELF function. SEH bypasses the normal C++ CallEnd destructor path,
-        // so explicitly unwind the thread-affine WUGE call scopes before the
-        // loader reports the initializer failure to its caller.
+        // SEH bypasses normal C++ scope cleanup. Retire every nested guest-call
+        // lease on this thread before the loader reports the initializer fault.
         winand_guest_jit_cleanup_thread();
         return false;
     }
@@ -1771,7 +1782,7 @@ void Image::Initialize() {
     for (const auto entry : entries) {
         InitializerFault fault{};
         const auto started = profile ? ::GetTickCount64() : 0;
-        const bool success = run_initializer(reinterpret_cast<Init>(entry), &fault);
+        const bool success = run_initializer(reinterpret_cast<const void*>(entry), &fault);
         if (profile) {
             const auto elapsed = ::GetTickCount64() - started;
             if (!success || elapsed >= 50) {
