@@ -51,8 +51,10 @@ struct DynamicTranslation final {
 // Translate supported FS/GS memory operations through GuestThreadState:
 // absolute and based/indexed register MOV, absolute TEST, immediate store and
 // compare, and absolute locked dword compare-exchange. CALL/RET instructions
-// use generation-aware dispatch traps; indirect jumps remain rejected until
-// their tail-transfer and lifetime semantics are implemented.
+// use generation-aware dispatch traps. Supported indirect JMP instructions
+// resolve a verified target and either remain in the active shadow generation
+// or transfer the active lease to a published target generation. Unsupported
+// control-flow forms fail closed.
 // The four RDFSBASE/WRFSBASE/RDGSBASE/WRGSBASE instructions use the shared
 // guest-state thunk emitter. SYSCALL is replaced with UD2 and recorded for
 // the shared guest syscall gateway. Unsupported segment forms fail closed.
