@@ -21,6 +21,14 @@ void require(bool condition, std::source_location location = std::source_locatio
     }
 }
 
+void require_message(bool condition, const char* message,
+                     std::source_location location = std::source_location::current()) {
+    if (!condition) {
+        std::fprintf(stderr, "%s:%u: %s\n", location.file_name(), location.line(), message);
+        std::_Exit(1);
+    }
+}
+
 template <typename F>
 void require_rejected(F&& operation) {
     try {
@@ -101,6 +109,80 @@ void parses_api_plan_and_binds_translated_syscall_image() {
     require(parsed.fs_sites == std::vector<uint64_t>{0x1000});
     require(parsed.gs_sites.empty());
     require(parsed.syscall_sites == std::vector<uint64_t>{0x3000});
+    require(parsed.validation.IsValid());
+    require(parsed.validation.status ==
+            winand::runtime::GuestPlanValidationStatus::valid);
+    require(parsed.validation.format_version == 5);
+    require(parsed.validation.source_sha256 == digest(fixture.original));
+    require(parsed.validation.translated_sha256 == digest(fixture.translated));
+    require(parsed.validation.payload_sha256 == digest(
+        std::span<const char>(fixture.plan).subspan(
+            winand::runtime::Watls005Traits::kHeaderSize)));
+}
+
+void validated_empty_plan_is_distinct_from_an_unvalidated_default() {
+    using namespace winand::runtime;
+
+    const PackedTlsPlan unvalidated{};
+    require(!unvalidated.validation.IsValid());
+    require(unvalidated.validation.status == GuestPlanValidationStatus::not_validated);
+
+    std::array<char, Watls005Traits::kHeaderSize> plan{};
+    const std::array<char, 1> original{'x'};
+    std::memcpy(plan.data(), "WATLS005", 8);
+    put_hash(plan, Watls005Traits::kSourceDigestOffset, original);
+    put_hash(plan, Watls005Traits::kTranslatedDigestOffset, original);
+    put_hash(plan, Watls005Traits::kPayloadDigestOffset,
+             std::span<const char>(plan).subspan(Watls005Traits::kHeaderSize));
+
+    const auto parse_result = TryParsePackedTlsPlan(plan, original);
+    require_message(parse_result.IsValid() && parse_result.plan.has_value() &&
+            parse_result.validation.status == GuestPlanValidationStatus::valid &&
+            parse_result.diagnostic.empty(),
+            "validated empty plan did not produce a successful typed result");
+    const auto& parsed = *parse_result.plan;
+    require(parsed.patches.empty() && parsed.gs_sites.empty() &&
+            parsed.fs_sites.empty() && parsed.syscall_sites.empty() &&
+            parsed.control_flow_sites.empty());
+    require(parsed.validation.IsValid());
+    require(parsed.validation.format_version == Watls005Traits::kVersion);
+    require(parsed.validation.source_sha256 == digest(original));
+    require(parsed.validation.translated_sha256 == digest(original));
+    require(parsed.validation.payload_sha256 == digest(
+        std::span<const char>(plan).subspan(Watls005Traits::kHeaderSize)));
+}
+
+void parse_result_reports_failure_provenance_without_a_plan() {
+    using namespace winand::runtime;
+
+    Fixture<309> fixture;
+    auto stale_source = fixture.original;
+    stale_source[0] ^= 1;
+    auto stale = TryParsePackedTlsPlan(
+        fixture.plan, stale_source, fixture.translated);
+    require_message(!stale.IsValid() && !stale.plan &&
+            stale.validation.status == GuestPlanValidationStatus::stale_source &&
+            !stale.diagnostic.empty(),
+            "stale source bytes did not produce an explicit stale-source result");
+
+    auto malformed = fixture.plan;
+    malformed[112 + 308] = 0x80;
+    put_hash(malformed, 80, std::span<const char>(malformed).subspan(112));
+    auto invalid = TryParsePackedTlsPlan(
+        malformed, fixture.original, fixture.translated);
+    require_message(!invalid.IsValid() && !invalid.plan &&
+            invalid.validation.status == GuestPlanValidationStatus::invalid &&
+            !invalid.diagnostic.empty(),
+            "malformed records did not produce an explicit invalid result");
+
+    auto unsupported = fixture.plan;
+    std::memcpy(unsupported.data(), "WATLS007", 8);
+    auto policy = TryParsePackedTlsPlan(
+        unsupported, fixture.original, fixture.translated);
+    require_message(!policy.IsValid() && !policy.plan &&
+            policy.validation.status == GuestPlanValidationStatus::unsupported_policy &&
+            !policy.diagnostic.empty(),
+            "unsupported plan version did not produce an explicit policy result");
 }
 
 void parses_segment_base_api_flag() {
@@ -274,6 +356,13 @@ void parses_watls006_with_gs_indirect_call() {
     require(cf.kind == winand::runtime::PreparedControlFlowKind::call);
     require(cf.instruction_size == 9);
     require(cf.has_gs_override() && !cf.has_fs_override());
+    require(parsed.validation.IsValid());
+    require(parsed.validation.format_version == 6);
+    require(parsed.validation.source_sha256 == digest(fixture.original));
+    require(parsed.validation.translated_sha256 == digest(fixture.translated));
+    require(parsed.validation.payload_sha256 == digest(
+        std::span<const char>(fixture.plan).subspan(
+            winand::runtime::Watls006Traits::kHeaderSize)));
 }
 
 void rejects_malformed_watls006_control_flow_records() {
@@ -368,6 +457,8 @@ void rejects_malformed_watls006_control_flow_records() {
 int main() {
     try {
         parses_api_plan_and_binds_translated_syscall_image();
+        validated_empty_plan_is_distinct_from_an_unvalidated_default();
+        parse_result_reports_failure_provenance_without_a_plan();
         parses_segment_base_api_flag();
         rejects_legacy_tls_record_without_api_lookup();
         rejects_pre_policy_watls004_plan();

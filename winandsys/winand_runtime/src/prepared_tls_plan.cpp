@@ -8,11 +8,25 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
 namespace winand::runtime {
 namespace {
+
+class PlanValidationError final : public std::runtime_error {
+public:
+    PlanValidationError(GuestPlanValidationStatus status, const char* message)
+        : std::runtime_error(message), status_(status) {}
+
+    [[nodiscard]] GuestPlanValidationStatus status() const noexcept {
+        return status_;
+    }
+
+private:
+    GuestPlanValidationStatus status_;
+};
 
 class TlsPlanParser final {
 public:
@@ -32,7 +46,7 @@ public:
             return ParseFormat<Watls005Traits>(
                 plan, original, translated_syscall_image, hash_time);
         }
-        throw std::runtime_error(
+        throw PlanValidationError(GuestPlanValidationStatus::unsupported_policy,
             "Unsupported packed guest TLS plan; regenerate it with WATLS005 or WATLS006");
     }
 
@@ -240,16 +254,20 @@ private:
         if (hash_time)
             *hash_time += std::chrono::steady_clock::now() - hash_started;
 
-        if (!DigestMatches(plan, Traits::kSourceDigestOffset, source_digest) ||
-            !DigestMatches(plan, Traits::kPayloadDigestOffset, payload_digest))
-            throw std::runtime_error("Packed guest TLS source or payload digest mismatch");
+        if (!DigestMatches(plan, Traits::kSourceDigestOffset, source_digest))
+            throw PlanValidationError(GuestPlanValidationStatus::stale_source,
+                "Packed guest TLS plan does not match the supplied source image");
+        if (!DigestMatches(plan, Traits::kPayloadDigestOffset, payload_digest))
+            throw std::runtime_error("Packed guest TLS payload digest mismatch");
 
         if (!translated_syscall_image) {
             if (!DigestMatches(plan, Traits::kTranslatedDigestOffset, source_digest))
-                throw std::runtime_error("Packed AOT empty syscall image digest mismatch");
+                throw PlanValidationError(GuestPlanValidationStatus::stale_source,
+                    "Packed AOT plan does not bind the expected unmodified image");
         } else if (translated_syscall_image->size() != original.size() ||
                    !DigestMatches(plan, Traits::kTranslatedDigestOffset, translated_digest)) {
-            throw std::runtime_error("Packed AOT syscall image digest mismatch");
+            throw PlanValidationError(GuestPlanValidationStatus::stale_source,
+                "Packed AOT plan does not match the supplied translated image");
         }
 
         PackedTlsPlan result;
@@ -270,18 +288,55 @@ private:
         }
         for (const auto& patch : result.patches)
             (patch.fs ? result.fs_sites : result.gs_sites).push_back(patch.address);
+
+        // Publish validation provenance only after all hashes, record layouts,
+        // record bounds, and cross-record overlap checks have succeeded.
+        result.validation.status = GuestPlanValidationStatus::valid;
+        result.validation.format_version = Traits::kVersion;
+        result.validation.source_sha256 = source_digest;
+        result.validation.translated_sha256 = translated_syscall_image
+            ? translated_digest : source_digest;
+        result.validation.payload_sha256 = payload_digest;
         return result;
     }
 };
 
 } // namespace
 
+PackedTlsPlanParseResult TryParsePackedTlsPlan(
+    std::span<const char> plan,
+    std::span<const char> original,
+    std::optional<std::span<const char>> translated_syscall_image,
+    std::chrono::steady_clock::duration* hash_time) {
+    PackedTlsPlanParseResult result{};
+    try {
+        result.plan = TlsPlanParser::Parse(
+            plan, original, translated_syscall_image, hash_time);
+        result.validation = result.plan->validation;
+    } catch (const std::bad_alloc&) {
+        throw;
+    } catch (const PlanValidationError& error) {
+        result.validation.status = error.status();
+        result.diagnostic = error.what();
+    } catch (const std::exception& error) {
+        result.validation.status = GuestPlanValidationStatus::invalid;
+        result.diagnostic = error.what();
+    }
+    return result;
+}
+
 PackedTlsPlan ParsePackedTlsPlan(
     std::span<const char> plan,
     std::span<const char> original,
     std::optional<std::span<const char>> translated_syscall_image,
     std::chrono::steady_clock::duration* hash_time) {
-    return TlsPlanParser::Parse(plan, original, translated_syscall_image, hash_time);
+    auto result = TryParsePackedTlsPlan(
+        plan, original, translated_syscall_image, hash_time);
+    if (!result.IsValid()) {
+        throw std::runtime_error(result.diagnostic.empty()
+            ? "Packed guest TLS validation failed" : result.diagnostic);
+    }
+    return std::move(*result.plan);
 }
 
 } // namespace winand::runtime

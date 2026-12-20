@@ -1,11 +1,13 @@
 #pragma once
 
 #include "winand/guest_instruction_decoder.h"
+#include "winand/guest_memory.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace winand::guest {
@@ -82,14 +84,62 @@ struct GuestInstructionSemantics final {
     GuestControlFlowKind control_flow = GuestControlFlowKind::call;
 };
 
-struct GuestRegisterContext final {
-    // x86-64 register encoding order: RAX, RCX, RDX, RBX, RSP, RBP, RSI,
-    // RDI, R8 through R15. RSP is the guest value at the original branch,
-    // before CALL applies its stack effect.
-    std::array<uint64_t, 16> general{};
+enum class GuestGpr : uint8_t {
+    rax = 0,
+    rcx = 1,
+    rdx = 2,
+    rbx = 3,
+    rsp = 4,
+    rbp = 5,
+    rsi = 6,
+    rdi = 7,
+    r8 = 8,
+    r9 = 9,
+    r10 = 10,
+    r11 = 11,
+    r12 = 12,
+    r13 = 13,
+    r14 = 14,
+    r15 = 15,
 };
 
-using GuestIndirectTargetReader = bool (*)(uint64_t guest_address,
+struct GuestRegisterContext final {
+    static constexpr size_t kGeneralRegisterCount = 16;
+
+    // x86-64 register encoding order. RSP is the guest value at the original
+    // branch, before CALL applies its stack effect.
+    std::array<uint64_t, kGeneralRegisterCount> general{};
+
+    [[nodiscard]] constexpr uint64_t& operator[](GuestGpr index) noexcept {
+        return general[static_cast<size_t>(index)];
+    }
+
+    [[nodiscard]] constexpr uint64_t operator[](GuestGpr index) const noexcept {
+        return general[static_cast<size_t>(index)];
+    }
+};
+
+static_assert(static_cast<uint8_t>(GuestGpr::r15) + 1 ==
+              GuestRegisterContext::kGeneralRegisterCount);
+static_assert(std::is_standard_layout_v<GuestRegisterContext>);
+static_assert(std::is_trivially_copyable_v<GuestRegisterContext>);
+
+// Boundary-local integer/control-flow snapshot, not persistent per-thread
+// storage or a full x86-64 save area (SIMD/FPU state is outside this type).
+// Segment bases/generations and the persistent logical R15 checkpoint remain
+// owned by winand_guest_thread_state. A snapshot consumer must synchronize
+// its R15 value explicitly at the entry/exit boundary.
+struct GuestExecutionContext final {
+    GuestRegisterContext registers{};
+    GuestAddress rip = 0;
+    uint64_t rflags = 0x2;
+};
+
+static_assert(std::is_standard_layout_v<GuestExecutionContext>);
+static_assert(std::is_trivially_copyable_v<GuestExecutionContext>);
+static_assert(GuestExecutionContext{}.rflags == 0x2);
+
+using GuestIndirectTargetReader = bool (*)(GuestAddress guest_address,
                                            uint64_t& target,
                                            void* context);
 
@@ -103,6 +153,40 @@ bool ResolveGuestIndirectBranchTarget(
     uint64_t guest_fs_base, uint64_t guest_gs_base,
     GuestIndirectTargetReader read_target, void* reader_context,
     uint64_t& target, std::string& error);
+
+// Preferred overload: memory access is an explicit non-owning guest-memory
+// view rather than an arbitrary callback/context pair. The compatibility
+// overload above remains available to existing runtime adapters.
+inline bool ResolveGuestIndirectBranchTarget(
+        const DecodedInstruction& instruction,
+        const GuestRegisterContext& registers,
+        uint64_t guest_fs_base, uint64_t guest_gs_base,
+        const GuestMemoryAccess& memory,
+        uint64_t& target, std::string& error) {
+    auto memory_context = memory;
+    return ResolveGuestIndirectBranchTarget(
+        instruction, registers, guest_fs_base, guest_gs_base,
+        &GuestMemoryAccess::ReadTargetThunk, &memory_context, target, error);
+}
+
+// Context-aware overload. The saved guest RIP must identify the same source
+// instruction as the decoded record; a mismatch is rejected rather than
+// combining registers from one guest boundary with another instruction.
+inline bool ResolveGuestIndirectBranchTarget(
+        const DecodedInstruction& instruction,
+        const GuestExecutionContext& execution,
+        uint64_t guest_fs_base, uint64_t guest_gs_base,
+        const GuestMemoryAccess& memory,
+        uint64_t& target, std::string& error) {
+    if (execution.rip != instruction.guest_address) {
+        target = 0;
+        error = "guest execution RIP does not match the decoded instruction address";
+        return false;
+    }
+    return ResolveGuestIndirectBranchTarget(
+        instruction, execution.registers, guest_fs_base, guest_gs_base,
+        memory, target, error);
+}
 
 // Classifies one decoded FS/GS instruction for the shared guest-state
 // translator. Returns false with a diagnostic when its exact semantics are

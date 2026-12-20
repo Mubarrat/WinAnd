@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 // WinAnd Unified Guest Execution (WUGE) per-thread guest state.
 //
@@ -10,9 +12,19 @@
 // WinAnd and anchored through one Windows TLS index (see tls.cpp). Guest code
 // never writes the hardware FS/GS bases to represent Android.
 //
+// Ownership and lifetime contract:
+// - tls.cpp owns one instance per host thread through C++ thread_local storage.
+// - The Windows TLS slot is only a non-owning lookup anchor; it never owns or
+//   destroys this object.
+// - Clearing the anchor during guest-thread cleanup does not end the host
+//   thread's C++ TLS lifetime. A later current() call on the same host thread
+//   re-anchors the same state object.
+//
 // Field offsets matter: translated thunks load guest_fs_base / guest_gs_base
 // through this struct, so the offsets are part of the thunk ABI and are
-// pinned by static_assert below and by the test suite.
+// pinned by static_assert below and by the test suite. Keep this a standard-
+// layout, trivially-copyable data block: generated code depends on its exact
+// memory representation and it must not acquire hidden C++ object state.
 struct winand_guest_thread_state {
     // Guest segment bases (ordinary guest-owned values; never installed in
     // the hardware FS/GS registers to represent Android).
@@ -42,6 +54,9 @@ struct winand_guest_thread_state {
     std::uint64_t reserved2 = 0;
 };
 
+static_assert(std::is_standard_layout_v<winand_guest_thread_state>);
+static_assert(std::is_trivially_copyable_v<winand_guest_thread_state>);
+static_assert(std::is_trivially_destructible_v<winand_guest_thread_state>);
 static_assert(offsetof(winand_guest_thread_state, guest_fs_base) == 0);
 static_assert(offsetof(winand_guest_thread_state, guest_gs_base) == 8);
 static_assert(offsetof(winand_guest_thread_state, guest_fs_generation) == 16);

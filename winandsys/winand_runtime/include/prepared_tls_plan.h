@@ -10,6 +10,7 @@
 #include <cstring>
 #include <optional>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -136,14 +137,57 @@ inline void AppendLittleEndian(ByteBuffer& output, T value) {
     }
 }
 
+enum class GuestPlanValidationStatus : std::uint8_t {
+    not_validated,
+    valid,
+    invalid,
+    stale_source,
+    unsupported_policy,
+};
+
+// Provenance produced only after the complete packed plan, source image,
+// translated image (when present), and every record have passed validation.
+// A valid result is independent of the number of records: an empty plan is
+// distinguishable from a plan that was never parsed or validated.
+struct GuestPlanValidation final {
+    GuestPlanValidationStatus status = GuestPlanValidationStatus::not_validated;
+    std::uint32_t format_version = 0;
+    std::array<std::uint8_t, 32> source_sha256{};
+    std::array<std::uint8_t, 32> translated_sha256{};
+    std::array<std::uint8_t, 32> payload_sha256{};
+
+    [[nodiscard]] constexpr bool IsValid() const noexcept {
+        return status == GuestPlanValidationStatus::valid &&
+            (format_version == Watls005Traits::kVersion ||
+             format_version == Watls006Traits::kVersion);
+    }
+};
+
 struct PackedTlsPlan {
-    std::uint32_t format_version = Watls005Traits::kVersion;
+    // Zero means this object has not been populated by the validated parser.
+    std::uint32_t format_version = 0;
     std::vector<winand::elf::Image::PreparedTlsPatch> patches;
     std::vector<uint64_t> gs_sites;
     std::vector<uint64_t> fs_sites;
     std::vector<uint64_t> syscall_sites;
     std::vector<PreparedControlFlowSite> control_flow_sites;
+    GuestPlanValidation validation{};
 };
+
+struct PackedTlsPlanParseResult final {
+    GuestPlanValidation validation{};
+    std::optional<PackedTlsPlan> plan;
+    std::string diagnostic;
+
+    [[nodiscard]] constexpr bool IsValid() const noexcept {
+        return validation.IsValid() && plan.has_value();
+    }
+};
+
+static_assert(!GuestPlanValidation{}.IsValid());
+static_assert(
+	GuestPlanValidation{}.status ==
+	GuestPlanValidationStatus::not_validated);
 
 // Validates policy-checked WATLS005/WATLS006 framing and hashes, decodes
 // fixed-width records, and binds the plan to the optional same-size
@@ -151,6 +195,18 @@ struct PackedTlsPlan {
 // non-overlapping table of prepared control-flow sites (e.g., GS-relative
 // indirect CALL/JMP) that must be dispatched through WUGE rather than treated
 // as TLS memory accesses. Legacy plans (WATLS001-004) are rejected.
+// Status-returning validation boundary for callers that need to distinguish an
+// unattempted parse, malformed input, stale source bytes, and unsupported
+// preparation policies. Allocation failures are not converted into parse
+// statuses and may still propagate. A successful empty plan has status=valid
+// and an engaged plan whose record collections are empty.
+PackedTlsPlanParseResult TryParsePackedTlsPlan(
+    std::span<const char> plan,
+    std::span<const char> original,
+    std::optional<std::span<const char>> translated_syscall_image = std::nullopt,
+    std::chrono::steady_clock::duration* hash_time = nullptr);
+
+// Compatibility API: returns the validated plan or throws std::runtime_error.
 PackedTlsPlan ParsePackedTlsPlan(std::span<const char> plan,
                                  std::span<const char> original,
                                  std::optional<std::span<const char>> translated_syscall_image = std::nullopt,

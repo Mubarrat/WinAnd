@@ -3,6 +3,8 @@
 #include <Windows.h>
 
 #include <array>
+#include <barrier>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -15,9 +17,24 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-void run_thread(uintptr_t fs_base, uintptr_t gs_base) {
+template <size_t ThreadCount>
+void run_thread(uintptr_t fs_base, uintptr_t gs_base, size_t index,
+                std::array<winand_guest_thread_state*, ThreadCount>& states,
+                std::barrier<>& state_created) {
+    const bool peek_was_empty = winand_guest_thread_state_peek() == nullptr;
     auto* state = winand_guest_thread_state_current();
+    states[index] = state;
+    state_created.arrive_and_wait();
+
+    require(peek_was_empty, "peek created or exposed state before current() was called");
     require(state != nullptr, "thread state allocation failed");
+    for (size_t other = 0; other < states.size(); ++other) {
+        require(states[other] != nullptr,
+                "one host thread failed to create its guest state");
+        if (other != index)
+            require(states[other] != state,
+                    "two host threads shared one guest state object");
+    }
     require(winand_guest_thread_state_peek() == state, "peek did not return current state");
     require(state->host_tid == GetCurrentThreadId(), "state has the wrong host thread id");
     winand_set_guest_fs_base(fs_base);
@@ -57,11 +74,14 @@ int main() {
             {0x33330000, 0x44440000},
         }};
         std::array<std::exception_ptr, bases.size()> errors{};
+        std::array<winand_guest_thread_state*, bases.size()> states{};
+        std::barrier state_created(static_cast<std::ptrdiff_t>(bases.size()));
         std::array<std::thread, bases.size()> threads;
         for (size_t index = 0; index < bases.size(); ++index) {
             threads[index] = std::thread([&, index] {
                 try {
-                    run_thread(bases[index].first, bases[index].second);
+                    run_thread(bases[index].first, bases[index].second,
+                               index, states, state_created);
                 } catch (...) {
                     errors[index] = std::current_exception();
                 }

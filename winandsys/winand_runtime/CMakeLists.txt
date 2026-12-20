@@ -42,7 +42,8 @@ target_include_directories(winand_guest_segment_base_thunk PUBLIC include)
 add_library(winand_guest_instruction_translation STATIC
     src/guest_instruction_translation.cpp)
 winand_apply_defaults(winand_guest_instruction_translation)
-target_include_directories(winand_guest_instruction_translation PUBLIC include)
+target_include_directories(winand_guest_instruction_translation PUBLIC include
+    "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include")
 target_include_directories(winand_guest_instruction_translation PRIVATE
     "${PROJECT_SOURCE_DIR}/common/include")
 target_link_libraries(winand_guest_instruction_translation PUBLIC
@@ -129,7 +130,8 @@ if(MSVC)
     add_library(winand_guest_instruction_translation_cli STATIC
         src/guest_instruction_translation.cpp)
     winand_apply_defaults(winand_guest_instruction_translation_cli)
-    target_include_directories(winand_guest_instruction_translation_cli PUBLIC include)
+    target_include_directories(winand_guest_instruction_translation_cli PUBLIC include
+        "${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include")
     target_include_directories(winand_guest_instruction_translation_cli PRIVATE
         "${PROJECT_SOURCE_DIR}/common/include")
     target_link_libraries(winand_guest_instruction_translation_cli PUBLIC
@@ -152,6 +154,17 @@ target_link_libraries(winand_guest_instruction_decoder_tests PRIVATE
     winand_guest_instruction_translation)
 add_test(NAME winand_runtime.guest_instruction_decoder
     COMMAND winand_guest_instruction_decoder_tests)
+
+add_executable(winand_guest_memory_tests
+	tests/guest_memory_tests.cpp)
+winand_apply_defaults(winand_guest_memory_tests)
+target_include_directories(winand_guest_memory_tests PRIVATE
+	include
+	"${PROJECT_SOURCE_DIR}/winandsys/libbionic-win/include")
+target_link_libraries(winand_guest_memory_tests PRIVATE
+	winand_guest_instruction_translation)
+add_test(NAME winand_runtime.guest_memory
+	COMMAND winand_guest_memory_tests)
 
 add_executable(winand_guest_pc_map_tests tests/guest_pc_map_tests.cpp)
 winand_apply_defaults(winand_guest_pc_map_tests)
