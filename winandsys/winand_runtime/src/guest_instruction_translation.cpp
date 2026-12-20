@@ -532,6 +532,10 @@ bool ClassifyGuestInstruction(const DecodedInstruction& instruction,
                               std::string& error) {
     result = {};
     error.clear();
+    if (!instruction.length || instruction.length > instruction.bytes.size()) {
+        error = "decoded guest instruction has an invalid length";
+        return false;
+    }
     if (instruction.is_software_interrupt) {
         if (instruction.length == 1 && instruction.bytes[0] == 0xcc) {
             result.kind = GuestInstructionKind::breakpoint;
@@ -685,6 +689,15 @@ bool EmitGuestInstruction(const DecodedInstruction& decoded,
                           std::string& error) {
     result = {};
     error.clear();
+
+    GuestInstructionSemantics classified{};
+    if (!ClassifyGuestInstruction(decoded, classified, error))
+        return false;
+    if (semantics != classified) {
+        error = "guest instruction semantics do not match shared classification";
+        return false;
+    }
+
     switch (semantics.kind) {
         case GuestInstructionKind::ordinary:
             result.replacement.assign(decoded.bytes.begin(),

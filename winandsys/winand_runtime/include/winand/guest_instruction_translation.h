@@ -70,6 +70,9 @@ struct GuestShadowInstruction final {
     uint8_t address_width_bits = 64;
     bool uses_guest_fs_base = false;
     bool compute_effective_address = false;
+
+    friend bool operator==(const GuestShadowInstruction&,
+                           const GuestShadowInstruction&) = default;
 };
 
 struct GuestSegmentTranslation final {
@@ -82,6 +85,9 @@ struct GuestInstructionSemantics final {
     GuestInstructionKind kind = GuestInstructionKind::ordinary;
     GuestShadowInstruction segment{};
     GuestControlFlowKind control_flow = GuestControlFlowKind::call;
+
+    friend bool operator==(const GuestInstructionSemantics&,
+                           const GuestInstructionSemantics&) = default;
 };
 
 enum class GuestGpr : uint8_t {

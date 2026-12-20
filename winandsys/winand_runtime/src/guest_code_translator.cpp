@@ -393,7 +393,7 @@ static DynamicTranslation TranslatePublishedGuestCodeImpl(
             throw std::runtime_error(error);
         GuestSegmentTranslation flow_replacement;
         if (item.kind == GuestInstructionKind::control_flow &&
-            !EmitGuestControlFlowInstruction(instruction, item.control_flow,
+            !EmitGuestInstruction(instruction, item, 0, 0, 0,
                 flow_replacement, error))
             throw std::runtime_error(error);
         const size_t shadow_length = item.kind == GuestInstructionKind::segment
@@ -442,8 +442,8 @@ static DynamicTranslation TranslatePublishedGuestCodeImpl(
         if (item.kind == GuestInstructionKind::control_flow) {
             GuestSegmentTranslation emitted{};
             std::string error;
-            if (!EmitGuestControlFlowInstruction(instruction,
-                    item.control_flow, emitted, error) ||
+            if (!EmitGuestInstruction(instruction, item,
+                    0, 0, 0, emitted, error) ||
                 emitted.replacement.size() != shadow_lengths[index])
                 throw std::runtime_error(error.empty()
                     ? "guest control-flow dispatcher emitted an invalid trap"

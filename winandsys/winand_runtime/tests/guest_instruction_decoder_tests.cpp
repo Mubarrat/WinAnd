@@ -484,6 +484,26 @@ void shared_instruction_backend_emits_syscall_traps_and_preserves_plain_code() {
                 decoded_nop.front(), semantics, 0x2000, 0, 0, emitted, error) &&
             emitted.replacement == std::vector<uint8_t>{0x90},
             "shared backend changed an ordinary guest instruction");
+
+    auto invalid_length = decoded_nop.front();
+    invalid_length.length = 0;
+    require(!winand::guest::ClassifyGuestInstruction(
+                invalid_length, semantics, error) &&
+            error.find("invalid length") != std::string::npos,
+            "shared classifier admitted an empty decoded instruction");
+    invalid_length.length = static_cast<uint8_t>(
+        winand::guest::DecodedInstruction::kMaximumLength + 1);
+    require(!winand::guest::ClassifyGuestInstruction(
+                invalid_length, semantics, error),
+            "shared classifier admitted an oversized decoded instruction");
+
+    auto mismatched_semantics = semantics;
+    mismatched_semantics.kind = winand::guest::GuestInstructionKind::syscall;
+    require(!winand::guest::EmitGuestInstruction(
+                decoded_nop.front(), mismatched_semantics,
+                0x2000, 0, 0, emitted, error) &&
+            error.find("do not match shared classification") != std::string::npos,
+            "shared emitter accepted semantics from a different instruction");
 }
 
 } // namespace
