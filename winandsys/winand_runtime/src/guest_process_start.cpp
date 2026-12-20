@@ -1,6 +1,7 @@
 #include "guest_process_start.h"
 #include "elf_image.h"
 #include "libc/tls.h"
+#include "libc/guest_code_identity.h"
 
 #include <Windows.h>
 #include <bcrypt.h>
@@ -62,7 +63,16 @@ void WINAPI RunGuestFiber(void* parameter) noexcept {
         const winand::GuestFsScope fs;
         const winand::GuestGsTranslationScope gs;
         if (!fs.active()) throw std::runtime_error("Could not install guest Bionic TLS");
-        winand_enter_guest_process(initial_stack, image.EntryPoint());
+
+        // ELF process entry is a guest-controlled indirect entry just like an
+        // initializer or callback. Resolve it through the publication registry
+        // and retain its generation lease for the lifetime of this process.
+        // The process entry is noreturn: Bionic terminates the child process,
+        // which releases the lease together with the address space.
+        auto* const shadow_entry = winand_guest_jit_call_begin(image.EntryPoint());
+        if (!shadow_entry)
+            throw std::runtime_error("ELF process entry has no dispatchable WUGE generation");
+        winand_enter_guest_process(initial_stack, shadow_entry);
     } catch (const std::exception& error) {
         context.error.assign(error.what(), error.what() + std::strlen(error.what()));
     } catch (...) {
