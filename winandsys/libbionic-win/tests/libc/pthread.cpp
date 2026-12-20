@@ -1871,6 +1871,79 @@ void wuge_guest_write_fault_invalidates_and_resumes() {
     winand_guest_jit_set_translator(nullptr);
 }
 
+void wuge_host_write_fault_waits_for_concurrent_retirement() {
+    constexpr size_t length = 4096;
+    const int fd = memfd_create("wuge-host-write-retirement", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, static_cast<int64_t>(length)) == 0);
+    auto* writable = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && executable != MAP_FAILED);
+    std::memset(writable, 0x90, length);
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+    require(winand_guest_jit_publish(executable, 16) != 0);
+
+    winand_guest_code_identity identity{};
+    require(winand_guest_jit_query(executable, 16, &identity) == 0);
+    std::atomic<bool> lease_acquired{false};
+    std::atomic<bool> release_lease{false};
+    std::thread lease_holder([&] {
+        winand_guest_code_lease lease{};
+        require(winand_guest_jit_acquire(executable, 16, &identity, &lease) == 0);
+        lease_acquired.store(true, std::memory_order_release);
+        while (!release_lease.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        winand_guest_jit_release(&lease);
+    });
+    while (!lease_acquired.load(std::memory_order_acquire))
+        std::this_thread::yield();
+
+    std::atomic<uint64_t> invalidation_generation{0};
+    std::thread invalidator([&] {
+        invalidation_generation.store(
+            winand_guest_jit_invalidate(executable, length), std::memory_order_release);
+    });
+
+    // The dormant lease keeps retirement open long enough to observe the
+    // closed admission gate without relying on a scheduler delay.
+    for (;;) {
+        winand_guest_code_lease probe{};
+        if (winand_guest_jit_acquire(executable, 16, &identity, &probe) != 0)
+            break;
+        winand_guest_jit_release(&probe);
+        std::this_thread::yield();
+    }
+
+    std::atomic<bool> fault_handler_done{false};
+    std::atomic<bool> fault_handler_result{false};
+    std::thread fault_handler([&] {
+        fault_handler_result.store(
+            winand_guest_jit_handle_write_fault(writable + 128),
+            std::memory_order_release);
+        fault_handler_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    require(!fault_handler_done.load(std::memory_order_acquire));
+    release_lease.store(true, std::memory_order_release);
+
+    lease_holder.join();
+    invalidator.join();
+    fault_handler.join();
+    require(invalidation_generation.load(std::memory_order_acquire) != 0);
+    require(fault_handler_result.load(std::memory_order_acquire));
+    require(winand_guest_jit_query(executable, 16, &identity) == -1);
+    MEMORY_BASIC_INFORMATION protection{};
+    require(VirtualQuery(writable, &protection, sizeof(protection)) != 0 &&
+        protection.Protect == PAGE_READWRITE);
+    writable[128] = 0x42;
+    require(executable[128] == 0x42);
+
+    require(munmap(writable, length) == 0 && munmap(executable, length) == 0 &&
+        close(fd) == 0);
+    winand_guest_jit_set_translator(nullptr);
+}
+
 void wuge_jit_publication_requires_a_translator() {
     constexpr size_t length = 4096;
     winand_guest_jit_set_translator(nullptr);
@@ -2086,11 +2159,14 @@ void* BIONIC_CALL begin_and_abandon_guest_call(void* argument) {
 
 void wuge_static_image_code_uses_generation_leases() {
     constexpr size_t code_size = 6;
+    constexpr size_t second_offset = code_size;
     auto* guest = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     require(guest != nullptr);
-    const unsigned char code[code_size] = {0xb8, 42, 0, 0, 0, 0xc3};
-    std::memcpy(guest, code, sizeof(code));
+    const unsigned char first_code[code_size] = {0xb8, 42, 0, 0, 0, 0xc3};
+    const unsigned char second_code[code_size] = {0xb8, 84, 0, 0, 0, 0xc3};
+    std::memcpy(guest, first_code, sizeof(first_code));
+    std::memcpy(guest + second_offset, second_code, sizeof(second_code));
     DWORD previous = 0;
     require(VirtualProtect(guest, 4096, PAGE_EXECUTE_READ, &previous) != 0);
     const winand_image_segment segment{
@@ -2098,26 +2174,36 @@ void wuge_static_image_code_uses_generation_leases() {
         reinterpret_cast<uintptr_t>(guest) + 4096, 0};
     require(winand_register_image(guest, "wuge-static-test", &segment, 1) == 0);
     require(winand_register_guest_image_code_range(guest, guest, code_size) == 0);
+    require(winand_register_guest_image_code_range(
+        guest, guest + second_offset, code_size) == 0);
 
-    auto* shadow = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+    auto* first_shadow = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    require(shadow != nullptr);
-    std::memcpy(shadow, code, sizeof(code));
-    require(VirtualProtect(shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    auto* second_shadow = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(first_shadow != nullptr && second_shadow != nullptr);
+    std::memcpy(first_shadow, first_code, sizeof(first_code));
+    std::memcpy(second_shadow, second_code, sizeof(second_code));
+    require(VirtualProtect(first_shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    require(VirtualProtect(second_shadow, 4096, PAGE_EXECUTE_READ, &previous) != 0);
     const winand_guest_pc_map_entry pc_map{0, code_size, 0, code_size, 1, 0};
     const size_t instruction_entries[] = {0, 5};
-    require(winand_guest_jit_publish_image_code(guest, code_size, shadow, 4096,
-        code_size, &pc_map, 1, instruction_entries, 2, nullptr, 0) == 0);
+    require(winand_guest_jit_publish_image_code(guest, code_size,
+        first_shadow, 4096, code_size, &pc_map, 1,
+        instruction_entries, 2, nullptr, 0) == 0);
+    require(winand_guest_jit_publish_image_code(guest + second_offset, code_size,
+        second_shadow, 4096, code_size, &pc_map, 1,
+        instruction_entries, 2, nullptr, 0) == 0);
 
-    auto* outer_entry = winand_guest_jit_call_begin(guest);
-    require(outer_entry != nullptr);
-    auto* inner_entry = winand_guest_jit_call_begin(guest);
-    require(inner_entry != nullptr);
-    require(reinterpret_cast<int (BIONIC_CALL *)()>(inner_entry)() == 42);
+    auto* first_entry = winand_guest_jit_call_begin(guest);
+    require(first_entry != nullptr);
+    require(reinterpret_cast<int (BIONIC_CALL *)()>(first_entry)() == 42);
     winand_guest_jit_call_end();
-    require(reinterpret_cast<int (BIONIC_CALL *)()>(outer_entry)() == 42);
+    auto* second_entry = winand_guest_jit_call_begin(guest + second_offset);
+    require(second_entry != nullptr);
+    require(reinterpret_cast<int (BIONIC_CALL *)()>(second_entry)() == 84);
     winand_guest_jit_call_end();
-    require(winand_guest_jit_call_begin(guest + code_size) == nullptr);
+    require(winand_guest_jit_call_begin(guest + 2 * code_size) == nullptr);
 
     pthread_t thread{};
     require(pthread_create(&thread, nullptr, begin_and_abandon_guest_call, guest) == 0);
@@ -2334,6 +2420,41 @@ void wuge_jit_partial_invalidation_preserves_unaffected_ranges() {
 
     verify(64);       // distinct methods sharing one VirtualProtect page
     verify(page + 64); // distinct pages in one shared backing object
+
+    // A single publication may span several pages. Retiring its first page
+    // must reopen that page even while the later page remains published.
+    {
+        const int fd = memfd_create("wuge-multipage-publication", MFD_CLOEXEC);
+        require(fd >= 0 && ftruncate(fd, length) == 0);
+        auto* writable = static_cast<unsigned char*>(mmap(nullptr, length,
+            PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+        auto* executable = static_cast<unsigned char*>(mmap(nullptr, length,
+            PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+        require(writable != MAP_FAILED && executable != MAP_FAILED);
+        std::memset(writable, 0x90, length);
+        winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+        require(winand_guest_jit_publish_code(executable, length, length) != 0);
+        require(winand_guest_jit_invalidate(executable, page) != 0);
+
+        MEMORY_BASIC_INFORMATION first_page{};
+        MEMORY_BASIC_INFORMATION second_page{};
+        require(VirtualQuery(writable, &first_page, sizeof(first_page)) != 0 &&
+            first_page.Protect == PAGE_READWRITE);
+        require(VirtualQuery(writable + page, &second_page, sizeof(second_page)) != 0 &&
+            second_page.Protect == PAGE_READONLY);
+        writable[128] = 0x41;
+        winand_guest_code_identity identity{};
+        require(winand_guest_jit_query(executable, page, &identity) == -1);
+        require(winand_guest_jit_query(executable + page, 16, &identity) == 0);
+
+        require(winand_guest_jit_invalidate(executable + page, page) != 0);
+        require(VirtualQuery(writable + page, &second_page, sizeof(second_page)) != 0 &&
+            second_page.Protect == PAGE_READWRITE);
+        require(munmap(writable, length) == 0);
+        require(munmap(executable, length) == 0);
+        require(close(fd) == 0);
+        winand_guest_jit_set_translator(nullptr);
+    }
 }
 
 void wuge_jit_execution_leases_drain_before_invalidation() {
@@ -2875,6 +2996,7 @@ int main(int argc, char** argv) {
         wuge_jit_publication_invalidates_executable_aliases();
         wuge_ashmem_views_share_backing_identity();
         wuge_guest_write_fault_invalidates_and_resumes();
+        wuge_host_write_fault_waits_for_concurrent_retirement();
         wuge_jit_publication_translates_only_instruction_prefix();
         wuge_static_image_code_uses_generation_leases();
         wuge_nested_guest_calls_keep_distinct_generations_leased();
@@ -2926,6 +3048,7 @@ int main(int argc, char** argv) {
     wuge_jit_publication_invalidates_executable_aliases();
     wuge_ashmem_views_share_backing_identity();
     wuge_guest_write_fault_invalidates_and_resumes();
+    wuge_host_write_fault_waits_for_concurrent_retirement();
     wuge_jit_publication_translates_only_instruction_prefix();
     wuge_static_image_code_uses_generation_leases();
     wuge_jit_partial_invalidation_preserves_unaffected_ranges();

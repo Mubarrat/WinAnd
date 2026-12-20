@@ -216,6 +216,7 @@ VirtualDirectory virtual_directory(std::string_view path) {
 
 // Duplicates share this object, including the Win32 file pointer and access flags.
 std::atomic<uint64_t> next_ashmem_shared_object_id{1};
+std::atomic<uint64_t> next_shared_mapping_object_id{1};
 struct Ashmem {
     uint64_t size = 0;
     int protection = PROT_READ | PROT_WRITE | PROT_EXEC;
@@ -324,6 +325,7 @@ struct FileDescription {
     std::mutex flock_mutex;
     int flock_kind = 0;
     std::unique_ptr<Ashmem> ashmem;
+    uint64_t shared_mapping_object_id = 0;
     std::shared_ptr<Pipe> pipe;
     std::unique_ptr<EventCounter> event;
     std::unique_ptr<Timer> timer;
@@ -1743,6 +1745,10 @@ HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size,
             }
             section_size = capacity;
             section_protection = PROT_READ;
+            if (!file->shared_mapping_object_id)
+                file->shared_mapping_object_id =
+                    next_shared_mapping_object_id.fetch_add(1, std::memory_order_relaxed);
+            shared_object_id = file->shared_mapping_object_id;
             path = file->guest_path;
         } else if (file->ashmem) {
             const auto& region = *file->ashmem;

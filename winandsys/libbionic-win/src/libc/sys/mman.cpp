@@ -544,8 +544,8 @@ std::atomic<uint64_t> next_exec_generation{1};
 std::atomic<uint64_t> next_guest_memory_object{1};
 
 void assign_guest_memory_identity(Mapping& mapping) {
-    // Shared ashmem descriptor aliases and shared views of the same Windows
-    // file object share a WinAnd-owned identity. MAP_PRIVATE views and
+    // Shared special-section descriptor aliases and shared views of the same
+    // Windows file object share a WinAnd-owned identity. MAP_PRIVATE views and
     // anonymous mappings receive independent identities.
     if (mapping.region.shared && mapping.region.shared_object_id) {
         for (const auto& [base, existing] : mappings) {
@@ -899,16 +899,27 @@ bool seal_object_writable_aliases(uint64_t object_id, uint64_t backing_start,
                 if (info_end <= cursor) goto rollback;
                 const auto segment_end = std::min(info_end, end);
                 if (protection_is_writable(info.Protect)) {
-                    const size_t segment_length = segment_end - cursor;
-                    const SealedProtection sealed_range{
-                        reinterpret_cast<void*>(cursor), segment_length, info.Protect};
-                    mapping.sealed_write_ranges.push_back(sealed_range);
-                    DWORD ignored = 0;
-                    if (!VirtualProtect(reinterpret_cast<void*>(cursor), segment_length,
-                                        readonly_protection(info.Protect), &ignored))
-                        goto rollback;
-                    if (!register_sealed_write_page_range(mapping, sealed_range))
-                        goto rollback;
+                    // Keep one retirement record per host page. A single
+                    // VirtualQuery region can span many pages, but retaining
+                    // published bytes on a later page must not keep an
+                    // invalidated earlier page sealed.
+                    for (auto page_cursor = cursor; page_cursor < segment_end;) {
+                        const auto remaining = segment_end - page_cursor;
+                        const auto page_end = remaining <= page_size
+                            ? segment_end
+                            : page_cursor + static_cast<uintptr_t>(page_size);
+                        const SealedProtection sealed_page{
+                            reinterpret_cast<void*>(page_cursor),
+                            static_cast<size_t>(page_end - page_cursor), info.Protect};
+                        mapping.sealed_write_ranges.push_back(sealed_page);
+                        DWORD ignored = 0;
+                        if (!VirtualProtect(reinterpret_cast<void*>(page_cursor),
+                                sealed_page.length, readonly_protection(info.Protect), &ignored))
+                            goto rollback;
+                        if (!register_sealed_write_page_range(mapping, sealed_page))
+                            goto rollback;
+                        page_cursor = page_end;
+                    }
                 }
                 cursor = segment_end;
             }
@@ -1084,10 +1095,15 @@ bool insert_published_code_range(std::vector<PublishedCodeRange>& ranges,
             return false;
         auto inserted = ranges.insert(position, value);
         auto current = inserted;
+        // Adjacent source ranges are not interchangeable when they own
+        // different shadows. A PublishedCodeRange carries exactly one shadow
+        // owner; merging distinct owners would make the second range resolve
+        // through the first generation's PC map and executable allocation.
         if (current != ranges.begin()) {
             auto previous = std::prev(current);
             if (previous->end == current->begin &&
                 previous->generation == current->generation &&
+                previous->shadow == current->shadow &&
                 previous->translated_end >= current->translated_begin) {
                 previous->end = current->end;
                 previous->translated_begin = std::min(
@@ -1101,6 +1117,7 @@ bool insert_published_code_range(std::vector<PublishedCodeRange>& ranges,
         const auto next = std::next(current);
         if (next != ranges.end() && current->end == next->begin &&
             current->generation == next->generation &&
+            current->shadow == next->shadow &&
             current->translated_end >= next->translated_begin) {
             current->end = next->end;
             current->translated_begin = std::min(
@@ -1712,20 +1729,47 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
             return -1;
 
         shadow->source_backing_begin = code_range->backing_begin;
+        // Allocate all rollback bookkeeping before the first registry
+        // mutation. Once the source-to-shadow record is installed, every
+        // subsequent failure must remove all staged metadata before the
+        // mapping lock is released.
+        std::vector<uintptr_t> registered_sites;
+        registered_sites.reserve(control_flow_shadow_sites.size());
+        bool shadow_range_registered = false;
+        bool code_range_inserted = false;
+        bool publication_committed = false;
+        const auto rollback_publication = [&]() noexcept {
+            if (publication_committed) return;
+            if (!registered_sites.empty()) {
+                const std::lock_guard trap_lock(dynamic_control_flow_traps_mutex);
+                for (const auto site : registered_sites)
+                    dynamic_control_flow_traps.erase(site);
+            }
+            if (code_range_inserted) {
+                std::erase_if(ranges, [&](const PublishedCodeRange& range) {
+                    return range.shadow == shadow;
+                });
+            }
+            if (shadow_range_registered)
+                winand_unregister_guest_shadow_range(shadow_address, translated_size);
+        };
+        struct PublicationRollback final {
+            decltype(rollback_publication)& rollback;
+            ~PublicationRollback() { rollback(); }
+        } rollback{rollback_publication};
+
         if (winand_register_guest_shadow_range_mapped(shadow_address,
                 translated_size, guest_begin, source_size,
                 image->second.object_id, code_range->backing_begin,
                 image->second.generation, copied_pc_map.data(), copied_pc_map.size()) != 0)
             return -1;
+        shadow_range_registered = true;
         if (!insert_published_code_range(ranges,
                 {code_range->backing_begin, code_range->backing_begin + source_size,
                  image->second.generation, code_range->backing_begin,
-                 code_range->backing_begin + source_size, shadow})) {
-            winand_unregister_guest_shadow_range(shadow_address, translated_size);
+                 code_range->backing_begin + source_size, shadow}))
             return -1;
-        }
-        std::vector<uintptr_t> registered_sites;
-        registered_sites.reserve(control_flow_shadow_sites.size());
+        code_range_inserted = true;
         bool sites_registered = true;
         try {
             const std::lock_guard trap_lock(dynamic_control_flow_traps_mutex);
@@ -1748,32 +1792,13 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
         } catch (...) {
             sites_registered = false;
         }
-        if (!sites_registered) {
-            {
-                const std::lock_guard trap_lock(dynamic_control_flow_traps_mutex);
-                for (const auto site : registered_sites)
-                    dynamic_control_flow_traps.erase(site);
-            }
-            std::erase_if(ranges, [&](const PublishedCodeRange& range) {
-                return range.shadow == shadow;
-            });
-            winand_unregister_guest_shadow_range(shadow_address, translated_size);
+        if (!sites_registered) return -1;
+        if (!winand_activate_guest_shadow_range(shadow_address, translated_size))
             return -1;
-        }
-        if (!winand_activate_guest_shadow_range(shadow_address, translated_size)) {
-            {
-                const std::lock_guard trap_lock(dynamic_control_flow_traps_mutex);
-                for (const auto site : registered_sites)
-                    dynamic_control_flow_traps.erase(site);
-            }
-            std::erase_if(ranges, [&](const PublishedCodeRange& range) {
-                return range.shadow == shadow;
-            });
-            winand_unregister_guest_shadow_range(shadow_address, translated_size);
-            return -1;
-        }
         shadow->control_flow_sites = std::move(control_flow_shadow_sites);
         shadow->address = shadow_address;
+        shadow->registered_length = translated_size;
+        publication_committed = true;
         return 0;
     } catch (const std::bad_alloc&) {
         return -1;
@@ -1838,16 +1863,20 @@ void* mmap64(void* address, size_t length, int protection, int flags, int fd, in
                 readable = (section_protection & PROT_READ) != 0;
                 writable = writable && (section_protection & PROT_WRITE);
                 executable = (section_protection & PROT_EXEC) != 0;
-                if (region.path.starts_with("/dev/ashmem/")) {
+                if (shared_object_id)
                     region.shared_object_id = shared_object_id;
-                    if (!region.shared_object_id) return map_failure(5);
-                }
+                if (region.path.starts_with("/dev/ashmem/") &&
+                    !region.shared_object_id)
+                    return map_failure(5);
             } else if (section_protection & PROT_EXEC) {
                 // memfd is used by ART for dual-view JIT code. Create each
                 // section with execute rights so separate writable and RX
                 // views of the same backing file can coexist.
                 executable = true;
             }
+            if (shared && !region.shared_object_id &&
+                (!region.device || !region.inode))
+                return map_failure(5);
             if ((protection & PROT_WRITE) && !writable) return map_failure(13);
             uint64_t size = section_size;
             if (!ashmem) {
@@ -3482,29 +3511,51 @@ extern "C" BIONIC_API bool winand_guest_jit_handle_write_fault(const void* addre
     if (!address) return false;
     const auto start = reinterpret_cast<uintptr_t>(address);
     std::unique_lock lock(mapping_mutex);
-    auto* mapping = mapping_for_code_range_locked(start, 1);
-    if (!mapping || !mapping->jit_backing_object) return false;
-    const auto sealed = std::ranges::find_if(mapping->sealed_write_ranges,
-        [start](const SealedProtection& range) {
-            const auto begin = reinterpret_cast<uintptr_t>(range.address);
-            return start >= begin && start - begin < range.length;
-        });
-    if (sealed == mapping->sealed_write_ranges.end()) return false;
-
     const uintptr_t page_size = system_info().dwPageSize;
     if (!page_size || (page_size & (page_size - 1))) return false;
     const uintptr_t page_start = start & ~(page_size - 1);
-    uint64_t backing_start = 0;
-    if (!mapping_backing_range(*mapping, page_start, page_size, backing_start))
-        return false;
-    const auto object_id = mapping->jit_backing_object;
-    if (!advance_object_generation_for_range(
-            object_id, backing_start, page_size, lock, false))
-        return false;
-    if (restore_object_writable_aliases(object_id)) return true;
-    MEMORY_BASIC_INFORMATION info{};
-    return ::VirtualQuery(address, &info, sizeof(info)) == sizeof(info) &&
-        info.State == MEM_COMMIT && protection_is_writable(info.Protect);
+
+    for (;;) {
+        auto* mapping = mapping_for_code_range_locked(start, 1);
+        if (!mapping || !mapping->jit_backing_object) return false;
+        const auto object_id = mapping->jit_backing_object;
+        const auto sealed = std::ranges::find_if(mapping->sealed_write_ranges,
+            [start](const SealedProtection& range) {
+                const auto begin = reinterpret_cast<uintptr_t>(range.address);
+                return start >= begin && start - begin < range.length;
+            });
+        if (sealed == mapping->sealed_write_ranges.end()) {
+            MEMORY_BASIC_INFORMATION info{};
+            return ::VirtualQuery(address, &info, sizeof(info)) == sizeof(info) &&
+                info.State == MEM_COMMIT && protection_is_writable(info.Protect);
+        }
+
+        auto gate = execution_gate_locked(object_id);
+        if (!gate) return false;
+        if (gate->is_closed()) {
+            // A concurrent invalidator has closed admission and is waiting
+            // for existing leases. A host-side writer has no guest lease to
+            // retire on that gate, so wait for the retirement transaction to
+            // finish instead of pretending the still-published page is safe
+            // to reopen. Revalidate the mapping after dropping the registry
+            // lock because it may have been unmapped while we waited.
+            lock.unlock();
+            gate->wait_until_open();
+            lock.lock();
+            continue;
+        }
+
+        uint64_t backing_start = 0;
+        if (!mapping_backing_range(*mapping, page_start, page_size, backing_start))
+            return false;
+        if (!advance_object_generation_for_range(
+                object_id, backing_start, page_size, lock, false))
+            return false;
+        if (!restore_object_writable_aliases(object_id)) return false;
+        MEMORY_BASIC_INFORMATION info{};
+        return ::VirtualQuery(address, &info, sizeof(info)) == sizeof(info) &&
+            info.State == MEM_COMMIT && protection_is_writable(info.Protect);
+    }
 }
 
 extern "C" BIONIC_API uint64_t winand_guest_jit_generation(const void* code, size_t length) {

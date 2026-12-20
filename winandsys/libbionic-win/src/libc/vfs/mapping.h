@@ -10,9 +10,10 @@ namespace bionic::vfs {
 
 uint64_t descriptor_limit();
 
-// A nonzero section_size identifies an ashmem section rather than a disk file.
-// Returns a nonzero shared_object_id for an ashmem backing object; zero for
-// disk files and other section-backed descriptors.
+// A nonzero section_size identifies a special section-backed descriptor
+// rather than a disk file. Returns a nonzero shared_object_id when the
+// descriptor needs an explicit WinAnd identity (for example ashmem or binder);
+// disk files use their stable volume/file identity.
 HANDLE duplicate_mapping_file(int fd, int& flags, uint64_t& section_size,
                                int& section_protection, uint64_t& shared_object_id,
                                uint64_t offset, uint64_t length, int protection, std::string& path);

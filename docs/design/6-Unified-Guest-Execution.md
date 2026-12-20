@@ -20,6 +20,33 @@ separate from Windows-owned thread state, TLS, and host APIs. This page
 supersedes the overlapping design notes in
 [1-AOT-Translation.md](./1-AOT-Translation.md); that page remains a record of
 the current FS/GS preparation formats until their migration completes.
+
+## Implementation dependency order
+
+WUGE invariant numbers identify required properties; they are not an
+implementation sequence. Work is organized by dependency, with independent
+tasks allowed to proceed in parallel after their prerequisites are established.
+
+| Phase | Implementation focus | Primary invariants |
+| --- | --- | --- |
+| 0 | Establish the execution foundation: guest state, decoder and instruction boundaries, guest-memory access, source/backing identity, and validation results | Shared prerequisites |
+| 1 | Establish guest instruction semantics | WUGE-004, WUGE-002, WUGE-003 |
+| 2 | Close the host-state safety boundary, including mandatory preparation validation and snapshot provenance | WUGE-001 |
+| 3 | Establish executable-code integrity: authoritative source bytes, shared backing identity, and mutation/invalidation coherence | WUGE-005, WUGE-006, WUGE-007 |
+| 4 | Build the atomic publication transaction | WUGE-008 |
+| 5 | Establish lifetime-safe execution: stale-generation admission followed by safe reclamation | WUGE-010, WUGE-011 |
+| 6 | Route every guest entry through universal generation-aware dispatch | WUGE-009 |
+| 7 | Complete execution semantics and runtime metadata | WUGE-012, WUGE-013 |
+| 8 | Unify adapters and prove AOT/runtime equivalence | WUGE-014, WUGE-015 |
+| 9 | Enable ART JIT after all required publication, dispatch, metadata, invalidation, and reclamation contracts are integrated | Integration target |
+
+Implementation, integration, and conformance verification are tracked
+separately. A mechanism existing in one adapter or a focused test passing does
+not establish that every execution source satisfies the invariant. In
+particular, Phase 3 establishes trustworthy source and mutation state; it does
+not itself implement the Phase 4 publication transaction or Phase 6 universal
+dispatch.
+
 ## Normative target principles
 
 The following statements describe the required end state from
@@ -553,6 +580,71 @@ prepare this status update. WUGE-009 remains separate: mandatory admission does
 not itself route process entry, ELF initializers, or every callback through the
 generation-aware dispatcher.
 
+### Phase 3 — executable-code integrity
+
+Phase 3 implements the source and mutation guarantees required before the
+publication transaction can be treated as trustworthy. Its scope is limited to
+WUGE-005, WUGE-006, and WUGE-007; publication atomicity (WUGE-008), generation
+admission/reclamation (WUGE-010/011), and universal dispatch (WUGE-009) remain
+later phases.
+
+Dynamic publication retains an immutable copy of the original guest bytes in
+the shadow owner and translates a separate shadow allocation. Guest-visible
+source mappings remain the integrity baseline; translated bytes are never
+written back into them. Shared disk/memfd mappings resolve through stable
+volume/file identity and backing offsets, while ashmem and other special
+section-backed descriptors use explicit WinAnd object identities. A shared
+mapping that cannot establish a stable backing identity is rejected rather
+than silently receiving an unrelated per-mapping identity. Private mappings
+retain independent identities.
+
+Writable aliases are sealed at host-page granularity. Each sealed page has its
+own restoration record, so invalidating one page can reopen it while another
+page of the same original publication remains published. Writes observed
+through a sealed alias retire the affected backing page before the write is
+allowed to proceed; a host-side writer encountering a concurrent retirement
+waits for that transaction to finish and then revalidates the mapping. File
+writes and truncation continue to invalidate mapped code before mutation.
+
+The Phase 3 regressions cover a single publication spanning multiple pages,
+partial invalidation, per-page alias protection restoration, and a host-side
+write fault that must wait for an overlapping retirement transaction. The
+Windows build and CTest suite must still be run on the supported Windows
+toolchain before these additions count as verified conformance.
+
+### Phase 4 — atomic publication transaction
+
+Phase 4 is limited to WUGE-008. The dynamic Bionic publisher already holds the
+mapping registry lock while it snapshots the source, validates the translated
+PC map and instruction entries, stages shadow and trap metadata, inserts the
+published range, and activates the shadow mapping. Failure paths withdraw the
+staged trap records, remove the code-range record, unregister shadow metadata,
+and restore writable aliases. The static-image publication path now uses an
+explicit rollback guard so allocation or registry failures after shadow-map
+registration cannot leave a published-range record, shadow-PC mapping, or
+control-flow trap behind. Adjacent source ranges are kept as separate registry
+records unless they share the same shadow owner; merging distinct shadows under
+one record would make later entry resolution use the wrong PC map and
+executable allocation.
+
+The static publication regression now publishes two adjacent source ranges
+from one image and executes both independently, checking that each entry
+resolves to its own shadow generation. Direct branch targets are validated
+against decoded instruction boundaries before translation. Publication
+failures remain fail-closed, and a shadow is activated only after its registry
+and control-flow metadata are staged.
+
+These changes are not yet built or runtime-tested. They do not establish 100%
+WUGE-008 conformance. The producer-facing
+instruction-reachability contract is not yet proven for every code producer;
+ART JIT remains rejected; runtime-specific metadata is not attached by every
+adapter; and deterministic failure injection at each transaction boundary is
+still missing. The static ELF loader also still applies selected preparation
+patches to its mapped executable image, which remains an outstanding WUGE-005
+source-authority violation. No claim is made that Phase 3 or Phase 4 is
+complete until those gaps are closed and the supported Windows build and test
+suite pass.
+
 ### Architecture conformance estimates
 
 Each percentage estimates the implemented and evidenced requirements for its
@@ -569,9 +661,9 @@ verification evidence. The normative requirements in
 | WUGE-003 Guest Linux syscalls never execute directly on the host | 65% | WASYSP03 binds the preparation-time executable-code disassembly scan and decoded syscall records to the source ELF hash and system-instruction policy. Runtime validates each declared syscall site against executable bytes. Dynamic publication rewrites decoded syscalls to shadow-owned `UD2` sites before exposure and verifies both the source opcode and emitted trap bytes before registering each site; the VEH dispatches only for the matching shadow and source-generation lease, including while a retired shadow finishes after invalidation. The Windows `winand_runtime.guest_code_translator` test passes for a syscall reached from a secondary function entry in the same shadow allocation. Linux `INT 0x80`, `INT1`/`ICEBP`, `INTO`, `SYSENTER`, `SYSEXIT`, and `SYSRET` remain rejected. A one-byte `INT3` remains preserved and does not by itself require ELF function-range metadata; its registered shadow exception is delivered as guest `SIGTRAP`. Stock ART JIT and unadapted code sources are rejected before execution; universal source admission remains part of WUGE-004/009. |
 | WUGE-004 All guest code sources use one translation architecture | 40% | A producer-independent instruction classifier/emitter represents ordinary instructions, exact Linux `SYSCALL` sites, the byte-identical x86 `INT3` breakpoint instruction, rejected guest software interrupts and privileged system transitions, and supported FS/GS operations. Runtime decoding, APK preparation, and AOT preparation use shared classification rules. The shared emitter reclassifies each decoded instruction before emission and rejects stale or mismatched semantic records; malformed decoded lengths fail closed. Dynamic publication routes control-flow and syscall replacements through the common emitter, while APK/AOT syscall preparation and static ELF inline syscall rewriting use the shared UD2 gateway emitter. Prepared, legacy ELF, and fixed-slot ELF TLS paths use the shared FS/GS classifier/emitter. ELF plan validation and trap registration remain adapter-specific, full-code admission and ART code production are incomplete, and no universal dispatcher covers every source. An effective ART JIT request now fails before ART is mapped; the dynamic translator is registered only after that admission check and is removed when the ART session tears down. |
 | WUGE-005 Original guest executable bytes remain authoritative | 30% | Dynamic publication snapshots source bytes into an RX shadow, leaves the guest mapping non-executable on the host, and now limits execution leases to the translated instruction prefix so literal tails cannot be entered. Static ELF loading still patches its mapped executable image in place, and not every runtime-generated code source is routed through publication. |
-| WUGE-006 Shared aliases resolve to consistent backing identities | 55% | Shared disk/memfd views use volume/file identity and backing offsets; shared ashmem aliases carry a per-object WinAnd identity. Windows regressions cover duplicated ashmem aliases, equal object identity/offset/generation, invalidation propagation, and private memfd views with independent identities and generation survival. A new regression maps the same memfd through a duplicated descriptor and requires its published identity and backing offset to match the original view; it has not been built or run. Cross-process identity/coherence is not covered; `fork()` remains unsupported. |
-| WUGE-007 Published code cannot be modified without invalidation | 55% | Known writable aliases, including ashmem aliases, are sealed by touched page. A guest write fault withdraws the full backing page from publication, blocks new leases, preserves active immutable shadows and their shadow-owned syscall traps, restores guest write permission, and retries the original instruction. Windows regressions execute a store and rewritten syscall through a sealed alias, verify publication withdrawal and shadow retention, and verify a leased writer can progress while external invalidation waits without taking the mapping lock in the VEH. `libbionic-win.all` passed with these tests. Bionic VFS `write`, `pwrite`, `sendfile`, and `ftruncate` invalidate mapped file-backed objects before mutation; a dormant lease is barred from entering after retirement, while already admitted immutable-shadow execution may finish. The updated VFS regression passed through all four mutation cases. Host writes outside WinAnd and mappings not created by Bionic remain unobservable. |
-| WUGE-008 Publication is atomic and rejects incomplete translation | 45% | The generic publisher snapshots, validates decoded direct branch targets within its range, translates, inserts the code record under the mapping lock, then activates shadow-PC and thunk metadata; thunk metadata registration is now accepted only from the active publication transaction, so standalone translator calls cannot mutate that registry. Failures remove pending metadata and restore alias write permissions. Producer-proven instruction reachability, ART/runtime metadata, generation-aware entry across producers, and a single registry transaction across every producer remain incomplete. |
+| WUGE-006 Shared aliases resolve to consistent backing identities | 55% | Shared disk/memfd views use volume/file identity and backing offsets; ashmem and binder section-backed aliases carry explicit WinAnd object identities. Shared mappings without a stable identity are rejected rather than assigned unrelated mapping-local IDs. Windows regressions cover duplicated ashmem aliases, equal object identity/offset/generation, invalidation propagation, and private memfd views with independent identities and generation survival. A new regression maps the same memfd through a duplicated descriptor and requires its published identity and backing offset to match the original view; it has not been built or run. Cross-process identity/coherence is not covered; `fork()` remains unsupported. |
+| WUGE-007 Published code cannot be modified without invalidation | 55% | Known writable aliases, including ashmem aliases, are sealed by touched page, with one restoration record per page even when one publication spans multiple pages. A guest write fault withdraws the full backing page from publication, blocks new leases, preserves active immutable shadows and their shadow-owned syscall traps, restores guest write permission, and retries the original instruction. Windows regressions execute a store and rewritten syscall through a sealed alias, verify publication withdrawal and shadow retention, and verify a leased writer can progress while external invalidation waits without taking the mapping lock in the VEH. `libbionic-win.all` passed with those earlier tests. New regressions cover partial invalidation of a multi-page publication and a host-side write fault concurrent with retirement; they have not been built or run. Bionic VFS `write`, `pwrite`, `sendfile`, and `ftruncate` invalidate mapped file-backed objects before mutation; a dormant lease is barred from entering after retirement, while already admitted immutable-shadow execution may finish. The updated VFS regression passed through all four mutation cases. Host writes outside WinAnd and mappings not created by Bionic remain unobservable. |
+| WUGE-008 Publication is atomic and rejects incomplete translation | 45% | The dynamic publisher snapshots source bytes, validates decoded direct branch targets and instruction entries, translates, stages the source-to-shadow and trap records under the mapping lock, then activates shadow metadata. Static-image publication now has rollback coverage for failures after shadow registration, and adjacent source ranges with distinct shadow owners cannot be coalesced into one record. Failures remove staged metadata and restore alias write permissions. Producer-proven instruction reachability for every producer, deterministic failure injection at every transaction boundary, ART/runtime metadata integration, and one shared transaction contract across every producer remain incomplete. |
 | WUGE-009 All guest entrypoints use generation-aware dispatch | 14% | `InvokePublishedGuestCode`, `InvokeGuestCodeEntry`, lease APIs, and published Bionic JIT pthread-key callbacks use shadows. ART startup invokes registered exports through the typed dispatcher, but large ART symbols remain subject to unsupported-instruction rejection. Static ELF exports and private local-symbol code ranges are registered for lazy preparation through the shared translator and generation-aware callback dispatcher; WFB1 v7 preserves local ranges and their admission provenance across framework snapshot restore. Registration does not route all entrypoints: process entry, initializers, local ranges without usable symbol data, and other dynamic transfer sources remain gaps. Bionic guest-call leases retain and resolve the caller generation on return. Dynamic CALL/RET dispatch covers guest stack behavior, caller-PC mapping, nested generations, and invalidation. Dynamic indirect JMP transfers the active lease to verified published target generations, with a Windows execution regression across separate code objects. AOT preparation emits WATLS007 for every prepared image and retains decoded indirect control-flow sites in its packed control-flow table; `winand_art_bridge` still fails closed when those sites are present because runtime static ELF dispatch for prepared control-flow sites is not wired. Guest exception cleanup, cross-generation conditional branches, ART quick entrypoints, JNI/JavaVM function-table calls, hidden callbacks, runtime dispatch of prepared control-flow sites, and full AOSP `libart.so` staging remain incomplete. |
 | WUGE-010 Stale generations cannot receive new leases | 55% | Identity, generation, publication state, and instruction-entry boundaries are checked by the lease API. Acquired leases pin their shadow, and first-entry admission linearizes against generation-gate closure so a dormant lease cannot start after retirement. Cross-generation tail transfer enters the target generation before releasing the active generation. VFS regressions cover dormant-lease rejection after file mutation. Not every guest entry uses this API, so universal enforcement remains incomplete. |
 | WUGE-011 Shadow code is not reclaimed while reachable | 35% | Participating lease owners retain shadows, including published Bionic JIT pthread-key callbacks and static callback execution. Guest CALL/RET keeps caller and callee shadows alive through return resolution. Dynamic cross-generation JMP replaces the active frame lease only after entering the target generation, preserving return reachability. Process entry and initializer calls remain direct. Unregistered entries, other callbacks, Android exceptions, and stack-walk recovery remain uncovered. |
