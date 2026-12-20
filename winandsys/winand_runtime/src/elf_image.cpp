@@ -7,6 +7,7 @@
 #include "winand/guest_syscall_fast_path.h"
 #include "winand/guest_syscall_instruction.h"
 #include "libc/tls.h"
+#include "libc/guest_code_identity.h"
 #include "libc/link.h"
 #include "winand/mapped_image.h"
 #include "winand/guest_syscall.h"
@@ -173,6 +174,11 @@ bool run_initializer(Init initializer, InitializerFault* fault) {
         initializer();
         return true;
     } __except(capture_initializer_fault(fault, GetExceptionInformation()->ExceptionRecord)) {
+        // An initializer can fault while executing a lazily translated static
+        // ELF function. SEH bypasses the normal C++ CallEnd destructor path,
+        // so explicitly unwind the thread-affine WUGE call scopes before the
+        // loader reports the initializer failure to its caller.
+        winand_guest_jit_cleanup_thread();
         return false;
     }
 }
