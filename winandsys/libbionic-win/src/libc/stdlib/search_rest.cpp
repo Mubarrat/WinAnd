@@ -1,6 +1,7 @@
-#include "libc/errno.h"
 #include "libc/search.h"
 #include "libc/stdlib.h"
+#include "libc/guest_callback.h"
+#include "libc/errno.h"
 
 #include <cstring>
 #include <new>
@@ -45,18 +46,19 @@ struct BNode {
     void* right = nullptr;
 };
 
-void walk_preorder(BNode* node, void (*fn)(const void*, void*), void* arg, int depth) {
-    if (!node || !fn) return;
-    fn(node->key, arg);
+bool walk_preorder(BNode* node, void (*fn)(const void*, void*), void* arg, int depth) {
+    if (!node || !fn) return true;
+    if (!winand_invoke_guest_callback(fn, node->key, arg)) return false;
     (void)depth;
-    walk_preorder(static_cast<BNode*>(node->left), fn, arg, depth + 1);
-    walk_preorder(static_cast<BNode*>(node->right), fn, arg, depth + 1);
+    return walk_preorder(static_cast<BNode*>(node->left), fn, arg, depth + 1) &&
+        walk_preorder(static_cast<BNode*>(node->right), fn, arg, depth + 1);
 }
 
 } // namespace
 
 extern "C" BIONIC_CALL void bionic_twalk(const void* root, void (*action)(const void*, void*)) {
-    walk_preorder(const_cast<BNode*>(static_cast<const BNode*>(root)), action, nullptr, 0);
+    if (!walk_preorder(const_cast<BNode*>(static_cast<const BNode*>(root)),
+            action, nullptr, 0)) errno = 14;
 }
 
 extern "C" BIONIC_CALL void* bionic_lsearch(const void* key, void* base, size_t* count, size_t size,
@@ -64,7 +66,12 @@ extern "C" BIONIC_CALL void* bionic_lsearch(const void* key, void* base, size_t*
     if (!key || !base || !count || !size || !compare) return nullptr;
     auto* entries = static_cast<unsigned char*>(base);
     for (size_t i = 0; i < *count; ++i) {
-        if (compare(key, entries + i * size) == 0) return entries + i * size;
+        int order = 0;
+        if (!winand_invoke_guest_callback(compare, order, key, entries + i * size)) {
+            errno = 14;
+            return nullptr;
+        }
+        if (order == 0) return entries + i * size;
     }
     // Append: caller guarantees capacity (lsearch contract).
     unsigned char* slot = entries + *count * size;
@@ -77,8 +84,12 @@ extern "C" BIONIC_CALL void* bionic_lfind(const void* key, const void* base, siz
     if (!key || !base || !count || !size || !compare) return nullptr;
     const auto* entries = static_cast<const unsigned char*>(base);
     for (size_t i = 0; i < *count; ++i) {
-        if (compare(key, entries + i * size) == 0)
-            return const_cast<unsigned char*>(entries + i * size);
+        int order = 0;
+        if (!winand_invoke_guest_callback(compare, order, key, entries + i * size)) {
+            errno = 14;
+            return nullptr;
+        }
+        if (order == 0) return const_cast<unsigned char*>(entries + i * size);
     }
     return nullptr;
 }
@@ -174,13 +185,20 @@ extern "C" BIONIC_CALL void bionic_remque(void* element) {
 // guest SysV callback; typing it MSVC here corrupts the stack on call.
 extern "C" BIONIC_CALL void bionic_qsort_r(void* base, size_t count, size_t size,
                                            int (BIONIC_CALL *compar)(const void*, const void*, void*), void* arg) {
-    if (!base || !compar) return;
+    if (!base || !compar || !size || count < 2) return;
     // Insertion sort keeps the thunk simple and stable; counts are small in guests.
     auto* bytes = static_cast<unsigned char*>(base);
     for (size_t i = 1; i < count; ++i) {
         std::vector<unsigned char> item(bytes + i * size, bytes + (i + 1) * size);
         size_t j = i;
-        while (j > 0 && compar(bytes + (j - 1) * size, item.data(), arg) > 0) {
+        while (j > 0) {
+            int order = 0;
+            if (!winand_invoke_guest_callback(
+                    compar, order, bytes + (j - 1) * size, item.data(), arg)) {
+                errno = 14;
+                return;
+            }
+            if (order <= 0) break;
             std::memmove(bytes + j * size, bytes + (j - 1) * size, size);
             --j;
         }

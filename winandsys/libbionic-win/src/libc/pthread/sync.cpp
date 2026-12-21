@@ -1,6 +1,7 @@
 #include "libc/pthread.h"
 #include "libc/time/clock.h"
 #include "libc/sys/futex.h"
+#include "libc/guest_callback.h"
 
 #include <Windows.h>
 #include <atomic>
@@ -321,6 +322,7 @@ int pthread_cond_broadcast(pthread_cond_t* cond) {
 }
 
 int pthread_once(pthread_once_t* once, void (BIONIC_CALL *init_routine)(void)) {
+    if (!once || !init_routine) return kInvalid;
     constexpr int kPending = 0;
     constexpr int kRunning = 1;
     constexpr int kComplete = 2;
@@ -329,7 +331,11 @@ int pthread_once(pthread_once_t* once, void (BIONIC_CALL *init_routine)(void)) {
         int expected = kPending;
         if (state.compare_exchange_strong(expected, kRunning, std::memory_order_acq_rel)) {
             try {
-                init_routine();
+                if (!winand_invoke_guest_callback(init_routine)) {
+                    state.store(kPending, std::memory_order_release);
+                    WakeWord(once, true);
+                    return kInvalid;
+                }
             } catch (...) {
                 state.store(kPending, std::memory_order_release);
                 WakeWord(once, true);

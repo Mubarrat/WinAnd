@@ -6,8 +6,9 @@
 #include <string>
 #include <vector>
 
-#include "libc/errno.h"
+#include "libc/guest_callback.h"
 #include "libc/unistd.h"
+#include "libc/errno.h"
 
 namespace {
 
@@ -102,7 +103,10 @@ extern "C" BIONIC_CALL int bionic_android_handle_signal(int signal, void* siginf
 }
 extern "C" BIONIC_CALL int bionic_android_run_on_all_threads(void* marker, void (*fn)(void*, void*), void* argument) {
     (void)marker;
-    if (fn) fn(nullptr, argument);
+    if (fn && !winand_invoke_guest_callback(fn, nullptr, argument)) {
+        errno = 14;
+        return -1;
+    }
     return 0;
 }
 extern "C" BIONIC_CALL void* bionic_android_unsafe_frame_pointer_chase(void* frame_pointer) {

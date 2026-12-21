@@ -1,6 +1,7 @@
 #include "libc/dirent.h"
 #include "libc/fcntl.h"
 #include "libc/unistd.h"
+#include "libc/guest_callback.h"
 
 #include <algorithm>
 #include <climits>
@@ -19,6 +20,8 @@ int fail(int error) {
     errno = error;
     return -1;
 }
+
+struct GuestCallbackFailure final {};
 
 template<typename Entry, typename Filter, typename Compare>
 int scan(int dirfd, const char* path, Entry*** output, Filter filter, Compare compare) {
@@ -47,7 +50,12 @@ int scan(int dirfd, const char* path, Entry*** output, Filter filter, Compare co
             }
             if (error) return fail(error);
             if (!result) break;
-            if (filter && !filter(&item)) continue;
+            if (filter) {
+                int accepted = 0;
+                if (!winand_invoke_guest_callback(filter, accepted, &item))
+                    return fail(14);
+                if (!accepted) continue;
+            }
             if (entries.size() == INT_MAX) return fail(75);
             OwnedEntry entry(static_cast<Entry*>(std::malloc(sizeof(Entry))), std::free);
             if (!entry) return fail(12);
@@ -56,11 +64,18 @@ int scan(int dirfd, const char* path, Entry*** output, Filter filter, Compare co
         }
         directory.reset();
         if (compare) {
-            std::sort(entries.begin(), entries.end(), [&](const OwnedEntry& left, const OwnedEntry& right) {
-                const Entry* lhs = left.get();
-                const Entry* rhs = right.get();
-                return compare(&lhs, &rhs) < 0;
-            });
+            try {
+                std::sort(entries.begin(), entries.end(), [&](const OwnedEntry& left, const OwnedEntry& right) {
+                    const Entry* lhs = left.get();
+                    const Entry* rhs = right.get();
+                    int order = 0;
+                    if (!winand_invoke_guest_callback(compare, order, &lhs, &rhs))
+                        throw GuestCallbackFailure{};
+                    return order < 0;
+                });
+            } catch (const GuestCallbackFailure&) {
+                return fail(14);
+            }
         }
         const size_t slots = (std::max)(entries.size(), size_t{1});
         auto* result = static_cast<Entry**>(std::malloc(slots * sizeof(Entry*)));

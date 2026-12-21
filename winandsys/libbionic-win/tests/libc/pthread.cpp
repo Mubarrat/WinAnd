@@ -13,6 +13,8 @@
 #include "libc/tls.h"
 #include "libc/link.h"
 #include "libc/guest_callback.h"
+#include "libc/search.h"
+#include "libc/stdlib.h"
 #include "winand/mapped_image.h"
 #include "libc/sys/utsname.h"
 #include "libc/linux/futex.h"
@@ -1833,6 +1835,158 @@ void wuge_typed_callback_adapter_dispatches_and_fails_closed() {
     require(munmap(code, length) == 0);
 }
 
+void wuge_libc_comparators_use_generation_dispatch() {
+    constexpr size_t page_size = 4096;
+    auto* comparator = static_cast<unsigned char*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    auto* destructor = static_cast<unsigned char*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    auto* initializer = static_cast<unsigned char*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    auto* visitor = static_cast<unsigned char*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(comparator != MAP_FAILED && comparator != nullptr &&
+        destructor != MAP_FAILED && destructor != nullptr &&
+        initializer != MAP_FAILED && initializer != nullptr &&
+        visitor != MAP_FAILED && visitor != nullptr);
+
+    // SysV int compare(const int* left, const int* right):
+    // return *left - *right. The test values stay within signed range.
+    constexpr unsigned char compare_code[]{0x8b, 0x07, 0x2b, 0x06, 0xc3};
+    // SysV void destroy(int* key): *key = 0; ret.
+    constexpr unsigned char destroy_code[]{0xc7, 0x07, 0, 0, 0, 0, 0xc3};
+    // void visitor(...): lock increment a host-owned counter via an absolute address.
+    static uint32_t visitor_count = 0;
+    unsigned char visitor_code[14]{0x48, 0xb8};
+    const auto visitor_address = reinterpret_cast<uintptr_t>(&visitor_count);
+    std::memcpy(visitor_code + 2, &visitor_address, sizeof(visitor_address));
+    visitor_code[10] = 0xf0;
+    visitor_code[11] = 0xff;
+    visitor_code[12] = 0x00;
+    visitor_code[13] = 0xc3;
+    static uint32_t once_value = 0;
+    unsigned char init_code[17]{0x48, 0xb8};
+    const auto once_address = reinterpret_cast<uintptr_t>(&once_value);
+    std::memcpy(init_code + 2, &once_address, sizeof(once_address));
+    init_code[10] = 0xc7;
+    init_code[11] = 0x00;
+    init_code[12] = 1;
+    init_code[16] = 0xc3;
+    std::memcpy(comparator, compare_code, sizeof(compare_code));
+    std::memcpy(destructor, destroy_code, sizeof(destroy_code));
+    std::memcpy(initializer, init_code, sizeof(init_code));
+    std::memcpy(visitor, visitor_code, sizeof(visitor_code));
+    require(winand_register_guest_jit_code_range(comparator, sizeof(compare_code)) == 0);
+    require(winand_register_guest_jit_code_range(destructor, sizeof(destroy_code)) == 0);
+    require(winand_register_guest_jit_code_range(initializer, sizeof(init_code)) == 0);
+    require(winand_register_guest_jit_code_range(visitor, sizeof(visitor_code)) == 0);
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+    require(mprotect(comparator, page_size, PROT_READ | PROT_EXEC) == 0);
+    require(mprotect(destructor, page_size, PROT_READ | PROT_EXEC) == 0);
+    require(mprotect(initializer, page_size, PROT_READ | PROT_EXEC) == 0);
+    require(mprotect(visitor, page_size, PROT_READ | PROT_EXEC) == 0);
+
+    pthread_once_t once = PTHREAD_ONCE_INIT;
+    require(pthread_once(&once, reinterpret_cast<void (BIONIC_CALL *)(void)>(initializer)) == 0);
+    require(once_value == 1);
+    require(pthread_once(&once, reinterpret_cast<void (BIONIC_CALL *)(void)>(initializer)) == 0);
+    require(once_value == 1);
+
+    using Compare = int (BIONIC_CALL *)(const void*, const void*);
+    const auto compare = reinterpret_cast<Compare>(comparator);
+    int values[]{7, -3, 5, 0, 2};
+    bionic_qsort(values, std::size(values), sizeof(int), compare);
+    require(values[0] == -3 && values[1] == 0 && values[2] == 2 &&
+        values[3] == 5 && values[4] == 7);
+
+    const auto bionic_module = GetModuleHandleW(L"libbionic-win.dll");
+    require(bionic_module != nullptr);
+    using BinarySearch = void* (BIONIC_CALL *)(const void*, const void*, size_t,
+        size_t, Compare);
+    const auto binary_search = reinterpret_cast<BinarySearch>(
+        GetProcAddress(bionic_module, "bsearch"));
+    require(binary_search != nullptr);
+    const int key = 5;
+    const int absent = 6;
+    require(binary_search(&key, values, std::size(values), sizeof(int), compare) ==
+        &values[3]);
+    require(binary_search(&absent, values, std::size(values), sizeof(int), compare) ==
+        nullptr);
+
+    using LinearSearch = void* (BIONIC_CALL *)(const void*, void*, size_t*,
+        size_t, Compare);
+    using LinearFind = void* (BIONIC_CALL *)(const void*, const void*, size_t*,
+        size_t, Compare);
+    const auto linear_search = reinterpret_cast<LinearSearch>(
+        GetProcAddress(bionic_module, "lsearch"));
+    const auto linear_find = reinterpret_cast<LinearFind>(
+        GetProcAddress(bionic_module, "lfind"));
+    require(linear_search != nullptr && linear_find != nullptr);
+    int linear_values[4]{1, 4, 7};
+    size_t linear_count = 3;
+    const int linear_key = 4;
+    const int appended_key = 9;
+    require(linear_find(&linear_key, linear_values, &linear_count,
+        sizeof(int), compare) == &linear_values[1]);
+    require(linear_search(&appended_key, linear_values, &linear_count,
+        sizeof(int), compare) == &linear_values[3]);
+    require(linear_count == 4 && linear_values[3] == 9);
+
+    using QsortR = void (BIONIC_CALL *)(void*, size_t, size_t,
+        int (BIONIC_CALL *)(const void*, const void*, void*), void*);
+    const auto qsort_r = reinterpret_cast<QsortR>(
+        GetProcAddress(bionic_module, "qsort_r"));
+    require(qsort_r != nullptr);
+    int reverse_values[]{3, -1, 4, 0};
+    qsort_r(reverse_values, std::size(reverse_values), sizeof(int),
+        reinterpret_cast<int (BIONIC_CALL *)(const void*, const void*, void*)>(comparator),
+        nullptr);
+    require(reverse_values[0] == -1 && reverse_values[1] == 0 &&
+        reverse_values[2] == 3 && reverse_values[3] == 4);
+
+    int tree_keys[]{8, 2, 11, 5};
+    void* root = nullptr;
+    for (auto& item : tree_keys) require(tsearch(&item, &root, compare));
+    require(tfind(&tree_keys[2], &root, compare) != nullptr);
+    require(tdelete(&tree_keys[1], &root, compare) != nullptr);
+    using Visitor = void (BIONIC_CALL *)(const void*, void*);
+    const auto twalk = reinterpret_cast<void (BIONIC_CALL *)(const void*, Visitor)>(
+        GetProcAddress(bionic_module, "twalk"));
+    const auto run_on_all_threads = reinterpret_cast<int (BIONIC_CALL *)(
+        void*, void (BIONIC_CALL *)(void*, void*), void*)>(
+        GetProcAddress(bionic_module, "android_run_on_all_threads"));
+    require(twalk != nullptr && run_on_all_threads != nullptr);
+    visitor_count = 0;
+    twalk(root, reinterpret_cast<Visitor>(visitor));
+    require(visitor_count == 3);
+    require(run_on_all_threads(nullptr,
+        reinterpret_cast<void (BIONIC_CALL *)(void*, void*)>(visitor), nullptr) == 0);
+    require(visitor_count == 4);
+    using Destructor = void (BIONIC_CALL *)(void*);
+    tdestroy(root, reinterpret_cast<Destructor>(destructor));
+    for (const auto item : tree_keys) {
+        if (item != 2) require(item == 0);
+    }
+
+    // Once the generation is retired, comparator dispatch must fail closed;
+    // it must never fall back to executing the original guest source address.
+    require(winand_guest_jit_invalidate(comparator, sizeof(compare_code)) != 0);
+    require(binary_search(&key, values, std::size(values), sizeof(int), compare) == nullptr);
+    require(errno == 14);
+    require(winand_guest_jit_invalidate(destructor, sizeof(destroy_code)) != 0);
+    require(winand_guest_jit_invalidate(initializer, sizeof(init_code)) != 0);
+    require(winand_guest_jit_invalidate(visitor, sizeof(visitor_code)) != 0);
+    winand_unregister_guest_jit_code_range(comparator, sizeof(compare_code));
+    winand_unregister_guest_jit_code_range(destructor, sizeof(destroy_code));
+    winand_unregister_guest_jit_code_range(initializer, sizeof(init_code));
+    winand_unregister_guest_jit_code_range(visitor, sizeof(visitor_code));
+    winand_guest_jit_set_translator(nullptr);
+    require(munmap(comparator, page_size) == 0);
+    require(munmap(destructor, page_size) == 0);
+    require(munmap(initializer, page_size) == 0);
+    require(munmap(visitor, page_size) == 0);
+}
+
 void wuge_pthread_guest_start_uses_generation_dispatch() {
     constexpr size_t length = 4096;
     constexpr uintptr_t expected = 0x123456789abcdef0ull;
@@ -3461,6 +3615,7 @@ int main(int argc, char** argv) {
         wuge_guest_signal_callback_uses_generation_dispatch();
         wuge_pthread_guest_start_uses_generation_dispatch();
         wuge_typed_callback_adapter_dispatches_and_fails_closed();
+        wuge_libc_comparators_use_generation_dispatch();
         wuge_signal_redirect_transfers_to_target_generation();
         wuge_shadow_fault_reports_guest_pc_and_resumes_shadow();
         wuge_shadow_int3_delivers_sigtrap_and_resumes_after_instruction();
@@ -3479,6 +3634,7 @@ int main(int argc, char** argv) {
     wuge_guest_signal_callback_uses_generation_dispatch();
     wuge_pthread_guest_start_uses_generation_dispatch();
     wuge_typed_callback_adapter_dispatches_and_fails_closed();
+    wuge_libc_comparators_use_generation_dispatch();
     wuge_signal_redirect_transfers_to_target_generation();
     guest_syscall_dispatch_wakes_futex_waiters_and_reports_errors();
     guest_futex_requeues_waiters_to_the_target_word();
