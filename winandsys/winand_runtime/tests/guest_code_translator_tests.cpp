@@ -2566,6 +2566,31 @@ void static_elf_segment_thunk_uses_guest_thread_state() {
     require(::VirtualFree(guest, 0, MEM_RELEASE) != FALSE);
 }
 
+void static_image_code_ranges_scale_without_linear_registration_scans() {
+    constexpr size_t image_size = 1024 * 1024;
+    constexpr size_t range_count = 4096;
+    constexpr size_t range_stride = 16;
+    constexpr size_t range_size = 8;
+    auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, image_size,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(guest != nullptr);
+    std::memset(guest, 0x90, image_size);
+    DWORD previous = 0;
+    require(::VirtualProtect(guest, image_size, PAGE_EXECUTE_READ, &previous) != FALSE);
+    const winand_image_segment segment{
+        reinterpret_cast<uintptr_t>(guest),
+        reinterpret_cast<uintptr_t>(guest) + image_size, 0};
+    require(winand_register_image(guest, "wuge-static-range-index-test", &segment, 1) == 0);
+    for (size_t index = 0; index < range_count; ++index) {
+        require(winand_register_guest_image_code_range(guest,
+            guest + index * range_stride, range_size) == 0);
+    }
+    require(winand_register_guest_image_code_range(guest, guest, range_size) == 0);
+    require(winand_register_guest_image_code_range(guest, guest + 4, range_size) == -1);
+    winand_unregister_image(guest);
+    require(::VirtualFree(guest, 0, MEM_RELEASE) != FALSE);
+}
+
 void static_guest_callback_uses_scoped_generation_dispatch() {
     constexpr size_t code_size = 26;
     auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096,
@@ -2677,6 +2702,7 @@ int main() {
         published_indirect_jump_transfers_lease_across_generations();
         static_guest_callback_uses_scoped_generation_dispatch();
         static_elf_segment_thunk_uses_guest_thread_state();
+        static_image_code_ranges_scale_without_linear_registration_scans();
         decodes_jcc_and_dispatches_loop_family();
         local_short_branch_promotes_when_shadow_expansion_exceeds_rel8();
         loop_family_dispatch_preserves_count_width_and_flags();

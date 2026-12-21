@@ -789,3 +789,7 @@ Root-cause status from the earlier JIT investigation is historical: its
 hardware-FS switches and VEH recovery diagnostics have been removed. ART JIT
 remains rejected pending the metadata, dispatch, invalidation, and reclamation
 integration described above.
+
+### Large-image registry complexity
+
+Static ELF function registrations and executable source ranges are indexed by guest entry address, with a process-wide interval index for static code-range resolution. Published code ranges use an ordered backing-offset map rather than sorted-vector insertion, so publishing a method does not shift all previously published entries. Registration and exact callback lookup use ordered-map operations rather than repeatedly scanning every previously registered function. Thunk ranges are likewise indexed by start address; overlap checks inspect only neighboring intervals, PC lookup uses the predecessor interval, and owner-bound thunk activation/validation visits only that owner's indexed thunks. This avoids quadratic registry work when framework restore or large application images contribute tens of thousands of functions and thunks.

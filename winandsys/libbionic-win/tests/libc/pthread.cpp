@@ -3302,6 +3302,35 @@ void wuge_shadow_pc_maps_thunk_to_guest_site() {
     winand_unregister_guest_thunk_range(code, 64);
     require(!winand_guest_pc_for_shadow(reinterpret_cast<uintptr_t>(code) + 9, &guest_pc, &thunk_offset));
     require(munmap(code, length) == 0);
+
+    // Framework restore can stage tens of thousands of owner-bound thunks.
+    // Registration, activation, and PC lookup must use ordered indexes rather
+    // than rescanning every previously registered thunk on each insertion.
+    constexpr size_t bulk_length = 1024 * 1024;
+    constexpr size_t thunk_count = 4096;
+    constexpr size_t thunk_stride = 16;
+    auto* bulk = static_cast<unsigned char*>(mmap(nullptr, bulk_length,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(bulk != MAP_FAILED && bulk != nullptr);
+    auto* const bulk_owner = bulk + 0x80000;
+    const auto bulk_guest = reinterpret_cast<uintptr_t>(bulk + 0x40000);
+    for (size_t index = 0; index < thunk_count; ++index) {
+        require(winand_register_guest_shadow_thunk_range(
+            bulk + index * thunk_stride, 8, bulk_guest + index, bulk_owner) == 0);
+    }
+    require(winand_register_guest_shadow_range(bulk_owner, 4096,
+        bulk_guest, 0, 0, 0) == 0);
+    require(winand_activate_guest_shadow_range(bulk_owner, 4096));
+    const auto selected = thunk_count / 2;
+    require(winand_guest_pc_for_shadow(
+        reinterpret_cast<uintptr_t>(bulk + selected * thunk_stride + 3),
+        &guest_pc, &thunk_offset));
+    require(guest_pc == bulk_guest + selected && thunk_offset == 3);
+    winand_unregister_guest_shadow_range(bulk_owner, 4096);
+    require(!winand_guest_pc_for_shadow(
+        reinterpret_cast<uintptr_t>(bulk + selected * thunk_stride + 3),
+        &guest_pc, &thunk_offset));
+    require(munmap(bulk, bulk_length) == 0);
 }
 
 void wuge_shadow_pc_map_reconstructs_expanded_source_offsets() {

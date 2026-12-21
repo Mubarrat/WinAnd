@@ -87,6 +87,8 @@ struct PublishedCodeRange {
     std::shared_ptr<struct ShadowCode> shadow;
 };
 
+using PublishedCodeRanges = std::map<uint64_t, PublishedCodeRange>;
+
 struct ShadowCode {
     winand_guest_control_flow_dispatcher image_dispatcher = nullptr;
     void* address = nullptr;
@@ -229,7 +231,12 @@ struct StaticGuestImage {
     uint64_t object_id;
     uint64_t generation;
     std::vector<bionic::vfs::MappingRegion> regions;
-    std::vector<StaticImageCodeRange> code_ranges;
+    std::map<uintptr_t, StaticImageCodeRange> code_ranges;
+};
+
+struct StaticGuestCodeRangeRef {
+    const void* image_base;
+    StaticImageCodeRange* range;
 };
 
 std::mutex mapping_mutex;
@@ -254,11 +261,12 @@ struct DynamicControlFlowTrap {
 std::mutex dynamic_control_flow_traps_mutex;
 std::map<uintptr_t, DynamicControlFlowTrap> dynamic_control_flow_traps;
 std::atomic<winand_guest_control_flow_dispatcher> guest_control_flow_dispatcher{nullptr};
-std::map<uint64_t, std::vector<PublishedCodeRange>> published_code_ranges;
+std::map<uint64_t, PublishedCodeRanges> published_code_ranges;
 std::map<uint64_t, std::shared_ptr<CodeExecutionGate>> code_execution_gates;
 std::mutex sealed_write_pages_mutex;
 std::map<uintptr_t, SealedWritePage> sealed_write_pages;
 std::map<const void*, StaticGuestImage> loaded_images;
+std::map<uintptr_t, StaticGuestCodeRangeRef> static_guest_code_ranges;
 std::map<std::pair<uint64_t, uint64_t>, int64_t> deferred_file_truncates;
 using GuestJitTranslator = winand_guest_jit_translator;
 std::atomic<GuestJitTranslator> guest_jit_translator{nullptr};
@@ -972,11 +980,14 @@ bool restore_object_writable_aliases(uint64_t object_id) {
                 continue;
             }
             const uint64_t end = begin + it->length;
-            const bool retains_published_bytes = published != published_code_ranges.end() &&
-                std::ranges::any_of(published->second, [begin, end](
-                    const PublishedCodeRange& range) {
-                        return range.begin < end && begin < range.end;
-                    });
+            bool retains_published_bytes = false;
+            if (published != published_code_ranges.end()) {
+                const auto next = published->second.lower_bound(begin);
+                retains_published_bytes =
+                    (next != published->second.end() && next->second.begin < end) ||
+                    (next != published->second.begin() &&
+                        std::prev(next)->second.end > begin);
+            }
             if (retains_published_bytes) {
                 ++it;
                 continue;
@@ -999,10 +1010,9 @@ bool object_range_overlaps_published(uint64_t object_id, uint64_t begin,
     const auto found = published_code_ranges.find(object_id);
     if (found == published_code_ranges.end()) return false;
     const uint64_t end = begin + length;
-    return std::ranges::any_of(found->second, [begin, end](
-        const PublishedCodeRange& range) {
-            return range.begin < end && begin < range.end;
-        });
+    const auto next = found->second.lower_bound(begin);
+    if (next != found->second.end() && next->second.begin < end) return true;
+    return next != found->second.begin() && std::prev(next)->second.end > begin;
 }
 
 bool object_range_is_published(uint64_t object_id, uint64_t begin, uint64_t length,
@@ -1012,12 +1022,9 @@ bool object_range_is_published(uint64_t object_id, uint64_t begin, uint64_t leng
     const auto ranges = published_code_ranges.find(object_id);
     if (ranges == published_code_ranges.end()) return false;
     const uint64_t end = begin + length;
-    const auto after = std::upper_bound(ranges->second.begin(), ranges->second.end(), begin,
-        [](uint64_t address, const PublishedCodeRange& range) {
-            return address < range.begin;
-        });
+    const auto after = ranges->second.upper_bound(begin);
     if (after == ranges->second.begin()) return false;
-    const auto& range = *std::prev(after);
+    const auto& range = std::prev(after)->second;
     return (!generation || range.generation == generation) &&
         begin >= range.begin && end <= range.end;
 }
@@ -1029,16 +1036,14 @@ bool object_range_is_fully_published(uint64_t object_id, uint64_t begin, uint64_
     if (ranges == published_code_ranges.end()) return false;
 
     const uint64_t end = begin + length;
-    auto range = std::upper_bound(ranges->second.begin(), ranges->second.end(), begin,
-        [](uint64_t address, const PublishedCodeRange& candidate) {
-            return address < candidate.begin;
-        });
+    auto range = ranges->second.upper_bound(begin);
     if (range != ranges->second.begin()) --range;
     uint64_t covered_until = begin;
     for (; range != ranges->second.end() && covered_until < end; ++range) {
-        if (range->end <= covered_until) continue;
-        if (range->begin > covered_until) return false;
-        covered_until = (std::min)(end, range->end);
+        const auto& current = range->second;
+        if (current.end <= covered_until) continue;
+        if (current.begin > covered_until) return false;
+        covered_until = (std::min)(end, current.end);
     }
     return covered_until == end;
 }
@@ -1048,12 +1053,9 @@ uint64_t object_range_generation(uint64_t object_id, uint64_t begin, uint64_t le
         return 0;
     const auto ranges = published_code_ranges.find(object_id);
     if (ranges == published_code_ranges.end()) return 0;
-    const auto after = std::upper_bound(ranges->second.begin(), ranges->second.end(), begin,
-        [](uint64_t address, const PublishedCodeRange& range) {
-            return address < range.begin;
-        });
+    const auto after = ranges->second.upper_bound(begin);
     if (after == ranges->second.begin()) return 0;
-    const auto& range = *std::prev(after);
+    const auto& range = std::prev(after)->second;
     return begin + length <= range.end ? range.generation : 0;
 }
 
@@ -1064,74 +1066,65 @@ uint64_t object_range_generation_with_translated_prefix(
         return 0;
     const auto ranges = published_code_ranges.find(object_id);
     if (ranges == published_code_ranges.end()) return 0;
-    const auto after = std::upper_bound(ranges->second.begin(), ranges->second.end(), begin,
-        [](uint64_t address, const PublishedCodeRange& range) {
-            return address < range.begin;
-        });
+    const auto after = ranges->second.upper_bound(begin);
     if (after == ranges->second.begin()) return 0;
-    const auto& range = *std::prev(after);
+    const auto& range = std::prev(after)->second;
     const uint64_t end = begin + length;
     const uint64_t instruction_end = begin + instruction_length;
     return end <= range.end && begin >= range.translated_begin &&
         instruction_end <= range.translated_end ? range.generation : 0;
 }
 
-bool published_ranges_overlap(const std::vector<PublishedCodeRange>& ranges,
+bool published_ranges_overlap(const PublishedCodeRanges& ranges,
                               uint64_t begin, uint64_t end) {
     if (begin >= end) return false;
-    const auto range = std::lower_bound(ranges.begin(), ranges.end(), begin,
-        [](const PublishedCodeRange& candidate, uint64_t address) {
-            return candidate.end <= address;
-        });
-    return range != ranges.end() && range->begin < end;
+    const auto next = ranges.lower_bound(begin);
+    if (next != ranges.end() && next->second.begin < end) return true;
+    return next != ranges.begin() && std::prev(next)->second.end > begin;
 }
 
-bool insert_published_code_range(std::vector<PublishedCodeRange>& ranges,
+bool insert_published_code_range(PublishedCodeRanges& ranges,
                                  PublishedCodeRange value) {
-    try {
-        const auto position = std::lower_bound(ranges.begin(), ranges.end(), value.begin,
-            [](const PublishedCodeRange& range, uint64_t begin) {
-                return range.begin < begin;
-            });
-        if ((position != ranges.begin() && std::prev(position)->end > value.begin) ||
-            (position != ranges.end() && position->begin < value.end))
-            return false;
-        auto inserted = ranges.insert(position, value);
-        auto current = inserted;
-        // Adjacent source ranges are not interchangeable when they own
-        // different shadows. A PublishedCodeRange carries exactly one shadow
-        // owner; merging distinct owners would make the second range resolve
-        // through the first generation's PC map and executable allocation.
-        if (current != ranges.begin()) {
-            auto previous = std::prev(current);
-            if (previous->end == current->begin &&
-                previous->generation == current->generation &&
-                previous->shadow == current->shadow &&
-                previous->translated_end >= current->translated_begin) {
-                previous->end = current->end;
-                previous->translated_begin = std::min(
-                    previous->translated_begin, current->translated_begin);
-                previous->translated_end = std::max(
-                    previous->translated_end, current->translated_end);
-                current = ranges.erase(current);
-                current = previous;
-            }
+    auto position = ranges.lower_bound(value.begin);
+    if ((position != ranges.begin() && std::prev(position)->second.end > value.begin) ||
+        (position != ranges.end() && position->second.begin < value.end))
+        return false;
+    auto [current, inserted] = ranges.emplace(value.begin, std::move(value));
+    if (!inserted) return false;
+    // Adjacent ranges may merge only when they share the same shadow owner.
+    if (current != ranges.begin()) {
+        auto previous = std::prev(current);
+        auto& before = previous->second;
+        auto& item = current->second;
+        if (before.end == item.begin && before.generation == item.generation &&
+            before.shadow == item.shadow && before.translated_end >= item.translated_begin) {
+            before.end = item.end;
+            before.translated_begin = std::min(before.translated_begin, item.translated_begin);
+            before.translated_end = std::max(before.translated_end, item.translated_end);
+            ranges.erase(current);
+            current = previous;
         }
-        const auto next = std::next(current);
-        if (next != ranges.end() && current->end == next->begin &&
-            current->generation == next->generation &&
-            current->shadow == next->shadow &&
-            current->translated_end >= next->translated_begin) {
-            current->end = next->end;
-            current->translated_begin = std::min(
-                current->translated_begin, next->translated_begin);
-            current->translated_end = std::max(
-                current->translated_end, next->translated_end);
+    }
+    const auto next = std::next(current);
+    if (next != ranges.end()) {
+        auto& item = current->second;
+        const auto& after = next->second;
+        if (item.end == after.begin && item.generation == after.generation &&
+            item.shadow == after.shadow && item.translated_end >= after.translated_begin) {
+            item.end = after.end;
+            item.translated_begin = std::min(item.translated_begin, after.translated_begin);
+            item.translated_end = std::max(item.translated_end, after.translated_end);
             ranges.erase(next);
         }
-        return true;
-    } catch (const std::bad_alloc&) {
-        return false;
+    }
+    return true;
+}
+
+void erase_published_code_ranges_for_shadow(PublishedCodeRanges& ranges,
+                                             const std::shared_ptr<ShadowCode>& shadow) {
+    for (auto range = ranges.begin(); range != ranges.end();) {
+        if (range->second.shadow == shadow) range = ranges.erase(range);
+        else ++range;
     }
 }
 
@@ -1224,30 +1217,28 @@ uint64_t advance_object_generation_for_range(uint64_t object_id, uint64_t invali
     try {
         if (invalidated_length && !ranges.empty()) {
             const uint64_t invalidated_end = invalidated_begin + invalidated_length;
-            const auto first = std::lower_bound(ranges.begin(), ranges.end(), invalidated_begin,
-                [](const PublishedCodeRange& range, uint64_t begin) {
-                    return range.end <= begin;
-                });
-            if (first != ranges.end() && first->begin < invalidated_end) {
-                std::vector<PublishedCodeRange> updated_ranges;
-                if (ranges.size() == (std::numeric_limits<size_t>::max)())
-                    return fail(12), 0;
-                updated_ranges.reserve(ranges.size() + 1);
-                for (const auto& range : ranges) {
+            auto first = ranges.lower_bound(invalidated_begin);
+            if (first != ranges.begin() && std::prev(first)->second.end > invalidated_begin)
+                --first;
+            if (first != ranges.end() && first->second.begin < invalidated_end) {
+                PublishedCodeRanges updated_ranges;
+                for (const auto& [_, range] : ranges) {
                     if (invalidated_end <= range.begin || range.end <= invalidated_begin) {
-                        updated_ranges.push_back(range);
+                        updated_ranges.emplace(range.begin, range);
                         continue;
                     }
-                    if (range.begin < invalidated_begin)
-                        updated_ranges.push_back({range.begin, invalidated_begin,
+                    if (range.begin < invalidated_begin) {
+                        PublishedCodeRange left{range.begin, invalidated_begin,
                             range.generation, std::min(range.translated_begin, invalidated_begin),
-                            std::min(range.translated_end, invalidated_begin),
-                            range.shadow});
-                    if (invalidated_end < range.end)
-                        updated_ranges.push_back({invalidated_end, range.end,
+                            std::min(range.translated_end, invalidated_begin), range.shadow};
+                        updated_ranges.emplace(left.begin, std::move(left));
+                    }
+                    if (invalidated_end < range.end) {
+                        PublishedCodeRange right{invalidated_end, range.end,
                             range.generation, std::max(range.translated_begin, invalidated_end),
-                            std::max(range.translated_end, invalidated_end),
-                            range.shadow});
+                            std::max(range.translated_end, invalidated_end), range.shadow};
+                        updated_ranges.emplace(right.begin, std::move(right));
+                    }
                 }
                 ranges = std::move(updated_ranges);
             }
@@ -1581,19 +1572,21 @@ int winand_register_guest_image_code_range(const void* image_base,
                 guest_entry, code_size);
             return -1;
         }
-        const auto duplicate = std::ranges::find_if(image->second.code_ranges,
-            [begin, end](const StaticImageCodeRange& range) {
-                return range.begin == begin && range.end == end;
-            });
-        if (duplicate != image->second.code_ranges.end())
-            return duplicate->source_bytes.size() == code_size &&
-                std::memcmp(duplicate->source_bytes.data(), guest_entry, code_size) == 0
+        auto next = image->second.code_ranges.lower_bound(begin);
+        if (next != image->second.code_ranges.end() && next->first == begin) {
+            const auto& duplicate = next->second;
+            return duplicate.end == end && duplicate.source_bytes.size() == code_size &&
+                std::memcmp(duplicate.source_bytes.data(), guest_entry, code_size) == 0
                 ? 0 : -1;
-        const auto overlapping = std::ranges::find_if(image->second.code_ranges,
-            [begin, end](const StaticImageCodeRange& range) {
-                return range.begin < end && begin < range.end;
-            });
-        if (overlapping != image->second.code_ranges.end()) {
+        }
+        const StaticImageCodeRange* overlapping = nullptr;
+        if (next != image->second.code_ranges.end() && next->first < end)
+            overlapping = &next->second;
+        if (!overlapping && next != image->second.code_ranges.begin()) {
+            const auto previous = std::prev(next);
+            if (previous->second.end > begin) overlapping = &previous->second;
+        }
+        if (overlapping) {
             std::fprintf(stderr,
                 "[WinAnd WUGE] static code range %p+%zu overlaps registered range %#llx-%#llx\n",
                 guest_entry, code_size,
@@ -1607,7 +1600,19 @@ int winand_register_guest_image_code_range(const void* image_base,
         code_range.backing_begin = static_cast<uint64_t>(begin - base);
         code_range.source_bytes.resize(code_size);
         std::memcpy(code_range.source_bytes.data(), guest_entry, code_size);
-        image->second.code_ranges.push_back(std::move(code_range));
+        const auto [registered, inserted] =
+            image->second.code_ranges.emplace(begin, std::move(code_range));
+        if (!inserted) return -1;
+        try {
+            if (!static_guest_code_ranges.emplace(begin,
+                    StaticGuestCodeRangeRef{image_base, &registered->second}).second) {
+                image->second.code_ranges.erase(registered);
+                return -1;
+            }
+        } catch (...) {
+            image->second.code_ranges.erase(registered);
+            throw;
+        }
         return 0;
     } catch (const std::bad_alloc&) {
         return -1;
@@ -1635,6 +1640,8 @@ void winand_unregister_image(const void* base) {
         published_code_ranges.erase(image->second.object_id);
         code_execution_gates.erase(image->second.object_id);
     }
+    for (const auto& [begin, _] : image->second.code_ranges)
+        static_guest_code_ranges.erase(begin);
     loaded_images.erase(image);
 }
 
@@ -1801,45 +1808,34 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
         std::memcpy(shadow->source_bytes.data(), guest_entry, source_size);
 
         std::lock_guard lock(mapping_mutex);
-        const auto image = std::ranges::find_if(loaded_images,
-            [guest_begin, source_size](const auto& item) {
-                return std::ranges::any_of(item.second.code_ranges,
-                    [guest_begin, source_size](const StaticImageCodeRange& range) {
-                        return range.begin == guest_begin &&
-                            range.end - range.begin == source_size;
-                    });
-            });
+        const auto indexed_range = static_guest_code_ranges.find(guest_begin);
+        if (indexed_range == static_guest_code_ranges.end()) return -1;
+        const auto image = loaded_images.find(indexed_range->second.image_base);
         if (image == loaded_images.end()) return -1;
-        const auto code_range = std::ranges::find_if(image->second.code_ranges,
-            [guest_begin, source_size](const StaticImageCodeRange& range) {
-                return range.begin == guest_begin && range.end - range.begin == source_size;
-            });
-        if (code_range == image->second.code_ranges.end() ||
-            code_range->source_bytes.size() != source_size ||
-            shadow->source_bytes != code_range->source_bytes ||
-            std::memcmp(code_range->source_bytes.data(), guest_entry, source_size) != 0)
+        const auto& code_range = *indexed_range->second.range;
+        if (code_range.end - code_range.begin != source_size ||
+            code_range.source_bytes.size() != source_size ||
+            shadow->source_bytes != code_range.source_bytes ||
+            std::memcmp(code_range.source_bytes.data(), guest_entry, source_size) != 0)
             return -1;
 
         auto& ranges = published_code_ranges[image->second.object_id];
-        const auto existing = std::ranges::find_if(ranges,
-            [&](const PublishedCodeRange& range) {
-                return range.begin == code_range->backing_begin &&
-                    range.end == code_range->backing_begin + source_size;
-            });
+        const auto existing = ranges.find(code_range.backing_begin);
         if (existing != ranges.end()) {
             // A duplicate request is idempotent only for the exact already
             // published shadow and generation. Silently accepting a second
             // shadow for the same source range would make publication order
             // observable and could discard the caller's translated image.
-            return existing->shadow && existing->shadow->address == shadow_address &&
-                existing->generation == image->second.generation &&
-                existing->shadow->source_bytes == code_range->source_bytes ? 1 : -1;
+            return existing->second.end == code_range.backing_begin + source_size &&
+                existing->second.shadow && existing->second.shadow->address == shadow_address &&
+                existing->second.generation == image->second.generation &&
+                existing->second.shadow->source_bytes == code_range.source_bytes ? 1 : -1;
         }
-        if (published_ranges_overlap(ranges, code_range->backing_begin,
-                code_range->backing_begin + source_size))
+        if (published_ranges_overlap(ranges, code_range.backing_begin,
+                code_range.backing_begin + source_size))
             return -1;
 
-        shadow->source_backing_begin = code_range->backing_begin;
+        shadow->source_backing_begin = code_range.backing_begin;
         // Allocate all rollback bookkeeping before the first registry
         // mutation. Once the source-to-shadow record is installed, every
         // subsequent failure must remove all staged metadata before the
@@ -1864,9 +1860,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
                     dynamic_syscall_traps.erase(site);
             }
             if (code_range_inserted) {
-                std::erase_if(ranges, [&](const PublishedCodeRange& range) {
-                    return range.shadow == shadow;
-                });
+                erase_published_code_ranges_for_shadow(ranges, shadow);
             }
             if (shadow_range_registered)
                 winand_unregister_guest_shadow_range(shadow_address, translated_size);
@@ -1878,14 +1872,14 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
 
         if (winand_register_guest_shadow_range_mapped(shadow_address,
                 translated_size, guest_begin, source_size,
-                image->second.object_id, code_range->backing_begin,
+                image->second.object_id, code_range.backing_begin,
                 image->second.generation, copied_pc_map.data(), copied_pc_map.size()) != 0)
             return -1;
         shadow_range_registered = true;
         if (!insert_published_code_range(ranges,
-                {code_range->backing_begin, code_range->backing_begin + source_size,
-                 image->second.generation, code_range->backing_begin,
-                 code_range->backing_begin + source_size, shadow}))
+                {code_range.backing_begin, code_range.backing_begin + source_size,
+                 image->second.generation, code_range.backing_begin,
+                 code_range.backing_begin + source_size, shadow}))
             return -1;
         code_range_inserted = true;
         bool syscall_sites_registered = true;
@@ -1899,11 +1893,11 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
                     break;
                 }
                 const auto site_address = syscall_shadow_sites[index];
-                if (code_range->backing_begin > UINT64_MAX - syscall_offsets[index]) {
+                if (code_range.backing_begin > UINT64_MAX - syscall_offsets[index]) {
                     syscall_sites_registered = false;
                     break;
                 }
-                const uint64_t backing_offset = code_range->backing_begin +
+                const uint64_t backing_offset = code_range.backing_begin +
                     syscall_offsets[index];
                 const auto [entry, inserted] = dynamic_syscall_traps.emplace(
                     site_address, DynamicSyscallTrap{image->second.object_id,
@@ -1924,7 +1918,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
             const std::lock_guard trap_lock(dynamic_control_flow_traps_mutex);
             for (size_t index = 0; index < control_flow_site_count; ++index) {
                 const auto& site = control_flow_sites[index];
-                const uint64_t backing_offset = code_range->backing_begin +
+                const uint64_t backing_offset = code_range.backing_begin +
                     site.instruction_offset;
                 const auto [entry, inserted] = dynamic_control_flow_traps.emplace(
                     control_flow_shadow_sites[index], DynamicControlFlowTrap{
@@ -2954,8 +2948,8 @@ MappedFileMutationGuard::MappedFileMutationGuard(HANDLE file) noexcept {
         for (const uint64_t object_id : objects) {
             const auto ranges = ::published_code_ranges.find(object_id);
             if (ranges == ::published_code_ranges.end() || ranges->second.empty()) continue;
-            const uint64_t begin = ranges->second.front().begin;
-            const uint64_t end = ranges->second.back().end;
+            const uint64_t begin = ranges->second.begin()->second.begin;
+            const uint64_t end = ranges->second.rbegin()->second.end;
             if (end <= begin || !::advance_object_generation_for_range(
                     object_id, begin, end - begin, lock_, false)) {
                 error_ = errno ? errno : 16;
@@ -3418,9 +3412,7 @@ uint64_t publish_guest_code_locked(Mapping*& mapping,
         }
         if (!winand_activate_guest_shadow_range(shadow->address,
                 translated_instruction_length)) {
-            std::erase_if(published_ranges->second, [&](const PublishedCodeRange& range) {
-                return range.shadow == shadow;
-            });
+            erase_published_code_ranges_for_shadow(published_ranges->second, shadow);
             return rollback(22);
         }
         for (auto& [base, alias] : mappings) {
@@ -3840,12 +3832,9 @@ extern "C" BIONIC_API int winand_guest_jit_acquire(const void* code, size_t leng
     if (!gate) return fail(12);
     const auto ranges = published_code_ranges.find(mapping->jit_backing_object);
     if (ranges == published_code_ranges.end()) return fail(22);
-    const auto after = std::upper_bound(ranges->second.begin(), ranges->second.end(),
-        backing_offset, [](uint64_t address, const PublishedCodeRange& range) {
-            return address < range.begin;
-        });
+    const auto after = ranges->second.upper_bound(backing_offset);
     if (after == ranges->second.begin()) return fail(22);
-    const auto& published = *std::prev(after);
+    const auto& published = std::prev(after)->second;
     if (backing_offset < published.begin || backing_offset > published.end ||
         length > published.end - backing_offset || !published.shadow ||
         backing_offset < published.translated_begin ||
@@ -3897,34 +3886,26 @@ extern "C" BIONIC_API int winand_guest_jit_acquire_guest_entry(
         backing_offset = mapping->jit_backing_offset + displacement;
         range_limit = static_cast<uint64_t>(mapping->length) - displacement;
     } else {
-        const auto image = std::ranges::find_if(loaded_images,
-            [start](const auto& item) {
-                return std::ranges::any_of(item.second.code_ranges,
-                    [start](const StaticImageCodeRange& range) {
-                        return start >= range.begin && start < range.end;
-                    });
-            });
+        auto code = static_guest_code_ranges.upper_bound(start);
+        if (code == static_guest_code_ranges.begin()) return fail(22);
+        --code;
+        const auto& registered = code->second;
+        if (start < registered.range->begin || start >= registered.range->end)
+            return fail(22);
+        const auto image = loaded_images.find(registered.image_base);
         if (image == loaded_images.end()) return fail(22);
-        const auto code = std::ranges::find_if(image->second.code_ranges,
-            [start](const StaticImageCodeRange& range) {
-                return start >= range.begin && start < range.end;
-            });
-        if (code == image->second.code_ranges.end()) return fail(22);
         object_id = image->second.object_id;
-        const auto displacement = static_cast<uint64_t>(start - code->begin);
-        if (code->backing_begin > UINT64_MAX - displacement) return fail(75);
-        backing_offset = code->backing_begin + displacement;
-        range_limit = static_cast<uint64_t>(code->end - start);
+        const auto displacement = static_cast<uint64_t>(start - registered.range->begin);
+        if (registered.range->backing_begin > UINT64_MAX - displacement) return fail(75);
+        backing_offset = registered.range->backing_begin + displacement;
+        range_limit = static_cast<uint64_t>(registered.range->end - start);
     }
 
     const auto ranges = published_code_ranges.find(object_id);
     if (ranges == published_code_ranges.end()) return fail(22);
-    const auto after = std::upper_bound(ranges->second.begin(), ranges->second.end(),
-        backing_offset, [](uint64_t address, const PublishedCodeRange& range) {
-            return address < range.begin;
-        });
+    const auto after = ranges->second.upper_bound(backing_offset);
     if (after == ranges->second.begin()) return fail(22);
-    const auto& published = *std::prev(after);
+    const auto& published = std::prev(after)->second;
     if (backing_offset < published.begin || backing_offset >= published.end ||
         backing_offset < published.translated_begin ||
         backing_offset >= published.translated_end || !published.shadow)
