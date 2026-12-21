@@ -5,6 +5,8 @@
 #include "libc/guest_code_identity.h"
 #include "libc/link.h"
 
+#include <type_traits>
+
 // Invoke callbacks that may be guest-owned through the generation-aware WUGE
 // dispatcher. Native adapter callbacks retain their ordinary host call path.
 // These helpers deliberately keep SEH scopes free of C++ objects: Windows
@@ -16,33 +18,33 @@ inline LONG winand_guest_callback_exception_filter(DWORD code) noexcept {
     return code == kCppException ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER;
 }
 
-template <typename Callback>
-inline void* winand_invoke_guest_thread_start(
-        Callback callback, void* argument) noexcept {
-    if (!callback) return nullptr;
-    if (!winand_is_guest_code_range(reinterpret_cast<uintptr_t>(callback), 1))
-        return callback(argument);
-
-    const size_t caller_depth = winand_guest_jit_call_depth();
-    auto* const shadow = winand_guest_jit_call_begin(
-        reinterpret_cast<const void*>(callback));
-    if (!shadow) return nullptr;
-
-    void* result = nullptr;
-    __try {
-        result = reinterpret_cast<Callback>(shadow)(argument);
-        winand_guest_jit_call_end();
-    } __except (winand_guest_callback_exception_filter(GetExceptionCode())) {
-        winand_guest_jit_cleanup_to_depth(caller_depth);
+// Keep C++ exception unwinding separate from the SEH boundary below. This
+// helper owns the normal-return/C++-exception release; the outer __except
+// boundary handles SEH, which bypasses ordinary C++ destructors.
+template <typename Callback, typename... Args>
+inline auto winand_invoke_guest_shadow_callback(void* shadow, Args... args)
+        -> std::invoke_result_t<Callback, Args...> {
+    struct LeaseEnd final {
+        ~LeaseEnd() noexcept { winand_guest_jit_call_end(); }
+    } lease_end;
+    if constexpr (std::is_void_v<std::invoke_result_t<Callback, Args...>>) {
+        reinterpret_cast<Callback>(shadow)(args...);
+    } else {
+        return reinterpret_cast<Callback>(shadow)(args...);
     }
-    return result;
 }
 
-inline bool winand_invoke_guest_destructor(
-        void (BIONIC_CALL *callback)(void*), void* argument) noexcept {
+// Common typed callback boundary for Bionic APIs. The function-pointer type is
+// preserved exactly, so callbacks with different signatures and calling
+// conventions all enter the same generation-aware dispatcher. A failed guest
+// admission is never converted into a call to the original source address.
+template <typename Callback, typename... Args>
+    requires (std::is_void_v<std::invoke_result_t<Callback, Args...>> &&
+              (std::is_trivially_destructible_v<Args> && ...))
+inline bool winand_invoke_guest_callback(Callback callback, Args... args) {
     if (!callback) return false;
     if (!winand_is_guest_code_range(reinterpret_cast<uintptr_t>(callback), 1)) {
-        callback(argument);
+        callback(args...);
         return true;
     }
 
@@ -51,35 +53,63 @@ inline bool winand_invoke_guest_destructor(
         reinterpret_cast<const void*>(callback));
     if (!shadow) return false;
 
+    bool invoked = false;
     __try {
-        reinterpret_cast<void (BIONIC_CALL *)(void*)>(shadow)(argument);
-        winand_guest_jit_call_end();
-        return true;
+        winand_invoke_guest_shadow_callback<Callback, Args...>(shadow, args...);
+        invoked = true;
     } __except (winand_guest_callback_exception_filter(GetExceptionCode())) {
         winand_guest_jit_cleanup_to_depth(caller_depth);
-        return false;
     }
+    return invoked;
 }
 
-
-inline int winand_invoke_guest_phdr_callback(
-        winand_phdr_callback callback, dl_phdr_info* info,
-        size_t size, void* data) noexcept {
-    if (!callback) return -1;
-    if (!winand_is_guest_code_range(reinterpret_cast<uintptr_t>(callback), 1))
-        return callback(info, size, data);
+template <typename Callback, typename... Args>
+    requires (!std::is_void_v<std::invoke_result_t<Callback, Args...>> &&
+              !std::is_reference_v<std::invoke_result_t<Callback, Args...>> &&
+              std::is_trivially_destructible_v<std::invoke_result_t<Callback, Args...>> &&
+              (std::is_trivially_destructible_v<Args> && ...))
+inline bool winand_invoke_guest_callback(
+        Callback callback, std::invoke_result_t<Callback, Args...>& result,
+        Args... args) {
+    if (!callback) return false;
+    if (!winand_is_guest_code_range(reinterpret_cast<uintptr_t>(callback), 1)) {
+        result = callback(args...);
+        return true;
+    }
 
     const size_t caller_depth = winand_guest_jit_call_depth();
     auto* const shadow = winand_guest_jit_call_begin(
         reinterpret_cast<const void*>(callback));
-    if (!shadow) return -1;
+    if (!shadow) return false;
 
-    int result = -1;
+    bool invoked = false;
     __try {
-        result = reinterpret_cast<winand_phdr_callback>(shadow)(info, size, data);
-        winand_guest_jit_call_end();
+        result = winand_invoke_guest_shadow_callback<Callback, Args...>(
+            shadow, args...);
+        invoked = true;
     } __except (winand_guest_callback_exception_filter(GetExceptionCode())) {
         winand_guest_jit_cleanup_to_depth(caller_depth);
     }
-    return result;
+    return invoked;
+}
+
+template <typename Callback>
+inline void* winand_invoke_guest_thread_start(
+        Callback callback, void* argument) noexcept {
+    void* result = nullptr;
+    return winand_invoke_guest_callback(callback, result, argument)
+        ? result : nullptr;
+}
+
+inline bool winand_invoke_guest_destructor(
+        void (BIONIC_CALL *callback)(void*), void* argument) noexcept {
+    return winand_invoke_guest_callback(callback, argument);
+}
+
+inline int winand_invoke_guest_phdr_callback(
+        winand_phdr_callback callback, dl_phdr_info* info,
+        size_t size, void* data) noexcept {
+    int result = -1;
+    return winand_invoke_guest_callback(callback, result, info, size, data)
+        ? result : -1;
 }

@@ -3,6 +3,7 @@
 #include "libc/link.h"
 #include "libc/sys/mman.h"
 #include "libc/tls.h"
+#include "winand/guest_thread_state.h"
 #include "libc/unistd.h"
 #include "libc/errno.h"
 #include "libc/guest_code_identity.h"
@@ -19,6 +20,8 @@
 #include <stdexcept>
 #include <cstdio>
 #include <source_location>
+#include <span>
+#include <string>
 #include <thread>
 #include <vector>
 #include <chrono>
@@ -1121,9 +1124,12 @@ void short_fs_instruction_expands_and_maps_following_guest_pc() {
         0xc3};
     const auto branched = winand::guest::TranslatePublishedGuestCode(
         branch_over_short_fs, nullptr, 0x500000, 0x600000);
-    require(branched.bytes.size() == 9 &&
-            branched.bytes[0] == 0xeb && branched.bytes[1] == 5 &&
-            branched.pc_map.back().shadow_offset == 7 &&
+    int32_t promoted_branch_displacement = 0;
+    std::memcpy(&promoted_branch_displacement, branched.bytes.data() + 1,
+        sizeof(promoted_branch_displacement));
+    require(branched.bytes.size() == 12 &&
+            branched.bytes[0] == 0xe9 && promoted_branch_displacement == 5 &&
+            branched.pc_map.back().shadow_offset == 10 &&
             branched.pc_map.back().guest_offset == 6 &&
             branched.pc_map.back().shadow_length == 2 &&
             !branched.pc_map.back().linear);
@@ -2203,6 +2209,224 @@ void published_indirect_jump_transfers_lease_across_generations() {
         close(caller_fd) == 0 && close(callee_fd) == 0);
 }
 
+void decodes_all_jcc_condition_codes_and_rejects_loop_family() {
+    constexpr uint64_t guest_base = 0x100000;
+    for (uint8_t condition = 0; condition < 16; ++condition) {
+        const uint8_t short_jcc[]{static_cast<uint8_t>(0x70 | condition), 0};
+        const auto short_decoded = winand::guest::DecodeGuestInstruction(
+            std::span<const uint8_t>(short_jcc, sizeof(short_jcc)), guest_base);
+        require(short_decoded.is_conditional_branch &&
+            short_decoded.has_condition_code &&
+            short_decoded.condition_code == condition);
+        winand::guest::GuestInstructionSemantics semantics{};
+        std::string error;
+        require(winand::guest::ClassifyGuestInstruction(
+            short_decoded, semantics, error));
+        require(semantics.kind == winand::guest::GuestInstructionKind::control_flow &&
+            semantics.control_flow == winand::guest::GuestControlFlowKind::conditional_branch);
+        winand::guest::GuestSegmentTranslation emitted{};
+        require(winand::guest::EmitGuestInstruction(
+            short_decoded, semantics, 0, 0, 0, emitted, error));
+        require(emitted.replacement.size() == short_decoded.length &&
+            emitted.replacement[0] == 0x0f && emitted.replacement[1] == 0x0b);
+
+        const uint8_t near_jcc[]{0x0f, static_cast<uint8_t>(0x80 | condition),
+            0, 0, 0, 0};
+        const auto near_decoded = winand::guest::DecodeGuestInstruction(
+            std::span<const uint8_t>(near_jcc, sizeof(near_jcc)), guest_base);
+        require(near_decoded.is_conditional_branch &&
+            near_decoded.has_condition_code &&
+            near_decoded.condition_code == condition);
+    }
+
+    const uint8_t local_loop[]{0xe2, 0xfe};
+    const auto loop_decoded = winand::guest::DecodeGuestInstruction(
+        std::span<const uint8_t>(local_loop, sizeof(local_loop)), guest_base);
+    winand::guest::GuestInstructionSemantics local_semantics{};
+    std::string error;
+    require(winand::guest::ClassifyGuestInstruction(
+        loop_decoded, local_semantics, error));
+    require(local_semantics.kind == winand::guest::GuestInstructionKind::ordinary);
+
+    const uint8_t external_loop[]{0xe2, 0x7f};
+    const auto external_decoded = winand::guest::DecodeGuestInstruction(
+        std::span<const uint8_t>(external_loop, sizeof(external_loop)), guest_base);
+    bool rejected_external_loop = false;
+    try {
+        winand::guest::ValidateGuestControlFlowTargets(
+            std::span<const winand::guest::DecodedInstruction>(&external_decoded, 1),
+            guest_base, sizeof(external_loop), true);
+    } catch (const std::runtime_error&) {
+        rejected_external_loop = true;
+    }
+    require(rejected_external_loop);
+}
+
+void local_short_branch_promotes_when_shadow_expansion_exceeds_rel8() {
+    constexpr uint64_t guest_base = 0x100000;
+    constexpr uint64_t shadow_base = 0x200000;
+    std::vector<uint8_t> code{
+        0x74, 0x7f,                   // jz target at source offset 129
+        0x66, 0x64, 0x89, 0x21        // mov fs:[rcx], sp; expands to five bytes
+    };
+    code.insert(code.end(), 123, 0x90);
+    const uint8_t target[]{0xb8, 42, 0, 0, 0, 0xc3};
+    code.insert(code.end(), target, target + sizeof(target));
+
+    const auto translated = winand::guest::TranslatePublishedGuestCode(
+        code, {}, guest_base, shadow_base);
+    require(translated.pc_map.front().guest_offset == 0 &&
+        translated.pc_map.front().guest_length == 2 &&
+        translated.pc_map.front().shadow_length == 6 &&
+        !translated.pc_map.front().linear);
+    require(translated.bytes[0] == 0x0f && translated.bytes[1] == 0x84);
+    int32_t displacement = 0;
+    std::memcpy(&displacement, translated.bytes.data() + 2, sizeof(displacement));
+
+    size_t target_shadow_offset = SIZE_MAX;
+    for (const auto& entry : translated.pc_map) {
+        if (129 < entry.guest_offset ||
+            129 - entry.guest_offset >= entry.guest_length)
+            continue;
+        target_shadow_offset = entry.shadow_offset +
+            (entry.linear ? 129 - entry.guest_offset : 0);
+        break;
+    }
+    require(target_shadow_offset != SIZE_MAX && target_shadow_offset > 133);
+    require(displacement == static_cast<int32_t>(target_shadow_offset - 6));
+    require(displacement > 127);
+    require(std::none_of(translated.control_flow_sites.begin(),
+        translated.control_flow_sites.end(), [](const auto& site) {
+            return site.instruction_offset == 0;
+        }));
+}
+
+void conditional_branches_dispatch_across_generations_and_fallthrough() {
+    constexpr size_t page_size = 4096;
+    constexpr int map_32bit = 0x40;
+    auto* source = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | map_32bit, -1, 0));
+    require(source != MAP_FAILED && source != nullptr);
+    const auto source_address = reinterpret_cast<uintptr_t>(source);
+    const auto target_hint_address =
+        static_cast<uint64_t>(source_address) + 0x10000 + page_size <= 0x100000000ull
+            ? source_address + 0x10000 : source_address - 0x10000;
+    auto* target_hint = reinterpret_cast<void*>(target_hint_address);
+    auto* target = static_cast<uint8_t*>(mmap(target_hint, page_size,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | map_32bit, -1, 0));
+    require(target != MAP_FAILED && target != nullptr);
+    const auto target_delta = static_cast<int64_t>(reinterpret_cast<uintptr_t>(target)) -
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(source) + 8);
+    require(target_delta >= INT32_MIN && target_delta <= INT32_MAX);
+
+    // Function at source+0: XOR sets ZF, so JZ transfers to another mapping
+    // generation. Function at source+32: TEST clears ZF, so JZ resumes at its
+    // same-generation fallthrough instruction.
+    uint8_t taken[]{
+        0x31, 0xc0,                         // xor eax, eax
+        0x0f, 0x84, 0, 0, 0, 0,           // jz target
+        0xb8, 1, 0, 0, 0, 0xc3            // fallthrough: return 1
+    };
+    const int32_t taken_displacement = static_cast<int32_t>(target_delta);
+    std::memcpy(taken + 4, &taken_displacement, sizeof(taken_displacement));
+    std::memcpy(source, taken, sizeof(taken));
+
+    uint8_t not_taken[]{
+        0xb8, 1, 0, 0, 0,                 // mov eax, 1
+        0x85, 0xc0,                       // test eax, eax
+        0x0f, 0x84, 0, 0, 0, 0,          // jz target (not taken)
+        0xb8, 7, 0, 0, 0, 0xc3           // fallthrough: return 7
+    };
+    const auto not_taken_delta = target_delta - 37;
+    require(not_taken_delta >= INT32_MIN && not_taken_delta <= INT32_MAX);
+    const int32_t not_taken_displacement = static_cast<int32_t>(not_taken_delta);
+    std::memcpy(not_taken + 9, &not_taken_displacement,
+        sizeof(not_taken_displacement));
+    std::memcpy(source + 32, not_taken, sizeof(not_taken));
+
+    uint8_t direct_jump[]{0xe9, 0, 0, 0, 0};
+    const auto jump_delta = target_delta - 61;
+    require(jump_delta >= INT32_MIN && jump_delta <= INT32_MAX);
+    const int32_t jump_displacement = static_cast<int32_t>(jump_delta);
+    std::memcpy(direct_jump + 1, &jump_displacement, sizeof(jump_displacement));
+    std::memcpy(source + 64, direct_jump, sizeof(direct_jump));
+
+    const uint8_t target_code[]{0xb8, 42, 0, 0, 0, 0xc3};
+    std::memcpy(target, target_code, sizeof(target_code));
+    require(winand_register_guest_jit_code_range(source, page_size) == 0);
+    require(winand_register_guest_jit_code_range(target, page_size) == 0);
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeToShadow);
+    winand_guest_jit_set_control_flow_dispatcher(
+        winand::guest::DispatchGuestControlFlow);
+    require(mprotect(source, page_size, PROT_READ | PROT_EXEC) == 0);
+    require(mprotect(target, page_size, PROT_READ | PROT_EXEC) == 0);
+
+    auto* const taken_entry = winand_guest_jit_call_begin(source);
+    require(taken_entry != nullptr);
+    const int taken_result = reinterpret_cast<int (BIONIC_CALL *)()>(taken_entry)();
+    winand_guest_jit_call_end();
+    require(taken_result == 42);
+
+    auto* const fallthrough_entry = winand_guest_jit_call_begin(source + 32);
+    require(fallthrough_entry != nullptr);
+    const int fallthrough_result =
+        reinterpret_cast<int (BIONIC_CALL *)()>(fallthrough_entry)();
+    winand_guest_jit_call_end();
+    require(fallthrough_result == 7);
+
+    auto* const jump_entry = winand_guest_jit_call_begin(source + 64);
+    require(jump_entry != nullptr);
+    const int jump_result = reinterpret_cast<int (BIONIC_CALL *)()>(jump_entry)();
+    winand_guest_jit_call_end();
+    require(jump_result == 42);
+
+    require(winand_guest_jit_invalidate(source, page_size) != 0);
+    require(winand_guest_jit_invalidate(target, page_size) != 0);
+    winand_unregister_guest_jit_code_range(source, page_size);
+    winand_unregister_guest_jit_code_range(target, page_size);
+    winand_guest_jit_set_translator(nullptr);
+    require(munmap(source, page_size) == 0);
+    require(munmap(target, page_size) == 0);
+}
+
+void static_elf_segment_thunk_uses_guest_thread_state() {
+    constexpr size_t page_size = 4096;
+    constexpr size_t code_size = 6;
+    constexpr uintptr_t expected_fs = 0x123456789abcdef0ull;
+    auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, page_size,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(guest != nullptr);
+
+    // RDFSBASE RAX; RET. Static ELF function preparation must publish the
+    // same guest-state thunk used by the dynamic translator.
+    const uint8_t code[]{0xf3, 0x48, 0x0f, 0xae, 0xc0, 0xc3};
+    std::memcpy(guest, code, sizeof(code));
+    DWORD previous = 0;
+    require(::VirtualProtect(guest, page_size, PAGE_EXECUTE_READ, &previous) != FALSE);
+
+    const winand_image_segment segment{
+        reinterpret_cast<uintptr_t>(guest),
+        reinterpret_cast<uintptr_t>(guest) + page_size, 0};
+    require(winand_register_image(guest, "wuge-static-segment-test", &segment, 1) == 0);
+    require(winand_register_guest_image_code_range(guest, guest, code_size) == 0);
+
+    auto* const thread = winand_guest_thread_state_current();
+    require(thread != nullptr);
+    const auto previous_fs = thread->guest_fs_base;
+    thread->guest_fs_base = expected_fs;
+    require(winand::guest::PrepareStaticGuestFunction(guest, code_size) == 0);
+    auto* const entry = winand_guest_jit_call_begin(guest);
+    require(entry != nullptr);
+    const auto result = reinterpret_cast<uintptr_t (BIONIC_CALL *)()>(entry)();
+    winand_guest_jit_call_end();
+    require(result == expected_fs);
+    thread->guest_fs_base = previous_fs;
+
+    winand_unregister_image(guest);
+    require(::VirtualFree(guest, 0, MEM_RELEASE) != FALSE);
+}
+
 void static_guest_callback_uses_scoped_generation_dispatch() {
     constexpr size_t code_size = 26;
     auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096,
@@ -2291,6 +2515,10 @@ int main() {
         published_indirect_jump_stays_in_its_leased_generation();
         published_indirect_jump_transfers_lease_across_generations();
         static_guest_callback_uses_scoped_generation_dispatch();
+        static_elf_segment_thunk_uses_guest_thread_state();
+        decodes_all_jcc_condition_codes_and_rejects_loop_family();
+        local_short_branch_promotes_when_shadow_expansion_exceeds_rel8();
+        conditional_branches_dispatch_across_generations_and_fallthrough();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "guest code translator test failed: %s\n", error.what());
         ::ExitProcess(4);

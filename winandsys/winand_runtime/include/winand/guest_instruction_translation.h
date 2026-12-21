@@ -46,6 +46,8 @@ enum class GuestControlFlowKind : uint8_t {
     call = 1,
     indirect_jump = 2,
     return_from_call = 3,
+    direct_jump = 4,
+    conditional_branch = 5,
 };
 
 // Producer-independent semantic description for one translated segment

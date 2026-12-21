@@ -1,4 +1,6 @@
 #include "libc/sys/system_properties.h"
+#include "libc/guest_callback.h"
+#include "libc/errno.h"
 #include "libc/android/api-level.h"
 
 #include <algorithm>
@@ -100,7 +102,12 @@ int __system_property_foreach(bionic_property_visitor callback, void* cookie) {
     } catch (const std::bad_alloc&) {
         return -1;
     }
-    for (const auto* property : snapshot) callback(property, cookie);
+    for (const auto* property : snapshot) {
+        if (!winand_invoke_guest_callback(callback, property, cookie)) {
+            errno = 14;
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -133,8 +140,10 @@ int __system_property_read(const prop_info* property, char* name, char* value) {
 
 void __system_property_read_callback(const prop_info* property, winand_property_callback callback,
                                      void* cookie) {
+    if (!property || !callback) return;
     if (property->name.starts_with("ro.")) {
-        callback(cookie, property->name.c_str(), property->value.c_str(), property->serial);
+        (void)winand_invoke_guest_callback(callback, cookie, property->name.c_str(),
+            property->value.c_str(), property->serial);
         return;
     }
     char value[PROP_VALUE_MAX];
@@ -144,7 +153,8 @@ void __system_property_read_callback(const prop_info* property, winand_property_
         copy_value(property, value);
         serial = property->serial;
     }
-    callback(cookie, property->name.c_str(), value, serial);
+    (void)winand_invoke_guest_callback(callback, cookie, property->name.c_str(),
+        value, serial);
 }
 
 uint32_t __system_property_serial(const prop_info* property) {

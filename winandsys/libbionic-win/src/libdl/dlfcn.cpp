@@ -1,5 +1,6 @@
 #include "libdl/dlfcn.h"
 #include "libc/android/dlext.h"
+#include "libc/guest_callback.h"
 #include "winand/dl_backend.h"
 
 #include <cstdio>
@@ -125,7 +126,7 @@ int android_get_application_target_sdk_version() {
 
 void android_dlwarning(void* context, bionic_dlwarning_callback callback) {
     // WinAnd has no advisory linker warnings. Errors are reported by dlerror.
-    if (callback) callback(context, nullptr);
+    if (callback) (void)winand_invoke_guest_callback(callback, context, nullptr);
 }
 
 void android_set_16kb_appcompat_mode(bool) {

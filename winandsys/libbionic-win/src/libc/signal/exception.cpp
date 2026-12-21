@@ -1,6 +1,7 @@
 #include <Windows.h>
 
 #include "libc/sys/ucontext.h"
+#include "libc/sys/mman.h"
 #include "libc/link.h"
 #include "thread_mask.h"
 #include <bit>
@@ -10,6 +11,7 @@
 #include <new>
 #include "libc/unistd.h"
 #include "libc/errno.h"
+#include "libc/guest_callback.h"
 #include "libc/guest_code_identity.h"
 
 bool winand_is_guest_code(uintptr_t pc) noexcept;
@@ -76,46 +78,15 @@ struct SignalCall {
     bool succeeded = true;
 };
 
-void BIONIC_CALL invoke_signal(void* argument) {
+void BIONIC_CALL invoke_signal(void* argument) noexcept {
     auto& call = *static_cast<SignalCall*>(argument);
-    const auto handler = (call.action.sa_flags & BIONIC_SA_SIGINFO)
-        ? reinterpret_cast<const void*>(call.action.sa_sigaction)
-        : reinterpret_cast<const void*>(call.action.sa_handler);
-
-    // Signal actions may be supplied by native host-side tests/adapters, but a
-    // handler whose address belongs to the Android guest must never be called
-    // at its source address. Resolve it through the generation gate and retain
-    // the lease for the complete callback, including nested guest calls.
-    if (winand_is_guest_code(reinterpret_cast<uintptr_t>(handler))) {
-        const size_t caller_depth = winand_guest_jit_call_depth();
-        auto* const shadow = winand_guest_jit_call_begin(handler);
-        if (!shadow) {
-            call.succeeded = false;
-            return;
-        }
-        __try {
-            if (call.action.sa_flags & BIONIC_SA_SIGINFO)
-                reinterpret_cast<void (BIONIC_CALL *)(int, bionic_siginfo_t*, void*)>(shadow)(
-                    call.signal, &call.info, call.context);
-            else
-                reinterpret_cast<void (BIONIC_CALL *)(int)>(shadow)(call.signal);
-            winand_guest_jit_call_end();
-        } __except(EXCEPTION_EXECUTE_HANDLER) {
-            // SEH does not run ordinary C++ scope guards. A guest signal
-            // handler that faults cannot leave its nested generation leases
-            // pinned on this Bionic thread.
-            winand_guest_jit_cleanup_to_depth(caller_depth);
-            call.succeeded = false;
-        }
-        return;
+    if (call.action.sa_flags & BIONIC_SA_SIGINFO) {
+        call.succeeded = winand_invoke_guest_callback(
+            call.action.sa_sigaction, call.signal, &call.info, call.context);
+    } else {
+        call.succeeded = winand_invoke_guest_callback(
+            call.action.sa_handler, call.signal);
     }
-
-    // Host callbacks are retained for the native runtime boundary. This path
-    // is not used for addresses classified as guest executable code.
-    if (call.action.sa_flags & BIONIC_SA_SIGINFO)
-        call.action.sa_sigaction(call.signal, &call.info, call.context);
-    else
-        call.action.sa_handler(call.signal);
 }
 
 bool call_action(int signal, const bionic_sigaction& action, bionic_siginfo_t& info,
@@ -135,6 +106,18 @@ bool call_action(int signal, const bionic_sigaction& action, bionic_siginfo_t& i
     }
     blocked = (context ? context->uc_sigmask : before) & ~unblockable;
     return call.succeeded;
+}
+
+void* resolve_guest_signal_redirect(uintptr_t guest_pc) noexcept {
+    if (!guest_pc || !winand_is_guest_code(guest_pc)) return nullptr;
+    if (auto* const current = winand_guest_jit_current_shadow_entry(
+            reinterpret_cast<const void*>(guest_pc)))
+        return current;
+    // A redirected signal context is a tail transfer: its guest stack and
+    // return address remain unchanged, while the active generation lease is
+    // transferred only after the target generation has been admitted.
+    return winand_guest_jit_guest_tail_transfer(
+        reinterpret_cast<const void*>(guest_pc));
 }
 
 void fill_software_info(int signal, bionic_siginfo_t& info) {
@@ -283,37 +266,47 @@ LONG CALLBACK dispatch_fault(EXCEPTION_POINTERS* exception) {
     handling = false;
     if (!handler_succeeded) return EXCEPTION_CONTINUE_SEARCH;
 
-    // An unchanged guest PC means resume the precise translated instruction
-    // that faulted. Redirecting to an arbitrary guest PC requires the WUGE
-    // dispatcher and cannot be implemented by copying a source address into
-    // Windows RIP.
-    if (breakpoint) {
-        const auto next_guest_pc = guest_breakpoint_pc + 1;
-        if (registers[REG_RIP] != static_cast<int64_t>(guest_breakpoint_pc) &&
-            (guest_breakpoint_pc == UINTPTR_MAX ||
-             registers[REG_RIP] != static_cast<int64_t>(next_guest_pc)))
-            return EXCEPTION_CONTINUE_SEARCH;
-    } else if (translated_rip &&
-               registers[REG_RIP] != static_cast<int64_t>(guest_rip)) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-
+    // Unchanged guest RIP resumes the exact translated instruction. A handler
+    // may also redirect to another guest instruction: resolve that address to
+    // the current shadow, or transfer the active lease to a different
+    // generation. Never copy a guest source address directly into Windows RIP.
     uintptr_t resume_rip = host_rip;
     if (breakpoint) {
-        const auto breakpoint_rip = reinterpret_cast<uintptr_t>(record.ExceptionAddress);
-        if (host_rip == breakpoint_rip) {
-            if (breakpoint_rip == UINTPTR_MAX) return EXCEPTION_CONTINUE_SEARCH;
-            resume_rip = breakpoint_rip + 1;
-        } else if (breakpoint_rip == UINTPTR_MAX ||
-                   host_rip != breakpoint_rip + 1) {
-            return EXCEPTION_CONTINUE_SEARCH;
+        const auto next_guest_pc = guest_breakpoint_pc == UINTPTR_MAX
+            ? UINTPTR_MAX : guest_breakpoint_pc + 1;
+        const auto requested_pc = static_cast<uintptr_t>(registers[REG_RIP]);
+        if (requested_pc == guest_breakpoint_pc) {
+            const auto breakpoint_rip = reinterpret_cast<uintptr_t>(record.ExceptionAddress);
+            if (host_rip == breakpoint_rip) {
+                if (breakpoint_rip == UINTPTR_MAX) return EXCEPTION_CONTINUE_SEARCH;
+                resume_rip = breakpoint_rip + 1;
+            } else if (breakpoint_rip == UINTPTR_MAX ||
+                       host_rip != breakpoint_rip + 1) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+        } else if (requested_pc == next_guest_pc) {
+            const auto breakpoint_rip = reinterpret_cast<uintptr_t>(record.ExceptionAddress);
+            if (breakpoint_rip == UINTPTR_MAX || host_rip != breakpoint_rip + 1)
+                return EXCEPTION_CONTINUE_SEARCH;
+        } else {
+            auto* const target = resolve_guest_signal_redirect(requested_pc);
+            if (!target) return EXCEPTION_CONTINUE_SEARCH;
+            resume_rip = reinterpret_cast<uintptr_t>(target);
         }
+    } else if (translated_rip) {
+        const auto requested_pc = static_cast<uintptr_t>(registers[REG_RIP]);
+        if (requested_pc != guest_rip) {
+            auto* const target = resolve_guest_signal_redirect(requested_pc);
+            if (!target) return EXCEPTION_CONTINUE_SEARCH;
+            resume_rip = reinterpret_cast<uintptr_t>(target);
+        }
+    } else if (registers[REG_RIP] != static_cast<int64_t>(host_rip)) {
+        return EXCEPTION_CONTINUE_SEARCH;
     }
 
     for (size_t index = 0; index <= REG_RIP; ++index)
         *native[index] = static_cast<DWORD64>(registers[index]);
-    if (breakpoint) context.Rip = resume_rip;
-    else if (translated_rip) context.Rip = host_rip;
+    if (breakpoint || translated_rip) context.Rip = resume_rip;
     context.EFlags = static_cast<DWORD>(registers[REG_EFL]);
     return EXCEPTION_CONTINUE_EXECUTION;
 }

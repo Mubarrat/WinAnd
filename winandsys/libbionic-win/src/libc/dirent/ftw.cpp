@@ -1,4 +1,5 @@
 #include "libc/ftw.h"
+#include "libc/guest_callback.h"
 #include "libc/dirent.h"
 #include "libc/errno.h"
 
@@ -82,12 +83,23 @@ int start_walk(const char* path, int max_fds, int flags, Callback callback) {
 } // namespace
 
 int nftw(const char* path, bionic_nftw_callback callback, int max_fds, int flags) {
-    return callback ? start_walk(path, max_fds, flags, callback) : fail(14);
+    if (!callback) return fail(14);
+    return start_walk(path, max_fds, flags,
+        [callback](const char* item, const struct stat* info, int type, FTW* position) {
+            int result = -1;
+            if (!winand_invoke_guest_callback(callback, result, item, info, type, position))
+                return fail(14);
+            return result;
+        });
 }
 
 int ftw(const char* path, bionic_ftw_callback callback, int max_fds) {
     if (!callback) return fail(14);
-    return start_walk(path, max_fds, 0, [callback](const char* item, const struct stat* info, int type, FTW*) {
-        return callback(item, info, type);
-    });
+    return start_walk(path, max_fds, 0,
+        [callback](const char* item, const struct stat* info, int type, FTW*) {
+            int result = -1;
+            if (!winand_invoke_guest_callback(callback, result, item, info, type))
+                return fail(14);
+            return result;
+        });
 }

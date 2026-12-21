@@ -1719,7 +1719,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
             if (!site.instruction_length || site.instruction_length > 15 ||
                 site.instruction_offset >= source_size ||
                 site.instruction_length > source_size - site.instruction_offset ||
-                (site.kind != 1 && site.kind != 2 && site.kind != 3) ||
+                (site.kind < 1 || site.kind > 5) ||
                 !std::binary_search(instruction_entries,
                     instruction_entries + instruction_entry_count,
                     site.instruction_offset) ||
@@ -3244,11 +3244,11 @@ uint64_t publish_guest_code_locked(Mapping*& mapping,
     } catch (const std::bad_alloc&) {
         return fail(12), 0;
     }
-    if (instruction_length > SIZE_MAX - length) return fail(75), 0;
-    // A semantic segment replacement is at most one byte longer than its
-    // shortest supported source form. Reserving one byte per source byte
-    // provides a checked upper bound for the translator's expanded prefix.
-    const size_t shadow_capacity = length + instruction_length;
+    if (instruction_length > (SIZE_MAX - length) / 2) return fail(75), 0;
+    // Short Jcc instructions may expand from two bytes to six when earlier
+    // shadow instructions move their targets outside rel8. Reserving two
+    // extra bytes per translated source byte also covers segment-thunk growth.
+    const size_t shadow_capacity = length + instruction_length * 2;
     shadow->address = allocate_shadow_near(start, shadow_capacity);
     if (!shadow->address) return fail(memory_error(GetLastError())), 0;
     shadow->length = shadow_capacity;
@@ -3434,9 +3434,12 @@ extern "C" BIONIC_API int winand_guest_jit_record_control_flow_site(
     constexpr uint8_t kCall = 1;
     constexpr uint8_t kIndirectJump = 2;
     constexpr uint8_t kReturn = 3;
+    constexpr uint8_t kDirectJump = 4;
+    constexpr uint8_t kConditionalBranch = 5;
     if (!context || !context->object_id ||
         (control_flow_kind != kCall && control_flow_kind != kIndirectJump &&
-         control_flow_kind != kReturn) ||
+         control_flow_kind != kReturn && control_flow_kind != kDirectJump &&
+         control_flow_kind != kConditionalBranch) ||
         !instruction_length || instruction_length > 15 ||
         instruction_offset >= context->instruction_length ||
         instruction_length > context->instruction_length - instruction_offset ||

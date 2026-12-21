@@ -240,6 +240,14 @@ bool publish_shadow_thunk(const DynamicShadowInstruction& shadow,
         reinterpret_cast<const void*>(shadow_base));
     if (metadata_result < 0)
         return false;
+    // Dynamic publication has an active translation context and records the
+    // thunk through that transaction. Static ELF function preparation does
+    // not; register the same owner-bound metadata directly so its thunk is
+    // visible only for the lifetime of the published static shadow.
+    if (metadata_result > 0 && winand_register_guest_shadow_thunk_range(
+            slot->executable, code.size(), guest_base + shadow.site_offset,
+            reinterpret_cast<const void*>(shadow_base)) != 0)
+        return false;
     if (shadow.shadow_offset > output.size() ||
         translation.replacement.size() > output.size() - shadow.shadow_offset)
         return false;
@@ -284,8 +292,28 @@ bool RelocatePcRelativeReferences(std::vector<uint8_t>& output,
     for (const auto& instruction : instructions) {
         // CALL instructions are replaced by dispatcher traps, which consume
         // their original relative target from the authoritative source bytes.
-        if (instruction.is_call) continue;
+        // Direct JMP/Jcc instructions are relocated normally when their target
+        // stays inside this shadow; only cross-range transfers become traps.
+        if (instruction.is_call ||
+            (instruction.is_indirect_branch && instruction.is_unconditional_branch))
+            continue;
+        if (instruction.is_conditional_branch ||
+            (instruction.is_unconditional_branch && !instruction.is_indirect_branch)) {
+            if (!instruction.direct_control_flow_target ||
+                *instruction.direct_control_flow_target < guest_base ||
+                *instruction.direct_control_flow_target - guest_base >=
+                    (pc_map.empty() ? 0 : pc_map.back().guest_offset +
+                        pc_map.back().guest_length))
+                continue;
+        }
         const auto instruction_offset = instruction.guest_address - guest_base;
+        const bool short_jcc = instruction.is_conditional_branch &&
+            instruction.has_condition_code && instruction.length == 2 &&
+            instruction.bytes[0] >= 0x70 && instruction.bytes[0] <= 0x7f;
+        const bool short_jmp = instruction.is_unconditional_branch &&
+            !instruction.is_indirect_branch && !instruction.is_call &&
+            instruction.length == 2 && instruction.bytes[0] == 0xeb;
+        const bool local_short_branch = short_jcc || short_jmp;
         const GuestPcMapEntry* location = nullptr;
         for (const auto& entry : pc_map) {
             if (instruction_offset >= entry.guest_offset &&
@@ -297,6 +325,49 @@ bool RelocatePcRelativeReferences(std::vector<uint8_t>& output,
         if (!location) return false;
         const auto output_instruction_offset = location->shadow_offset +
             (location->linear ? instruction_offset - location->guest_offset : 0);
+        if (local_short_branch) {
+            if (location->linear || instruction.pc_relative_references.size() != 1 ||
+                !instruction.direct_control_flow_target ||
+                output_instruction_offset > output.size())
+                return false;
+            uint64_t target = *instruction.direct_control_flow_target;
+            if (target < guest_base || target - guest_base >=
+                    (pc_map.empty() ? 0 : pc_map.back().guest_offset +
+                        pc_map.back().guest_length) ||
+                !map_target(target, target))
+                return false;
+            const size_t expanded_length = short_jcc ? 6 : 5;
+            if (expanded_length > output.size() - output_instruction_offset ||
+                output_instruction_offset > UINT64_MAX - shadow_base)
+                return false;
+            const uint64_t shadow_pc = shadow_base + output_instruction_offset;
+            if (expanded_length > UINT64_MAX - shadow_pc) return false;
+            const uint64_t after_instruction = shadow_pc + expanded_length;
+            int64_t displacement = 0;
+            if (target >= after_instruction) {
+                const auto distance = target - after_instruction;
+                if (distance > static_cast<uint64_t>(INT32_MAX)) return false;
+                displacement = static_cast<int64_t>(distance);
+            } else {
+                const auto distance = after_instruction - target;
+                if (distance > static_cast<uint64_t>(INT32_MAX) + 1) return false;
+                displacement = -static_cast<int64_t>(distance - 1) - 1;
+            }
+            if (short_jcc) {
+                output[output_instruction_offset] = 0x0f;
+                output[output_instruction_offset + 1] =
+                    static_cast<uint8_t>(0x80 | instruction.condition_code);
+                const auto relative = static_cast<int32_t>(displacement);
+                std::memcpy(output.data() + output_instruction_offset + 2,
+                    &relative, sizeof(relative));
+            } else {
+                output[output_instruction_offset] = 0xe9;
+                const auto relative = static_cast<int32_t>(displacement);
+                std::memcpy(output.data() + output_instruction_offset + 1,
+                    &relative, sizeof(relative));
+            }
+            continue;
+        }
         if (!instruction.pc_relative_references.empty() && !location->linear)
             return false;
         for (const auto& reference : instruction.pc_relative_references) {
@@ -365,9 +436,11 @@ static DynamicTranslation TranslatePublishedGuestCodeImpl(
     ValidateGuestControlFlowTargets(decoded, guest_base, code.size(), true);
     DynamicTranslation result;
     std::vector<GuestInstructionSemantics> semantics;
+    std::vector<uint8_t> dispatch_control_flow;
     std::vector<size_t> shadow_offsets;
     std::vector<size_t> shadow_lengths;
     semantics.reserve(decoded.size());
+    dispatch_control_flow.reserve(decoded.size());
     shadow_offsets.reserve(decoded.size());
     shadow_lengths.reserve(decoded.size());
     size_t translated_size = 0;
@@ -391,26 +464,49 @@ static DynamicTranslation TranslatePublishedGuestCodeImpl(
         std::string error;
         if (!ClassifyGuestInstruction(instruction, item, error))
             throw std::runtime_error(error);
+        bool dispatch_flow = item.kind == GuestInstructionKind::control_flow;
+        bool expand_local_short_branch = false;
+        if (dispatch_flow &&
+            (item.control_flow == GuestControlFlowKind::direct_jump ||
+             item.control_flow == GuestControlFlowKind::conditional_branch)) {
+            if (!instruction.direct_control_flow_target)
+                throw std::runtime_error("direct guest branch has no decoded target");
+            dispatch_flow = *instruction.direct_control_flow_target < guest_base ||
+                *instruction.direct_control_flow_target - guest_base >= code.size();
+            if (!dispatch_flow && instruction.length == 2) {
+                expand_local_short_branch =
+                    (item.control_flow == GuestControlFlowKind::conditional_branch &&
+                     instruction.has_condition_code && instruction.bytes[0] >= 0x70 &&
+                     instruction.bytes[0] <= 0x7f) ||
+                    (item.control_flow == GuestControlFlowKind::direct_jump &&
+                     instruction.bytes[0] == 0xeb);
+            }
+        }
         GuestSegmentTranslation flow_replacement;
-        if (item.kind == GuestInstructionKind::control_flow &&
+        if (dispatch_flow &&
             !EmitGuestInstruction(instruction, item, 0, 0, 0,
                 flow_replacement, error))
             throw std::runtime_error(error);
         const size_t shadow_length = item.kind == GuestInstructionKind::segment
             ? item.segment.replacement_length
-            : item.kind == GuestInstructionKind::control_flow
-                ? flow_replacement.replacement.size() : instruction.length;
+            : dispatch_flow ? flow_replacement.replacement.size()
+            : expand_local_short_branch
+                ? (item.control_flow == GuestControlFlowKind::conditional_branch ? 6 : 5)
+                : instruction.length;
         if (!shadow_length || translated_size > SIZE_MAX - shadow_length)
             throw std::runtime_error("translated guest code size overflows");
         shadow_offsets.push_back(translated_size);
         shadow_lengths.push_back(shadow_length);
         const bool linear = item.kind == GuestInstructionKind::ordinary ||
-            item.kind == GuestInstructionKind::breakpoint;
+            item.kind == GuestInstructionKind::breakpoint ||
+            (item.kind == GuestInstructionKind::control_flow && !dispatch_flow &&
+             !expand_local_short_branch);
         append_pc_map({translated_size, shadow_length, offset,
                        instruction.length, linear});
-        if (item.kind == GuestInstructionKind::control_flow)
+        if (dispatch_flow)
             result.control_flow_sites.push_back({offset, translated_size,
                 instruction.length, item.control_flow});
+        dispatch_control_flow.push_back(static_cast<uint8_t>(dispatch_flow));
         if (item.kind == GuestInstructionKind::syscall)
             result.syscall_sites.push_back(offset);
         if (item.kind == GuestInstructionKind::segment) {
@@ -440,6 +536,7 @@ static DynamicTranslation TranslatePublishedGuestCodeImpl(
         const auto& item = semantics[index];
         const auto shadow_offset = shadow_offsets[index];
         if (item.kind == GuestInstructionKind::control_flow) {
+            if (!dispatch_control_flow[index]) continue;
             GuestSegmentTranslation emitted{};
             std::string error;
             if (!EmitGuestInstruction(instruction, item,
@@ -646,6 +743,38 @@ GuestRegisterContext guest_registers_from_context(const CONTEXT& cpu) noexcept {
     return registers;
 }
 
+bool evaluate_guest_condition(uint8_t condition, uint64_t flags) noexcept {
+    constexpr uint64_t carry = 1ull << 0;
+    constexpr uint64_t parity = 1ull << 2;
+    constexpr uint64_t zero = 1ull << 6;
+    constexpr uint64_t sign = 1ull << 7;
+    constexpr uint64_t overflow = 1ull << 11;
+    const bool cf = (flags & carry) != 0;
+    const bool pf = (flags & parity) != 0;
+    const bool zf = (flags & zero) != 0;
+    const bool sf = (flags & sign) != 0;
+    const bool of = (flags & overflow) != 0;
+    switch (condition & 0x0f) {
+        case 0: return of;
+        case 1: return !of;
+        case 2: return cf;
+        case 3: return !cf;
+        case 4: return zf;
+        case 5: return !zf;
+        case 6: return cf || zf;
+        case 7: return !cf && !zf;
+        case 8: return sf;
+        case 9: return !sf;
+        case 10: return pf;
+        case 11: return !pf;
+        case 12: return sf != of;
+        case 13: return sf == of;
+        case 14: return zf || sf != of;
+        case 15: return !zf && sf == of;
+    }
+    return false;
+}
+
 } // namespace
 
 int DispatchGuestControlFlow(uintptr_t guest_pc,
@@ -661,6 +790,32 @@ int DispatchGuestControlFlow(uintptr_t guest_pc,
             guest_pc);
         if (decoded.length != instruction_length) return 0;
         const auto kind = static_cast<GuestControlFlowKind>(control_flow_kind);
+        const auto transfer_to_target = [&](uint64_t target) {
+            if (!target || target > UINTPTR_MAX) return false;
+            const auto* const guest_target = reinterpret_cast<const void*>(
+                static_cast<uintptr_t>(target));
+            auto* entry = winand_guest_jit_current_shadow_entry(guest_target);
+            if (!entry) entry = winand_guest_jit_guest_tail_transfer(guest_target);
+            if (!entry) return false;
+            cpu.Rip = reinterpret_cast<uintptr_t>(entry);
+            return true;
+        };
+        if (kind == GuestControlFlowKind::conditional_branch &&
+            decoded.is_conditional_branch && decoded.has_condition_code &&
+            decoded.direct_control_flow_target) {
+            if (guest_pc > UINTPTR_MAX - decoded.length) return 0;
+            const uint64_t target = evaluate_guest_condition(
+                decoded.condition_code, cpu.EFlags)
+                ? *decoded.direct_control_flow_target
+                : guest_pc + decoded.length;
+            return transfer_to_target(target) ? 1 : 0;
+        }
+
+        if (kind == GuestControlFlowKind::direct_jump &&
+            decoded.is_unconditional_branch && !decoded.is_indirect_branch &&
+            !decoded.is_call && decoded.direct_control_flow_target)
+            return transfer_to_target(*decoded.direct_control_flow_target) ? 1 : 0;
+
         if (kind == GuestControlFlowKind::call && decoded.is_call) {
             if (guest_pc > UINTPTR_MAX - decoded.length || cpu.Rsp < sizeof(uintptr_t))
                 return 0;
@@ -759,15 +914,22 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
         ::GetSystemInfo(&info);
         return static_cast<size_t>(info.dwPageSize);
     }();
-    if (!page_size || code_size > SIZE_MAX - (page_size - 1)) return -1;
-    const size_t allocation_size = (code_size + page_size - 1) / page_size * page_size;
+    if (!page_size || code_size > (SIZE_MAX - (page_size - 1)) / 3) return -1;
+    const size_t shadow_capacity = code_size * 3;
+    const size_t allocation_size =
+        (shadow_capacity + page_size - 1) / page_size * page_size;
     SYSTEM_INFO allocation_info{};
     ::GetSystemInfo(&allocation_info);
     void* shadow = AllocateShadowNear(reinterpret_cast<uintptr_t>(guest_entry),
         allocation_size, allocation_info.dwAllocationGranularity);
     if (!shadow) return -1;
+    size_t shadow_metadata_size = 0;
     auto release_shadow = [&] {
         if (shadow) {
+            // Static segment thunks are staged before shadow publication. If
+            // any later step fails, remove their pending owner metadata too.
+            if (shadow_metadata_size)
+                winand_unregister_guest_shadow_range(shadow, shadow_metadata_size);
             ::VirtualFree(shadow, 0, MEM_RELEASE);
             shadow = nullptr;
         }
@@ -778,12 +940,21 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
         bytes.assign(source, source + code_size);
         auto translated = TranslatePublishedGuestCode(bytes, nullptr,
             reinterpret_cast<uintptr_t>(guest_entry), reinterpret_cast<uintptr_t>(shadow));
-        // Static callback preparation shares the dynamic translator but does
-        // not provide a guest syscall context or static syscall-site plan.
-        if (!translated.syscall_sites.empty() ||
-            !translated.shadow_instructions.empty()) {
+        // Static callback preparation has no static syscall-site plan yet, so
+        // Linux SYSCALL remains fail-closed. Segment-base instructions do have
+        // the same GuestThreadState thunk implementation as dynamic code.
+        if (!translated.syscall_sites.empty()) {
             release_shadow();
             return -1;
+        }
+        shadow_metadata_size = translated.bytes.size();
+        for (const auto& instruction : translated.shadow_instructions) {
+            if (!publish_shadow_thunk(instruction,
+                    reinterpret_cast<uintptr_t>(shadow),
+                    reinterpret_cast<uintptr_t>(guest_entry), translated.bytes)) {
+                release_shadow();
+                return -1;
+            }
         }
         if (translated.bytes.size() > allocation_size) {
             release_shadow();

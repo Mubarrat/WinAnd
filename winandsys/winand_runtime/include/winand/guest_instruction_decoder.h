@@ -81,6 +81,8 @@ struct DecodedInstruction {
     bool is_call = false;
     bool is_far_control_flow = false;
     bool is_conditional_branch = false;
+    bool has_condition_code = false;
+    uint8_t condition_code = 0;
     bool is_unconditional_branch = false;
     bool is_indirect_branch = false;
     bool is_return = false;
@@ -114,11 +116,12 @@ std::vector<DecodedInstruction> DecodeGuestCode(std::span<const uint8_t> bytes,
                                                 uint64_t guest_base);
 
 // Validate that every direct control-flow target stays inside this decoded
-// range and lands on an instruction boundary. Cross-range targets require a
-// generation-aware dispatcher link and are rejected by this range validator.
+// range and lands on an instruction boundary. When external transfers are
+// allowed, CALL/JMP/Jcc targets may cross the range and must be resolved by
+// the generation-aware runtime dispatcher before execution.
 void ValidateGuestControlFlowTargets(
     std::span<const DecodedInstruction> instructions, uint64_t guest_base,
-    size_t code_size, bool allow_external_calls = false);
+    size_t code_size, bool allow_external_transfers = false);
 
 // Decode one complete instruction record. Rejects a byte span that contains
 // zero or multiple instructions; useful for validating externally supplied

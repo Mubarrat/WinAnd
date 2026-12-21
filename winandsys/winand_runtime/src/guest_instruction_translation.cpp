@@ -536,6 +536,10 @@ bool ClassifyGuestInstruction(const DecodedInstruction& instruction,
         error = "decoded guest instruction has an invalid length";
         return false;
     }
+    if (instruction.is_far_control_flow) {
+        error = "far guest control-flow instructions have no WUGE adapter";
+        return false;
+    }
     if (instruction.is_software_interrupt) {
         if (instruction.length == 1 && instruction.bytes[0] == 0xcc) {
             result.kind = GuestInstructionKind::breakpoint;
@@ -577,6 +581,31 @@ bool ClassifyGuestInstruction(const DecodedInstruction& instruction,
     if (instruction.is_indirect_branch && instruction.is_unconditional_branch) {
         result.kind = GuestInstructionKind::control_flow;
         result.control_flow = GuestControlFlowKind::indirect_jump;
+        return true;
+    }
+    if (instruction.is_conditional_branch) {
+        if (!instruction.direct_control_flow_target) {
+            error = "guest conditional branch has no decoded direct target";
+            return false;
+        }
+        if (!instruction.has_condition_code) {
+            // LOOP/JRCXZ-family instructions retain their native semantics
+            // when their target is local. The range validator rejects an
+            // external target because this dispatcher does not emulate RCX.
+            return true;
+        }
+        result.kind = GuestInstructionKind::control_flow;
+        result.control_flow = GuestControlFlowKind::conditional_branch;
+        return true;
+    }
+    if (instruction.is_unconditional_branch && !instruction.is_call &&
+        !instruction.is_indirect_branch) {
+        if (!instruction.direct_control_flow_target) {
+            error = "guest direct jump has no decoded target";
+            return false;
+        }
+        result.kind = GuestInstructionKind::control_flow;
+        result.control_flow = GuestControlFlowKind::direct_jump;
         return true;
     }
     if (instruction.has_ignored_fs_gs_override &&
@@ -748,7 +777,14 @@ bool EmitGuestControlFlowInstruction(const DecodedInstruction& decoded,
             ? decoded.is_indirect_branch && decoded.is_unconditional_branch &&
                 !decoded.is_call
             : kind == GuestControlFlowKind::return_from_call
-                ? decoded.is_return : false;
+                ? decoded.is_return
+                : kind == GuestControlFlowKind::direct_jump
+                    ? decoded.is_unconditional_branch && !decoded.is_call &&
+                        !decoded.is_indirect_branch && decoded.direct_control_flow_target.has_value()
+                    : kind == GuestControlFlowKind::conditional_branch
+                        ? decoded.is_conditional_branch && decoded.has_condition_code &&
+                            decoded.direct_control_flow_target.has_value()
+                        : false;
     if (!matches || decoded.is_far_control_flow || decoded.length == 0 ||
         decoded.length > decoded.bytes.size()) {
         error = "guest control-flow kind does not match its decoded instruction";

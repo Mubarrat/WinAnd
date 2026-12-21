@@ -1,4 +1,5 @@
 #include "libc/tls.h"
+#include "libc/guest_callback.h"
 #include "libc/guest_code_identity.h"
 #include "libc/link.h"
 #include "libc/sys/random.h"
@@ -76,7 +77,14 @@ struct ThreadState {
         while (!pending.empty()) {
             auto next = std::move(pending.back());
             pending.pop_back();
-            next.callback(next.argument);
+            bool invoked = false;
+            if (next.image) {
+                invoked = winand_dispatch_guest_image_callback(
+                    next.image.get(), reinterpret_cast<const void*>(next.callback),
+                    next.argument) == 0;
+            }
+            if (!invoked)
+                (void)winand_invoke_guest_destructor(next.callback, next.argument);
         }
     }
 };

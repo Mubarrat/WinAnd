@@ -12,6 +12,7 @@
 #include "libc/sys/ioctl.h"
 #include "libc/tls.h"
 #include "libc/link.h"
+#include "libc/guest_callback.h"
 #include "winand/mapped_image.h"
 #include "libc/sys/utsname.h"
 #include "libc/linux/futex.h"
@@ -1740,6 +1741,98 @@ void wuge_guest_signal_callback_uses_generation_dispatch() {
     require(munmap(code, length) == 0);
 }
 
+uint32_t guest_generic_callback_value = 0;
+
+void BIONIC_CALL native_generic_callback(void* argument) {
+    *static_cast<uint32_t*>(argument) = 0x13579bdf;
+}
+
+void wuge_typed_callback_adapter_dispatches_and_fails_closed() {
+    constexpr size_t length = 4096;
+    constexpr uint32_t expected = 0x6a31b72d;
+    auto* code = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(code != MAP_FAILED && code != nullptr);
+
+    // SysV x64 void callback(void*): mov dword ptr [rdi], expected; ret
+    const unsigned char instructions[]{
+        0xc7, 0x07,
+        static_cast<unsigned char>(expected),
+        static_cast<unsigned char>(expected >> 8),
+        static_cast<unsigned char>(expected >> 16),
+        static_cast<unsigned char>(expected >> 24),
+        0xc3
+    };
+    std::memcpy(code, instructions, sizeof(instructions));
+    using Callback = void (BIONIC_CALL *)(void*);
+
+    // Host-owned callbacks preserve the direct native path.
+    uint32_t native_value = 0;
+    require(winand_invoke_guest_callback(
+        static_cast<Callback>(native_generic_callback), &native_value));
+    require(native_value == 0x13579bdf);
+
+    require(winand_register_guest_jit_code_range(code, length) == 0);
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+    require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
+    guest_generic_callback_value = 0;
+    require(winand_invoke_guest_callback(
+        reinterpret_cast<Callback>(code), &guest_generic_callback_value));
+    require(guest_generic_callback_value == expected);
+    require(winand_guest_jit_call_depth() == 0);
+
+    // Retirement must make the same callback fail closed, never execute the
+    // original guest source bytes as if they were a native function.
+    guest_generic_callback_value = 0x12345678;
+    require(winand_guest_jit_invalidate(code, length) != 0);
+    require(!winand_invoke_guest_callback(
+        reinterpret_cast<Callback>(code), &guest_generic_callback_value));
+    require(guest_generic_callback_value == 0x12345678);
+
+    // A guest callback that raises SEH must release only its nested lease.
+    // The already-active caller generation must remain executable.
+    auto* outer = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    auto* faulting = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(outer != MAP_FAILED && outer != nullptr &&
+        faulting != MAP_FAILED && faulting != nullptr);
+    const unsigned char outer_code[]{0xb8, 42, 0, 0, 0, 0xc3};
+    constexpr uint32_t faulting_marker = 0x55aa33cc;
+    const unsigned char faulting_code[]{
+        0xc7, 0x07,
+        static_cast<unsigned char>(faulting_marker),
+        static_cast<unsigned char>(faulting_marker >> 8),
+        static_cast<unsigned char>(faulting_marker >> 16),
+        static_cast<unsigned char>(faulting_marker >> 24),
+        0x31, 0xc0, 0x8b, 0x00, 0xc3};
+    std::memcpy(outer, outer_code, sizeof(outer_code));
+    std::memcpy(faulting, faulting_code, sizeof(faulting_code));
+    require(winand_register_guest_jit_code_range(outer, sizeof(outer_code)) == 0);
+    require(winand_register_guest_jit_code_range(faulting, sizeof(faulting_code)) == 0);
+    require(mprotect(outer, length, PROT_READ | PROT_EXEC) == 0);
+    require(mprotect(faulting, length, PROT_READ | PROT_EXEC) == 0);
+    auto* const outer_entry = winand_guest_jit_call_begin(outer);
+    require(outer_entry != nullptr && winand_guest_jit_call_depth() == 1);
+    guest_generic_callback_value = 0;
+    require(!winand_invoke_guest_callback(
+        reinterpret_cast<Callback>(faulting), &guest_generic_callback_value));
+    require(guest_generic_callback_value == faulting_marker);
+    require(winand_guest_jit_call_depth() == 1);
+    require(reinterpret_cast<int (BIONIC_CALL *)()>(outer_entry)() == 42);
+    winand_guest_jit_call_end();
+    require(winand_guest_jit_call_depth() == 0);
+    require(winand_guest_jit_invalidate(outer, sizeof(outer_code)) != 0);
+    require(winand_guest_jit_invalidate(faulting, sizeof(faulting_code)) != 0);
+    winand_unregister_guest_jit_code_range(outer, sizeof(outer_code));
+    winand_unregister_guest_jit_code_range(faulting, sizeof(faulting_code));
+    require(munmap(outer, length) == 0 && munmap(faulting, length) == 0);
+
+    winand_unregister_guest_jit_code_range(code, length);
+    winand_guest_jit_set_translator(nullptr);
+    require(munmap(code, length) == 0);
+}
+
 void wuge_pthread_guest_start_uses_generation_dispatch() {
     constexpr size_t length = 4096;
     constexpr uintptr_t expected = 0x123456789abcdef0ull;
@@ -1768,6 +1861,61 @@ void wuge_pthread_guest_start_uses_generation_dispatch() {
     winand_unregister_guest_jit_code_range(code, length);
     winand_guest_jit_set_translator(nullptr);
     require(munmap(code, length) == 0);
+}
+
+uintptr_t signal_redirect_guest_target = 0;
+bool signal_redirect_handler_called = false;
+
+void BIONIC_CALL redirect_guest_segv_to_other_generation(
+        int, bionic_siginfo_t*, void* context) {
+    auto* const guest = static_cast<bionic_ucontext_t*>(context);
+    guest->uc_mcontext.gregs[REG_RIP] =
+        static_cast<int64_t>(signal_redirect_guest_target);
+    signal_redirect_handler_called = true;
+}
+
+void wuge_signal_redirect_transfers_to_target_generation() {
+    constexpr size_t page_size = 4096;
+    auto* source = static_cast<unsigned char*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    auto* target = static_cast<unsigned char*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(source != MAP_FAILED && source != nullptr &&
+        target != MAP_FAILED && target != nullptr);
+
+    // Source faults on a guest null read. The signal handler redirects its
+    // guest RIP to a separately published target generation.
+    const unsigned char source_code[]{0x31, 0xc0, 0x8b, 0x00, 0xc3};
+    const unsigned char target_code[]{0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3};
+    std::memcpy(source, source_code, sizeof(source_code));
+    std::memcpy(target, target_code, sizeof(target_code));
+    require(winand_register_guest_jit_code_range(source, sizeof(source_code)) == 0);
+    require(winand_register_guest_jit_code_range(target, sizeof(target_code)) == 0);
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+    require(mprotect(source, page_size, PROT_READ | PROT_EXEC) == 0);
+    require(mprotect(target, page_size, PROT_READ | PROT_EXEC) == 0);
+
+    signal_redirect_guest_target = reinterpret_cast<uintptr_t>(target);
+    signal_redirect_handler_called = false;
+    bionic_sigaction action{}, previous{};
+    action.sa_flags = BIONIC_SA_SIGINFO;
+    action.sa_sigaction = redirect_guest_segv_to_other_generation;
+    require(sigaction(BIONIC_SIGSEGV, &action, &previous) == 0);
+
+    auto* const entry = winand_guest_jit_call_begin(source);
+    require(entry != nullptr);
+    const int result = reinterpret_cast<int (BIONIC_CALL *)()>(entry)();
+    winand_guest_jit_call_end();
+    require(result == 42 && signal_redirect_handler_called);
+
+    require(sigaction(BIONIC_SIGSEGV, &previous, nullptr) == 0);
+    require(winand_guest_jit_invalidate(source, sizeof(source_code)) != 0);
+    require(winand_guest_jit_invalidate(target, sizeof(target_code)) != 0);
+    winand_unregister_guest_jit_code_range(source, sizeof(source_code));
+    winand_unregister_guest_jit_code_range(target, sizeof(target_code));
+    winand_guest_jit_set_translator(nullptr);
+    require(munmap(source, page_size) == 0);
+    require(munmap(target, page_size) == 0);
 }
 
 void wuge_shadow_fault_reports_guest_pc_and_resumes_shadow() {
@@ -3283,6 +3431,8 @@ int main(int argc, char** argv) {
         wuge_jit_lease_lives_while_pthread_destructor_is_reachable();
         wuge_guest_signal_callback_uses_generation_dispatch();
         wuge_pthread_guest_start_uses_generation_dispatch();
+        wuge_typed_callback_adapter_dispatches_and_fails_closed();
+        wuge_signal_redirect_transfers_to_target_generation();
         wuge_shadow_fault_reports_guest_pc_and_resumes_shadow();
         wuge_shadow_int3_delivers_sigtrap_and_resumes_after_instruction();
         wuge_shadow_pc_map_reconstructs_expanded_source_offsets();
@@ -3299,6 +3449,8 @@ int main(int argc, char** argv) {
     guest_signal_handler_runs_on_its_registered_alternate_stack();
     wuge_guest_signal_callback_uses_generation_dispatch();
     wuge_pthread_guest_start_uses_generation_dispatch();
+    wuge_typed_callback_adapter_dispatches_and_fails_closed();
+    wuge_signal_redirect_transfers_to_target_generation();
     guest_syscall_dispatch_wakes_futex_waiters_and_reports_errors();
     guest_futex_requeues_waiters_to_the_target_word();
     guest_resource_queries_report_windows_cpu_time_and_identity();

@@ -1,4 +1,5 @@
 #include "libc/pthread.h"
+#include "libc/guest_callback.h"
 #include "libc/link.h"
 #include "libc/sys/mman.h"
 #include "libc/errno.h"
@@ -115,6 +116,9 @@ struct ThreadValues {
                         invoked_destructor = winand_dispatch_guest_image_callback(
                             pending.image.get(), address,
                             const_cast<void*>(pending.value)) == 0;
+                        if (!invoked_destructor)
+                            invoked_destructor = winand_invoke_guest_destructor(
+                                destructor, const_cast<void*>(pending.value));
                     } else if (executable) {
                         if (!guest_code) {
                             destructor(const_cast<void*>(pending.value));

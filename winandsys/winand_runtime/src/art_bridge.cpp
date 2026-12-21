@@ -315,11 +315,21 @@ void ValidatePreparedControlFlowSites(
             semantics.kind != winand::guest::GuestInstructionKind::control_flow)
             throw std::runtime_error("Prepared control-flow record does not decode as its declared instruction");
 
-        const auto expected_kind = site.kind == winand::runtime::PreparedControlFlowKind::call
-            ? winand::guest::GuestControlFlowKind::call
-            : site.kind == winand::runtime::PreparedControlFlowKind::indirect_jump
-                ? winand::guest::GuestControlFlowKind::indirect_jump
-                : winand::guest::GuestControlFlowKind::return_from_call;
+        const auto expected_kind = [&] {
+            switch (site.kind) {
+                case winand::runtime::PreparedControlFlowKind::call:
+                    return winand::guest::GuestControlFlowKind::call;
+                case winand::runtime::PreparedControlFlowKind::indirect_jump:
+                    return winand::guest::GuestControlFlowKind::indirect_jump;
+                case winand::runtime::PreparedControlFlowKind::return_from_call:
+                    return winand::guest::GuestControlFlowKind::return_from_call;
+                case winand::runtime::PreparedControlFlowKind::direct_jump:
+                    return winand::guest::GuestControlFlowKind::direct_jump;
+                case winand::runtime::PreparedControlFlowKind::conditional_branch:
+                    return winand::guest::GuestControlFlowKind::conditional_branch;
+            }
+            throw std::runtime_error("Unknown prepared control-flow kind");
+        }();
         uint8_t expected_flags = 0;
         for (const auto& access : decoded.segment_accesses) {
             if (access.segment == winand::guest::SegmentRegister::fs)

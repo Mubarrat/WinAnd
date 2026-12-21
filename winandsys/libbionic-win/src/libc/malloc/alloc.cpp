@@ -1,4 +1,5 @@
 #include "libc/bionic/malloc.h"
+#include "libc/guest_callback.h"
 
 #include <malloc.h>
 #include <atomic>
@@ -178,7 +179,11 @@ int malloc_iterate(uintptr_t base, size_t size, bionic_malloc_iterate_callback c
          entry != allocations.end() && reinterpret_cast<uintptr_t>(entry->first) < end;) {
         const auto [pointer, alignment] = *entry;
         const size_t bytes = alignment ? _aligned_msize(pointer, alignment, 0) : _msize(pointer);
-        callback(reinterpret_cast<uintptr_t>(pointer), bytes, argument);
+        if (!winand_invoke_guest_callback(callback,
+                reinterpret_cast<uintptr_t>(pointer), bytes, argument)) {
+            errno = 14;
+            return -1;
+        }
         entry = allocations.upper_bound(pointer);
     }
     return 0;

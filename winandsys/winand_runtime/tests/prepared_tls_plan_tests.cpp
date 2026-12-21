@@ -173,6 +173,11 @@ void watls007_requires_source_bound_executable_coverage_attestation() {
     require(valid.validation.format_version == Watls007Traits::kVersion);
     require(valid.validation.policy_version == kGuestExecutionAdmissionPolicyVersion);
     require(valid.validation.coverage_flags == kGuestExecutionCoverageVerified);
+    require(IsValidPreparedControlFlowKind(
+        static_cast<std::uint8_t>(PreparedControlFlowKind::direct_jump)));
+    require(IsValidPreparedControlFlowKind(
+        static_cast<std::uint8_t>(PreparedControlFlowKind::conditional_branch)));
+    require(!IsValidPreparedControlFlowKind(6));
 
     auto missing_coverage = plan;
     const std::uint32_t no_coverage = 0;
