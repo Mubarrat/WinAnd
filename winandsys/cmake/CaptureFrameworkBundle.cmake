@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 foreach(required IN ITEMS WORKER BRIDGE BIONIC FRAMEWORK UNWINDER UNWINDER_PLAN
-        SYSTEM_ROOT SOURCE_ROOT BINARY_ROOT OUTPUT)
+        SYSTEM_ROOT OUTPUT)
     if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
         message(FATAL_ERROR "${required} is required to capture the staged framework bundle")
     endif()
@@ -46,22 +46,23 @@ endif()
 
 set(cache_identity "format=WFB1-v7\nimage_sha256=${image_sha256}\nbuild_prop_sha256=${build_prop_sha256}\nbuild_fingerprint=${build_fingerprint_line}\npreparation_generation=${preparation_generation}\n")
 
+get_filename_component(output_directory "${OUTPUT}" DIRECTORY)
+get_filename_component(output_directory "${output_directory}" ABSOLUTE)
+
+# The manifest is a distributable artifact. Its paths are resolved from the
+# directory containing framework-bundle.bin, never from the source/build tree.
+# Runtime files are expected in this WinAndSys bin layout; paths may use .. to
+# refer to sibling files in the parent bin directory.
 function(winand_manifest_relative_path input_path output_variable)
     get_filename_component(absolute_path "${input_path}" ABSOLUTE)
-    get_filename_component(binary_root "${BINARY_ROOT}" ABSOLUTE)
-    get_filename_component(source_root "${SOURCE_ROOT}" ABSOLUTE)
-    file(RELATIVE_PATH binary_relative "${binary_root}" "${absolute_path}")
-    file(RELATIVE_PATH source_relative "${source_root}" "${absolute_path}")
-    if(NOT IS_ABSOLUTE "${binary_relative}" AND
-       NOT binary_relative MATCHES "^\\.\\.")
-        set(relative_path "build/${binary_relative}")
-    elseif(NOT IS_ABSOLUTE "${source_relative}" AND
-           NOT source_relative MATCHES "^\\.\\.")
-        set(relative_path "source/${source_relative}")
-    else()
-        message(FATAL_ERROR "Framework manifest input is outside source and binary roots: ${input_path}")
+    file(RELATIVE_PATH relative_path "${output_directory}" "${absolute_path}")
+    if(IS_ABSOLUTE "${relative_path}" OR relative_path STREQUAL "")
+        message(FATAL_ERROR "Framework manifest input cannot be represented as a relative path: ${input_path}")
     endif()
     file(TO_CMAKE_PATH "${relative_path}" relative_path)
+    if(NOT relative_path MATCHES "^\.\./" AND NOT relative_path MATCHES "^\./")
+        set(relative_path "./${relative_path}")
+    endif()
     set(${output_variable} "${relative_path}" PARENT_SCOPE)
 endfunction()
 
@@ -71,8 +72,7 @@ set(runtime_files
     "bionic|${BIONIC}"
     "framework|${FRAMEWORK}"
     "unwinder|${UNWINDER}"
-    "unwinder_plan|${UNWINDER_PLAN}"
-    "capture_script|${CMAKE_CURRENT_LIST_FILE}")
+    "unwinder_plan|${UNWINDER_PLAN}")
 foreach(runtime_record IN LISTS runtime_files)
     string(REPLACE "|" ";" runtime_fields "${runtime_record}")
     list(GET runtime_fields 0 runtime_name)
@@ -83,7 +83,6 @@ foreach(runtime_record IN LISTS runtime_files)
 endforeach()
 string(SHA256 cache_key "${cache_identity}")
 
-get_filename_component(output_directory "${OUTPUT}" DIRECTORY)
 file(MAKE_DIRECTORY "${output_directory}")
 set(temporary "${OUTPUT}.capture-tmp")
 set(previous "${OUTPUT}.previous")

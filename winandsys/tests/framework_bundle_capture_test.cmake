@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-foreach(required IN ITEMS CMAKE_COMMAND WORKER CAPTURE_SCRIPT TEST_ROOT SOURCE_ROOT BINARY_ROOT)
+foreach(required IN ITEMS CMAKE_COMMAND WORKER CAPTURE_SCRIPT TEST_ROOT)
     if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
         message(FATAL_ERROR "${required} is required for framework cache tests")
     endif()
@@ -9,7 +9,15 @@ endforeach()
 file(REMOVE_RECURSE "${TEST_ROOT}")
 set(system_root "${TEST_ROOT}/system")
 set(bundle "${TEST_ROOT}/bin/android/framework-bundle.bin")
-file(MAKE_DIRECTORY "${system_root}" "${TEST_ROOT}/bin/android")
+set(runtime_bin "${TEST_ROOT}/bin")
+set(runtime_android "${runtime_bin}/android")
+file(MAKE_DIRECTORY "${system_root}" "${runtime_android}")
+file(COPY_FILE "${WORKER}" "${runtime_bin}/winand_aot_worker.exe")
+file(COPY_FILE "${WORKER}" "${runtime_bin}/winand_art_bridge.dll")
+file(COPY_FILE "${WORKER}" "${runtime_bin}/libbionic-win.dll")
+file(COPY_FILE "${WORKER}" "${runtime_bin}/winand_framework.dll")
+file(COPY_FILE "${WORKER}" "${runtime_android}/libwinand-unwind.so")
+file(COPY_FILE "${WORKER}" "${runtime_android}/libwinand-unwind.so.winand-tls.bin")
 string(REPEAT "a" 64 image_hash)
 string(REPEAT "b" 64 generation)
 file(WRITE "${system_root}/.winand-aosp-system-image.sha256" "${image_hash}\n")
@@ -22,15 +30,13 @@ unset(ENV{WINAND_FAKE_BUNDLE_FAIL})
 unset(ENV{WINAND_FAKE_BUNDLE_VERSION})
 
 set(capture_args
-    "-DWORKER=${WORKER}"
-    "-DBRIDGE=${WORKER}"
-    "-DBIONIC=${WORKER}"
-    "-DFRAMEWORK=${WORKER}"
-    "-DUNWINDER=${WORKER}"
-    "-DUNWINDER_PLAN=${WORKER}"
+    "-DWORKER=${runtime_bin}/winand_aot_worker.exe"
+    "-DBRIDGE=${runtime_bin}/winand_art_bridge.dll"
+    "-DBIONIC=${runtime_bin}/libbionic-win.dll"
+    "-DFRAMEWORK=${runtime_bin}/winand_framework.dll"
+    "-DUNWINDER=${runtime_android}/libwinand-unwind.so"
+    "-DUNWINDER_PLAN=${runtime_android}/libwinand-unwind.so.winand-tls.bin"
     "-DSYSTEM_ROOT=${system_root}"
-    "-DSOURCE_ROOT=${SOURCE_ROOT}"
-    "-DBINARY_ROOT=${BINARY_ROOT}"
     "-DOUTPUT=${bundle}"
     "-P" "${CAPTURE_SCRIPT}")
 
@@ -47,13 +53,43 @@ file(SIZE "${bundle}" initial_size)
 file(READ "${bundle}.manifest" initial_manifest)
 if(NOT initial_manifest MATCHES "image_sha256=${image_hash}" OR
    NOT initial_manifest MATCHES "preparation_generation=${generation}" OR
-   NOT initial_manifest MATCHES "worker=build/" OR
-   NOT initial_manifest MATCHES "capture_script=source/winandsys/cmake/CaptureFrameworkBundle.cmake:" OR
+   NOT initial_manifest MATCHES "worker=\.\./winand_aot_worker\.exe:" OR
+   NOT initial_manifest MATCHES "bridge=\.\./winand_art_bridge\.dll:" OR
+   NOT initial_manifest MATCHES "bionic=\.\./libbionic-win\.dll:" OR
+   NOT initial_manifest MATCHES "framework=\.\./winand_framework\.dll:" OR
+   NOT initial_manifest MATCHES "unwinder=\./libwinand-unwind\.so:" OR
+   NOT initial_manifest MATCHES "unwinder_plan=\./libwinand-unwind\.so\.winand-tls\.bin:" OR
    NOT initial_manifest MATCHES "bundle_size=${initial_size}" OR
    NOT initial_manifest MATCHES "bundle_sha256=${initial_bundle_hash}" OR
-   initial_manifest MATCHES "[A-Za-z]:/")
-    message(FATAL_ERROR "Framework cache identity does not record its input generation and output digest")
+   initial_manifest MATCHES "[A-Za-z]:[/\\]" OR
+   initial_manifest MATCHES "capture_script=" OR
+   initial_manifest MATCHES "source/|build/|CaptureFrameworkBundle\.cmake")
+    message(FATAL_ERROR "Framework manifest is not a relocatable WinAndSys runtime manifest: ${initial_manifest}")
 endif()
+
+# Every manifest path must resolve from the bundle directory and remain valid
+# after the complete bin tree is relocated to another machine/location.
+set(manifest_directory "${bundle}.manifest")
+get_filename_component(manifest_directory "${manifest_directory}" DIRECTORY)
+foreach(runtime_name IN ITEMS worker bridge bionic framework unwinder unwinder_plan)
+    string(REGEX MATCH "(^|\n)${runtime_name}=([^:]+):[0-9a-f]+" runtime_match "${initial_manifest}")
+    if(NOT runtime_match)
+        message(FATAL_ERROR "Framework manifest is missing ${runtime_name}")
+    endif()
+    set(runtime_relative_path "${CMAKE_MATCH_2}")
+    if(NOT EXISTS "${manifest_directory}/${runtime_relative_path}")
+        message(FATAL_ERROR "Framework manifest path does not resolve: ${runtime_relative_path}")
+    endif()
+endforeach()
+set(relocated_bin "${TEST_ROOT}/relocated/bin")
+file(COPY "${runtime_bin}" DESTINATION "${TEST_ROOT}/relocated")
+foreach(runtime_name IN ITEMS worker bridge bionic framework unwinder unwinder_plan)
+    string(REGEX MATCH "(^|\n)${runtime_name}=([^:]+):[0-9a-f]+" runtime_match "${initial_manifest}")
+    set(runtime_relative_path "${CMAKE_MATCH_2}")
+    if(NOT EXISTS "${relocated_bin}/android/${runtime_relative_path}")
+        message(FATAL_ERROR "Relocated framework manifest path does not resolve: ${runtime_relative_path}")
+    endif()
+endforeach()
 
 # A matching cache is a real hit even when the capture executable would fail.
 set(ENV{WINAND_FAKE_BUNDLE_FAIL} "1")

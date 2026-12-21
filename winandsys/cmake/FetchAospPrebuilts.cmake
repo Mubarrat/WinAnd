@@ -278,8 +278,6 @@ add_custom_command(OUTPUT "${aosp_framework_bundle_cache}"
         "-DUNWINDER=${CMAKE_CURRENT_BINARY_DIR}/bin/android/libwinand-unwind.so"
         "-DUNWINDER_PLAN=${CMAKE_CURRENT_BINARY_DIR}/bin/android/libwinand-unwind.so.winand-tls.bin"
         "-DSYSTEM_ROOT=${aosp_stage}"
-        "-DSOURCE_ROOT=${PROJECT_SOURCE_DIR}"
-        "-DBINARY_ROOT=${PROJECT_BINARY_DIR}"
         "-DOUTPUT=${aosp_framework_bundle_cache}"
         -P "${aosp_framework_bundle_script}"
     DEPENDS "${aosp_stamp}" ${aosp_bin_files} winand_aot_worker
@@ -307,8 +305,6 @@ add_test(NAME winandsys.framework_bundle_capture_cache
         "-DWORKER=$<TARGET_FILE:winand_framework_bundle_capture_test_worker>"
         "-DCAPTURE_SCRIPT=${CMAKE_CURRENT_LIST_DIR}/CaptureFrameworkBundle.cmake"
         "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/framework-bundle-capture-test"
-        "-DSOURCE_ROOT=${PROJECT_SOURCE_DIR}"
-        "-DBINARY_ROOT=${PROJECT_BINARY_DIR}"
         -P "${CMAKE_CURRENT_LIST_DIR}/../tests/framework_bundle_capture_test.cmake")
 add_test(NAME winandsys.aosp_extraction_cache_key
     COMMAND "${CMAKE_COMMAND}"
