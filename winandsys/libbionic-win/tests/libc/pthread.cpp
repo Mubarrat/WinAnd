@@ -1740,6 +1740,36 @@ void wuge_guest_signal_callback_uses_generation_dispatch() {
     require(munmap(code, length) == 0);
 }
 
+void wuge_pthread_guest_start_uses_generation_dispatch() {
+    constexpr size_t length = 4096;
+    constexpr uintptr_t expected = 0x123456789abcdef0ull;
+    auto* code = static_cast<unsigned char*>(mmap(nullptr, length,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(code != MAP_FAILED && code != nullptr);
+
+    // movabs rax, expected; ret
+    unsigned char instructions[11]{0x48, 0xb8};
+    std::memcpy(instructions + 2, &expected, sizeof(expected));
+    instructions[10] = 0xc3;
+    std::memcpy(code, instructions, sizeof(instructions));
+
+    require(winand_register_guest_jit_code_range(code, length) == 0);
+    winand_guest_jit_set_translator(wuge_any_size_jit_translator);
+    require(mprotect(code, length, PROT_READ | PROT_EXEC) == 0);
+
+    pthread_t thread{};
+    void* result = nullptr;
+    using Start = void* (BIONIC_CALL *)(void*);
+    require(pthread_create(&thread, nullptr, reinterpret_cast<Start>(code), nullptr) == 0);
+    require(pthread_join(thread, &result) == 0);
+    require(reinterpret_cast<uintptr_t>(result) == expected);
+
+    require(winand_guest_jit_invalidate(code, length) != 0);
+    winand_unregister_guest_jit_code_range(code, length);
+    winand_guest_jit_set_translator(nullptr);
+    require(munmap(code, length) == 0);
+}
+
 void wuge_shadow_fault_reports_guest_pc_and_resumes_shadow() {
     constexpr size_t length = 4096;
     auto* code = static_cast<unsigned char*>(mmap(nullptr, length,
@@ -2452,7 +2482,7 @@ void wuge_nested_guest_calls_keep_distinct_generations_leased() {
         unsigned char* writable = nullptr;
         unsigned char* executable = nullptr;
     } first, second;
-    const auto create = [length](Mapping& mapping, const char* name,
+    const auto create = [](Mapping& mapping, const char* name,
                            unsigned char result) {
         mapping.fd = memfd_create(name, MFD_CLOEXEC);
         require(mapping.fd >= 0 && ftruncate(mapping.fd, length) == 0);
@@ -3252,6 +3282,7 @@ int main(int argc, char** argv) {
         wuge_jit_execution_leases_drain_before_invalidation();
         wuge_jit_lease_lives_while_pthread_destructor_is_reachable();
         wuge_guest_signal_callback_uses_generation_dispatch();
+        wuge_pthread_guest_start_uses_generation_dispatch();
         wuge_shadow_fault_reports_guest_pc_and_resumes_shadow();
         wuge_shadow_int3_delivers_sigtrap_and_resumes_after_instruction();
         wuge_shadow_pc_map_reconstructs_expanded_source_offsets();
@@ -3267,6 +3298,7 @@ int main(int argc, char** argv) {
     directed_signals_wake_a_guest_thread_waiting_with_sigwaitinfo();
     guest_signal_handler_runs_on_its_registered_alternate_stack();
     wuge_guest_signal_callback_uses_generation_dispatch();
+    wuge_pthread_guest_start_uses_generation_dispatch();
     guest_syscall_dispatch_wakes_futex_waiters_and_reports_errors();
     guest_futex_requeues_waiters_to_the_target_word();
     guest_resource_queries_report_windows_cpu_time_and_identity();

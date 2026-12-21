@@ -1,4 +1,5 @@
 #include "libc/link.h"
+#include "libc/guest_callback.h"
 #include "libc/tls.h"
 #include "libc/stdlib.h"
 #include "winand/mapped_image.h"
@@ -676,7 +677,8 @@ int dl_iterate_phdr(winand_phdr_callback callback, void* data) {
         dl_phdr_info info{image->base, image->path.c_str(), image->headers.data(),
             static_cast<uint16_t>(image->headers.size()), added, removed,
             image->tls_module, winand_tls_peek(image->tls_module)};
-        if (const int result = callback(&info, sizeof(info), data)) return result;
+        if (const int result = winand_invoke_guest_phdr_callback(
+                callback, &info, sizeof(info), data)) return result;
     }
     return 0;
 }

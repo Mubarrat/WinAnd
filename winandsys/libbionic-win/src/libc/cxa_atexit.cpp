@@ -1,4 +1,5 @@
 #include "export.h"
+#include "libc/guest_callback.h"
 
 #include <algorithm>
 #include <iterator>
@@ -54,7 +55,7 @@ BIONIC_API void __cxa_finalize(void* dso) {
             state.pending.erase(std::prev(match.base()));
         }
         // Claim the entry before invoking guest code, which may re-enter finalization.
-        next.callback(next.argument);
+        (void)winand_invoke_guest_destructor(next.callback, next.argument);
     }
 }
 

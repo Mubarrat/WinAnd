@@ -333,7 +333,7 @@ Developer Tools provides live diagnostics over DAP via stdin/stdout or loopback 
 - [Contributing](CONTRIBUTING.md)
 - [Security reporting](SECURITY.md)
 - [Code of conduct](CODE_OF_CONDUCT.md)
-- [MIT license for original WinAnd code and third-party notices](LICENSE.md)
+- [MIT license for original WinAnd code and third-party notices](LICENSING.md)
 
 ## Contributing and support
 

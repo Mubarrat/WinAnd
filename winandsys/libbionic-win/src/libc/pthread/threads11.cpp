@@ -1,4 +1,5 @@
 #include "libc/threads.h"
+#include "libc/guest_callback.h"
 #include "libc/sched.h"
 
 #include <atomic>
@@ -27,7 +28,7 @@ struct StartContext {
 
 void* BIONIC_CALL run_start(void* argument) {
     auto* context = static_cast<StartContext*>(argument);
-    void* result = context->func(context->arg);
+    void* result = winand_invoke_guest_thread_start(context->func, context->arg);
     {
         std::lock_guard lock(records_mutex);
         // Employment of record update is done by the joining side reading

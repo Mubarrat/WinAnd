@@ -13,6 +13,7 @@
 #include <new>
 
 #include "libc/pthread.h"
+#include "libc/guest_callback.h"
 #include "libc/sched.h"
 #include "libc/stdlib.h"
 #include "libc/tls.h"
@@ -115,7 +116,7 @@ unsigned __stdcall start_thread(void* context) {
     thread_started.notify_all();
     const winand::GuestFsScope tls;
     const winand::GuestGsTranslationScope gs(thread->translated_gs);
-    void* result = thread->start(thread->argument);
+    void* result = winand_invoke_guest_thread_start(thread->start, thread->argument);
     finish_thread(result);
     return 0;
 }
