@@ -2,6 +2,7 @@
 #include "art_vm_startup.h"
 #include "art_guest_paths.h"
 #include "winand/invoke_published_guest_code.h"
+#include "winand/jni_guest_dispatch.h"
 
 #include "encoding.h"
 #include "libc/stdlib.h"
@@ -100,30 +101,30 @@ std::wstring SetHwuiIsolatedProcess(void* env) {
     using CallStaticVoid = void (BIONIC_CALL *)(void*, void*, void*, const void*);
     using DeleteLocalRef = void (BIONIC_CALL *)(void*, void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-    auto* clazz = reinterpret_cast<FindClass>(table[6])(
+    auto* clazz = winand::guest::MakeGuestJniFunction<FindClass>(table, 6)(
         env, "android/graphics/HardwareRenderer");
-    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+    const auto exception_check = winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228);
     if (!clazz || exception_check(env)) {
         const auto detail = TakeJavaException(env);
         return detail.empty()
             ? L"Android HardwareRenderer is unavailable for isolated GPU setup."
             : L"Android HardwareRenderer lookup failed: " + detail + L".";
     }
-    auto* method = reinterpret_cast<GetStaticMethod>(table[113])(
+    auto* method = winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113)(
         env, clazz, "nSetIsolatedProcess", "(Z)V");
     if (!method || exception_check(env)) {
         const auto detail = TakeJavaException(env);
-        reinterpret_cast<DeleteLocalRef>(table[23])(env, clazz);
+        winand::guest::MakeGuestJniFunction<DeleteLocalRef>(table, 23)(env, clazz);
         return detail.empty()
             ? L"Android HardwareRenderer has no nSetIsolatedProcess entry point."
             : L"Android HardwareRenderer isolated-process lookup failed: " + detail + L".";
     }
     JValue argument{};
     argument.value.z = 1;
-    reinterpret_cast<CallStaticVoid>(table[143])(env, clazz, method, &argument);
+    winand::guest::MakeGuestJniFunction<CallStaticVoid>(table, 143)(env, clazz, method, &argument);
     const bool failed = exception_check(env) != 0;
     const auto detail = failed ? TakeJavaException(env) : std::wstring{};
-    reinterpret_cast<DeleteLocalRef>(table[23])(env, clazz);
+    winand::guest::MakeGuestJniFunction<DeleteLocalRef>(table, 23)(env, clazz);
     if (failed) {
         return detail.empty()
             ? L"Android could not configure HWUI for an isolated host display."
@@ -148,27 +149,27 @@ std::wstring TakeJavaException(void* env) {
     using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
     using CallStaticObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-    const auto clear = reinterpret_cast<Clear>(table[17]);
-    const auto delete_ref = reinterpret_cast<DeleteRef>(table[23]);
-    auto* exception = reinterpret_cast<GetException>(table[15])(env);
+    const auto clear = winand::guest::MakeGuestJniFunction<Clear>(table, 17);
+    const auto delete_ref = winand::guest::MakeGuestJniFunction<DeleteRef>(table, 23);
+    auto* exception = winand::guest::MakeGuestJniFunction<GetException>(table, 15)(env);
     clear(env);
     if (!exception) return {};
-    auto* diagnostic_exception = reinterpret_cast<NewLocalRef>(table[25])(env, exception);
+    auto* diagnostic_exception = winand::guest::MakeGuestJniFunction<NewLocalRef>(table, 25)(env, exception);
     clear(env);
 
-    const auto call = reinterpret_cast<CallObject>(table[36]);
-    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
+    const auto call = winand::guest::MakeGuestJniFunction<CallObject>(table, 36);
+    const auto get_method = winand::guest::MakeGuestJniFunction<GetMethod>(table, 33);
     std::wstring detail;
     // Bound the walk in case a throwable has a cyclic cause chain.
     for (unsigned depth = 0; exception && depth < 8; ++depth) {
-        auto* type = reinterpret_cast<GetClass>(table[31])(env, exception);
+        auto* type = winand::guest::MakeGuestJniFunction<GetClass>(table, 31)(env, exception);
         auto* to_string = type ? get_method(env, type, "toString", "()Ljava/lang/String;") : nullptr;
         auto* text = to_string ? call(env, exception, to_string, nullptr) : nullptr;
-        const auto* chars = text ? reinterpret_cast<GetChars>(table[169])(env, text, nullptr) : nullptr;
+        const auto* chars = text ? winand::guest::MakeGuestJniFunction<GetChars>(table, 169)(env, text, nullptr) : nullptr;
         if (chars) {
             if (!detail.empty()) detail += L"; caused by ";
             detail += winand::decode_text(chars);
-            reinterpret_cast<ReleaseChars>(table[170])(env, text, chars);
+            winand::guest::MakeGuestJniFunction<ReleaseChars>(table, 170)(env, text, chars);
         }
         clear(env);
         if (text) delete_ref(env, text);
@@ -182,10 +183,10 @@ std::wstring TakeJavaException(void* env) {
     if (exception) delete_ref(env, exception);
 
     if (diagnostic_exception) {
-        const auto find_class = reinterpret_cast<FindClass>(table[6]);
-        const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
-        const auto call_static_object = reinterpret_cast<CallStaticObject>(table[116]);
-        const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+        const auto find_class = winand::guest::MakeGuestJniFunction<FindClass>(table, 6);
+        const auto get_static_method = winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113);
+        const auto call_static_object = winand::guest::MakeGuestJniFunction<CallStaticObject>(table, 116);
+        const auto exception_check = winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228);
         auto* log_class = find_class(env, "android/util/Log");
         auto* get_stack_trace = log_class
             ? get_static_method(env, log_class, "getStackTraceString",
@@ -196,11 +197,11 @@ std::wstring TakeJavaException(void* env) {
             arguments[0].value.l = diagnostic_exception;
             auto* stack_text = call_static_object(env, log_class, get_stack_trace, arguments);
             if (stack_text && !exception_check(env)) {
-                const auto* chars = reinterpret_cast<GetChars>(table[169])(
+                const auto* chars = winand::guest::MakeGuestJniFunction<GetChars>(table, 169)(
                     env, stack_text, nullptr);
                 if (chars) {
                     const auto stack = winand::decode_text(chars);
-                    reinterpret_cast<ReleaseChars>(table[170])(
+                    winand::guest::MakeGuestJniFunction<ReleaseChars>(table, 170)(
                         env, stack_text, chars);
                     if (!stack.empty()) {
                         if (!detail.empty()) detail.push_back(L'\n');
@@ -226,28 +227,28 @@ std::wstring InitializeApplicationSharedMemory(JavaVmSession& session) {
     using CallStaticVoid = void (BIONIC_CALL *)(void*, void*, void*, const void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
 
-    auto* shared_memory = reinterpret_cast<FindClass>(table[6])(
+    auto* shared_memory = winand::guest::MakeGuestJniFunction<FindClass>(table, 6)(
         env, "com/android/internal/os/ApplicationSharedMemory");
     auto* create = shared_memory
-        ? reinterpret_cast<GetStaticMethod>(table[113])(
+        ? winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113)(
             env, shared_memory, "create",
             "()Lcom/android/internal/os/ApplicationSharedMemory;")
         : nullptr;
-    if (!create || reinterpret_cast<ExceptionCheck>(table[228])(env)) {
+    if (!create || winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228)(env)) {
         const auto detail = TakeJavaException(env);
         return detail.empty() ? L" Android ApplicationSharedMemory initializer is unavailable."
                               : L" Android ApplicationSharedMemory creation failed: " + detail + L".";
     }
 
-    auto* instance = reinterpret_cast<CallStaticObject>(table[116])(
+    auto* instance = winand::guest::MakeGuestJniFunction<CallStaticObject>(table, 116)(
         env, shared_memory, create, nullptr);
-    if (reinterpret_cast<ExceptionCheck>(table[228])(env) || !instance) {
+    if (winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228)(env) || !instance) {
         const auto detail = TakeJavaException(env);
         return detail.empty() ? L" Android ApplicationSharedMemory creation returned null."
                               : L" Android ApplicationSharedMemory creation failed: " + detail + L".";
     }
 
-    auto* set_instance = reinterpret_cast<GetStaticMethod>(table[113])(
+    auto* set_instance = winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113)(
         env, shared_memory, "setInstance",
         "(Lcom/android/internal/os/ApplicationSharedMemory;)V");
     if (!set_instance) {
@@ -257,8 +258,8 @@ std::wstring InitializeApplicationSharedMemory(JavaVmSession& session) {
     }
     JValue arguments[1]{};
     arguments[0].value.l = instance;
-    reinterpret_cast<CallStaticVoid>(table[143])(env, shared_memory, set_instance, arguments);
-    if (reinterpret_cast<ExceptionCheck>(table[228])(env)) {
+    winand::guest::MakeGuestJniFunction<CallStaticVoid>(table, 143)(env, shared_memory, set_instance, arguments);
+    if (winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228)(env)) {
         const auto detail = TakeJavaException(env);
         return detail.empty() ? L" Android ApplicationSharedMemory setup raised a Java exception."
                               : L" Android ApplicationSharedMemory setup failed: " + detail + L".";
@@ -288,31 +289,31 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
     using IsSameObject = unsigned char (BIONIC_CALL *)(void*, void*, void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
     using ExceptionAction = void (BIONIC_CALL *)(void*);
-    const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
-    const auto has_exception = reinterpret_cast<ExceptionCheck>(table[228]);
-    auto* looper = reinterpret_cast<FindClass>(table[6])(env, "android/os/Looper");
+    const auto get_static_method = winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113);
+    const auto has_exception = winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228);
+    auto* looper = winand::guest::MakeGuestJniFunction<FindClass>(table, 6)(env, "android/os/Looper");
     trace_phase("Looper class");
     auto* prepare = looper ? get_static_method(env, looper, "prepareMainLooper", "()V") : nullptr;
-    if (prepare) reinterpret_cast<CallVoid>(table[143])(env, looper, prepare, nullptr);
+    if (prepare) winand::guest::MakeGuestJniFunction<CallVoid>(table, 143)(env, looper, prepare, nullptr);
     trace_phase("prepareMainLooper");
 
     constexpr auto signature = "()Landroid/os/Looper;";
     auto* get_main = prepare && !has_exception(env)
         ? get_static_method(env, looper, "getMainLooper", signature) : nullptr;
     auto* get_current = get_main ? get_static_method(env, looper, "myLooper", signature) : nullptr;
-    const auto call = reinterpret_cast<CallObject>(table[116]);
+    const auto call = winand::guest::MakeGuestJniFunction<CallObject>(table, 116);
     auto* main = get_current ? call(env, looper, get_main, nullptr) : nullptr;
     auto* current = main && !has_exception(env) ? call(env, looper, get_current, nullptr) : nullptr;
     trace_phase("getMainLooper and myLooper");
     if (has_exception(env)) {
-        reinterpret_cast<ExceptionAction>(table[16])(env);
-        reinterpret_cast<ExceptionAction>(table[17])(env);
+        winand::guest::MakeGuestJniFunction<ExceptionAction>(table, 16)(env);
+        winand::guest::MakeGuestJniFunction<ExceptionAction>(table, 17)(env);
         return L" Android main Looper initialization raised a Java exception.";
     }
-    if (!current || !reinterpret_cast<IsSameObject>(table[24])(env, main, current))
+    if (!current || !winand::guest::MakeGuestJniFunction<IsSameObject>(table, 24)(env, main, current))
         return L" Android main Looper is unavailable on the launch thread.";
     auto* looper_class = looper;
-    auto* handler_class = reinterpret_cast<FindClass>(table[6])(env, "android/os/Handler");
+    auto* handler_class = winand::guest::MakeGuestJniFunction<FindClass>(table, 6)(env, "android/os/Handler");
     // A host wake must be deliverable even while a traversal barrier is active.
     auto* create_async = handler_class ? get_static_method(env, handler_class,
         "createAsync", "(Landroid/os/Looper;)Landroid/os/Handler;") : nullptr;
@@ -322,35 +323,35 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
         ? call(env, handler_class, create_async, handler_arguments) : nullptr;
     trace_phase("Handler constructed");
     auto* enqueue = handler_class && handler
-        ? reinterpret_cast<GetMethod>(table[33])(env, handler_class, "sendEmptyMessage", "(I)Z") : nullptr;
-    auto* delayed = enqueue ? reinterpret_cast<GetMethod>(table[33])(
+        ? winand::guest::MakeGuestJniFunction<GetMethod>(table, 33)(env, handler_class, "sendEmptyMessage", "(I)Z") : nullptr;
+    auto* delayed = enqueue ? winand::guest::MakeGuestJniFunction<GetMethod>(table, 33)(
         env, handler_class, "sendEmptyMessageDelayed", "(IJ)Z") : nullptr;
-    auto* pending = delayed ? reinterpret_cast<GetMethod>(table[33])(
+    auto* pending = delayed ? winand::guest::MakeGuestJniFunction<GetMethod>(table, 33)(
         env, handler_class, "hasMessages", "(I)Z") : nullptr;
     auto* dispatch = looper_class
-        ? reinterpret_cast<GetStaticMethod>(table[113])(env, looper_class, "loopOnce",
+        ? winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113)(env, looper_class, "loopOnce",
             "(Landroid/os/Looper;JI)Z") : nullptr;
     auto* threshold = looper_class
-        ? reinterpret_cast<GetStaticMethod>(table[113])(env, looper_class, "getThresholdOverride", "()I") : nullptr;
-    auto* binder_class = reinterpret_cast<FindClass>(table[6])(env, "android/os/Binder");
+        ? winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113)(env, looper_class, "getThresholdOverride", "()I") : nullptr;
+    auto* binder_class = winand::guest::MakeGuestJniFunction<FindClass>(table, 6)(env, "android/os/Binder");
     auto* clear_identity = binder_class
-        ? reinterpret_cast<GetStaticMethod>(table[113])(env, binder_class,
+        ? winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113)(env, binder_class,
             "clearCallingIdentity", "()J") : nullptr;
     if (!handler || !enqueue || !pending || !dispatch || !threshold || !clear_identity || has_exception(env)) {
-        reinterpret_cast<ExceptionAction>(table[17])(env);
+        winand::guest::MakeGuestJniFunction<ExceptionAction>(table, 17)(env);
         return L" Android main Looper cannot be integrated with the Windows message pump.";
     }
     using CallStaticLong = std::int64_t (BIONIC_CALL *)(void*, void*, void*, const void*);
     using CallStaticInt = int (BIONIC_CALL *)(void*, void*, void*, const void*);
-    const auto call_static_long = reinterpret_cast<CallStaticLong>(table[134]);
+    const auto call_static_long = winand::guest::MakeGuestJniFunction<CallStaticLong>(table, 134);
     call_static_long(env, binder_class, clear_identity, nullptr);
     const auto identity = call_static_long(env, binder_class, clear_identity, nullptr);
-    const auto threshold_override = reinterpret_cast<CallStaticInt>(table[131])(
+    const auto threshold_override = winand::guest::MakeGuestJniFunction<CallStaticInt>(table, 131)(
         env, looper_class, threshold, nullptr);
     trace_phase("Looper and Binder setup");
     if (has_exception(env) || !session.SetMainLooperObjects(
             main, handler, looper_class, dispatch, enqueue, identity, threshold_override, delayed, pending)) {
-        reinterpret_cast<ExceptionAction>(table[17])(env);
+        winand::guest::MakeGuestJniFunction<ExceptionAction>(table, 17)(env);
         return L" Android main Looper integration state could not be retained.";
     }
     std::wstring result = L" Android main Looper prepared on the launch thread.";
@@ -358,41 +359,41 @@ std::wstring InitializeMainThread(JavaVmSession& session, bool& system_context_c
         return result + error;
     trace_phase("ApplicationSharedMemory");
     using NewObject = void* (BIONIC_CALL *)(void*, void*, void*, const void*);
-    const auto find_class = reinterpret_cast<FindClass>(table[6]);
-    const auto get_instance_method = reinterpret_cast<GetMethod>(table[33]);
+    const auto find_class = winand::guest::MakeGuestJniFunction<FindClass>(table, 6);
+    const auto get_instance_method = winand::guest::MakeGuestJniFunction<GetMethod>(table, 33);
     auto* activity_thread = find_class(env, "android/app/ActivityThread");
     trace_phase("ActivityThread class lookup");
     auto* constructor = activity_thread ? get_instance_method(env, activity_thread, "<init>", "()V") : nullptr;
     trace_phase("ActivityThread constructor lookup");
     auto* instance = constructor
-        ? reinterpret_cast<NewObject>(table[30])(env, activity_thread, constructor, nullptr) : nullptr;
+        ? winand::guest::MakeGuestJniFunction<NewObject>(table, 30)(env, activity_thread, constructor, nullptr) : nullptr;
     trace_phase("ActivityThread constructed");
     if (has_exception(env)) {
-        reinterpret_cast<ExceptionAction>(table[16])(env);
-        reinterpret_cast<ExceptionAction>(table[17])(env);
+        winand::guest::MakeGuestJniFunction<ExceptionAction>(table, 16)(env);
+        winand::guest::MakeGuestJniFunction<ExceptionAction>(table, 17)(env);
         return result + L" ActivityThread construction raised a Java exception.";
     }
     if (!instance) return result + L" ActivityThread construction failed.";
     using GetStaticField = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
     using SetStaticObject = void (BIONIC_CALL *)(void*, void*, void*, void*);
-    auto* current_thread_field = reinterpret_cast<GetStaticField>(table[144])(
+    auto* current_thread_field = winand::guest::MakeGuestJniFunction<GetStaticField>(table, 144)(
         env, activity_thread, "sCurrentActivityThread", "Landroid/app/ActivityThread;");
     trace_phase("ActivityThread current-thread field lookup");
     if (!current_thread_field || has_exception(env)) {
-        if (has_exception(env)) reinterpret_cast<ExceptionAction>(table[17])(env);
+        if (has_exception(env)) winand::guest::MakeGuestJniFunction<ExceptionAction>(table, 17)(env);
         return result + L" ActivityThread current-thread field is unavailable.";
     }
-    reinterpret_cast<SetStaticObject>(table[154])(env, activity_thread, current_thread_field, instance);
+    winand::guest::MakeGuestJniFunction<SetStaticObject>(table, 154)(env, activity_thread, current_thread_field, instance);
     trace_phase("ActivityThread current-thread registration");
     if (has_exception(env)) {
-        reinterpret_cast<ExceptionAction>(table[17])(env);
+        winand::guest::MakeGuestJniFunction<ExceptionAction>(table, 17)(env);
         return result + L" ActivityThread current-thread registration failed.";
     }
     result += L" ActivityThread constructed.";
     auto* get_context = get_instance_method(env, activity_thread, "getSystemContext", "()Landroid/app/ContextImpl;");
     trace_phase("system ContextImpl method lookup");
     auto* context = get_context
-        ? reinterpret_cast<CallObject>(table[36])(env, instance, get_context, nullptr) : nullptr;
+        ? winand::guest::MakeGuestJniFunction<CallObject>(table, 36)(env, instance, get_context, nullptr) : nullptr;
     trace_phase("system ContextImpl lookup");
     if (has_exception(env)) {
         const auto detail = TakeJavaException(env);
@@ -448,18 +449,18 @@ std::wstring InitializeSystemTypefaces(void* env) {
     using CallStaticVoid = void (BIONIC_CALL *)(void*, void*, void*, const void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
 
-    auto* typeface = reinterpret_cast<FindClass>(table[6])(env, "android/graphics/Typeface");
+    auto* typeface = winand::guest::MakeGuestJniFunction<FindClass>(table, 6)(env, "android/graphics/Typeface");
     auto* initialize = typeface
-        ? reinterpret_cast<GetStaticMethod>(table[113])(
+        ? winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113)(
             env, typeface, "loadPreinstalledSystemFontMap", "()V")
         : nullptr;
-    if (!initialize || reinterpret_cast<ExceptionCheck>(table[228])(env)) {
+    if (!initialize || winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228)(env)) {
         const auto detail = TakeJavaException(env);
         return detail.empty() ? L" Android system Typeface initializer is unavailable."
                               : L" Android system Typeface initialization failed: " + detail + L".";
     }
-    reinterpret_cast<CallStaticVoid>(table[143])(env, typeface, initialize, nullptr);
-    if (reinterpret_cast<ExceptionCheck>(table[228])(env)) {
+    winand::guest::MakeGuestJniFunction<CallStaticVoid>(table, 143)(env, typeface, initialize, nullptr);
+    if (winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228)(env)) {
         const auto detail = TakeJavaException(env);
         return detail.empty() ? L" Android system Typeface initialization raised a Java exception."
                               : L" Android system Typeface initialization failed: " + detail + L".";
@@ -481,10 +482,10 @@ std::wstring InitializeSystemTypefacesOnAttachedThread(JavaVmSession& session) {
     constexpr int jni_version_1_6 = 0x00010006;
     constexpr int jni_e_detached = -2;
     void* env = nullptr;
-    const int env_status = reinterpret_cast<GetEnv>(vm_table[6])(vm, &env, jni_version_1_6);
+    const int env_status = winand::guest::MakeGuestJniFunction<GetEnv>(vm_table, 6)(vm, &env, jni_version_1_6);
     bool attached_here = false;
     if (env_status == jni_e_detached) {
-        const int attach_status = reinterpret_cast<AttachCurrentThread>(vm_table[4])(
+        const int attach_status = winand::guest::MakeGuestJniFunction<AttachCurrentThread>(vm_table, 4)(
             vm, &env, nullptr);
         if (attach_status != 0 || !env)
             return L"Android Typeface worker could not attach to the JavaVM.";
@@ -494,7 +495,7 @@ std::wstring InitializeSystemTypefacesOnAttachedThread(JavaVmSession& session) {
     }
     std::wstring result;
     try {
-        result = InitializeSystemTypefaces(env);
+            result = InitializeSystemTypefaces(env);
     } catch (const std::exception& failure) {
         result = L"Android Typeface initialization failed: " +
             winand::decode_text(failure.what()) + L".";
@@ -502,7 +503,7 @@ std::wstring InitializeSystemTypefacesOnAttachedThread(JavaVmSession& session) {
         result = L"Android Typeface initialization failed.";
     }
     if (attached_here &&
-        reinterpret_cast<DetachCurrentThread>(vm_table[5])(vm) != 0)
+        winand::guest::MakeGuestJniFunction<DetachCurrentThread>(vm_table, 5)(vm) != 0)
         return L"Android Typeface worker could not detach from the JavaVM.";
     return result;
 }
@@ -544,24 +545,28 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
     using ExceptionClear = void (BIONIC_CALL *)(void*);
-    const auto find_class = reinterpret_cast<FindClass>(table[6]);
-    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
-    const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
-    const auto new_object = reinterpret_cast<NewObjectA>(table[30]);
-    const auto call_object = reinterpret_cast<CallObjectA>(table[36]);
-    const auto call_static_object = reinterpret_cast<CallStaticObjectA>(table[116]);
-    const auto call_static_boolean = reinterpret_cast<CallStaticBoolean>(table[119]);
-    const auto call_static_void = reinterpret_cast<CallStaticVoid>(table[143]);
-    const auto new_string = reinterpret_cast<NewString>(table[163]);
-    const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
-    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
-    const auto exception_clear = reinterpret_cast<ExceptionClear>(table[17]);
+    const auto find_class = winand::guest::MakeGuestJniFunction<FindClass>(table, 6);
+    const auto get_method = winand::guest::MakeGuestJniFunction<GetMethod>(table, 33);
+    const auto get_static_method = winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113);
+    const auto new_object = winand::guest::MakeGuestJniFunction<NewObjectA>(table, 30);
+    const auto call_object = winand::guest::MakeGuestJniFunction<CallObjectA>(table, 36);
+    const auto call_static_object = winand::guest::MakeGuestJniFunction<CallStaticObjectA>(table, 116);
+    const auto call_static_boolean = winand::guest::MakeGuestJniFunction<CallStaticBoolean>(table, 119);
+    const auto call_static_void = winand::guest::MakeGuestJniFunction<CallStaticVoid>(table, 143);
+    const auto new_string = winand::guest::MakeGuestJniFunction<NewString>(table, 163);
+    const auto delete_local = winand::guest::MakeGuestJniFunction<DeleteLocal>(table, 23);
+    const auto exception_check = winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228);
+    const auto exception_clear = winand::guest::MakeGuestJniFunction<ExceptionClear>(table, 17);
     struct LocalReferences {
         void* env;
-        DeleteLocal destroy;
+        winand::guest::GuestJniFunction<DeleteLocal> destroy;
         std::vector<void*> references;
         ~LocalReferences() {
-            for (auto* reference : references) if (reference) destroy(env, reference);
+            try {
+                    for (auto* reference : references)
+                        if (reference) destroy(env, reference);
+            } catch (...) {
+            }
         }
         void* Keep(void* reference) {
             if (reference) references.push_back(reference);
@@ -670,7 +675,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
         return L" Instrumentation.basicInit(ActivityThread) is unavailable.";
     JValue instrumentation_init_arguments[1]{};
     instrumentation_init_arguments[0].value.l = session.activity_thread();
-    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+    winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table, 63)(
         env, instrumentation, initialize_instrumentation, instrumentation_init_arguments);
     if (auto error = failed(L"Initializing Instrumentation"); !error.empty()) return error;
 
@@ -681,9 +686,9 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     if (auto error = failed(L"Creating ApplicationInfo"); !error.empty()) return error;
     if (!app_info) return L" ApplicationInfo construction failed.";
 
-    const auto set_object_field = reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, void*)>(table[104]);
-    const auto get_field = reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(table[94]);
-    const auto set_int_field = reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, int)>(table[109]);
+    const auto set_object_field = winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, void*)>(table, 104);
+    const auto get_field = winand::guest::MakeGuestJniFunction<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(table, 94);
+    const auto set_int_field = winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, int)>(table, 109);
     const auto set_string_field = [&](void* object, void* type, const char* field,
                                       std::wstring_view value) {
         auto* field_id = get_field(env, type, field, "Ljava/lang/String;");
@@ -726,12 +731,12 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
         using NewObjectArray = void* (BIONIC_CALL *)(void*, int, void*, void*);
         using SetObjectArray = void (BIONIC_CALL *)(void*, void*, int, void*);
         const int count = static_cast<int>(app.apk_files.size() - 1);
-        auto* splits = refs.Keep(reinterpret_cast<NewObjectArray>(table[172])(env, count, string_class, nullptr));
+        auto* splits = refs.Keep(winand::guest::MakeGuestJniFunction<NewObjectArray>(table, 172)(env, count, string_class, nullptr));
         for (int index = 0; splits && index < count; ++index) {
             const auto path = GuestPath(app.apk_files[static_cast<size_t>(index) + 1]);
             auto* split_path = make_string(path);
             if (!split_path) break;
-            reinterpret_cast<SetObjectArray>(table[174])(env, splits, index, split_path);
+            winand::guest::MakeGuestJniFunction<SetObjectArray>(table, 174)(env, splits, index, split_path);
         }
         auto* split_field = get_field(env, app_info_class, "splitSourceDirs", "[Ljava/lang/String;");
         if (!split_field || !splits || exception_check(env)) {
@@ -746,10 +751,10 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     using GetStaticField = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
     using GetStaticObject = void* (BIONIC_CALL *)(void*, void*, void*);
     auto* compatibility_field_id = compatibility_class
-        ? reinterpret_cast<GetStaticField>(table[144])(env, compatibility_class,
+        ? winand::guest::MakeGuestJniFunction<GetStaticField>(table, 144)(env, compatibility_class,
             "DEFAULT_COMPATIBILITY_INFO", "Landroid/content/res/CompatibilityInfo;") : nullptr;
     auto* compatibility_field = compatibility_field_id
-        ? reinterpret_cast<GetStaticObject>(table[145])(env, compatibility_class, compatibility_field_id) : nullptr;
+        ? winand::guest::MakeGuestJniFunction<GetStaticObject>(table, 145)(env, compatibility_class, compatibility_field_id) : nullptr;
     if (auto error = failed(L"Reading default compatibility settings"); !error.empty()) return error;
     if (!compatibility_field) return L" Android compatibility settings are unavailable.";
 
@@ -779,7 +784,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     auto* app_factory_field = get_field(env, loaded_apk_class, "mAppComponentFactory",
                                         "Landroid/app/AppComponentFactory;");
     auto* app_factory = app_factory_field
-        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, void*)>(table[95])(
+        ? winand::guest::MakeGuestJniFunction<void* (BIONIC_CALL *)(void*, void*, void*)>(table, 95)(
               env, loaded_apk, app_factory_field)
         : nullptr;
     if (!app_factory || exception_check(env)) {
@@ -857,7 +862,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     auto* add_application = get_method(env, activity_thread_class, "addApplication", "(Landroid/app/Application;)V");
     if (add_application) {
         single_argument[0].value.l = application;
-        reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+        winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table, 63)(
             env, session.activity_thread(), add_application, single_argument);
     }
     if (auto error = failed(L"Registering the Android Application"); !error.empty()) return error;
@@ -869,8 +874,8 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     if (!app.startup_initializers.empty()) {
         using CallIntA = int (BIONIC_CALL *)(void*, void*, void*, const void*);
         using IsSameObject = unsigned char (BIONIC_CALL *)(void*, void*, void*);
-        const auto call_int = reinterpret_cast<CallIntA>(table[51]);
-        const auto is_same_object = reinterpret_cast<IsSameObject>(table[24]);
+        const auto call_int = winand::guest::MakeGuestJniFunction<CallIntA>(table, 51);
+        const auto is_same_object = winand::guest::MakeGuestJniFunction<IsSameObject>(table, 24);
         auto* class_class = refs.Keep(find_class(env, "java/lang/Class"));
         auto* list_class = refs.Keep(find_class(env, "java/util/List"));
         if (auto error = failed(L"Finding AndroidX Startup reflection types"); !error.empty())
@@ -885,8 +890,8 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
             ? get_method(env, string_class, "length", "()I") : nullptr;
         using GetStringChars = const std::uint16_t* (BIONIC_CALL *)(void*, void*, unsigned char*);
         using ReleaseStringChars = void (BIONIC_CALL *)(void*, void*, const std::uint16_t*);
-        const auto get_string_chars = reinterpret_cast<GetStringChars>(table[165]);
-        const auto release_string_chars = reinterpret_cast<ReleaseStringChars>(table[166]);
+        const auto get_string_chars = winand::guest::MakeGuestJniFunction<GetStringChars>(table, 165);
+        const auto release_string_chars = winand::guest::MakeGuestJniFunction<ReleaseStringChars>(table, 166);
         if (!class_get_name || !list_size || !list_get || !string_length || exception_check(env)) {
             const auto detail = failed(L"Resolving AndroidX Startup reflection methods");
             return detail.empty() ? L" AndroidX Startup reflection methods are unavailable." : detail;
@@ -1034,7 +1039,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
         "(Landroid/app/Application;)V");
     if (!application_on_create) return L" Instrumentation.callApplicationOnCreate is unavailable.";
     single_argument[0].value.l = application;
-    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+    winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table, 63)(
         env, instrumentation, application_on_create, single_argument);
     if (auto error = failed(L"Running Application.onCreate"); !error.empty()) return error;
     log_phase("Application.onCreate");
@@ -1110,7 +1115,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     attach_arguments[7].value.l = activity_info;
     attach_arguments[8].value.l = activity_info_title;
     attach_arguments[12].value.l = configuration;
-    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+    winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table, 63)(
         env, activity, attach_activity, attach_arguments);
     if (auto error = failed(L"Attaching the launcher Activity"); !error.empty()) return error;
 
@@ -1126,8 +1131,8 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     }
     using GetObjectField = void* (BIONIC_CALL *)(void*, void*, void*);
     using IsSameObject = unsigned char (BIONIC_CALL *)(void*, void*, void*);
-    const auto get_object_field = reinterpret_cast<GetObjectField>(table[95]);
-    const auto is_same_object = reinterpret_cast<IsSameObject>(table[24]);
+    const auto get_object_field = winand::guest::MakeGuestJniFunction<GetObjectField>(table, 95);
+    const auto is_same_object = winand::guest::MakeGuestJniFunction<IsSameObject>(table, 24);
     auto* attached_instrumentation = get_object_field(
         env, activity, activity_instrumentation_field);
     if (exception_check(env)) {
@@ -1148,7 +1153,7 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     if (set_theme) {
         JValue theme_argument[1]{};
         theme_argument[0].value.i = static_cast<int>(app.activity_theme ? app.activity_theme : app.application_theme);
-        reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+        winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table, 63)(
             env, activity, set_theme, theme_argument);
     }
     auto* call_create = get_method(env, instrumentation_class, "callActivityOnCreate",
@@ -1159,15 +1164,15 @@ std::wstring LoadLauncherClass(JavaVmSession& session, const AppStartup& app, bo
     JValue lifecycle_arguments[2]{};
     lifecycle_arguments[0].value.l = activity;
     log_phase("Activity construction and attachment");
-    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+    winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table, 63)(
         env, instrumentation, call_create, lifecycle_arguments);
     if (auto error = failed(L"Running Activity.onCreate"); !error.empty()) return error;
     log_phase("Activity.onCreate");
     single_argument[0].value.l = activity;
-    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+    winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table, 63)(
         env, instrumentation, call_start, single_argument);
     if (auto error = failed(L"Running Activity.onStart"); !error.empty()) return error;
-    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+    winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table, 63)(
         env, instrumentation, call_resume, single_argument);
     if (auto error = failed(L"Running Activity.onResume"); !error.empty()) return error;
     log_phase("Activity.onStart and onResume");
@@ -1218,10 +1223,10 @@ bool JavaVmSession::DisableDexClassLoaderReporter(std::wstring& error) const {
     using GetStaticMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
     using CallStaticVoid = void (BIONIC_CALL *)(void*, void*, void*, const void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-    const auto find_class = reinterpret_cast<FindClass>(table[6]);
-    const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
-    const auto call_static_void = reinterpret_cast<CallStaticVoid>(table[143]);
-    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+    const auto find_class = winand::guest::MakeGuestJniFunction<FindClass>(table, 6);
+    const auto get_static_method = winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113);
+    const auto call_static_void = winand::guest::MakeGuestJniFunction<CallStaticVoid>(table, 143);
+    const auto exception_check = winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228);
     auto* loader = find_class(env_, "dalvik/system/BaseDexClassLoader");
     if (exception_check(env_)) {
         const auto detail = TakeJavaException(env_);
@@ -1275,14 +1280,14 @@ bool JavaVmSession::BindProcess(void* app_info, void* loaded_apk,
     using SetObjectField = void (BIONIC_CALL *)(void*, void*, void*, void*);
     using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-    const auto find_class = reinterpret_cast<FindClass>(table[6]);
-    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
-    const auto get_field = reinterpret_cast<GetField>(table[94]);
-    const auto new_object = reinterpret_cast<NewObject>(table[30]);
-    const auto new_string = reinterpret_cast<NewString>(table[163]);
-    const auto set_object_field = reinterpret_cast<SetObjectField>(table[104]);
-    const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
-    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+    const auto find_class = winand::guest::MakeGuestJniFunction<FindClass>(table, 6);
+    const auto get_method = winand::guest::MakeGuestJniFunction<GetMethod>(table, 33);
+    const auto get_field = winand::guest::MakeGuestJniFunction<GetField>(table, 94);
+    const auto new_object = winand::guest::MakeGuestJniFunction<NewObject>(table, 30);
+    const auto new_string = winand::guest::MakeGuestJniFunction<NewString>(table, 163);
+    const auto set_object_field = winand::guest::MakeGuestJniFunction<SetObjectField>(table, 104);
+    const auto delete_local = winand::guest::MakeGuestJniFunction<DeleteLocal>(table, 23);
+    const auto exception_check = winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228);
 
     auto* thread_type = find_class(env_, "android/app/ActivityThread");
     auto* bind_type = thread_type && !exception_check(env_)
@@ -1338,13 +1343,13 @@ bool JavaVmSession::BindApplication(void* loaded_apk, void* app_context,
     using CallVoid = void (BIONIC_CALL *)(void*, void*, void*, const JValue*);
     using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-    const auto get_object_class = reinterpret_cast<GetObjectClass>(table[31]);
-    const auto get_field = reinterpret_cast<GetField>(table[94]);
-    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
-    const auto set_object_field = reinterpret_cast<SetObjectField>(table[104]);
-    const auto call_void = reinterpret_cast<CallVoid>(table[63]);
-    const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
-    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+    const auto get_object_class = winand::guest::MakeGuestJniFunction<GetObjectClass>(table, 31);
+    const auto get_field = winand::guest::MakeGuestJniFunction<GetField>(table, 94);
+    const auto get_method = winand::guest::MakeGuestJniFunction<GetMethod>(table, 33);
+    const auto set_object_field = winand::guest::MakeGuestJniFunction<SetObjectField>(table, 104);
+    const auto call_void = winand::guest::MakeGuestJniFunction<CallVoid>(table, 63);
+    const auto delete_local = winand::guest::MakeGuestJniFunction<DeleteLocal>(table, 23);
+    const auto exception_check = winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228);
     auto* context_type = get_object_class(env_, app_context);
     auto* loaded_apk_type = context_type && !exception_check(env_)
         ? get_object_class(env_, loaded_apk) : nullptr;
@@ -1392,11 +1397,11 @@ bool JavaVmSession::SetLoadedApkClassLoaders(void* loaded_apk, void* default_loa
     using SetObjectField = void (BIONIC_CALL *)(void*, void*, void*, void*);
     using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-    const auto get_object_class = reinterpret_cast<GetObjectClass>(table[31]);
-    const auto get_field = reinterpret_cast<GetField>(table[94]);
-    const auto set_object_field = reinterpret_cast<SetObjectField>(table[104]);
-    const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
-    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+    const auto get_object_class = winand::guest::MakeGuestJniFunction<GetObjectClass>(table, 31);
+    const auto get_field = winand::guest::MakeGuestJniFunction<GetField>(table, 94);
+    const auto set_object_field = winand::guest::MakeGuestJniFunction<SetObjectField>(table, 104);
+    const auto delete_local = winand::guest::MakeGuestJniFunction<DeleteLocal>(table, 23);
+    const auto exception_check = winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228);
     auto* type = get_object_class(env_, loaded_apk);
     if (!type || exception_check(env_)) {
         const auto detail = TakeJavaException(env_);
@@ -1431,16 +1436,23 @@ bool JavaVmSession::SetLoadedApkClassLoaders(void* loaded_apk, void* default_loa
 
 void* JavaVmSession::NewGlobalReference(void* local_reference) const noexcept {
     if (!env_ || !local_reference) return nullptr;
-    const auto* table = *static_cast<void***>(env_);
-    using NewGlobal = void* (BIONIC_CALL *)(void*, void*);
-    return reinterpret_cast<NewGlobal>(table[21])(env_, local_reference);
+    try {
+            const auto* table = *static_cast<void***>(env_);
+            using NewGlobal = void* (BIONIC_CALL *)(void*, void*);
+            return winand::guest::MakeGuestJniFunction<NewGlobal>(table, 21)(env_, local_reference);
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 void JavaVmSession::DeleteGlobalReference(void* global_reference) const noexcept {
     if (!env_ || !global_reference) return;
-    const auto* table = *static_cast<void***>(env_);
-    using DeleteGlobal = void (BIONIC_CALL *)(void*, void*);
-    reinterpret_cast<DeleteGlobal>(table[22])(env_, global_reference);
+    try {
+            const auto* table = *static_cast<void***>(env_);
+            using DeleteGlobal = void (BIONIC_CALL *)(void*, void*);
+            winand::guest::MakeGuestJniFunction<DeleteGlobal>(table, 22)(env_, global_reference);
+    } catch (...) {
+    }
 }
 
 void JavaVmSession::SetActivityObjects(void* activity_thread, void* system_context) noexcept {
@@ -1466,15 +1478,18 @@ bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view c
     const auto* table = *static_cast<void***>(env_);
     using PushLocalFrame = int (BIONIC_CALL *)(void*, int);
     using PopLocalFrame = void* (BIONIC_CALL *)(void*, void*);
-    if (reinterpret_cast<PushLocalFrame>(table[19])(env_, 64) != 0) {
+    if (winand::guest::MakeGuestJniFunction<PushLocalFrame>(table, 19)(env_, 64) != 0) {
         error = L"ART could not allocate local references for the Activity launch.";
         return false;
     }
     struct LocalFrame final {
         void* env;
         ~LocalFrame() {
-            const auto* functions = *static_cast<void***>(env);
-            reinterpret_cast<PopLocalFrame>(functions[20])(env, nullptr);
+            try {
+                    const auto* functions = *static_cast<void***>(env);
+                    winand::guest::MakeGuestJniFunction<PopLocalFrame>(functions, 20)(env, nullptr);
+            } catch (...) {
+            }
         }
     } frame{env_};
 
@@ -1491,18 +1506,18 @@ bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view c
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
     using NewGlobal = void* (BIONIC_CALL *)(void*, void*);
     using DeleteGlobal = void (BIONIC_CALL *)(void*, void*);
-    const auto find_class = reinterpret_cast<FindClass>(table[6]);
-    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
-    const auto get_field = reinterpret_cast<GetField>(table[94]);
-    const auto get_object_field = reinterpret_cast<GetObjectField>(table[95]);
-    const auto get_int_field = reinterpret_cast<GetIntField>(table[100]);
-    const auto set_object_field = reinterpret_cast<SetObjectField>(table[104]);
-    const auto new_string = reinterpret_cast<NewString>(table[163]);
-    const auto new_object = reinterpret_cast<NewObject>(table[30]);
-    const auto call_object = reinterpret_cast<CallObject>(table[36]);
-    const auto call_void = reinterpret_cast<CallVoid>(table[63]);
-    const auto has_exception = reinterpret_cast<ExceptionCheck>(table[228]);
-    const auto delete_global = reinterpret_cast<DeleteGlobal>(table[22]);
+    const auto find_class = winand::guest::MakeGuestJniFunction<FindClass>(table, 6);
+    const auto get_method = winand::guest::MakeGuestJniFunction<GetMethod>(table, 33);
+    const auto get_field = winand::guest::MakeGuestJniFunction<GetField>(table, 94);
+    const auto get_object_field = winand::guest::MakeGuestJniFunction<GetObjectField>(table, 95);
+    const auto get_int_field = winand::guest::MakeGuestJniFunction<GetIntField>(table, 100);
+    const auto set_object_field = winand::guest::MakeGuestJniFunction<SetObjectField>(table, 104);
+    const auto new_string = winand::guest::MakeGuestJniFunction<NewString>(table, 163);
+    const auto new_object = winand::guest::MakeGuestJniFunction<NewObject>(table, 30);
+    const auto call_object = winand::guest::MakeGuestJniFunction<CallObject>(table, 36);
+    const auto call_void = winand::guest::MakeGuestJniFunction<CallVoid>(table, 63);
+    const auto has_exception = winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228);
+    const auto delete_global = winand::guest::MakeGuestJniFunction<DeleteGlobal>(table, 22);
     const auto make_string = [&](std::wstring_view text) -> void* {
         return new_string(env_, reinterpret_cast<const uint16_t*>(text.data()),
                           static_cast<int>(text.size()));
@@ -1606,7 +1621,7 @@ bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view c
     const int application_theme = get_int_field(env_, old_application_info,
                                                 application_theme_field);
     const int theme = application_theme ? application_theme : previous_activity_theme;
-    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, int)>(table[109])(
+    winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, int)>(table, 109)(
         env_, activity_info, theme_field, theme);
     if (failed(L"Configuring the target Activity theme")) return false;
 
@@ -1647,7 +1662,7 @@ bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view c
     attach_args[7].value.l = activity_info;
     attach_args[8].value.l = title;
     attach_args[12].value.l = configuration;
-    reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+    winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table, 63)(
         env_, activity, attach, attach_args);
     if (failed(L"Attaching the requested Activity")) return false;
 
@@ -1655,7 +1670,7 @@ bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view c
     if (set_theme) {
         JValue theme_args[1]{};
         theme_args[0].value.i = theme;
-        reinterpret_cast<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table[63])(
+        winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*, void*, void*, const void*)>(table, 63)(
             env_, activity, set_theme, theme_args);
     }
     auto* instrumentation_type = find_class(env_, "android/app/Instrumentation");
@@ -1709,7 +1724,7 @@ bool JavaVmSession::StartActivity(std::wstring_view package, std::wstring_view c
     call_void(env_, instrumentation, resume, lifecycle_args);
     if (failed(L"Running the requested Activity onResume")) return false;
 
-    auto* retained = reinterpret_cast<NewGlobal>(table[21])(env_, activity);
+    auto* retained = winand::guest::MakeGuestJniFunction<NewGlobal>(table, 21)(env_, activity);
     if (!retained) {
         if (failed(L"Retaining the new Activity")) return false;
         error = L"ART could not retain the requested Activity.";
@@ -1769,11 +1784,11 @@ bool JavaVmSession::PumpMainLooper(std::wstring& error) const {
     // Keep at most one delayed wake queued so idle animations get another frame
     // without adding one message per input sample. Immediate wakes use what=0.
     if (delayed_message_ && has_message_) {
-        const auto invoke = reinterpret_cast<CallStaticBoolean>(table[39]);
+        const auto invoke = winand::guest::MakeGuestJniFunction<CallStaticBoolean>(table, 39);
         JValue wake[2]{};
         wake[0].value.i = 1;
         wake[1].value.j = 16;
-        const auto raised = reinterpret_cast<ExceptionCheck>(table[228]);
+        const auto raised = winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228);
         const bool queued = invoke(env_, main_handler_, has_message_, wake) ||
             (!raised(env_) && invoke(env_, main_handler_, delayed_message_, wake));
         if (!queued || raised(env_)) {
@@ -1781,9 +1796,9 @@ bool JavaVmSession::PumpMainLooper(std::wstring& error) const {
             return false;
         }
     }
-    const bool keep_running = reinterpret_cast<CallStaticBoolean>(table[119])(
+    const bool keep_running = winand::guest::MakeGuestJniFunction<CallStaticBoolean>(table, 119)(
         env_, looper_class_, loop_once_, loop_arguments) != 0;
-    if (reinterpret_cast<ExceptionCheck>(table[228])(env_)) {
+    if (winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228)(env_)) {
         const auto detail = TakeJavaException(env_);
         error = detail.empty() ? L"Android main-Looper dispatch raised a Java exception." : detail;
         return false;
@@ -1803,7 +1818,7 @@ bool JavaVmSession::CancelHostTraversals(std::wstring& error) const {
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
     // Manual measure/layout/draw replaces traversal. Let ViewRootImpl cancel
     // its own callback and queue barrier together before dispatching messages.
-    if (reinterpret_cast<ExceptionCheck>(table[228])(env_)) {
+    if (winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228)(env_)) {
         error = TakeJavaException(env_);
         return false;
     }
@@ -1813,16 +1828,16 @@ bool JavaVmSession::CancelHostTraversals(std::wstring& error) const {
         using Method = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
         using Invoke = void (BIONIC_CALL *)(void*, void*, void*, const void*);
         using Delete = void (BIONIC_CALL *)(void*, void*);
-        const auto release = reinterpret_cast<Delete>(table[23]);
-        auto* type = reinterpret_cast<ClassOf>(table[31])(env_, roots.front());
-        auto* cancel = type ? reinterpret_cast<Method>(table[33])(
+        const auto release = winand::guest::MakeGuestJniFunction<Delete>(table, 23);
+        auto* type = winand::guest::MakeGuestJniFunction<ClassOf>(table, 31)(env_, roots.front());
+        auto* cancel = type ? winand::guest::MakeGuestJniFunction<Method>(table, 33)(
             env_, type, "unscheduleTraversals", "()V") : nullptr;
         if (type) release(env_, type);
         for (auto* root : roots) {
             if (cancel && error.empty())
-                reinterpret_cast<Invoke>(table[63])(env_, root, cancel, nullptr);
+                winand::guest::MakeGuestJniFunction<Invoke>(table, 63)(env_, root, cancel, nullptr);
             release(env_, root);
-            if (reinterpret_cast<ExceptionCheck>(table[228])(env_))
+            if (winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228)(env_))
                 error = TakeJavaException(env_);
         }
         if (!cancel || !error.empty()) return false;
@@ -1839,29 +1854,29 @@ bool JavaVmSession::RunScheduledFrame(std::wstring& error) const {
     using Invoke = void (BIONIC_CALL *)(void*, void*, void*, const void*);
     using Delete = void (BIONIC_CALL *)(void*, void*);
     using Check = unsigned char (BIONIC_CALL *)(void*);
-    const auto find = reinterpret_cast<Find>(table[6]);
-    const auto method = reinterpret_cast<Lookup>(table[33]);
-    const auto static_method = reinterpret_cast<Lookup>(table[113]);
+    const auto find = winand::guest::MakeGuestJniFunction<Find>(table, 6);
+    const auto method = winand::guest::MakeGuestJniFunction<Lookup>(table, 33);
+    const auto static_method = winand::guest::MakeGuestJniFunction<Lookup>(table, 113);
     auto* type = find(env_, "android/view/Choreographer");
     auto* instance = type ? static_method(env_, type, "getInstance", "()Landroid/view/Choreographer;") : nullptr;
-    auto* choreographer = instance ? reinterpret_cast<Object>(table[116])(env_, type, instance, nullptr) : nullptr;
+    auto* choreographer = instance ? winand::guest::MakeGuestJniFunction<Object>(table, 116)(env_, type, instance, nullptr) : nullptr;
     auto* frame = choreographer ? method(env_, type, "doFrame",
         "(JILandroid/view/DisplayEventReceiver$VsyncEventData;)V") : nullptr;
     auto* data_type = frame ? find(env_, "android/view/DisplayEventReceiver$VsyncEventData") : nullptr;
     auto* init = data_type ? method(env_, data_type, "<init>", "()V") : nullptr;
-    auto* data = init ? reinterpret_cast<Object>(table[30])(env_, data_type, init, nullptr) : nullptr;
+    auto* data = init ? winand::guest::MakeGuestJniFunction<Object>(table, 30)(env_, data_type, init, nullptr) : nullptr;
     auto* system = data ? find(env_, "java/lang/System") : nullptr;
     auto* clock = system ? static_method(env_, system, "nanoTime", "()J") : nullptr;
     if (clock) {
         JValue args[3]{};
-        args[0].value.j = reinterpret_cast<Clock>(table[134])(env_, system, clock, nullptr);
+        args[0].value.j = winand::guest::MakeGuestJniFunction<Clock>(table, 134)(env_, system, clock, nullptr);
         args[2].value.l = data;
-        if (!reinterpret_cast<Check>(table[228])(env_))
-            reinterpret_cast<Invoke>(table[63])(env_, choreographer, frame, args);
+        if (!winand::guest::MakeGuestJniFunction<Check>(table, 228)(env_))
+            winand::guest::MakeGuestJniFunction<Invoke>(table, 63)(env_, choreographer, frame, args);
     }
     for (auto* ref : {system, data, data_type, choreographer, type})
-        if (ref) reinterpret_cast<Delete>(table[23])(env_, ref);
-    if (reinterpret_cast<Check>(table[228])(env_)) {
+        if (ref) winand::guest::MakeGuestJniFunction<Delete>(table, 23)(env_, ref);
+    if (winand::guest::MakeGuestJniFunction<Check>(table, 228)(env_)) {
         error = TakeJavaException(env_);
         return false;
     }
@@ -1884,18 +1899,18 @@ bool JavaVmSession::RealViewRoots(std::vector<void*>& roots) const {
     using CallInt = int (BIONIC_CALL *)(void*, void*, void*, const void*);
     using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-    const auto find_class = reinterpret_cast<FindClass>(table[6]);
-    const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
-    const auto call_static_object = reinterpret_cast<CallStaticObject>(table[116]);
-    const auto get_object_class = reinterpret_cast<GetObjectClass>(table[31]);
-    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
-    const auto get_field = reinterpret_cast<GetField>(table[94]);
-    const auto get_object_field = reinterpret_cast<GetObjectField>(table[95]);
-    const auto call_object = reinterpret_cast<CallObject>(table[36]);
-    const auto call_int = reinterpret_cast<CallInt>(table[51]);
-    const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
-    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
-    const auto clear_exception = reinterpret_cast<void (*)(void*)>(table[17]);
+    const auto find_class = winand::guest::MakeGuestJniFunction<FindClass>(table, 6);
+    const auto get_static_method = winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113);
+    const auto call_static_object = winand::guest::MakeGuestJniFunction<CallStaticObject>(table, 116);
+    const auto get_object_class = winand::guest::MakeGuestJniFunction<GetObjectClass>(table, 31);
+    const auto get_method = winand::guest::MakeGuestJniFunction<GetMethod>(table, 33);
+    const auto get_field = winand::guest::MakeGuestJniFunction<GetField>(table, 94);
+    const auto get_object_field = winand::guest::MakeGuestJniFunction<GetObjectField>(table, 95);
+    const auto call_object = winand::guest::MakeGuestJniFunction<CallObject>(table, 36);
+    const auto call_int = winand::guest::MakeGuestJniFunction<CallInt>(table, 51);
+    const auto delete_local = winand::guest::MakeGuestJniFunction<DeleteLocal>(table, 23);
+    const auto exception_check = winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228);
+    const auto clear_exception = winand::guest::MakeGuestJniFunction<void (BIONIC_CALL *)(void*)>(table, 17);
 
     void* list = nullptr;
     void* global_class = find_class(env_, "android/view/WindowManagerGlobal");
@@ -1968,15 +1983,15 @@ bool JavaVmSession::ReadChoreographerFrameTimeNanos(
     using CallLong = std::int64_t (BIONIC_CALL *)(void*, void*, void*, const void*);
     using DeleteLocal = void (BIONIC_CALL *)(void*, void*);
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-    const auto find_class = reinterpret_cast<FindClass>(table[6]);
-    const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
-    const auto call_static_object = reinterpret_cast<CallStaticObject>(table[116]);
-    const auto get_object_class = reinterpret_cast<GetObjectClass>(table[31]);
-    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
+    const auto find_class = winand::guest::MakeGuestJniFunction<FindClass>(table, 6);
+    const auto get_static_method = winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113);
+    const auto call_static_object = winand::guest::MakeGuestJniFunction<CallStaticObject>(table, 116);
+    const auto get_object_class = winand::guest::MakeGuestJniFunction<GetObjectClass>(table, 31);
+    const auto get_method = winand::guest::MakeGuestJniFunction<GetMethod>(table, 33);
     // JNI table slot 54 is CallLongMethodA; slot 55 is CallFloatMethod.
-    const auto call_long = reinterpret_cast<CallLong>(table[54]);
-    const auto delete_local = reinterpret_cast<DeleteLocal>(table[23]);
-    const auto exception_check = reinterpret_cast<ExceptionCheck>(table[228]);
+    const auto call_long = winand::guest::MakeGuestJniFunction<CallLong>(table, 54);
+    const auto delete_local = winand::guest::MakeGuestJniFunction<DeleteLocal>(table, 23);
+    const auto exception_check = winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228);
     auto* choreographer_class = find_class(env_, "android/view/Choreographer");
     auto* get_instance = choreographer_class ? get_static_method(env_, choreographer_class,
         "getInstance", "()Landroid/view/Choreographer;") : nullptr;
@@ -2020,11 +2035,11 @@ bool JavaVmSession::WakeMainLooper(std::wstring& error) const {
     constexpr int jni_version_1_6 = 0x00010006;
     constexpr int jni_e_detached = -2;
     void* current_env = nullptr;
-    const int env_status = reinterpret_cast<GetEnv>(vm_table[6])(
+    const int env_status = winand::guest::MakeGuestJniFunction<GetEnv>(vm_table, 6)(
         vm_, &current_env, jni_version_1_6);
     bool attached_here = false;
     if (env_status == jni_e_detached) {
-        const int attach_status = reinterpret_cast<AttachCurrentThread>(vm_table[4])(
+        const int attach_status = winand::guest::MakeGuestJniFunction<AttachCurrentThread>(vm_table, 4)(
             vm_, &current_env, nullptr);
         if (attach_status != 0 || !current_env) {
             error = L"The host wake thread could not attach to Android's JavaVM.";
@@ -2042,9 +2057,9 @@ bool JavaVmSession::WakeMainLooper(std::wstring& error) const {
     using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
     JValue message_arguments[1]{};
     message_arguments[0].value.i = 0;
-    const bool queued = reinterpret_cast<CallBoolean>(table[39])(
+    const bool queued = winand::guest::MakeGuestJniFunction<CallBoolean>(table, 39)(
         current_env, main_handler_, enqueue_message_, message_arguments) != 0;
-    if (reinterpret_cast<ExceptionCheck>(table[228])(current_env)) {
+    if (winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228)(current_env)) {
         const auto detail = TakeJavaException(current_env);
         error = detail.empty() ? L"Waking Android's main Looper raised a Java exception." : detail;
     } else if (!queued) {
@@ -2054,7 +2069,7 @@ bool JavaVmSession::WakeMainLooper(std::wstring& error) const {
     }
 
     if (attached_here) {
-        const int detach_status = reinterpret_cast<DetachCurrentThread>(vm_table[5])(vm_);
+        const int detach_status = winand::guest::MakeGuestJniFunction<DetachCurrentThread>(vm_table, 5)(vm_);
         if (detach_status != 0) {
             error = L"The host wake thread could not detach from Android's JavaVM.";
             success = false;
@@ -2064,64 +2079,68 @@ bool JavaVmSession::WakeMainLooper(std::wstring& error) const {
 }
 
 int JavaVmSession::Destroy() noexcept {
-    if (!vm_ || destroy_attempted_) return destroy_result_;
-    if (!destroy_) return ERROR_INVALID_FUNCTION;
-    const winand::GuestFsScope fs;
-    const winand::GuestGsTranslationScope gs;
-    if (!fs.active()) return ERROR_NOT_SUPPORTED;
+    try {
+        if (!vm_ || destroy_attempted_) return destroy_result_;
+        if (!destroy_) return ERROR_INVALID_FUNCTION;
+        const winand::GuestFsScope fs;
+        const winand::GuestGsTranslationScope gs;
+        if (!fs.active()) return ERROR_NOT_SUPPORTED;
 
-    // JNIEnv is thread-local. The session is normally stopped on the thread
-    // that created ART, but the host window and engine callbacks can change
-    // which thread owns teardown. Always reacquire the current thread's
-    // environment before touching any retained references.
-    const auto* vm_table = *static_cast<void***>(vm_);
-    using GetEnv = int (BIONIC_CALL *)(void*, void**, int);
-    using AttachCurrentThread = int (BIONIC_CALL *)(void*, void**, void*);
-    constexpr int jni_version_1_6 = 0x00010006;
-    constexpr int jni_e_detached = -2;
-    void* current_env = nullptr;
-    const int env_status = reinterpret_cast<GetEnv>(vm_table[6])(
-        vm_, &current_env, jni_version_1_6);
-    if (env_status == jni_e_detached) {
-        const int attach_status = reinterpret_cast<AttachCurrentThread>(vm_table[4])(
-            vm_, &current_env, nullptr);
-        if (attach_status != 0 || !current_env) return attach_status ? attach_status : ERROR_INVALID_HANDLE;
-    } else if (env_status != 0 || !current_env) {
-        return env_status ? env_status : ERROR_INVALID_HANDLE;
-    }
-    env_ = current_env;
+        // JNIEnv is thread-local. The session is normally stopped on the thread
+        // that created ART, but the host window and engine callbacks can change
+        // which thread owns teardown. Always reacquire the current thread's
+        // environment before touching any retained references.
+        const auto* vm_table = *static_cast<void***>(vm_);
+        using GetEnv = int (BIONIC_CALL *)(void*, void**, int);
+        using AttachCurrentThread = int (BIONIC_CALL *)(void*, void**, void*);
+        constexpr int jni_version_1_6 = 0x00010006;
+        constexpr int jni_e_detached = -2;
+        void* current_env = nullptr;
+        const int env_status = winand::guest::MakeGuestJniFunction<GetEnv>(vm_table, 6)(
+            vm_, &current_env, jni_version_1_6);
+        if (env_status == jni_e_detached) {
+            const int attach_status = winand::guest::MakeGuestJniFunction<AttachCurrentThread>(vm_table, 4)(
+                vm_, &current_env, nullptr);
+            if (attach_status != 0 || !current_env) return attach_status ? attach_status : ERROR_INVALID_HANDLE;
+        } else if (env_status != 0 || !current_env) {
+            return env_status ? env_status : ERROR_INVALID_HANDLE;
+        }
+        env_ = current_env;
 
-    DeleteGlobalReference(activity_thread_);
-    DeleteGlobalReference(system_context_);
-    DeleteGlobalReference(app_class_loader_);
-    DeleteGlobalReference(launcher_activity_);
-    DeleteGlobalReference(main_looper_);
-    DeleteGlobalReference(main_handler_);
-    DeleteGlobalReference(looper_class_);
-    activity_thread_ = nullptr;
-    system_context_ = nullptr;
-    app_class_loader_ = nullptr;
-    launcher_activity_ = nullptr;
-    main_looper_ = nullptr;
-    main_handler_ = nullptr;
-    looper_class_ = nullptr;
-    loop_once_ = nullptr;
-    enqueue_message_ = nullptr;
-    delayed_message_ = nullptr;
-    has_message_ = nullptr;
-    // DestroyJavaVM may have partially torn ART down even when it reports an
-    // error. Never call it a second time from the session destructor.
-    destroy_attempted_ = true;
-    destroy_result_ = destroy_(vm_);
-    if (android_runtime_vm_slot_ && *android_runtime_vm_slot_ == vm_)
-        *android_runtime_vm_slot_ = nullptr;
-    android_runtime_vm_slot_ = nullptr;
-    if (destroy_result_ == 0) {
-        vm_ = nullptr;
-        env_ = nullptr;
-        destroy_ = nullptr;
+        DeleteGlobalReference(activity_thread_);
+        DeleteGlobalReference(system_context_);
+        DeleteGlobalReference(app_class_loader_);
+        DeleteGlobalReference(launcher_activity_);
+        DeleteGlobalReference(main_looper_);
+        DeleteGlobalReference(main_handler_);
+        DeleteGlobalReference(looper_class_);
+        activity_thread_ = nullptr;
+        system_context_ = nullptr;
+        app_class_loader_ = nullptr;
+        launcher_activity_ = nullptr;
+        main_looper_ = nullptr;
+        main_handler_ = nullptr;
+        looper_class_ = nullptr;
+        loop_once_ = nullptr;
+        enqueue_message_ = nullptr;
+        delayed_message_ = nullptr;
+        has_message_ = nullptr;
+        // DestroyJavaVM may have partially torn ART down even when it reports an
+        // error. Never call it a second time from the session destructor.
+        destroy_attempted_ = true;
+        destroy_result_ = winand::guest::InvokeGuestCodeEntry(destroy_, vm_);
+        if (android_runtime_vm_slot_ && *android_runtime_vm_slot_ == vm_)
+            *android_runtime_vm_slot_ = nullptr;
+        android_runtime_vm_slot_ = nullptr;
+        if (destroy_result_ == 0) {
+            vm_ = nullptr;
+            env_ = nullptr;
+            destroy_ = nullptr;
+        }
+        return destroy_result_;
+    } catch (...) {
+        return ERROR_UNHANDLED_EXCEPTION;
     }
-    return destroy_result_;
 }
 
 std::optional<std::string> BuildArtBootClassPath(
@@ -2366,11 +2385,11 @@ std::wstring StartJavaVm(const std::filesystem::path& system, void* entry,
             std::jthread typeface_worker;
             if (app) {
                 try {
-                    typeface_worker = std::jthread([&] {
-                        const auto typeface_start = ::GetTickCount64();
-                        typeface_result = InitializeSystemTypefacesOnAttachedThread(*session);
-                        typeface_elapsed = ::GetTickCount64() - typeface_start;
-                    });
+                        typeface_worker = std::jthread([&] {
+                            const auto typeface_start = ::GetTickCount64();
+                            typeface_result = InitializeSystemTypefacesOnAttachedThread(*session);
+                            typeface_elapsed = ::GetTickCount64() - typeface_start;
+                        });
                 } catch (...) {
                     const auto typeface_start = ::GetTickCount64();
                     typeface_result = InitializeSystemTypefacesOnAttachedThread(*session);

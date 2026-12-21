@@ -1,5 +1,6 @@
 #include "winand/guest_code_translator.h"
 #include "winand/invoke_published_guest_code.h"
+#include "winand/jni_guest_dispatch.h"
 #include "libc/link.h"
 #include "libc/sys/mman.h"
 #include "libc/tls.h"
@@ -2612,6 +2613,28 @@ void static_guest_callback_uses_scoped_generation_dispatch() {
     winand::guest::InvokeGuestCodeEntry(
         reinterpret_cast<GuestCallback>(guest), &result);
     require(result == 42);
+
+    // JNI/JavaVM function-table calls use the same generation-aware entry
+    // path as direct ART callbacks, rather than invoking a raw guest pointer.
+    std::array<void*, 1> function_table{reinterpret_cast<void*>(guest)};
+    const auto jni_callback =
+        winand::guest::MakeGuestJniFunction<GuestCallback>(function_table.data(), 0);
+    require(static_cast<bool>(jni_callback));
+    result = 0;
+    jni_callback(&result);
+    require(result == 42);
+
+    function_table[0] = nullptr;
+    const auto missing_jni_callback =
+        winand::guest::MakeGuestJniFunction<GuestCallback>(function_table.data(), 0);
+    require(!missing_jni_callback);
+    bool missing_entry_rejected = false;
+    try {
+        missing_jni_callback(&result);
+    } catch (const std::runtime_error&) {
+        missing_entry_rejected = true;
+    }
+    require(missing_entry_rejected);
 
     winand_unregister_image(guest);
     require(::VirtualFree(guest, 0, MEM_RELEASE) != FALSE);

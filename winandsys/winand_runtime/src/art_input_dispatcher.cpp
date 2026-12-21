@@ -3,6 +3,7 @@
 #include "art_input_dispatcher.h"
 #include "art_input_mapping.h"
 #include "art_vm_startup.h"
+#include "winand/jni_guest_dispatch.h"
 
 #include <array>
 #include <cstdint>
@@ -29,14 +30,17 @@ public:
     explicit LocalFrame(void* env) : env_(env) {
         const auto* table = *static_cast<void***>(env_);
         using Push = int (BIONIC_CALL *)(void*, int);
-        active_ = reinterpret_cast<Push>(table[19])(env_, 64) == 0;
+        active_ = winand::guest::MakeGuestJniFunction<Push>(table, 19)(env_, 64) == 0;
     }
 
     ~LocalFrame() {
         if (!active_) return;
-        const auto* table = *static_cast<void***>(env_);
-        using Pop = void* (BIONIC_CALL *)(void*, void*);
-        reinterpret_cast<Pop>(table[20])(env_, nullptr);
+        try {
+            const auto* table = *static_cast<void***>(env_);
+            using Pop = void* (BIONIC_CALL *)(void*, void*);
+            winand::guest::MakeGuestJniFunction<Pop>(table, 20)(env_, nullptr);
+        } catch (...) {
+        }
     }
 
     explicit operator bool() const noexcept { return active_; }
@@ -49,61 +53,61 @@ private:
 bool HasException(void* env) {
     const auto* table = *static_cast<void***>(env);
     using Check = unsigned char (BIONIC_CALL *)(void*);
-    return reinterpret_cast<Check>(table[228])(env) != 0;
+    return winand::guest::MakeGuestJniFunction<Check>(table, 228)(env) != 0;
 }
 
 void ClearException(void* env) {
     const auto* table = *static_cast<void***>(env);
     using Clear = void (BIONIC_CALL *)(void*);
-    reinterpret_cast<Clear>(table[17])(env);
+    winand::guest::MakeGuestJniFunction<Clear>(table, 17)(env);
 }
 
 void* FindClass(void* env, const char* name) {
     const auto* table = *static_cast<void***>(env);
     using Find = void* (BIONIC_CALL *)(void*, const char*);
-    return reinterpret_cast<Find>(table[6])(env, name);
+    return winand::guest::MakeGuestJniFunction<Find>(table, 6)(env, name);
 }
 
 void* GetMethod(void* env, void* type, const char* name, const char* signature) {
     const auto* table = *static_cast<void***>(env);
     using Get = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
-    return reinterpret_cast<Get>(table[33])(env, type, name, signature);
+    return winand::guest::MakeGuestJniFunction<Get>(table, 33)(env, type, name, signature);
 }
 
 void* GetStaticMethod(void* env, void* type, const char* name, const char* signature) {
     const auto* table = *static_cast<void***>(env);
     using Get = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
-    return reinterpret_cast<Get>(table[113])(env, type, name, signature);
+    return winand::guest::MakeGuestJniFunction<Get>(table, 113)(env, type, name, signature);
 }
 
 void* NewObject(void* env, void* type, void* constructor, const JValue* arguments) {
     const auto* table = *static_cast<void***>(env);
     using New = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
-    return reinterpret_cast<New>(table[30])(env, type, constructor, arguments);
+    return winand::guest::MakeGuestJniFunction<New>(table, 30)(env, type, constructor, arguments);
 }
 
 void CallVoid(void* env, void* instance, void* method, const JValue* arguments) {
     const auto* table = *static_cast<void***>(env);
     using Call = void (BIONIC_CALL *)(void*, void*, void*, const JValue*);
-    reinterpret_cast<Call>(table[63])(env, instance, method, arguments);
+    winand::guest::MakeGuestJniFunction<Call>(table, 63)(env, instance, method, arguments);
 }
 
 void* CallStaticObject(void* env, void* type, void* method, const JValue* arguments) {
     const auto* table = *static_cast<void***>(env);
     using Call = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
-    return reinterpret_cast<Call>(table[116])(env, type, method, arguments);
+    return winand::guest::MakeGuestJniFunction<Call>(table, 116)(env, type, method, arguments);
 }
 
 void* CallObject(void* env, void* instance, void* method, const JValue* arguments) {
     const auto* table = *static_cast<void***>(env);
     using Call = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
-    return reinterpret_cast<Call>(table[36])(env, instance, method, arguments);
+    return winand::guest::MakeGuestJniFunction<Call>(table, 36)(env, instance, method, arguments);
 }
 
 bool CallBoolean(void* env, void* instance, void* method, const JValue* arguments) {
     const auto* table = *static_cast<void***>(env);
     using Call = unsigned char (BIONIC_CALL *)(void*, void*, void*, const JValue*);
-    return reinterpret_cast<Call>(table[39])(env, instance, method, arguments) != 0;
+    return winand::guest::MakeGuestJniFunction<Call>(table, 39)(env, instance, method, arguments) != 0;
 }
 
 std::uint64_t UptimeMillis() noexcept {
@@ -161,14 +165,15 @@ void* CurrentViewRoot(void* env, void* activity, void*& decor, std::wstring& err
 }
 
 bool HasViewRootInputPipeline(void* env, void* root, std::wstring& error) {
+    const auto* table = *static_cast<void***>(env);
     auto* root_class = FindClass(env, "android/view/ViewRootImpl");
     auto* view_field = root_class
-        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(
-            (*static_cast<void***>(env))[94])(env, root_class, "mView", "Landroid/view/View;")
+        ? winand::guest::MakeGuestJniFunction<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(
+            table, 94)(env, root_class, "mView", "Landroid/view/View;")
         : nullptr;
     auto* view = view_field
-        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, void*)>(
-            (*static_cast<void***>(env))[95])(env, root, view_field)
+        ? winand::guest::MakeGuestJniFunction<void* (BIONIC_CALL *)(void*, void*, void*)>(
+            table, 95)(env, root, view_field)
         : nullptr;
     if (!FinishCall(env, error, L"Android ViewRootImpl content view inspection failed."))
         return false;
@@ -201,21 +206,17 @@ bool QueueInputEvent(JavaVmSession& vm, void* root, void* event,
         ? GetMethod(env, root_class, "dispatchInputEvent", "(Landroid/view/InputEvent;)V")
         : nullptr;
     auto* handler_field = root_class
-        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(
-            table[94])(env, root_class, "mHandler", "Landroid/view/ViewRootImpl$ViewRootHandler;")
+        ? winand::guest::MakeGuestJniFunction<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(table, 94)(env, root_class, "mHandler", "Landroid/view/ViewRootImpl$ViewRootHandler;")
         : nullptr;
     auto* input_receiver_field = root_class
-        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(
-            table[94])(env, root_class, "mInputEventReceiver",
+        ? winand::guest::MakeGuestJniFunction<void* (BIONIC_CALL *)(void*, void*, const char*, const char*)>(table, 94)(env, root_class, "mInputEventReceiver",
                 "Landroid/view/ViewRootImpl$WindowInputEventReceiver;")
         : nullptr;
     auto* input_receiver = input_receiver_field
-        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, void*)>(
-            table[95])(env, root, input_receiver_field)
+        ? winand::guest::MakeGuestJniFunction<void* (BIONIC_CALL *)(void*, void*, void*)>(table, 95)(env, root, input_receiver_field)
         : nullptr;
     auto* handler = handler_field
-        ? reinterpret_cast<void* (BIONIC_CALL *)(void*, void*, void*)>(
-            table[95])(env, root, handler_field)
+        ? winand::guest::MakeGuestJniFunction<void* (BIONIC_CALL *)(void*, void*, void*)>(table, 95)(env, root, handler_field)
         : nullptr;
     auto* handler_class = handler ? FindClass(env, "android/os/Handler") : nullptr;
     auto* has_messages = handler_class
@@ -363,7 +364,7 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
         return false;
     }
 
-    const auto get_field = reinterpret_cast<GetField>(table[94]);
+    const auto get_field = winand::guest::MakeGuestJniFunction<GetField>(table, 94);
     auto* id_field = get_field(env, properties_class, "id", "I");
     auto* tool_type_field = get_field(env, properties_class, "toolType", "I");
     auto* x_field = get_field(env, coords_class, "x", "F");
@@ -373,15 +374,15 @@ bool ArtInputDispatcher::DispatchPointer(JavaVmSession& vm, const WinAndInputV1&
     if (!FinishCall(env, error, L"Android pointer field lookup failed.") ||
         !id_field || !tool_type_field || !x_field || !y_field || !pressure_field || !size_field)
         return false;
-    auto* properties_array = reinterpret_cast<NewObjectArray>(table[172])(
+    auto* properties_array = winand::guest::MakeGuestJniFunction<NewObjectArray>(table, 172)(
         env, count, properties_class, nullptr);
     if (!FinishCall(env, error, L"Pointer properties allocation failed.") || !properties_array) return false;
-    auto* coords_array = reinterpret_cast<NewObjectArray>(table[172])(
+    auto* coords_array = winand::guest::MakeGuestJniFunction<NewObjectArray>(table, 172)(
         env, count, coords_class, nullptr);
     if (!FinishCall(env, error, L"Pointer coordinates allocation failed.") || !coords_array) return false;
-    const auto set_int = reinterpret_cast<SetIntField>(table[109]);
-    const auto set_float = reinterpret_cast<SetFloatField>(table[111]);
-    const auto set_element = reinterpret_cast<SetObjectArray>(table[174]);
+    const auto set_int = winand::guest::MakeGuestJniFunction<SetIntField>(table, 109);
+    const auto set_float = winand::guest::MakeGuestJniFunction<SetFloatField>(table, 111);
+    const auto set_element = winand::guest::MakeGuestJniFunction<SetObjectArray>(table, 174);
     for (int i = 0; i < count; ++i) {
         auto* properties = NewObject(env, properties_class, properties_constructor, nullptr);
         if (!FinishCall(env, error, L"Pointer properties creation failed.") || !properties) return false;
@@ -518,34 +519,34 @@ bool ArtInputDispatcher::DispatchWheel(JavaVmSession& vm, const WinAndInputV1& i
 
     auto* properties = NewObject(env, properties_class, properties_constructor, nullptr);
     auto* coords = NewObject(env, coords_class, coords_constructor, nullptr);
-    const auto get_field = reinterpret_cast<GetField>(table[94]);
+    const auto get_field = winand::guest::MakeGuestJniFunction<GetField>(table, 94);
     auto* id_field = get_field(env, properties_class, "id", "I");
     auto* tool_type_field = get_field(env, properties_class, "toolType", "I");
     auto* x_field = get_field(env, coords_class, "x", "F");
     auto* y_field = get_field(env, coords_class, "y", "F");
     if (properties && id_field)
-        reinterpret_cast<SetIntField>(table[109])(env, properties, id_field, 0);
+        winand::guest::MakeGuestJniFunction<SetIntField>(table, 109)(env, properties, id_field, 0);
     if (properties && tool_type_field)
-        reinterpret_cast<SetIntField>(table[109])(env, properties, tool_type_field, 3);
+        winand::guest::MakeGuestJniFunction<SetIntField>(table, 109)(env, properties, tool_type_field, 3);
     if (coords && x_field)
-        reinterpret_cast<SetFloatField>(table[111])(env, coords, x_field,
+        winand::guest::MakeGuestJniFunction<SetFloatField>(table, 111)(env, coords, x_field,
             static_cast<float>(input.x));
     if (coords && y_field)
-        reinterpret_cast<SetFloatField>(table[111])(env, coords, y_field,
+        winand::guest::MakeGuestJniFunction<SetFloatField>(table, 111)(env, coords, y_field,
             static_cast<float>(input.y));
     const bool horizontal = (input.modifiers & 0x10000U) != 0;
     JValue axis_arguments[2]{};
     axis_arguments[0].value.i = AndroidWheelAxis(horizontal);
     axis_arguments[1].value.f = AndroidWheelDistance(input.value);
     if (coords) CallVoid(env, coords, set_axis, axis_arguments);
-    auto* properties_array = reinterpret_cast<NewObjectArray>(table[172])(
+    auto* properties_array = winand::guest::MakeGuestJniFunction<NewObjectArray>(table, 172)(
         env, 1, properties_class, nullptr);
-    auto* coords_array = reinterpret_cast<NewObjectArray>(table[172])(
+    auto* coords_array = winand::guest::MakeGuestJniFunction<NewObjectArray>(table, 172)(
         env, 1, coords_class, nullptr);
     if (properties_array)
-        reinterpret_cast<SetObjectArray>(table[174])(env, properties_array, 0, properties);
+        winand::guest::MakeGuestJniFunction<SetObjectArray>(table, 174)(env, properties_array, 0, properties);
     if (coords_array)
-        reinterpret_cast<SetObjectArray>(table[174])(env, coords_array, 0, coords);
+        winand::guest::MakeGuestJniFunction<SetObjectArray>(table, 174)(env, coords_array, 0, coords);
     if (HasException(env) || !properties || !coords || !id_field || !tool_type_field ||
         !x_field || !y_field || !properties_array || !coords_array) {
         if (HasException(env)) ClearException(env);
@@ -709,7 +710,7 @@ bool ArtInputDispatcher::DispatchText(JavaVmSession& vm, const WinAndInputV1& in
             auto* commit_text = input_connection_class
                 ? GetMethod(env, input_connection_class, "commitText",
                     "(Ljava/lang/CharSequence;I)Z") : nullptr;
-            auto* text = reinterpret_cast<NewString>(table[163])(
+            auto* text = winand::guest::MakeGuestJniFunction<NewString>(table, 163)(
                 env, text_chunk.units.data(), static_cast<int>(text_chunk.size));
             if (!FinishCall(env, error, L"Android could not prepare committed text.") ||
                 !commit_text || !text) {
@@ -728,7 +729,7 @@ bool ArtInputDispatcher::DispatchText(JavaVmSession& vm, const WinAndInputV1& in
     auto* key_class = FindClass(env, "android/view/KeyEvent");
     auto* constructor = key_class
         ? GetMethod(env, key_class, "<init>", "(JLjava/lang/String;II)V") : nullptr;
-    auto* text = reinterpret_cast<NewString>(table[163])(
+    auto* text = winand::guest::MakeGuestJniFunction<NewString>(table, 163)(
         env, text_chunk.units.data(), static_cast<int>(text_chunk.size));
     const auto now = UptimeMillis();
     JValue arguments[4]{};

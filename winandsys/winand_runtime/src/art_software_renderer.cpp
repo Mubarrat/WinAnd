@@ -2,6 +2,7 @@
 
 #include "art_software_renderer.h"
 #include "art_vm_startup.h"
+#include "winand/jni_guest_dispatch.h"
 #include "encoding.h"
 #include "libc/tls.h"
 
@@ -31,14 +32,17 @@ public:
     explicit LocalFrame(void* env) : env_(env) {
         const auto* table = *static_cast<void***>(env_);
         using Push = int (BIONIC_CALL *)(void*, int);
-        active_ = reinterpret_cast<Push>(table[19])(env_, 48) == 0;
+        active_ = winand::guest::MakeGuestJniFunction<Push>(table, 19)(env_, 48) == 0;
     }
 
     ~LocalFrame() {
         if (!active_) return;
-        const auto* table = *static_cast<void***>(env_);
-        using Pop = void* (BIONIC_CALL *)(void*, void*);
-        reinterpret_cast<Pop>(table[20])(env_, nullptr);
+        try {
+                const auto* table = *static_cast<void***>(env_);
+                using Pop = void* (BIONIC_CALL *)(void*, void*);
+                winand::guest::MakeGuestJniFunction<Pop>(table, 20)(env_, nullptr);
+        } catch (...) {
+        }
     }
 
     explicit operator bool() const noexcept { return active_; }
@@ -59,13 +63,13 @@ void BIONIC_CALL SkipHardwareBufferAllocatorPreinit(void*, void*) noexcept {}
 bool HasException(void* env) {
     const auto* table = *static_cast<void***>(env);
     using Check = unsigned char (BIONIC_CALL *)(void*);
-    return reinterpret_cast<Check>(table[228])(env) != 0;
+    return winand::guest::MakeGuestJniFunction<Check>(table, 228)(env) != 0;
 }
 
 void ClearException(void* env) {
     const auto* table = *static_cast<void***>(env);
     using Clear = void (BIONIC_CALL *)(void*);
-    reinterpret_cast<Clear>(table[17])(env);
+    winand::guest::MakeGuestJniFunction<Clear>(table, 17)(env);
 }
 
 std::wstring FormatJavaExceptionStack(void* env, void* throwable) {
@@ -77,10 +81,10 @@ std::wstring FormatJavaExceptionStack(void* env, void* throwable) {
     using ReleaseChars = void (BIONIC_CALL *)(void*, void*, const char*);
     using DeleteReference = void (BIONIC_CALL *)(void*, void*);
 
-    const auto find_class = reinterpret_cast<FindClass>(table[6]);
-    const auto get_static_method = reinterpret_cast<GetStaticMethod>(table[113]);
-    const auto call_static_object = reinterpret_cast<CallStaticObject>(table[116]);
-    const auto delete_reference = reinterpret_cast<DeleteReference>(table[23]);
+    const auto find_class = winand::guest::MakeGuestJniFunction<FindClass>(table, 6);
+    const auto get_static_method = winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113);
+    const auto call_static_object = winand::guest::MakeGuestJniFunction<CallStaticObject>(table, 116);
+    const auto delete_reference = winand::guest::MakeGuestJniFunction<DeleteReference>(table, 23);
 
     auto* log_class = find_class(env, "android/util/Log");
     auto* get_stack_trace = log_class
@@ -97,10 +101,10 @@ std::wstring FormatJavaExceptionStack(void* env, void* throwable) {
     auto* text = call_static_object(env, log_class, get_stack_trace, stack_arguments);
     std::wstring result;
     if (text && !HasException(env)) {
-        const auto* chars = reinterpret_cast<GetChars>(table[169])(env, text, nullptr);
+        const auto* chars = winand::guest::MakeGuestJniFunction<GetChars>(table, 169)(env, text, nullptr);
         if (chars) {
             result = winand::decode_text(chars);
-            reinterpret_cast<ReleaseChars>(table[170])(env, text, chars);
+            winand::guest::MakeGuestJniFunction<ReleaseChars>(table, 170)(env, text, chars);
         }
     }
     if (HasException(env)) ClearException(env);
@@ -124,18 +128,18 @@ std::wstring TakeJavaException(void* env) {
     using Throw = int (BIONIC_CALL *)(void*, void*);
     using DescribeException = void (BIONIC_CALL *)(void*);
 
-    const auto clear = reinterpret_cast<Clear>(table[17]);
-    const auto delete_reference = reinterpret_cast<DeleteReference>(table[23]);
-    auto* exception = reinterpret_cast<GetException>(table[15])(env);
+    const auto clear = winand::guest::MakeGuestJniFunction<Clear>(table, 17);
+    const auto delete_reference = winand::guest::MakeGuestJniFunction<DeleteReference>(table, 23);
+    auto* exception = winand::guest::MakeGuestJniFunction<GetException>(table, 15)(env);
     clear(env);
     if (!exception) return {};
-    auto* diagnostic_exception = reinterpret_cast<NewLocalReference>(table[25])(
+    auto* diagnostic_exception = winand::guest::MakeGuestJniFunction<NewLocalReference>(table, 25)(
         env, exception);
     clear(env);
 
-    const auto get_class = reinterpret_cast<GetClass>(table[31]);
-    const auto get_method = reinterpret_cast<GetMethod>(table[33]);
-    const auto call_object = reinterpret_cast<CallObject>(table[36]);
+    const auto get_class = winand::guest::MakeGuestJniFunction<GetClass>(table, 31);
+    const auto get_method = winand::guest::MakeGuestJniFunction<GetMethod>(table, 33);
+    const auto call_object = winand::guest::MakeGuestJniFunction<CallObject>(table, 36);
     std::wstring detail;
     for (unsigned depth = 0; exception && depth < 8; ++depth) {
         auto* type = get_class(env, exception);
@@ -143,11 +147,11 @@ std::wstring TakeJavaException(void* env) {
             ? get_method(env, type, "toString", "()Ljava/lang/String;") : nullptr;
         auto* text = to_string ? call_object(env, exception, to_string, nullptr) : nullptr;
         const auto* chars = text
-            ? reinterpret_cast<GetChars>(table[169])(env, text, nullptr) : nullptr;
+            ? winand::guest::MakeGuestJniFunction<GetChars>(table, 169)(env, text, nullptr) : nullptr;
         if (chars) {
             if (!detail.empty()) detail += L"; caused by ";
             detail += winand::decode_text(chars);
-            reinterpret_cast<ReleaseChars>(table[170])(env, text, chars);
+            winand::guest::MakeGuestJniFunction<ReleaseChars>(table, 170)(env, text, chars);
         }
         clear(env);
         if (text) delete_reference(env, text);
@@ -170,8 +174,8 @@ std::wstring TakeJavaException(void* env) {
     }
     if (detail.empty() && diagnostic_exception) {
         // Preserve ART's own report if the Java-level formatting path also fails.
-        if (reinterpret_cast<Throw>(table[13])(env, diagnostic_exception) == 0) {
-            reinterpret_cast<DescribeException>(table[16])(env);
+        if (winand::guest::MakeGuestJniFunction<Throw>(table, 13)(env, diagnostic_exception) == 0) {
+            winand::guest::MakeGuestJniFunction<DescribeException>(table, 16)(env);
             clear(env);
         }
     }
@@ -196,91 +200,112 @@ bool FailOnJavaException(void* env, std::wstring_view operation,
 void* FindClass(void* env, const char* name) {
     const auto* table = *static_cast<void***>(env);
     using Find = void* (BIONIC_CALL *)(void*, const char*);
-    return reinterpret_cast<Find>(table[6])(env, name);
+    return winand::guest::MakeGuestJniFunction<Find>(table, 6)(env, name);
 }
 
 void* GetMethod(void* env, void* type, const char* name, const char* signature) {
     const auto* table = *static_cast<void***>(env);
     using Get = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
-    return reinterpret_cast<Get>(table[33])(env, type, name, signature);
+    return winand::guest::MakeGuestJniFunction<Get>(table, 33)(env, type, name, signature);
 }
 
 void* CallObject(void* env, void* instance, void* method, const JValue* arguments) {
     const auto* table = *static_cast<void***>(env);
     using Call = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
-    return reinterpret_cast<Call>(table[36])(env, instance, method, arguments);
+    return winand::guest::MakeGuestJniFunction<Call>(table, 36)(env, instance, method, arguments);
 }
 
 void CallVoid(void* env, void* instance, void* method, const JValue* arguments) {
     const auto* table = *static_cast<void***>(env);
     using Call = void (BIONIC_CALL *)(void*, void*, void*, const JValue*);
-    reinterpret_cast<Call>(table[63])(env, instance, method, arguments);
+    winand::guest::MakeGuestJniFunction<Call>(table, 63)(env, instance, method, arguments);
 }
 
 bool CallBoolean(void* env, void* instance, void* method, const JValue* arguments) {
     const auto* table = *static_cast<void***>(env);
     using Call = unsigned char (BIONIC_CALL *)(void*, void*, void*, const JValue*);
-    return reinterpret_cast<Call>(table[39])(env, instance, method, arguments) != 0;
+    return winand::guest::MakeGuestJniFunction<Call>(table, 39)(env, instance, method, arguments) != 0;
 }
 
 } // namespace
 
 void ArtSoftwareRenderer::ReleaseSurface(JavaVmSession& vm) noexcept {
-    if (!surface_ && !surface_texture_) return;
-    auto* env = vm.env();
-    LocalFrame locals(env);
-    const auto release = [&](void* instance, const char* type, const char* name) {
-        if (!instance || !locals) return;
-        auto* cls = FindClass(env, type);
-        auto* method = cls ? GetMethod(env, cls, name, "()V") : nullptr;
-        if (method) CallVoid(env, instance, method, nullptr);
-        if (HasException(env)) ClearException(env);
-    };
-    release(surface_, "android/view/Surface", "hwuiDestroy");
-    release(surface_, "android/view/Surface", "release");
-    release(surface_texture_, "android/graphics/SurfaceTexture", "release");
-    vm.DeleteGlobalReference(surface_);
-    vm.DeleteGlobalReference(surface_texture_);
-    surface_ = surface_texture_ = nullptr;
-    surface_width_ = surface_height_ = 0;
+    try {
+        if (!surface_ && !surface_texture_) return;
+        auto* env = vm.env();
+        LocalFrame locals(env);
+        const auto release = [&](void* instance, const char* type, const char* name) {
+            if (!instance || !locals) return;
+            auto* cls = FindClass(env, type);
+            auto* method = cls ? GetMethod(env, cls, name, "()V") : nullptr;
+            if (method) CallVoid(env, instance, method, nullptr);
+            if (HasException(env)) ClearException(env);
+        };
+        release(surface_, "android/view/Surface", "hwuiDestroy");
+        release(surface_, "android/view/Surface", "release");
+        release(surface_texture_, "android/graphics/SurfaceTexture", "release");
+        vm.DeleteGlobalReference(surface_);
+        vm.DeleteGlobalReference(surface_texture_);
+        surface_ = surface_texture_ = nullptr;
+        surface_width_ = surface_height_ = 0;
+    } catch (...) {
+        surface_ = surface_texture_ = nullptr;
+        surface_width_ = surface_height_ = 0;
+    }
 }
 
 void ArtSoftwareRenderer::Reset(JavaVmSession& vm) noexcept {
-    ReleaseSurface(vm);
-    if (attached_ && decor_view_ && vm.env()) {
-        const auto* table = *static_cast<void***>(vm.env());
-        using Find = void* (BIONIC_CALL *)(void*, const char*);
-        using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
-        using CallVoidMethod = void (BIONIC_CALL *)(void*, void*, void*, const void*);
-        using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
-        using ExceptionClear = void (BIONIC_CALL *)(void*);
-        auto* type = reinterpret_cast<Find>(table[6])(vm.env(), "android/view/View");
-        auto* detach = type ? reinterpret_cast<GetMethod>(table[33])(
-            vm.env(), type, "dispatchDetachedFromWindow", "()V") : nullptr;
-        if (detach) reinterpret_cast<CallVoidMethod>(table[63])(
-            vm.env(), decor_view_, detach, nullptr);
-        if (reinterpret_cast<ExceptionCheck>(table[228])(vm.env()))
-            reinterpret_cast<ExceptionClear>(table[17])(vm.env());
+    try {
+        ReleaseSurface(vm);
+        if (attached_ && decor_view_ && vm.env()) {
+            const auto* table = *static_cast<void***>(vm.env());
+            using Find = void* (BIONIC_CALL *)(void*, const char*);
+            using GetMethod = void* (BIONIC_CALL *)(void*, void*, const char*, const char*);
+            using CallVoidMethod = void (BIONIC_CALL *)(void*, void*, void*, const void*);
+            using ExceptionCheck = unsigned char (BIONIC_CALL *)(void*);
+            using ExceptionClear = void (BIONIC_CALL *)(void*);
+            auto* type = winand::guest::MakeGuestJniFunction<Find>(table, 6)(vm.env(), "android/view/View");
+            auto* detach = type ? winand::guest::MakeGuestJniFunction<GetMethod>(table, 33)(
+                vm.env(), type, "dispatchDetachedFromWindow", "()V") : nullptr;
+            if (detach) winand::guest::MakeGuestJniFunction<CallVoidMethod>(table, 63)(
+                vm.env(), decor_view_, detach, nullptr);
+            if (winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228)(vm.env()))
+                winand::guest::MakeGuestJniFunction<ExceptionClear>(table, 17)(vm.env());
+        }
+        vm.DeleteGlobalReference(view_root_);
+        vm.DeleteGlobalReference(decor_view_);
+        vm.DeleteGlobalReference(bitmap_);
+        vm.DeleteGlobalReference(canvas_);
+        vm.DeleteGlobalReference(pixels_array_);
+        vm.DeleteGlobalReference(pixel_buffer_);
+        view_root_ = nullptr;
+        decor_view_ = nullptr;
+        bitmap_ = nullptr;
+        canvas_ = nullptr;
+        pixels_array_ = nullptr;
+        pixel_buffer_ = nullptr;
+        direct_pixels_ = nullptr;
+        direct_validation_frames_ = -1;
+        pixels_.clear();
+        width_ = 0;
+        height_ = 0;
+        activity_generation_ = 0;
+        attached_ = false;
+    } catch (...) {
+        view_root_ = nullptr;
+        decor_view_ = nullptr;
+        bitmap_ = nullptr;
+        canvas_ = nullptr;
+        pixels_array_ = nullptr;
+        pixel_buffer_ = nullptr;
+        direct_pixels_ = nullptr;
+        direct_validation_frames_ = -1;
+        pixels_.clear();
+        width_ = 0;
+        height_ = 0;
+        activity_generation_ = 0;
+        attached_ = false;
     }
-    vm.DeleteGlobalReference(view_root_);
-    vm.DeleteGlobalReference(decor_view_);
-    vm.DeleteGlobalReference(bitmap_);
-    vm.DeleteGlobalReference(canvas_);
-    vm.DeleteGlobalReference(pixels_array_);
-    vm.DeleteGlobalReference(pixel_buffer_);
-    view_root_ = nullptr;
-    decor_view_ = nullptr;
-    bitmap_ = nullptr;
-    canvas_ = nullptr;
-    pixels_array_ = nullptr;
-    pixel_buffer_ = nullptr;
-    direct_pixels_ = nullptr;
-    direct_validation_frames_ = -1;
-    pixels_.clear();
-    width_ = 0;
-    height_ = 0;
-    activity_generation_ = 0;
-    attached_ = false;
 }
 
 bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* decor_view,
@@ -304,7 +329,7 @@ bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* decor_view,
         error.assign(L"Android ");
         error.append(operation);
         error.append(L" failed while attaching the Activity DecorView.");
-        if (reinterpret_cast<ExceptionCheck>(table[228])(env)) {
+        if (winand::guest::MakeGuestJniFunction<ExceptionCheck>(table, 228)(env)) {
             const auto detail = TakeJavaException(env);
             if (!detail.empty()) {
                 error.append(L" Java exception:\n");
@@ -325,7 +350,7 @@ bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* decor_view,
         const NativeMethod method{
             "preInitBufferAllocator", "()V",
             reinterpret_cast<void*>(&SkipHardwareBufferAllocatorPreinit)};
-        const int registered = reinterpret_cast<RegisterNatives>(table[215])(
+        const int registered = winand::guest::MakeGuestJniFunction<RegisterNatives>(table, 215)(
             env, renderer_class, &method, 1);
         if (registered != 0 || HasException(env))
             return fail(L"software Gralloc warm-up override");
@@ -356,14 +381,14 @@ bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* decor_view,
     JValue root_arguments[2]{};
     root_arguments[0].value.l = vm.launcher_activity();
     root_arguments[1].value.l = display;
-    auto* root = reinterpret_cast<NewObject>(table[30])(
+    auto* root = winand::guest::MakeGuestJniFunction<NewObject>(table, 30)(
         env, root_class, constructor, root_arguments);
     if (HasException(env) || !root) return fail(L"ViewRootImpl construction");
 
-    auto* attach_info_field = reinterpret_cast<GetField>(table[94])(
+    auto* attach_info_field = winand::guest::MakeGuestJniFunction<GetField>(table, 94)(
         env, root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;");
     auto* attach_info = attach_info_field
-        ? reinterpret_cast<GetObjectField>(table[95])(env, root, attach_info_field) : nullptr;
+        ? winand::guest::MakeGuestJniFunction<GetObjectField>(table, 95)(env, root, attach_info_field) : nullptr;
     auto* view_class = FindClass(env, "android/view/View");
     auto* attach = view_class
         ? GetMethod(env, view_class, "dispatchAttachedToWindow",
@@ -374,7 +399,7 @@ bool ArtSoftwareRenderer::AttachDecorView(JavaVmSession& vm, void* decor_view,
     JValue attach_arguments[2]{};
     attach_arguments[0].value.l = attach_info;
     attach_arguments[1].value.i = 0; // View.VISIBLE.
-    reinterpret_cast<CallVoidMethod>(table[63])(
+    winand::guest::MakeGuestJniFunction<CallVoidMethod>(table, 63)(
         env, decor_view, attach, attach_arguments);
     if (HasException(env)) return fail(L"DecorView attachment");
 
@@ -438,20 +463,20 @@ bool ArtSoftwareRenderer::Resize(JavaVmSession& vm, std::uint32_t width,
 
     auto* config_class = FindClass(env, "android/graphics/Bitmap$Config");
     auto* config_field = config_class
-        ? reinterpret_cast<GetStaticField>(table[144])(env, config_class, "ARGB_8888",
+        ? winand::guest::MakeGuestJniFunction<GetStaticField>(table, 144)(env, config_class, "ARGB_8888",
             "Landroid/graphics/Bitmap$Config;") : nullptr;
     auto* config = config_field
-        ? reinterpret_cast<GetStaticObject>(table[145])(env, config_class, config_field) : nullptr;
+        ? winand::guest::MakeGuestJniFunction<GetStaticObject>(table, 145)(env, config_class, config_field) : nullptr;
     auto* bitmap_class = FindClass(env, "android/graphics/Bitmap");
     auto* create_bitmap = bitmap_class
-        ? reinterpret_cast<GetStaticMethod>(table[113])(env, bitmap_class, "createBitmap",
+        ? winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113)(env, bitmap_class, "createBitmap",
             "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;") : nullptr;
     JValue bitmap_arguments[3]{};
     bitmap_arguments[0].value.i = static_cast<int>(width);
     bitmap_arguments[1].value.i = static_cast<int>(height);
     bitmap_arguments[2].value.l = config;
     auto* bitmap = create_bitmap
-        ? reinterpret_cast<CallStaticObject>(table[116])(env, bitmap_class, create_bitmap,
+        ? winand::guest::MakeGuestJniFunction<CallStaticObject>(table, 116)(env, bitmap_class, create_bitmap,
             bitmap_arguments) : nullptr;
     auto* canvas_class = FindClass(env, "android/graphics/Canvas");
     auto* canvas_constructor = canvas_class
@@ -459,10 +484,10 @@ bool ArtSoftwareRenderer::Resize(JavaVmSession& vm, std::uint32_t width,
     JValue canvas_arguments[1]{};
     canvas_arguments[0].value.l = bitmap;
     auto* canvas = canvas_constructor
-        ? reinterpret_cast<NewObject>(table[30])(env, canvas_class, canvas_constructor,
+        ? winand::guest::MakeGuestJniFunction<NewObject>(table, 30)(env, canvas_class, canvas_constructor,
             canvas_arguments) : nullptr;
     const auto pixel_count = static_cast<int>(static_cast<std::uint64_t>(width) * height);
-    auto* pixels_array = reinterpret_cast<NewIntArray>(table[179])(env, pixel_count);
+    auto* pixels_array = winand::guest::MakeGuestJniFunction<NewIntArray>(table, 179)(env, pixel_count);
     if (HasException(env) || !config || !bitmap || !canvas || !pixels_array) {
         if (HasException(env)) ClearException(env);
         error = L"Android could not allocate an ARGB_8888 software frame buffer.";
@@ -506,13 +531,13 @@ bool ArtSoftwareRenderer::Resize(JavaVmSession& vm, std::uint32_t width,
                                                  sizeof(std::uint32_t));
         auto* buffer_class = FindClass(env, "java/nio/ByteBuffer");
         auto* allocate_direct = buffer_class
-            ? reinterpret_cast<GetStaticMethod>(table[113])(
+            ? winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113)(
                   env, buffer_class, "allocateDirect", "(I)Ljava/nio/ByteBuffer;")
             : nullptr;
         JValue buffer_argument{};
         buffer_argument.value.i = byte_count;
         auto* buffer = allocate_direct
-            ? reinterpret_cast<CallStaticObject>(table[116])(
+            ? winand::guest::MakeGuestJniFunction<CallStaticObject>(table, 116)(
                   env, buffer_class, allocate_direct, &buffer_argument)
             : nullptr;
         bool order_set = false;
@@ -523,14 +548,14 @@ bool ArtSoftwareRenderer::Resize(JavaVmSession& vm, std::uint32_t width,
             // buffer is only accepted if this succeeds.
             auto* order_class = FindClass(env, "java/nio/ByteOrder");
             auto* native_order = order_class
-                ? reinterpret_cast<GetStaticMethod>(table[113])(
+                ? winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113)(
                       env, order_class, "nativeOrder", "()Ljava/nio/ByteOrder;")
                 : nullptr;
             auto* set_order = GetMethod(env, buffer_class, "order",
                                         "(Ljava/nio/ByteOrder;)Ljava/nio/ByteBuffer;");
             JValue order_argument{};
             if (native_order && set_order) {
-                order_argument.value.l = reinterpret_cast<CallStaticObject>(table[116])(
+                order_argument.value.l = winand::guest::MakeGuestJniFunction<CallStaticObject>(table, 116)(
                     env, order_class, native_order, nullptr);
                 if (order_argument.value.l && !HasException(env)) {
                     CallObject(env, buffer, set_order, &order_argument);
@@ -541,7 +566,7 @@ bool ArtSoftwareRenderer::Resize(JavaVmSession& vm, std::uint32_t width,
         }
         if (buffer && order_set && !HasException(env)) {
             using GetDirectBufferAddress = void* (BIONIC_CALL *)(void*, void*);
-            const auto get_address = reinterpret_cast<GetDirectBufferAddress>(table[230]);
+            const auto get_address = winand::guest::MakeGuestJniFunction<GetDirectBufferAddress>(table, 230);
             void* first = get_address(env, buffer);
             void* second = get_address(env, buffer);
             const auto address = reinterpret_cast<std::uintptr_t>(first);
@@ -653,7 +678,7 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
 
     auto* measure_spec = FindClass(env, "android/view/View$MeasureSpec");
     auto* make_spec = measure_spec
-        ? reinterpret_cast<GetStaticMethod>(table[113])(env, measure_spec,
+        ? winand::guest::MakeGuestJniFunction<GetStaticMethod>(table, 113)(env, measure_spec,
             "makeMeasureSpec", "(II)I") : nullptr;
     auto* measure = view_class ? GetMethod(env, view_class, "measure", "(II)V") : nullptr;
     auto* layout = view_class ? GetMethod(env, view_class, "layout", "(IIII)V") : nullptr;
@@ -666,7 +691,7 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
     JValue measure_arguments[2]{};
     measure_arguments[0].value.i = static_cast<int>(draw_width);
     measure_arguments[1].value.i = exact_mode;
-    const auto call_static_int = reinterpret_cast<CallStaticInt>(table[131]);
+    const auto call_static_int = winand::guest::MakeGuestJniFunction<CallStaticInt>(table, 131);
     const int width_spec = make_spec
         ? call_static_int(env, measure_spec, make_spec, measure_arguments) : 0;
     if (FailOnJavaException(env, L"View.MeasureSpec.makeMeasureSpec(width)", error))
@@ -696,7 +721,7 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
         if (!surface_class || !draw) return false;
         if (!surface_) {
             using New = void* (BIONIC_CALL *)(void*, void*, void*, const JValue*);
-            const auto create = reinterpret_cast<New>(table[30]);
+            const auto create = winand::guest::MakeGuestJniFunction<New>(table, 30);
             auto* texture_class = FindClass(env, "android/graphics/SurfaceTexture");
             auto* init = texture_class ? GetMethod(env, texture_class, "<init>", "(Z)V") : nullptr;
             JValue args[2]{};
@@ -787,7 +812,7 @@ bool ArtSoftwareRenderer::Draw(JavaVmSession& vm, std::uint32_t width, std::uint
         }
         CallVoid(env, bitmap_, get_pixels, pixel_arguments);
         if (FailOnJavaException(env, L"Bitmap.getPixels", error)) return false;
-        reinterpret_cast<GetIntArrayRegion>(table[203])(env, pixels_array_, 0,
+        winand::guest::MakeGuestJniFunction<GetIntArrayRegion>(table, 203)(env, pixels_array_, 0,
             static_cast<int>(count), reinterpret_cast<int*>(pixels_.data()));
         if (HasException(env)) {
             ClearException(env);
