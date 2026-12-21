@@ -245,6 +245,100 @@ uint64_t ReadImageField(std::span<const char> image, size_t offset, size_t width
     return value;
 }
 
+void ValidatePreparedControlFlowSites(
+        std::span<const char> image,
+        std::span<const winand::runtime::PreparedControlFlowSite> sites) {
+    if (sites.empty()) return;
+    if (image.size() < 64 ||
+        static_cast<unsigned char>(image[0]) != 0x7f || image[1] != 'E' ||
+        image[2] != 'L' || image[3] != 'F' ||
+        static_cast<unsigned char>(image[4]) != 2 ||
+        static_cast<unsigned char>(image[5]) != 1 ||
+        ReadImageField(image, 18, 2) != 62)
+        throw std::runtime_error("Prepared control-flow validation requires an ELF64 little-endian x86-64 image");
+
+    const auto table_offset = ReadImageField(image, 32, 8);
+    const auto entry_size = ReadImageField(image, 54, 2);
+    const auto entry_count = ReadImageField(image, 56, 2);
+    if (entry_size != 56 || table_offset > image.size() ||
+        entry_count > (image.size() - table_offset) / entry_size)
+        throw std::runtime_error("Invalid ELF program-header table for prepared control flow");
+
+    struct ExecutableSegment {
+        uint64_t address;
+        uint64_t file_offset;
+        uint64_t file_size;
+    };
+    std::vector<ExecutableSegment> executable_segments;
+    executable_segments.reserve(static_cast<size_t>(entry_count));
+    for (uint64_t index = 0; index < entry_count; ++index) {
+        const auto header = static_cast<size_t>(table_offset + index * entry_size);
+        if (ReadImageField(image, header, 4) != 1 ||
+            (ReadImageField(image, header + 4, 4) & 1) == 0)
+            continue;
+        const auto file_offset = ReadImageField(image, header + 8, 8);
+        const auto address = ReadImageField(image, header + 16, 8);
+        const auto file_size = ReadImageField(image, header + 32, 8);
+        if (file_offset > image.size() || file_size > image.size() - file_offset ||
+            file_size > UINT64_MAX - address)
+            throw std::runtime_error("Invalid executable ELF segment for prepared control flow");
+        executable_segments.push_back({address, file_offset, file_size});
+    }
+
+    for (const auto& site : sites) {
+        const ExecutableSegment* owner = nullptr;
+        for (const auto& segment : executable_segments) {
+            if (site.address >= segment.address &&
+                site.address - segment.address <= segment.file_size &&
+                site.instruction_size <= segment.file_size -
+                    (site.address - segment.address)) {
+                owner = &segment;
+                break;
+            }
+        }
+        if (!owner)
+            throw std::runtime_error("Prepared control-flow site is outside executable ELF file bytes");
+        const auto file_offset = owner->file_offset + (site.address - owner->address);
+        if (file_offset > image.size() ||
+            site.instruction_size > image.size() - file_offset ||
+            std::memcmp(image.data() + static_cast<size_t>(file_offset),
+                site.original.data(), site.instruction_size) != 0)
+            throw std::runtime_error("Prepared control-flow bytes do not match the original ELF");
+
+        const auto* bytes = reinterpret_cast<const uint8_t*>(site.original.data());
+        const auto decoded = winand::guest::DecodeGuestInstruction(
+            std::span<const uint8_t>(bytes, site.instruction_size), site.address);
+        winand::guest::GuestInstructionSemantics semantics{};
+        std::string error;
+        if (decoded.length != site.instruction_size ||
+            !winand::guest::ClassifyGuestInstruction(decoded, semantics, error) ||
+            semantics.kind != winand::guest::GuestInstructionKind::control_flow)
+            throw std::runtime_error("Prepared control-flow record does not decode as its declared instruction");
+
+        const auto expected_kind = site.kind == winand::runtime::PreparedControlFlowKind::call
+            ? winand::guest::GuestControlFlowKind::call
+            : site.kind == winand::runtime::PreparedControlFlowKind::indirect_jump
+                ? winand::guest::GuestControlFlowKind::indirect_jump
+                : winand::guest::GuestControlFlowKind::return_from_call;
+        uint8_t expected_flags = 0;
+        for (const auto& access : decoded.segment_accesses) {
+            if (access.segment == winand::guest::SegmentRegister::fs)
+                expected_flags |= winand::runtime::PreparedControlFlowSite::kFsOverrideFlag;
+            else if (access.segment == winand::guest::SegmentRegister::gs)
+                expected_flags |= winand::runtime::PreparedControlFlowSite::kGsOverrideFlag;
+        }
+        if (decoded.indirect_control_flow_operand &&
+            decoded.indirect_control_flow_operand->segment_override) {
+            expected_flags |= *decoded.indirect_control_flow_operand->segment_override ==
+                winand::guest::SegmentRegister::fs
+                    ? winand::runtime::PreparedControlFlowSite::kFsOverrideFlag
+                    : winand::runtime::PreparedControlFlowSite::kGsOverrideFlag;
+        }
+        if (semantics.control_flow != expected_kind || site.flags != expected_flags)
+            throw std::runtime_error("Prepared control-flow kind or segment metadata disagrees with decoded bytes");
+    }
+}
+
 uint64_t MappedImageEnd(std::span<const char> image) {
     const auto offset = ReadImageField(image, 32, 8);
     const auto stride = ReadImageField(image, 54, 2);
@@ -300,9 +394,7 @@ std::optional<winand::runtime::PackedTlsPlan> ReadPackedTls(
     if (!result.validation.IsExecutionAdmissible())
         throw std::runtime_error(
             "Guest ELF preparation lacks WATLS007 source-bound executable coverage; rerun native preparation");
-    if (!result.control_flow_sites.empty())
-        throw std::runtime_error(
-            "Prepared guest control-flow sites are not yet wired to the static ELF runtime dispatcher");
+    ValidatePreparedControlFlowSites(original.bytes, result.control_flow_sites);
     if (plan_timings) {
         const auto elapsed = PlanClock::now() - parse_started;
         const auto hashed = plan_timings->hash - hash_before;

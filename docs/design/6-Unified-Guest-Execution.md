@@ -476,11 +476,16 @@ formats using a compile-time NTTP/traits parser (`PlanMagic`,
 `TlsPlanFormatTraits`, `TlsPlanParser`), checking header reservations,
 SHA-256 digests, record bounds, mutually exclusive FS/GS flags, and non-overlap
 with TLS patches. WATLS007 additionally binds the execution-admission policy
-version and coverage attestation. The ART bridge still fails closed when a
-loaded plan carries non-empty `control_flow_sites`, because runtime static ELF
-dispatch for prepared control-flow sites is not yet wired. Full AOSP
-`libart.so` staging therefore remains incomplete pending that runtime
-dispatcher integration.
+version and coverage attestation. Before admitting a WATLS007 image, the ART
+bridge maps each prepared control-flow record through an executable ELF
+`PT_LOAD` segment, checks its source bytes, re-decodes it with the shared
+instruction decoder, and verifies the recorded kind and FS/GS override
+metadata. Static ELF callback entrypoints then use the same
+`PrepareStaticGuestFunction` translator, publication registry, registered
+control-flow traps, and generation leases as dynamic guest code. This closes
+the previous pre-VM rejection for prepared control-flow sites; it does not
+claim cross-generation conditional-branch, exception-unwind, or full ART JIT
+support.
 
 The shared semantic library now has a pure operand resolver for register,
 memory, RIP-relative, and FS/GS-based indirect targets. It consumes an explicit
