@@ -588,11 +588,19 @@ bool ClassifyGuestInstruction(const DecodedInstruction& instruction,
             error = "guest conditional branch has no decoded direct target";
             return false;
         }
-        if (!instruction.has_condition_code) {
-            // LOOP/JRCXZ-family instructions retain their native semantics
-            // when their target is local. The range validator rejects an
-            // external target because this dispatcher does not emulate RCX.
+        if (instruction.is_loop_branch) {
+            if (instruction.address_width_bits != 32 &&
+                instruction.address_width_bits != 64) {
+                error = "guest LOOP/JRCXZ address width is unsupported";
+                return false;
+            }
+            result.kind = GuestInstructionKind::control_flow;
+            result.control_flow = GuestControlFlowKind::loop_branch;
             return true;
+        }
+        if (!instruction.has_condition_code) {
+            error = "guest conditional branch has no supported condition semantics";
+            return false;
         }
         result.kind = GuestInstructionKind::control_flow;
         result.control_flow = GuestControlFlowKind::conditional_branch;
@@ -784,7 +792,12 @@ bool EmitGuestControlFlowInstruction(const DecodedInstruction& decoded,
                     : kind == GuestControlFlowKind::conditional_branch
                         ? decoded.is_conditional_branch && decoded.has_condition_code &&
                             decoded.direct_control_flow_target.has_value()
-                        : false;
+                        : kind == GuestControlFlowKind::loop_branch
+                            ? decoded.is_loop_branch && decoded.is_conditional_branch &&
+                                decoded.direct_control_flow_target.has_value() &&
+                                (decoded.address_width_bits == 32 ||
+                                 decoded.address_width_bits == 64)
+                            : false;
     if (!matches || decoded.is_far_control_flow || decoded.length == 0 ||
         decoded.length > decoded.bytes.size()) {
         error = "guest control-flow kind does not match its decoded instruction";

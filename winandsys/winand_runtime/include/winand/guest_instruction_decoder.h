@@ -81,6 +81,11 @@ struct DecodedInstruction {
     bool is_call = false;
     bool is_far_control_flow = false;
     bool is_conditional_branch = false;
+    // LOOP/LOOPE/LOOPNE/JCXZ-family branches use the guest count register,
+    // not EFLAGS condition-code nibbles, and are dispatched as one semantic kind.
+    bool is_loop_branch = false;
+    uint8_t address_width_bits = 64;
+    uint8_t opcode = 0;
     bool has_condition_code = false;
     uint8_t condition_code = 0;
     bool is_unconditional_branch = false;

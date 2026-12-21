@@ -327,6 +327,8 @@ void ValidatePreparedControlFlowSites(
                     return winand::guest::GuestControlFlowKind::direct_jump;
                 case winand::runtime::PreparedControlFlowKind::conditional_branch:
                     return winand::guest::GuestControlFlowKind::conditional_branch;
+                case winand::runtime::PreparedControlFlowKind::loop_branch:
+                    return winand::guest::GuestControlFlowKind::loop_branch;
             }
             throw std::runtime_error("Unknown prepared control-flow kind");
         }();

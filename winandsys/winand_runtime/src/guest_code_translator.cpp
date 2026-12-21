@@ -294,7 +294,7 @@ bool RelocatePcRelativeReferences(std::vector<uint8_t>& output,
         // their original relative target from the authoritative source bytes.
         // Direct JMP/Jcc instructions are relocated normally when their target
         // stays inside this shadow; only cross-range transfers become traps.
-        if (instruction.is_call ||
+        if (instruction.is_call || instruction.is_loop_branch ||
             (instruction.is_indirect_branch && instruction.is_unconditional_branch))
             continue;
         if (instruction.is_conditional_branch ||
@@ -800,6 +800,35 @@ int DispatchGuestControlFlow(uintptr_t guest_pc,
             cpu.Rip = reinterpret_cast<uintptr_t>(entry);
             return true;
         };
+        if (kind == GuestControlFlowKind::loop_branch && decoded.is_loop_branch &&
+            decoded.is_conditional_branch && decoded.direct_control_flow_target) {
+            if (guest_pc > UINTPTR_MAX - decoded.length) return 0;
+            const uint8_t opcode = decoded.opcode;
+            uint64_t count = cpu.Rcx;
+            if (decoded.address_width_bits == 32)
+                count = static_cast<uint32_t>(count);
+            if (opcode != 0xe3) {
+                count = decoded.address_width_bits == 32
+                    ? static_cast<uint32_t>(count - 1)
+                    : count - 1;
+                cpu.Rcx = count;
+            }
+            const bool nonzero = count != 0;
+            const bool zero_flag = (cpu.EFlags & (1ull << 6)) != 0;
+            bool take = false;
+            switch (opcode) {
+                case 0xe0: take = nonzero && !zero_flag; break; // LOOPNE/LOOPNZ
+                case 0xe1: take = nonzero && zero_flag; break;  // LOOPE/LOOPZ
+                case 0xe2: take = nonzero; break;               // LOOP
+                case 0xe3: take = !nonzero; break;              // JCXZ/JECXZ/JRCXZ
+                default: return 0;
+            }
+            const uint64_t target = take
+                ? *decoded.direct_control_flow_target
+                : guest_pc + decoded.length;
+            return transfer_to_target(target) ? 1 : 0;
+        }
+
         if (kind == GuestControlFlowKind::conditional_branch &&
             decoded.is_conditional_branch && decoded.has_condition_code &&
             decoded.direct_control_flow_target) {
@@ -940,13 +969,10 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
         bytes.assign(source, source + code_size);
         auto translated = TranslatePublishedGuestCode(bytes, nullptr,
             reinterpret_cast<uintptr_t>(guest_entry), reinterpret_cast<uintptr_t>(shadow));
-        // Static callback preparation has no static syscall-site plan yet, so
-        // Linux SYSCALL remains fail-closed. Segment-base instructions do have
-        // the same GuestThreadState thunk implementation as dynamic code.
-        if (!translated.syscall_sites.empty()) {
-            release_shadow();
-            return -1;
-        }
+        // Static-image publication now stages syscall gateway records in the
+        // same atomic transaction as its source map and control-flow traps.
+        // Segment-base instructions continue to use owner-bound GuestThreadState
+        // thunks shared with dynamic code.
         shadow_metadata_size = translated.bytes.size();
         for (const auto& instruction : translated.shadow_instructions) {
             if (!publish_shadow_thunk(instruction,
@@ -984,10 +1010,11 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
                 site.shadow_offset, site.instruction_length,
                 static_cast<uint8_t>(site.kind)});
         }
-        const int publication = winand_guest_jit_publish_image_code_with_dispatcher(guest_entry,
-            code_size, shadow, allocation_size, translated.bytes.size(),
+        const int publication = winand_guest_jit_publish_image_code_with_dispatcher_and_syscalls(
+            guest_entry, code_size, shadow, allocation_size, translated.bytes.size(),
             pc_map.data(), pc_map.size(), translated.instruction_entries.data(),
-            translated.instruction_entries.size(), control_flow_sites.data(),
+            translated.instruction_entries.size(), translated.syscall_sites.data(),
+            translated.syscall_sites.size(), control_flow_sites.data(),
             control_flow_sites.size(), DispatchGuestControlFlow);
         if (publication == 0) {
             shadow = nullptr;

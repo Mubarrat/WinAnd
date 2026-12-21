@@ -31,6 +31,11 @@ __attribute__((visibility("default"))) int fixture_stack_guard(void (*transition
 
 extern int fixture_dependency_value;
 extern int fixture_dependency_read(void);
+// Exercise lazy static-ELF publication of a Linux SYSCALL site. The runtime
+// must replace it with the registered UD2 gateway before entering the shadow.
+__attribute__((visibility("default"), naked)) long fixture_dependency_getpid(void) {
+    __asm__("movl $39, %eax\n\tsyscall\n\tretq");
+}
 extern _Thread_local int fixture_dependency_tls;
 extern int fixture_dependency_tls_read(void);
 __attribute__((visibility("default"))) int fixture_imported_tls_step(void) {

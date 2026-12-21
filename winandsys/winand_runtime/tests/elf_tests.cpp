@@ -94,8 +94,20 @@ static void check_deferred_initializers(const winand::PackageFile& dependency) {
                             winand::elf::Image::Initialization::deferred);
     const auto* value = static_cast<const int*>(image.FindSymbol("fixture_dependency_value"));
     auto* reader = image.FindSymbol("fixture_dependency_read");
-    if (!value || !reader || *value != 0)
+    auto* guest_getpid = image.FindSymbol("fixture_dependency_getpid");
+    if (!value || !reader || !guest_getpid || *value != 0)
         throw std::runtime_error("Deferred image initialized before publication");
+
+    // Static ELF SYSCALL instructions must be translated to registered UD2
+    // gateway sites and dispatched through the guest syscall layer.
+    auto* syscall_shadow = winand_guest_jit_call_begin(guest_getpid);
+    if (!syscall_shadow || syscall_shadow == guest_getpid)
+        throw std::runtime_error("Static ELF syscall function did not enter a translated generation");
+    using GetPid = long (__attribute__((sysv_abi)) *)();
+    const auto guest_process_id = reinterpret_cast<GetPid>(syscall_shadow)();
+    winand_guest_jit_call_end();
+    if (guest_process_id != static_cast<long>(GetCurrentProcessId()))
+        throw std::runtime_error("Static ELF syscall gateway did not dispatch getpid");
 
     // A static ELF function registered by libdl must be lazily translated by
     // the generation-aware entry API on its first call. Its shadow reads the

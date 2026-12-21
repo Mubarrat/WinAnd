@@ -122,11 +122,14 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
     decoded.is_far_control_flow = instruction.meta.branch_type ==
         ZYDIS_BRANCH_TYPE_FAR;
     decoded.is_conditional_branch = instruction.meta.category == ZYDIS_CATEGORY_COND_BR;
+    decoded.address_width_bits = static_cast<uint8_t>(instruction.address_width);
+    decoded.opcode = instruction.opcode;
+    decoded.is_loop_branch = decoded.is_conditional_branch &&
+        instruction.opcode >= 0xe0 && instruction.opcode <= 0xe3;
     if (decoded.is_conditional_branch) {
         // Jcc encodes its condition in the low opcode nibble for both short
-        // (70-7f) and near (0f 80-8f) forms. LOOP/JRCXZ-family branches use
-        // different opcodes: local forms retain their native semantics, while
-        // external forms are rejected until their RCX semantics are dispatched.
+        // (70-7f) and near (0f 80-8f) forms. LOOP/JRCXZ-family branches are
+        // identified separately by their E0-E3 opcodes and address width.
         const auto opcode = instruction.opcode;
         if ((opcode >= 0x70 && opcode <= 0x7f) ||
             (opcode >= 0x80 && opcode <= 0x8f)) {
@@ -354,11 +357,13 @@ void ValidateGuestControlFlowTargets(
         const uint64_t target = *instruction.direct_control_flow_target;
         const bool external_target = target < guest_base || target >= range_end;
         if (allow_external_transfers && external_target &&
-            instruction.is_conditional_branch && !instruction.has_condition_code)
+            instruction.is_conditional_branch && !instruction.has_condition_code &&
+            !instruction.is_loop_branch)
             throw std::runtime_error(
-                "external LOOP/JRCXZ-family branch has no WUGE condition dispatcher");
+                "external conditional branch has no WUGE condition dispatcher");
         const bool dispatchable_external_branch = instruction.is_call ||
-            (instruction.is_conditional_branch && instruction.has_condition_code) ||
+            (instruction.is_conditional_branch &&
+                (instruction.has_condition_code || instruction.is_loop_branch)) ||
             (instruction.is_unconditional_branch && !instruction.is_indirect_branch);
         if (allow_external_transfers && dispatchable_external_branch && external_target)
             continue;

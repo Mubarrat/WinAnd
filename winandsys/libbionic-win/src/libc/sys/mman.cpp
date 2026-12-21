@@ -1659,6 +1659,21 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
     const size_t* instruction_entries, size_t instruction_entry_count,
     const winand_guest_control_flow_site* control_flow_sites,
     size_t control_flow_site_count, winand_guest_control_flow_dispatcher dispatcher) {
+    return winand_guest_jit_publish_image_code_with_dispatcher_and_syscalls(
+        guest_entry, source_size, shadow_address, shadow_allocation_size,
+        translated_size, pc_map, pc_map_count, instruction_entries,
+        instruction_entry_count, nullptr, 0, control_flow_sites,
+        control_flow_site_count, dispatcher);
+}
+
+extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_and_syscalls(
+    const void* guest_entry, size_t source_size, void* shadow_address,
+    size_t shadow_allocation_size, size_t translated_size,
+    const winand_guest_pc_map_entry* pc_map, size_t pc_map_count,
+    const size_t* instruction_entries, size_t instruction_entry_count,
+    const size_t* syscall_offsets, size_t syscall_site_count,
+    const winand_guest_control_flow_site* control_flow_sites,
+    size_t control_flow_site_count, winand_guest_control_flow_dispatcher dispatcher) {
     const auto guest_begin = reinterpret_cast<uintptr_t>(guest_entry);
     const auto shadow_begin = reinterpret_cast<uintptr_t>(shadow_address);
     if (!guest_begin || !source_size || source_size > UINTPTR_MAX - guest_begin ||
@@ -1666,6 +1681,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
         shadow_allocation_size > UINTPTR_MAX - shadow_begin ||
         !translated_size || translated_size > shadow_allocation_size ||
         !pc_map || !pc_map_count || !instruction_entries || !instruction_entry_count ||
+        (syscall_site_count && !syscall_offsets) ||
         (control_flow_site_count && !control_flow_sites))
         return -1;
 
@@ -1711,6 +1727,32 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
                 return -1;
         }
 
+        std::vector<uintptr_t> syscall_shadow_sites;
+        syscall_shadow_sites.reserve(syscall_site_count);
+        for (size_t index = 0; index < syscall_site_count; ++index) {
+            const size_t source_offset = syscall_offsets[index];
+            size_t mapped_offset = 0;
+            if (source_offset >= source_size || source_size - source_offset < 2 ||
+                (index && syscall_offsets[index - 1] >= source_offset) ||
+                !std::binary_search(instruction_entries,
+                    instruction_entries + instruction_entry_count, source_offset) ||
+                !map_guest_offset_to_shadow(copied_pc_map, source_offset, mapped_offset) ||
+                mapped_offset > translated_size || translated_size - mapped_offset < 2 ||
+                shadow_begin > UINTPTR_MAX - mapped_offset)
+                return -1;
+            const auto* source = reinterpret_cast<const uint8_t*>(guest_entry) + source_offset;
+            const auto* shadow = reinterpret_cast<const uint8_t*>(shadow_address) + mapped_offset;
+            if (source[0] != 0x0f || source[1] != 0x05 ||
+                shadow[0] != 0x0f || shadow[1] != 0x0b)
+                return -1;
+            const auto address = shadow_begin + mapped_offset;
+            if (std::ranges::find(syscall_shadow_sites, address) !=
+                    syscall_shadow_sites.end())
+                return -1;
+            syscall_shadow_sites.push_back(address);
+        }
+        if (syscall_site_count && !ensure_dynamic_syscall_handler()) return -1;
+
         std::vector<uintptr_t> control_flow_shadow_sites;
         control_flow_shadow_sites.reserve(control_flow_site_count);
         for (size_t index = 0; index < control_flow_site_count; ++index) {
@@ -1719,7 +1761,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
             if (!site.instruction_length || site.instruction_length > 15 ||
                 site.instruction_offset >= source_size ||
                 site.instruction_length > source_size - site.instruction_offset ||
-                (site.kind < 1 || site.kind > 5) ||
+                (site.kind < 1 || site.kind > 6) ||
                 !std::binary_search(instruction_entries,
                     instruction_entries + instruction_entry_count,
                     site.instruction_offset) ||
@@ -1737,7 +1779,10 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
                 return -1;
             const auto address = shadow_begin + site.shadow_offset;
             if (std::ranges::find(control_flow_shadow_sites, address) !=
-                control_flow_shadow_sites.end()) return -1;
+                    control_flow_shadow_sites.end() ||
+                std::ranges::find(syscall_shadow_sites, address) !=
+                    syscall_shadow_sites.end())
+                return -1;
             control_flow_shadow_sites.push_back(address);
         }
         if (control_flow_site_count && (!dispatcher || !ensure_dynamic_control_flow_handler()))
@@ -1801,6 +1846,8 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
         // mapping lock is released.
         std::vector<uintptr_t> registered_sites;
         registered_sites.reserve(control_flow_shadow_sites.size());
+        std::vector<uintptr_t> registered_syscall_sites;
+        registered_syscall_sites.reserve(syscall_shadow_sites.size());
         bool shadow_range_registered = false;
         bool code_range_inserted = false;
         bool publication_committed = false;
@@ -1810,6 +1857,11 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
                 const std::lock_guard trap_lock(dynamic_control_flow_traps_mutex);
                 for (const auto site : registered_sites)
                     dynamic_control_flow_traps.erase(site);
+            }
+            if (!registered_syscall_sites.empty()) {
+                const std::lock_guard trap_lock(dynamic_syscall_traps_mutex);
+                for (const auto site : registered_syscall_sites)
+                    dynamic_syscall_traps.erase(site);
             }
             if (code_range_inserted) {
                 std::erase_if(ranges, [&](const PublishedCodeRange& range) {
@@ -1836,6 +1888,37 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
                  code_range->backing_begin + source_size, shadow}))
             return -1;
         code_range_inserted = true;
+        bool syscall_sites_registered = true;
+        try {
+            const std::lock_guard trap_lock(dynamic_syscall_traps_mutex);
+            for (size_t index = 0; index < syscall_site_count; ++index) {
+                size_t mapped_offset = 0;
+                if (!map_guest_offset_to_shadow(copied_pc_map,
+                        syscall_offsets[index], mapped_offset)) {
+                    syscall_sites_registered = false;
+                    break;
+                }
+                const auto site_address = syscall_shadow_sites[index];
+                if (code_range->backing_begin > UINT64_MAX - syscall_offsets[index]) {
+                    syscall_sites_registered = false;
+                    break;
+                }
+                const uint64_t backing_offset = code_range->backing_begin +
+                    syscall_offsets[index];
+                const auto [entry, inserted] = dynamic_syscall_traps.emplace(
+                    site_address, DynamicSyscallTrap{image->second.object_id,
+                        backing_offset, image->second.generation});
+                (void)entry;
+                if (!inserted) {
+                    syscall_sites_registered = false;
+                    break;
+                }
+                registered_syscall_sites.push_back(site_address);
+            }
+        } catch (...) {
+            syscall_sites_registered = false;
+        }
+        if (!syscall_sites_registered) return -1;
         bool sites_registered = true;
         try {
             const std::lock_guard trap_lock(dynamic_control_flow_traps_mutex);
@@ -1861,6 +1944,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
         if (!sites_registered) return -1;
         if (!winand_activate_guest_shadow_range(shadow_address, translated_size))
             return -1;
+        shadow->syscall_sites = std::move(syscall_shadow_sites);
         shadow->control_flow_sites = std::move(control_flow_shadow_sites);
         shadow->address = shadow_address;
         shadow->registered_length = translated_size;
@@ -3436,10 +3520,11 @@ extern "C" BIONIC_API int winand_guest_jit_record_control_flow_site(
     constexpr uint8_t kReturn = 3;
     constexpr uint8_t kDirectJump = 4;
     constexpr uint8_t kConditionalBranch = 5;
+    constexpr uint8_t kLoopBranch = 6;
     if (!context || !context->object_id ||
         (control_flow_kind != kCall && control_flow_kind != kIndirectJump &&
          control_flow_kind != kReturn && control_flow_kind != kDirectJump &&
-         control_flow_kind != kConditionalBranch) ||
+         control_flow_kind != kConditionalBranch && control_flow_kind != kLoopBranch) ||
         !instruction_length || instruction_length > 15 ||
         instruction_offset >= context->instruction_length ||
         instruction_length > context->instruction_length - instruction_offset ||

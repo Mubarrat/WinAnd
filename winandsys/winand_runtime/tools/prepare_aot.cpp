@@ -1315,6 +1315,9 @@ static void AnalyzeDecodedLine(std::string_view line, std::span<const char> imag
                 case winand::guest::GuestControlFlowKind::conditional_branch:
                     cf_kind = winand::runtime::PreparedControlFlowKind::conditional_branch;
                     break;
+                case winand::guest::GuestControlFlowKind::loop_branch:
+                    cf_kind = winand::runtime::PreparedControlFlowKind::loop_branch;
+                    break;
                 default:
                     throw std::runtime_error("unsupported prepared control-flow kind");
             }

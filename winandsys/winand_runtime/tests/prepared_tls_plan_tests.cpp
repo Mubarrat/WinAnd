@@ -177,7 +177,9 @@ void watls007_requires_source_bound_executable_coverage_attestation() {
         static_cast<std::uint8_t>(PreparedControlFlowKind::direct_jump)));
     require(IsValidPreparedControlFlowKind(
         static_cast<std::uint8_t>(PreparedControlFlowKind::conditional_branch)));
-    require(!IsValidPreparedControlFlowKind(6));
+    require(IsValidPreparedControlFlowKind(
+        static_cast<std::uint8_t>(PreparedControlFlowKind::loop_branch)));
+    require(!IsValidPreparedControlFlowKind(7));
 
     auto missing_coverage = plan;
     const std::uint32_t no_coverage = 0;

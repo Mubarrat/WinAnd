@@ -2209,7 +2209,7 @@ void published_indirect_jump_transfers_lease_across_generations() {
         close(caller_fd) == 0 && close(callee_fd) == 0);
 }
 
-void decodes_all_jcc_condition_codes_and_rejects_loop_family() {
+void decodes_jcc_and_dispatches_loop_family() {
     constexpr uint64_t guest_base = 0x100000;
     for (uint8_t condition = 0; condition < 16; ++condition) {
         const uint8_t short_jcc[]{static_cast<uint8_t>(0x70 | condition), 0};
@@ -2239,27 +2239,51 @@ void decodes_all_jcc_condition_codes_and_rejects_loop_family() {
             near_decoded.condition_code == condition);
     }
 
-    const uint8_t local_loop[]{0xe2, 0xfe};
-    const auto loop_decoded = winand::guest::DecodeGuestInstruction(
-        std::span<const uint8_t>(local_loop, sizeof(local_loop)), guest_base);
-    winand::guest::GuestInstructionSemantics local_semantics{};
     std::string error;
+    constexpr std::array<uint8_t, 4> loop_opcodes{0xe0, 0xe1, 0xe2, 0xe3};
+    for (const uint8_t opcode : loop_opcodes) {
+        const uint8_t loop_bytes[]{opcode, 0xfe};
+        const auto loop_decoded = winand::guest::DecodeGuestInstruction(
+            std::span<const uint8_t>(loop_bytes, sizeof(loop_bytes)), guest_base);
+        require(loop_decoded.is_conditional_branch && loop_decoded.is_loop_branch &&
+            loop_decoded.opcode == opcode && loop_decoded.address_width_bits == 64);
+        winand::guest::GuestInstructionSemantics loop_semantics{};
+        require(winand::guest::ClassifyGuestInstruction(
+            loop_decoded, loop_semantics, error));
+        require(loop_semantics.kind == winand::guest::GuestInstructionKind::control_flow &&
+            loop_semantics.control_flow == winand::guest::GuestControlFlowKind::loop_branch);
+        winand::guest::GuestSegmentTranslation emitted{};
+        require(winand::guest::EmitGuestInstruction(
+            loop_decoded, loop_semantics, 0, 0, 0, emitted, error));
+        require(emitted.replacement.size() == 2 &&
+            emitted.replacement[0] == 0x0f && emitted.replacement[1] == 0x0b);
+    }
+
+    const uint8_t address32_jrcxz[]{0x67, 0xe3, 0x00};
+    const auto jecxz_decoded = winand::guest::DecodeGuestInstruction(
+        std::span<const uint8_t>(address32_jrcxz, sizeof(address32_jrcxz)), guest_base);
+    require(jecxz_decoded.is_loop_branch && jecxz_decoded.opcode == 0xe3 &&
+        jecxz_decoded.address_width_bits == 32);
+    winand::guest::GuestInstructionSemantics jecxz_semantics{};
     require(winand::guest::ClassifyGuestInstruction(
-        loop_decoded, local_semantics, error));
-    require(local_semantics.kind == winand::guest::GuestInstructionKind::ordinary);
+        jecxz_decoded, jecxz_semantics, error));
+    require(jecxz_semantics.control_flow ==
+        winand::guest::GuestControlFlowKind::loop_branch);
 
     const uint8_t external_loop[]{0xe2, 0x7f};
     const auto external_decoded = winand::guest::DecodeGuestInstruction(
         std::span<const uint8_t>(external_loop, sizeof(external_loop)), guest_base);
-    bool rejected_external_loop = false;
-    try {
-        winand::guest::ValidateGuestControlFlowTargets(
-            std::span<const winand::guest::DecodedInstruction>(&external_decoded, 1),
-            guest_base, sizeof(external_loop), true);
-    } catch (const std::runtime_error&) {
-        rejected_external_loop = true;
-    }
-    require(rejected_external_loop);
+    winand::guest::ValidateGuestControlFlowTargets(
+        std::span<const winand::guest::DecodedInstruction>(&external_decoded, 1),
+        guest_base, sizeof(external_loop), true);
+    const auto translated_loop = winand::guest::TranslatePublishedGuestCode(
+        std::span<const uint8_t>(external_loop, sizeof(external_loop)),
+        nullptr, guest_base, 0x200000);
+    require(translated_loop.bytes.size() == 2 &&
+        translated_loop.bytes[0] == 0x0f && translated_loop.bytes[1] == 0x0b &&
+        translated_loop.control_flow_sites.size() == 1 &&
+        translated_loop.control_flow_sites[0].kind ==
+            winand::guest::GuestControlFlowKind::loop_branch);
 }
 
 void local_short_branch_promotes_when_shadow_expansion_exceeds_rel8() {
@@ -2299,6 +2323,120 @@ void local_short_branch_promotes_when_shadow_expansion_exceeds_rel8() {
         translated.control_flow_sites.end(), [](const auto& site) {
             return site.instruction_offset == 0;
         }));
+}
+
+void loop_family_dispatch_preserves_count_width_and_flags() {
+    constexpr size_t page_size = 4096;
+    auto* source = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(source != MAP_FAILED && source != nullptr);
+    std::fill(source, source + page_size, 0x90);
+
+    const uint8_t loop_taken[]{
+        0xb9, 2, 0, 0, 0,             // mov ecx, 2
+        0xe2, 0x06,                   // loop target
+        0xb8, 7, 0, 0, 0, 0xc3,      // fallthrough: return 7
+        0xb8, 42, 0, 0, 0, 0xc3};    // target: return 42
+    std::memcpy(source, loop_taken, sizeof(loop_taken));
+
+    const uint8_t loop_not_taken[]{
+        0xb9, 1, 0, 0, 0,             // mov ecx, 1
+        0xe2, 0x06,                   // loop target (decrements to zero)
+        0xb8, 7, 0, 0, 0, 0xc3,
+        0xb8, 42, 0, 0, 0, 0xc3};
+    std::memcpy(source + 32, loop_not_taken, sizeof(loop_not_taken));
+
+    const uint8_t loope_flags[]{
+        0xb9, 2, 0, 0, 0,             // mov ecx, 2
+        0x31, 0xc0,                   // xor eax, eax (ZF=1)
+        0xe1, 0x06,                   // loope target
+        0xb8, 7, 0, 0, 0, 0xc3,
+        0x0f, 0x94, 0xc0, 0xc3};      // target: sete al; ret
+    std::memcpy(source + 64, loope_flags, sizeof(loope_flags));
+
+    const uint8_t loopne_flags[]{
+        0xb9, 2, 0, 0, 0,             // mov ecx, 2
+        0xb8, 1, 0, 0, 0,             // mov eax, 1
+        0x85, 0xc0,                   // test eax, eax (ZF=0)
+        0xe0, 0x06,                   // loopne target
+        0xb8, 7, 0, 0, 0, 0xc3,
+        0x0f, 0x94, 0xc0, 0xc3};      // target: sete al; ret
+    std::memcpy(source + 96, loopne_flags, sizeof(loopne_flags));
+
+    const uint8_t jrcxz[]{
+        0x31, 0xc9,                   // xor ecx, ecx
+        0xe3, 0x06,                   // jrcxz target
+        0xb8, 7, 0, 0, 0, 0xc3,
+        0x48, 0x89, 0xc8, 0xc3};      // target: mov rax, rcx; ret
+    std::memcpy(source + 128, jrcxz, sizeof(jrcxz));
+
+    const uint8_t jecxz_width[]{
+        0x48, 0xb9, 0, 0, 0, 0, 1, 0, 0, 0, // mov rcx, 0x100000000
+        0x67, 0xe3, 0x06,                   // jecxz target (ECX == 0)
+        0xb8, 7, 0, 0, 0, 0xc3,
+        0x48, 0x89, 0xc8, 0xc3};             // target: mov rax, rcx; ret
+    std::memcpy(source + 160, jecxz_width, sizeof(jecxz_width));
+
+    const uint8_t loop_width[]{
+        0x48, 0xb9, 1, 0, 0, 0, 1, 0, 0, 0, // mov rcx, 0x100000001
+        0x67, 0xe2, 0x06,                   // loop ecx (decrements to zero)
+        0xb8, 7, 0, 0, 0, 0xc3,
+        0xb8, 42, 0, 0, 0, 0xc3};           // incorrect 64-bit path would branch
+    std::memcpy(source + 192, loop_width, sizeof(loop_width));
+
+    const uint8_t loop64_width[]{
+        0x48, 0xb9, 1, 0, 0, 0, 1, 0, 0, 0, // mov rcx, 0x100000001
+        0xe2, 0x06,                         // loop rcx (remains nonzero)
+        0xb8, 7, 0, 0, 0, 0xc3,
+        0xb8, 42, 0, 0, 0, 0xc3};
+    std::memcpy(source + 224, loop64_width, sizeof(loop64_width));
+
+    const uint8_t loope_not_taken[]{
+        0xb9, 2, 0, 0, 0,             // mov ecx, 2
+        0xb8, 1, 0, 0, 0,             // mov eax, 1
+        0x85, 0xc0,                   // test eax, eax (ZF=0)
+        0xe1, 0x06,                   // loope must fall through
+        0xb8, 7, 0, 0, 0, 0xc3,
+        0xb8, 42, 0, 0, 0, 0xc3};
+    std::memcpy(source + 256, loope_not_taken, sizeof(loope_not_taken));
+
+    const uint8_t loopne_not_taken[]{
+        0xb9, 2, 0, 0, 0,             // mov ecx, 2
+        0x31, 0xc0,                   // xor eax, eax (ZF=1)
+        0xe0, 0x06,                   // loopne must fall through
+        0xb8, 7, 0, 0, 0, 0xc3,
+        0xb8, 42, 0, 0, 0, 0xc3};
+    std::memcpy(source + 288, loopne_not_taken, sizeof(loopne_not_taken));
+
+    require(winand_register_guest_jit_code_range(source, page_size) == 0);
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeToShadow);
+    winand_guest_jit_set_control_flow_dispatcher(
+        winand::guest::DispatchGuestControlFlow);
+    require(mprotect(source, page_size, PROT_READ | PROT_EXEC) == 0);
+
+    const auto invoke = [&](size_t offset) {
+        auto* const entry = winand_guest_jit_call_begin(source + offset);
+        require(entry != nullptr);
+        const auto result = reinterpret_cast<uint64_t (BIONIC_CALL *)()>(entry)();
+        winand_guest_jit_call_end();
+        return result;
+    };
+    require(invoke(0) == 42);
+    require(invoke(32) == 7);
+    require(invoke(64) == 1);   // LOOP(E) must preserve ZF for target code.
+    require(invoke(96) == 0);   // LOOPNE must branch with ZF clear.
+    require(invoke(128) == 0);  // JRCXZ tests RCX without decrementing it.
+    require(invoke(160) == 0x100000000ull); // JECXZ tests ECX, not RCX.
+    require(invoke(192) == 7);  // 32-bit LOOP decrements ECX and zero-extends RCX.
+    require(invoke(224) == 42); // 64-bit LOOP decrements full RCX.
+    require(invoke(256) == 7);  // LOOPE falls through when ZF is clear.
+    require(invoke(288) == 7);  // LOOPNE falls through when ZF is set.
+
+    require(winand_guest_jit_invalidate(source, page_size) != 0);
+    winand_unregister_guest_jit_code_range(source, page_size);
+    winand_guest_jit_set_translator(nullptr);
+    require(munmap(source, page_size) == 0);
 }
 
 void conditional_branches_dispatch_across_generations_and_fallthrough() {
@@ -2516,8 +2654,9 @@ int main() {
         published_indirect_jump_transfers_lease_across_generations();
         static_guest_callback_uses_scoped_generation_dispatch();
         static_elf_segment_thunk_uses_guest_thread_state();
-        decodes_all_jcc_condition_codes_and_rejects_loop_family();
+        decodes_jcc_and_dispatches_loop_family();
         local_short_branch_promotes_when_shadow_expansion_exceeds_rel8();
+        loop_family_dispatch_preserves_count_width_and_flags();
         conditional_branches_dispatch_across_generations_and_fallthrough();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "guest code translator test failed: %s\n", error.what());

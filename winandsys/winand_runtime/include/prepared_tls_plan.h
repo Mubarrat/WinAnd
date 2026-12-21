@@ -86,11 +86,12 @@ enum class PreparedControlFlowKind : std::uint8_t {
     return_from_call = 3,
     direct_jump = 4,
     conditional_branch = 5,
+    loop_branch = 6,
 };
 
 [[nodiscard]] constexpr bool IsValidPreparedControlFlowKind(std::uint8_t value) noexcept {
     return value >= static_cast<std::uint8_t>(PreparedControlFlowKind::call) &&
-           value <= static_cast<std::uint8_t>(PreparedControlFlowKind::conditional_branch);
+           value <= static_cast<std::uint8_t>(PreparedControlFlowKind::loop_branch);
 }
 
 #pragma pack(push, 1)
