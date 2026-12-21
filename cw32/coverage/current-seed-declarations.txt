@@ -1,0 +1,362 @@
+# Current manual seed declarations (not a complete SDK inventory)
+DECLARE_METHOD(BOOL, BitBlt, 36, (INT x, INT y, INT width, INT height, DeviceContext* source, INT sourceX, INT sourceY, DWORD rasterOperation
+DECLARE_METHOD(BOOL, BringWindowToTop, 4, (
+DECLARE_METHOD(BOOL, ClientToScreen, 8, (POINT* point
+DECLARE_METHOD(BOOL, CloseHandle, 4, (
+DECLARE_METHOD(BOOL, CloseServiceHandle, 4, (
+DECLARE_METHOD(BOOL, CloseWindow, 4, (
+DECLARE_METHOD(BOOL, ControlService, 12, (DWORD control, void* status
+DECLARE_METHOD(BOOL, DeleteDC, 4, (
+DECLARE_METHOD(BOOL, DeleteObject, 4, (
+DECLARE_METHOD(BOOL, DestroyWindow, 4, (
+DECLARE_METHOD(BOOL, DragQueryPoint, 8, (POINT* point
+DECLARE_METHOD(BOOL, DuplicateTokenEx, 24, (ACCESS_MASK desiredAccess, SECURITY_ATTRIBUTES* attributes, DWORD impersonationLevel, DWORD tokenType, AccessToken** newToken
+DECLARE_METHOD(BOOL, Ellipse, 20, (INT left, INT top, INT right, INT bottom
+DECLARE_METHOD(BOOL, EnableWindow, 8, (BOOL enable
+DECLARE_METHOD(BOOL, EndDialog, 8, (INT_PTR result
+DECLARE_METHOD(BOOL, EndPaint, 8, (const PAINTSTRUCT* paint
+DECLARE_METHOD(BOOL, EnumChildWindows, 12, (ENUMWINDOWSPROC callback, LPARAM parameter
+DECLARE_METHOD(BOOL, EqualRgn, 8, (Region* second
+DECLARE_METHOD(BOOL, ExtTextOutW, 32, (INT x, INT y, UINT options, const RECT* rect, const WCHAR* text, UINT length, const INT* spacing
+DECLARE_METHOD(BOOL, FillRect, 12, (const RECT* rect, Brush* brush
+DECLARE_METHOD(BOOL, FlashWindow, 8, (BOOL invert
+DECLARE_METHOD(BOOL, FlushFileBuffers, 4, (
+DECLARE_METHOD(BOOL, FrameRect, 12, (const RECT* rect, Brush* brush
+DECLARE_METHOD(BOOL, GetClientRect, 8, (RECT* rect
+DECLARE_METHOD(BOOL, GetCurrentPositionEx, 8, (POINT* point
+DECLARE_METHOD(BOOL, GetExitCodeProcess, 8, (DWORD* exitCode
+DECLARE_METHOD(BOOL, GetExitCodeThread, 8, (DWORD* exitCode
+DECLARE_METHOD(BOOL, GetFileInformationByHandle, 8, (void* information
+DECLARE_METHOD(BOOL, GetFileSizeEx, 8, (LARGE_INTEGER* size
+DECLARE_METHOD(BOOL, GetFileTime, 16, (FILETIME* creation, FILETIME* access, FILETIME* write
+DECLARE_METHOD(BOOL, GetLayeredWindowAttributes, 16, (COLORREF* colorKey, BYTE* alpha, DWORD* flags
+DECLARE_METHOD(BOOL, GetOverlappedResult, 16, (OVERLAPPED* overlapped, DWORD* transferred, BOOL wait
+DECLARE_METHOD(BOOL, GetProcessAffinityMask, 12, (ULONG_PTR* processMask, ULONG_PTR* systemMask
+DECLARE_METHOD(BOOL, GetProcessIoCounters, 8, (void* counters
+DECLARE_METHOD(BOOL, GetProcessTimes, 20, (FILETIME* creation, FILETIME* exit, FILETIME* kernel, FILETIME* user
+DECLARE_METHOD(BOOL, GetTextExtentPoint32W, 16, (const WCHAR* text, INT length, SIZE* size
+DECLARE_METHOD(BOOL, GetTextMetricsW, 8, (void* metrics
+DECLARE_METHOD(BOOL, GetThreadTimes, 20, (FILETIME* creation, FILETIME* exit, FILETIME* kernel, FILETIME* user
+DECLARE_METHOD(BOOL, GetTokenInformation, 20, (DWORD informationClass, void* information, DWORD informationLength, DWORD* returnLength
+DECLARE_METHOD(BOOL, GetUpdateRect, 12, (RECT* rect, BOOL erase
+DECLARE_METHOD(BOOL, GetWindowDisplayAffinity, 8, (DWORD* affinity
+DECLARE_METHOD(BOOL, GetWindowPlacement, 8, (WINDOWPLACEMENT* placement
+DECLARE_METHOD(BOOL, GetWindowRect, 8, (RECT* rect
+DECLARE_METHOD(BOOL, GetWindowSubclass, 16, (void* procedure, UINT_PTR subclassId, DWORD_PTR* referenceData
+DECLARE_METHOD(BOOL, HeapFree, 12, (DWORD flags, void* memory
+DECLARE_METHOD(BOOL, HeapValidate, 12, (DWORD flags, const void* memory
+DECLARE_METHOD(BOOL, ImageList_Destroy, 4, (
+DECLARE_METHOD(BOOL, ImageList_SetImageCount, 8, (UINT count
+DECLARE_METHOD(BOOL, InvalidateRect, 12, (const RECT* rect, BOOL erase
+DECLARE_METHOD(BOOL, InvertRect, 8, (const RECT* rect
+DECLARE_METHOD(BOOL, IsChild, 8, (Wnd* child
+DECLARE_METHOD(BOOL, IsDialogMessageW, 8, (MSG* message
+DECLARE_METHOD(BOOL, IsIconic, 4, (
+DECLARE_METHOD(BOOL, IsWindow, 4, (
+DECLARE_METHOD(BOOL, IsWindowEnabled, 4, (
+DECLARE_METHOD(BOOL, IsWindowUnicode, 4, (
+DECLARE_METHOD(BOOL, IsWindowVisible, 4, (
+DECLARE_METHOD(BOOL, IsZoomed, 4, (
+DECLARE_METHOD(BOOL, KillTimer, 8, (UINT_PTR id
+DECLARE_METHOD(BOOL, LineTo, 12, (INT x, INT y
+DECLARE_METHOD(BOOL, LockFile, 20, (DWORD offsetLow, DWORD offsetHigh, DWORD lengthLow, DWORD lengthHigh
+DECLARE_METHOD(BOOL, LockWindowUpdate, 4, (
+DECLARE_METHOD(BOOL, MaskBlt, 48, (INT x, INT y, INT width, INT height, DeviceContext* source, INT sourceX, INT sourceY, Bitmap* mask, INT maskX, INT maskY, DWORD rasterOperation
+DECLARE_METHOD(BOOL, MoveToEx, 16, (INT x, INT y, POINT* previous
+DECLARE_METHOD(BOOL, MoveWindow, 24, (INT x, INT y, INT width, INT height, BOOL repaint
+DECLARE_METHOD(BOOL, OpenIcon, 4, (
+DECLARE_METHOD(BOOL, PatBlt, 24, (INT x, INT y, INT width, INT height, DWORD rasterOperation
+DECLARE_METHOD(BOOL, PostMessageW, 16, (UINT message, WPARAM wParam, LPARAM lParam
+DECLARE_METHOD(BOOL, QueryServiceStatusEx, 20, (DWORD informationLevel, BYTE* buffer, DWORD bufferSize, DWORD* bytesNeeded
+DECLARE_METHOD(BOOL, ReadFile, 20, (void* buffer, DWORD bytesToRead, DWORD* bytesRead, OVERLAPPED* overlapped
+DECLARE_METHOD(BOOL, Rectangle, 20, (INT left, INT top, INT right, INT bottom
+DECLARE_METHOD(BOOL, RedrawWindow, 16, (const RECT* rect, Region* updateRegion, UINT flags
+DECLARE_METHOD(BOOL, ReleaseMutex, 4, (
+DECLARE_METHOD(BOOL, ReleaseSemaphore, 8, (LONG releaseCount, LONG* previousCount
+DECLARE_METHOD(BOOL, RemoveWindowSubclass, 12, (void* procedure, UINT_PTR subclassId
+DECLARE_METHOD(BOOL, ResetEvent, 4, (
+DECLARE_METHOD(BOOL, RestoreDC, 8, (INT savedState
+DECLARE_METHOD(BOOL, ScreenToClient, 8, (POINT* point
+DECLARE_METHOD(BOOL, SendNotifyMessageW, 16, (UINT message, WPARAM wParam, LPARAM lParam
+DECLARE_METHOD(BOOL, SetDlgItemTextW, 12, (INT controlId, const WCHAR* text
+DECLARE_METHOD(BOOL, SetEndOfFile, 4, (
+DECLARE_METHOD(BOOL, SetEvent, 4, (
+DECLARE_METHOD(BOOL, SetFileTime, 16, (const FILETIME* creation, const FILETIME* access, const FILETIME* write
+DECLARE_METHOD(BOOL, SetForegroundWindow, 4, (
+DECLARE_METHOD(BOOL, SetLayeredWindowAttributes, 16, (COLORREF colorKey, BYTE alpha, DWORD flags
+DECLARE_METHOD(BOOL, SetPriorityClass, 8, (DWORD priorityClass
+DECLARE_METHOD(BOOL, SetPropW, 12, (const WCHAR* name, KernelObject* data
+DECLARE_METHOD(BOOL, SetThreadPriority, 8, (INT priority
+DECLARE_METHOD(BOOL, SetTokenInformation, 16, (DWORD informationClass, const void* information, DWORD informationLength
+DECLARE_METHOD(BOOL, SetViewportExtEx, 16, (INT x, INT y, SIZE* previous
+DECLARE_METHOD(BOOL, SetViewportOrgEx, 16, (INT x, INT y, POINT* previous
+DECLARE_METHOD(BOOL, SetWindowDisplayAffinity, 8, (DWORD affinity
+DECLARE_METHOD(BOOL, SetWindowExtEx, 16, (INT x, INT y, SIZE* previous
+DECLARE_METHOD(BOOL, SetWindowOrgEx, 16, (INT x, INT y, POINT* previous
+DECLARE_METHOD(BOOL, SetWindowPlacement, 8, (const WINDOWPLACEMENT* placement
+DECLARE_METHOD(BOOL, SetWindowPos, 28, (Wnd* insertAfter, INT x, INT y, INT width, INT height, UINT flags
+DECLARE_METHOD(BOOL, SetWindowSubclass, 16, (void* procedure, UINT_PTR subclassId, DWORD_PTR referenceData
+DECLARE_METHOD(BOOL, SetWindowTextW, 8, (const WCHAR* text
+DECLARE_METHOD(BOOL, ShowOwnedPopups, 8, (BOOL show
+DECLARE_METHOD(BOOL, ShowWindow, 8, (INT command
+DECLARE_METHOD(BOOL, ShowWindowAsync, 8, (INT command
+DECLARE_METHOD(BOOL, StartServiceW, 12, (DWORD argumentCount, const WCHAR* const* arguments
+DECLARE_METHOD(BOOL, StretchBlt, 44, (INT x, INT y, INT width, INT height, DeviceContext* source, INT sourceX, INT sourceY, INT sourceWidth, INT sourceHeight, DWORD rasterOperation
+DECLARE_METHOD(BOOL, TerminateProcess, 8, (UINT exitCode
+DECLARE_METHOD(BOOL, TextOutW, 20, (INT x, INT y, const WCHAR* text, INT length
+DECLARE_METHOD(BOOL, UnlockFile, 20, (DWORD offsetLow, DWORD offsetHigh, DWORD lengthLow, DWORD lengthHigh
+DECLARE_METHOD(BOOL, UpdateWindow, 4, (
+DECLARE_METHOD(BOOL, ValidateRect, 8, (const RECT* rect
+DECLARE_METHOD(BOOL, WriteFile, 20, (const void* buffer, DWORD bytesToWrite, DWORD* bytesWritten, OVERLAPPED* overlapped
+DECLARE_METHOD(Bitmap*, CreateCompatibleBitmap, 12, (INT width, INT height
+DECLARE_METHOD(Bitmap*, CreateDIBitmap, 24, (const void* header, DWORD initialization, const void* bits, const void* info, UINT usage
+DECLARE_METHOD(COLORREF, SetBkColor, 8, (COLORREF color
+DECLARE_METHOD(COLORREF, SetTextColor, 8, (COLORREF color
+DECLARE_METHOD(DWORD, GetFileSize, 8, (DWORD* high
+DECLARE_METHOD(DWORD, GetPriorityClass, 4, (
+DECLARE_METHOD(DWORD, GetProcessId, 4, (
+DECLARE_METHOD(DWORD, GetThreadId, 4, (
+DECLARE_METHOD(DWORD, GetWindowThreadProcessId, 8, (DWORD* processId
+DECLARE_METHOD(DWORD, ResumeThread, 4, (
+DECLARE_METHOD(DWORD, SuspendThread, 4, (
+DECLARE_METHOD(DWORD, WaitForSingleObject, 8, (DWORD milliseconds
+DECLARE_METHOD(DWORD, WaitForSingleObjectEx, 12, (DWORD milliseconds, BOOL alertable
+DECLARE_METHOD(DeviceContext*, BeginPaint, 8, (PAINTSTRUCT* paint
+DECLARE_METHOD(DeviceContext*, CreateCompatibleDC, 4, (
+DECLARE_METHOD(DeviceContext*, GetDC, 4, (
+DECLARE_METHOD(DeviceContext*, GetDCEx, 12, (Region* region, DWORD flags
+DECLARE_METHOD(DeviceContext*, GetWindowDC, 4, (
+DECLARE_METHOD(DpiAwarenessContext*, GetWindowDpiAwarenessContext, 4, (
+DECLARE_METHOD(GlobalMemory*, GlobalFree, 4, (
+DECLARE_METHOD(GlobalMemory*, GlobalReAlloc, 12, (SIZE_T bytes, UINT flags
+DECLARE_METHOD(GraphicsObject*, SelectObject, 8, (GraphicsObject* object
+DECLARE_METHOD(HRESULT, DwmEnableBlurBehindWindow, 8, (const void* blurBehind
+DECLARE_METHOD(HRESULT, DwmExtendFrameIntoClientArea, 8, (const void* margins
+DECLARE_METHOD(HRESULT, DwmGetCompositionTimingInfo, 8, (void* timingInfo
+DECLARE_METHOD(HRESULT, DwmGetWindowAttribute, 16, (DWORD attribute, void* value, DWORD valueSize
+DECLARE_METHOD(HRESULT, DwmQueryThumbnailSourceSize, 8, (SIZE* size
+DECLARE_METHOD(HRESULT, DwmRegisterThumbnail, 12, (Wnd* source, Thumbnail** thumbnail
+DECLARE_METHOD(HRESULT, DwmSetWindowAttribute, 16, (DWORD attribute, const void* value, DWORD valueSize
+DECLARE_METHOD(HRESULT, DwmUnregisterThumbnail, 4, (
+DECLARE_METHOD(HRESULT, DwmUpdateThumbnailProperties, 8, (const void* properties
+DECLARE_METHOD(HRESULT, SHGetFolderPathW, 20, (INT folder, KernelObject* token, DWORD flags, WCHAR* path
+DECLARE_METHOD(HRESULT, SHGetSpecialFolderLocation, 12, (INT folder, void** itemIdList
+DECLARE_METHOD(HRESULT, SetWindowTheme, 12, (const WCHAR* subAppName, const WCHAR* subIdList
+DECLARE_METHOD(HRESULT, SetWindowThemeAttribute, 16, (DWORD attribute, void* attributeData, DWORD attributeSize
+DECLARE_METHOD(INT, CombineRgn, 20, (Region* source1, Region* source2, INT mode
+DECLARE_METHOD(INT, GetClassNameW, 12, (WCHAR* className, INT capacity
+DECLARE_METHOD(INT, GetDeviceCaps, 8, (INT index
+DECLARE_METHOD(INT, GetDlgCtrlID, 4, (
+DECLARE_METHOD(INT, GetObjectW, 12, (INT bufferSize, void* buffer
+DECLARE_METHOD(INT, GetThreadPriority, 4, (
+DECLARE_METHOD(INT, GetWindowRgn, 8, (Region* region
+DECLARE_METHOD(INT, GetWindowTextLengthW, 4, (
+DECLARE_METHOD(INT, GetWindowTextW, 12, (WCHAR* text, INT capacity
+DECLARE_METHOD(INT, ImageList_GetImageCount, 4, (
+DECLARE_METHOD(INT, MapWindowPoints, 12, (Wnd* destination, POINT* points, UINT count
+DECLARE_METHOD(INT, MessageBoxExW, 20, (const WCHAR* text, const WCHAR* caption, UINT type, WORD languageId
+DECLARE_METHOD(INT, MessageBoxW, 16, (const WCHAR* text, const WCHAR* caption, UINT type
+DECLARE_METHOD(INT, ReleaseDC, 8, (DeviceContext* dc
+DECLARE_METHOD(INT, SaveDC, 4, (
+DECLARE_METHOD(INT, SetBkMode, 8, (INT mode
+DECLARE_METHOD(INT, SetMapMode, 8, (INT mode
+DECLARE_METHOD(INT, SetWindowRgn, 12, (Region* region, BOOL redraw
+DECLARE_METHOD(INT, bind, 12, (const void* address, INT addressLength
+DECLARE_METHOD(INT, closesocket, 4, (
+DECLARE_METHOD(INT, connect, 12, (const void* address, INT addressLength
+DECLARE_METHOD(INT, getpeername, 12, (void* address, INT* addressLength
+DECLARE_METHOD(INT, getsockname, 12, (void* address, INT* addressLength
+DECLARE_METHOD(INT, getsockopt, 20, (INT level, INT option, CHAR* value, INT* valueLength
+DECLARE_METHOD(INT, ioctlsocket, 12, (DWORD command, DWORD* argument
+DECLARE_METHOD(INT, listen, 8, (INT backlog
+DECLARE_METHOD(INT, recv, 16, (CHAR* buffer, INT length, INT flags
+DECLARE_METHOD(INT, recvfrom, 24, (CHAR* buffer, INT length, INT flags, void* source, INT* sourceLength
+DECLARE_METHOD(INT, send, 16, (const CHAR* buffer, INT length, INT flags
+DECLARE_METHOD(INT, sendto, 24, (const CHAR* buffer, INT length, INT flags, const void* destination, INT destinationLength
+DECLARE_METHOD(INT, setsockopt, 20, (INT level, INT option, const CHAR* value, INT valueLength
+DECLARE_METHOD(INT, shutdown, 8, (INT how
+DECLARE_METHOD(KernelObject*, GetPropW, 8, (const WCHAR* name
+DECLARE_METHOD(KernelObject*, RemovePropW, 8, (const WCHAR* name
+DECLARE_METHOD(LONG, RegCloseKey, 4, (
+DECLARE_METHOD(LONG, RegCreateKeyExW, 36, (const WCHAR* subKey, DWORD reserved, WCHAR* className, DWORD options, ACCESS_MASK desiredAccess, SECURITY_ATTRIBUTES* security, RegistryKey** result, DWORD* disposition
+DECLARE_METHOD(LONG, RegDeleteKeyW, 8, (const WCHAR* subKey
+DECLARE_METHOD(LONG, RegDeleteValueW, 8, (const WCHAR* valueName
+DECLARE_METHOD(LONG, RegEnumKeyExW, 32, (DWORD index, WCHAR* name, DWORD* nameLength, DWORD* reserved, WCHAR* className, DWORD* classLength, FILETIME* lastWriteTime
+DECLARE_METHOD(LONG, RegEnumValueW, 32, (DWORD index, WCHAR* valueName, DWORD* valueNameLength, DWORD* reserved, DWORD* type, BYTE* data, DWORD* dataSize
+DECLARE_METHOD(LONG, RegFlushKey, 4, (
+DECLARE_METHOD(LONG, RegNotifyChangeKeyValue, 20, (BOOL watchSubtree, DWORD filter, KernelObject* event, BOOL asynchronous
+DECLARE_METHOD(LONG, RegOpenKeyExW, 20, (const WCHAR* subKey, DWORD options, ACCESS_MASK desiredAccess, RegistryKey** result
+DECLARE_METHOD(LONG, RegQueryValueExW, 24, (const WCHAR* valueName, DWORD* reserved, DWORD* type, BYTE* data, DWORD* dataSize
+DECLARE_METHOD(LONG, RegSetValueExW, 24, (const WCHAR* valueName, DWORD reserved, DWORD type, const BYTE* data, DWORD dataSize
+DECLARE_METHOD(LRESULT, DefSubclassProc, 16, (UINT message, WPARAM wParam, LPARAM lParam
+DECLARE_METHOD(LRESULT, SendDlgItemMessageW, 20, (INT controlId, UINT message, WPARAM wParam, LPARAM lParam
+DECLARE_METHOD(LRESULT, SendMessageTimeoutW, 28, (UINT message, WPARAM wParam, LPARAM lParam, UINT flags, UINT timeout, ULONG_PTR* result
+DECLARE_METHOD(LRESULT, SendMessageW, 16, (UINT message, WPARAM wParam, LPARAM lParam
+DECLARE_METHOD(LocalMemory*, LocalFree, 4, (
+DECLARE_METHOD(LocalMemory*, LocalReAlloc, 12, (SIZE_T bytes, UINT flags
+DECLARE_METHOD(SIZE_T, HeapSize, 12, (DWORD flags, const void* memory
+DECLARE_METHOD(Service*, OpenServiceW, 12, (const WCHAR* serviceName, DWORD desiredAccess
+DECLARE_METHOD(Socket*, accept, 12, (void* address, INT* addressLength
+DECLARE_METHOD(UINT, DragQueryFileW, 16, (UINT fileIndex, WCHAR* fileName, UINT capacity
+DECLARE_METHOD(UINT, GetDlgItemTextW, 16, (INT controlId, WCHAR* text, INT capacity
+DECLARE_METHOD(UINT, GetDpiForWindow, 4, (
+DECLARE_METHOD(UINT_PTR, SetTimer, 16, (UINT_PTR id, UINT interval, TIMERPROC callback
+DECLARE_METHOD(ULONG, SHChangeNotifyRegister, 24, (INT sources, LONG events, UINT message, INT entryCount, const void* entries
+DECLARE_METHOD(VOID, DragFinish, 4, (
+DECLARE_METHOD(Wnd*, FindWindowExW, 16, (Wnd* childAfter, const WCHAR* className, const WCHAR* windowName
+DECLARE_METHOD(Wnd*, GetAncestor, 8, (UINT flags
+DECLARE_METHOD(Wnd*, GetDlgItem, 8, (INT controlId
+DECLARE_METHOD(Wnd*, GetLastActivePopup, 4, (
+DECLARE_METHOD(Wnd*, GetParent, 4, (
+DECLARE_METHOD(Wnd*, GetWindow, 8, (UINT command
+DECLARE_METHOD(Wnd*, SetActiveWindow, 4, (
+DECLARE_METHOD(Wnd*, SetCapture, 4, (
+DECLARE_METHOD(Wnd*, SetFocus, 4, (
+DECLARE_METHOD(Wnd*, SetParent, 8, (Wnd* parent
+DECLARE_METHOD(void*, HeapAlloc, 12, (DWORD flags, SIZE_T bytes
+DECLARE_METHOD(void*, HeapReAlloc, 16, (DWORD flags, void* memory, SIZE_T bytes
+DECLARE_STATIC_METHOD(BOOL, AdjustWindowRectEx, 16, (RECT* rect, DWORD style, BOOL hasMenu, DWORD extendedStyle
+DECLARE_STATIC_METHOD(BOOL, CopyFileW, 12, (const WCHAR* existingName, const WCHAR* newName, BOOL failIfExists
+DECLARE_STATIC_METHOD(BOOL, CreateDirectoryW, 8, (const WCHAR* path, SECURITY_ATTRIBUTES* attributes
+DECLARE_STATIC_METHOD(BOOL, CreateProcessW, 40, (const WCHAR* applicationName, WCHAR* commandLine, SECURITY_ATTRIBUTES* processAttributes, SECURITY_ATTRIBUTES* threadAttributes, BOOL inheritHandles, DWORD creationFlags, void* environment, const WCHAR* currentDirectory, void* startupInfo, void* processInformation
+DECLARE_STATIC_METHOD(BOOL, DeleteFileW, 4, (const WCHAR* name
+DECLARE_STATIC_METHOD(BOOL, DuplicateHandle, 28, (Process* sourceProcess, KernelObject* source, Process* targetProcess, KernelObject** target, DWORD desiredAccess, BOOL inheritHandle, DWORD options
+DECLARE_STATIC_METHOD(BOOL, EnumThreadWindows, 12, (DWORD threadId, ENUMWINDOWSPROC callback, LPARAM parameter
+DECLARE_STATIC_METHOD(BOOL, EnumWindows, 8, (ENUMWINDOWSPROC callback, LPARAM parameter
+DECLARE_STATIC_METHOD(BOOL, FreeLibrary, 4, (Module* module
+DECLARE_STATIC_METHOD(BOOL, GetComputerNameW, 8, (WCHAR* buffer, DWORD* size
+DECLARE_STATIC_METHOD(BOOL, GetLogicalProcessorInformation, 8, (void* buffer, DWORD* length
+DECLARE_STATIC_METHOD(BOOL, GetMessageW, 16, (MSG* message, Wnd* window, UINT minimum, UINT maximum
+DECLARE_STATIC_METHOD(BOOL, GetModuleHandleExW, 12, (DWORD flags, const WCHAR* moduleName, Module** module
+DECLARE_STATIC_METHOD(BOOL, GetUserNameW, 8, (WCHAR* buffer, DWORD* size
+DECLARE_STATIC_METHOD(BOOL, GetVersionExW, 4, (void* versionInformation
+DECLARE_STATIC_METHOD(BOOL, InitCommonControlsEx, 4, (const INITCOMMONCONTROLSEX* controls
+DECLARE_STATIC_METHOD(BOOL, LookupAccountNameW, 28, (const WCHAR* systemName, const WCHAR* accountName, void* sid, DWORD* sidSize, WCHAR* referencedDomain, DWORD* domainSize, DWORD* use
+DECLARE_STATIC_METHOD(BOOL, LookupAccountSidW, 28, (const WCHAR* systemName, const void* sid, WCHAR* name, DWORD* nameSize, WCHAR* domain, DWORD* domainSize, DWORD* use
+DECLARE_STATIC_METHOD(BOOL, MoveFileExW, 12, (const WCHAR* existingName, const WCHAR* newName, DWORD flags
+DECLARE_STATIC_METHOD(BOOL, OpenProcessToken, 12, (Process* process, DWORD desiredAccess, AccessToken** token
+DECLARE_STATIC_METHOD(BOOL, OpenThreadToken, 16, (Thread* thread, DWORD desiredAccess, BOOL openAsSelf, AccessToken** token
+DECLARE_STATIC_METHOD(BOOL, PathCanonicalizeW, 8, (WCHAR* destination, const WCHAR* source
+DECLARE_STATIC_METHOD(BOOL, PathFileExistsW, 4, (const WCHAR* path
+DECLARE_STATIC_METHOD(BOOL, PathIsDirectoryW, 4, (const WCHAR* path
+DECLARE_STATIC_METHOD(BOOL, PathIsRelativeW, 4, (const WCHAR* path
+DECLARE_STATIC_METHOD(BOOL, PathRemoveFileSpecW, 4, (WCHAR* path
+DECLARE_STATIC_METHOD(BOOL, PeekMessageW, 20, (MSG* message, Wnd* window, UINT minimum, UINT maximum, UINT removeMessage
+DECLARE_STATIC_METHOD(BOOL, PostThreadMessageW, 20, (DWORD threadId, UINT message, WPARAM wParam, LPARAM lParam
+DECLARE_STATIC_METHOD(BOOL, QueryPerformanceCounter, 4, (LARGE_INTEGER* value
+DECLARE_STATIC_METHOD(BOOL, QueryPerformanceFrequency, 4, (LARGE_INTEGER* value
+DECLARE_STATIC_METHOD(BOOL, RemoveDirectoryW, 4, (const WCHAR* path
+DECLARE_STATIC_METHOD(BOOL, SetCurrentDirectoryW, 4, (const WCHAR* path
+DECLARE_STATIC_METHOD(BOOL, SetEnvironmentVariableW, 8, (const WCHAR* name, const WCHAR* value
+DECLARE_STATIC_METHOD(BOOL, ShellExecuteExW, 4, (void* executeInfo
+DECLARE_STATIC_METHOD(BOOL, SwitchToThread, 0, (
+DECLARE_STATIC_METHOD(BOOL, TranslateMessage, 4, (const MSG* message
+DECLARE_STATIC_METHOD(BOOL, VirtualFree, 12, (void* address, SIZE_T size, DWORD freeType
+DECLARE_STATIC_METHOD(BOOL, VirtualLock, 8, (void* address, SIZE_T size
+DECLARE_STATIC_METHOD(BOOL, VirtualProtect, 16, (void* address, SIZE_T size, DWORD newProtection, DWORD* oldProtection
+DECLARE_STATIC_METHOD(BOOL, VirtualUnlock, 8, (void* address, SIZE_T size
+DECLARE_STATIC_METHOD(Bitmap*, CreateBitmap, 20, (INT width, INT height, UINT planes, UINT bitsPerPixel, const void* bits
+DECLARE_STATIC_METHOD(Brush*, CreateDIBPatternBrushPt, 8, (const void* data, UINT usage
+DECLARE_STATIC_METHOD(Brush*, CreateHatchBrush, 8, (INT hatch, COLORREF color
+DECLARE_STATIC_METHOD(Brush*, CreatePatternBrush, 4, (Bitmap* bitmap
+DECLARE_STATIC_METHOD(Brush*, CreateSolidBrush, 4, (COLORREF color
+DECLARE_STATIC_METHOD(DWORD, GetCurrentDirectoryW, 8, (DWORD capacity, WCHAR* buffer
+DECLARE_STATIC_METHOD(DWORD, GetCurrentProcessId, 0, (
+DECLARE_STATIC_METHOD(DWORD, GetCurrentThreadId, 0, (
+DECLARE_STATIC_METHOD(DWORD, GetEnvironmentVariableW, 12, (const WCHAR* name, WCHAR* buffer, DWORD capacity
+DECLARE_STATIC_METHOD(DWORD, GetLastError, 0, (
+DECLARE_STATIC_METHOD(DWORD, GetMessagePos, 0, (
+DECLARE_STATIC_METHOD(DWORD, GetMessageTime, 0, (
+DECLARE_STATIC_METHOD(DWORD, GetModuleFileNameW, 12, (Module* module, WCHAR* fileName, DWORD capacity
+DECLARE_STATIC_METHOD(DWORD, GetTempPathW, 8, (DWORD capacity, WCHAR* buffer
+DECLARE_STATIC_METHOD(DWORD, GetTickCount, 0, (
+DECLARE_STATIC_METHOD(DWORD, GetVersion, 0, (
+DECLARE_STATIC_METHOD(DWORD, WaitForMultipleObjects, 16, (DWORD count, KernelObject* const* handles, BOOL waitAll, DWORD milliseconds
+DECLARE_STATIC_METHOD(DWORD, WaitForMultipleObjectsEx, 20, (DWORD count, KernelObject* const* handles, BOOL waitAll, DWORD milliseconds, BOOL alertable
+DECLARE_STATIC_METHOD(DWORD_PTR, SHGetFileInfoW, 20, (const WCHAR* path, DWORD attributes, void* fileInfo, UINT fileInfoSize, UINT flags
+DECLARE_STATIC_METHOD(DeviceContext*, CreateDCW, 16, (const WCHAR* driver, const WCHAR* device, const WCHAR* output, const void* initData
+DECLARE_STATIC_METHOD(DeviceContext*, CreateICW, 16, (const WCHAR* driver, const WCHAR* device, const WCHAR* output, const void* initData
+DECLARE_STATIC_METHOD(Event*, CreateEventW, 16, (SECURITY_ATTRIBUTES* attributes, BOOL manualReset, BOOL initialState, const WCHAR* name
+DECLARE_STATIC_METHOD(Event*, OpenEventW, 12, (DWORD desiredAccess, BOOL inheritHandle, const WCHAR* name
+DECLARE_STATIC_METHOD(FARPROC, GetProcAddress, 8, (Module* module, const CHAR* procedureName
+DECLARE_STATIC_METHOD(File*, CreateFileW, 28, (const WCHAR* name, DWORD desiredAccess, DWORD shareMode, SECURITY_ATTRIBUTES* attributes, DWORD creationDisposition, DWORD flagsAndAttributes, KernelObject* templateFile
+DECLARE_STATIC_METHOD(Font*, CreateFontIndirectW, 4, (const void* logicalFont
+DECLARE_STATIC_METHOD(Font*, CreateFontW, 56, (INT height, INT width, INT escapement, INT orientation, INT weight, DWORD italic, DWORD underline, DWORD strikeOut, DWORD charSet, DWORD outputPrecision, DWORD clipPrecision, DWORD quality, DWORD pitchAndFamily, const WCHAR* faceName
+DECLARE_STATIC_METHOD(GlobalMemory*, GlobalAlloc, 8, (UINT flags, SIZE_T bytes
+DECLARE_STATIC_METHOD(HRESULT, CoCreateInstance, 20, (const GUID& classId, void* outer, DWORD context, const GUID& interfaceId, void** result
+DECLARE_STATIC_METHOD(HRESULT, CoDecrementMTAUsage, 4, (void* cookie
+DECLARE_STATIC_METHOD(HRESULT, CoGetApartmentType, 8, (INT* apartmentType, INT* qualifier
+DECLARE_STATIC_METHOD(HRESULT, CoGetClassObject, 20, (const GUID& classId, DWORD context, void* serverInfo, const GUID& interfaceId, void** result
+DECLARE_STATIC_METHOD(HRESULT, CoIncrementMTAUsage, 4, (void** cookie
+DECLARE_STATIC_METHOD(HRESULT, CoInitializeEx, 8, (void* reserved, DWORD concurrencyModel
+DECLARE_STATIC_METHOD(HRESULT, CoInitializeSecurity, 36, (void* securityDescriptor, LONG authenticationServices, void* services, void* reserved1, DWORD authenticationLevel, DWORD impersonationLevel, void* authenticationList, DWORD capabilities, void* reserved3
+DECLARE_STATIC_METHOD(HRESULT, CoMarshalInterface, 24, (void* stream, const GUID& interfaceId, void* unknown, DWORD destinationContext, void* destinationContextData, DWORD flags
+DECLARE_STATIC_METHOD(HRESULT, CoUnmarshalInterface, 12, (void* stream, const GUID& interfaceId, void** result
+DECLARE_STATIC_METHOD(HRESULT, DwmFlush, 0, (
+DECLARE_STATIC_METHOD(HRESULT, DwmGetColorizationColor, 8, (DWORD* color, BOOL* opaqueBlend
+DECLARE_STATIC_METHOD(HRESULT, DwmIsCompositionEnabled, 4, (BOOL* enabled
+DECLARE_STATIC_METHOD(HRESULT, SHGetDesktopFolder, 4, (void** folder
+DECLARE_STATIC_METHOD(HRESULT, SHGetKnownFolderIDList, 16, (const GUID& folderId, DWORD flags, KernelObject* token, void** itemIdList
+DECLARE_STATIC_METHOD(HRESULT, SHGetKnownFolderPath, 16, (const GUID& folderId, DWORD flags, KernelObject* token, WCHAR** path
+DECLARE_STATIC_METHOD(INT, SHFileOperationW, 4, (void* operation
+DECLARE_STATIC_METHOD(INT, WSACleanup, 0, (
+DECLARE_STATIC_METHOD(INT, WSAGetLastError, 0, (
+DECLARE_STATIC_METHOD(INT, WSAStartup, 8, (WORD version, void* data
+DECLARE_STATIC_METHOD(INT, getaddrinfo, 16, (const CHAR* node, const CHAR* service, const void* hints, void** result
+DECLARE_STATIC_METHOD(INT, select, 20, (INT ignored, void* readSet, void* writeSet, void* exceptSet, const void* timeout
+DECLARE_STATIC_METHOD(INT_PTR, DialogBoxParamW, 20, (Instance* instance, const WCHAR* templateName, Wnd* parent, void* dialogProcedure, LPARAM parameter
+DECLARE_STATIC_METHOD(KernelObject*, GetProcessHeap, 0, (
+DECLARE_STATIC_METHOD(LONG, RegConnectRegistryW, 12, (const WCHAR* machineName, RegistryKey* key, RegistryKey** result
+DECLARE_STATIC_METHOD(LONG, RegOpenCurrentUser, 8, (ACCESS_MASK desiredAccess, RegistryKey** result
+DECLARE_STATIC_METHOD(LPARAM, GetMessageExtraInfo, 0, (
+DECLARE_STATIC_METHOD(LRESULT, DispatchMessageW, 4, (const MSG* message
+DECLARE_STATIC_METHOD(LocalMemory*, LocalAlloc, 8, (UINT flags, SIZE_T bytes
+DECLARE_STATIC_METHOD(Module*, GetModuleHandleW, 4, (const WCHAR* moduleName
+DECLARE_STATIC_METHOD(Module*, LoadLibraryExW, 12, (const WCHAR* fileName, KernelObject* file, DWORD flags
+DECLARE_STATIC_METHOD(Module*, LoadLibraryW, 4, (const WCHAR* fileName
+DECLARE_STATIC_METHOD(Mutex*, CreateMutexW, 12, (SECURITY_ATTRIBUTES* attributes, BOOL initialOwner, const WCHAR* name
+DECLARE_STATIC_METHOD(Mutex*, OpenMutexW, 12, (DWORD desiredAccess, BOOL inheritHandle, const WCHAR* name
+DECLARE_STATIC_METHOD(Palette*, CreatePalette, 4, (const void* logicalPalette
+DECLARE_STATIC_METHOD(Pen*, CreatePen, 12, (INT style, INT width, COLORREF color
+DECLARE_STATIC_METHOD(Pen*, ExtCreatePen, 20, (DWORD style, DWORD width, const void* brush, DWORD styleCount, const DWORD* styleEntries
+DECLARE_STATIC_METHOD(Process*, GetCurrentProcess, 0, (
+DECLARE_STATIC_METHOD(Process*, OpenProcess, 12, (DWORD desiredAccess, BOOL inheritHandle, DWORD processId
+DECLARE_STATIC_METHOD(Region*, CreateEllipticRgn, 16, (INT left, INT top, INT right, INT bottom
+DECLARE_STATIC_METHOD(Region*, CreateRectRgn, 16, (INT left, INT top, INT right, INT bottom
+DECLARE_STATIC_METHOD(SIZE_T, VirtualQuery, 12, (const void* address, void* information, SIZE_T informationLength
+DECLARE_STATIC_METHOD(Semaphore*, CreateSemaphoreW, 16, (SECURITY_ATTRIBUTES* attributes, LONG initialCount, LONG maximumCount, const WCHAR* name
+DECLARE_STATIC_METHOD(Semaphore*, OpenSemaphoreW, 12, (DWORD desiredAccess, BOOL inheritHandle, const WCHAR* name
+DECLARE_STATIC_METHOD(ServiceManager*, OpenSCManagerW, 12, (const WCHAR* machineName, const WCHAR* databaseName, DWORD desiredAccess
+DECLARE_STATIC_METHOD(Socket*, socket, 12, (INT addressFamily, INT type, INT protocol
+DECLARE_STATIC_METHOD(Thread*, CreateThread, 24, (SECURITY_ATTRIBUTES* attributes, SIZE_T stackSize, void* startAddress, void* parameter, DWORD creationFlags, DWORD* threadId
+DECLARE_STATIC_METHOD(Thread*, GetCurrentThread, 0, (
+DECLARE_STATIC_METHOD(Thread*, OpenThread, 12, (DWORD desiredAccess, BOOL inheritHandle, DWORD threadId
+DECLARE_STATIC_METHOD(UINT, GetTempFileNameW, 16, (const WCHAR* path, const WCHAR* prefix, UINT unique, WCHAR* buffer
+DECLARE_STATIC_METHOD(ULONGLONG, GetTickCount64, 0, (
+DECLARE_STATIC_METHOD(VOID, CoUninitialize, 0, (
+DECLARE_STATIC_METHOD(VOID, ExitProcess, 4, (UINT exitCode
+DECLARE_STATIC_METHOD(VOID, GetLocalTime, 4, (SYSTEMTIME* time
+DECLARE_STATIC_METHOD(VOID, GetNativeSystemInfo, 4, (void* systemInformation
+DECLARE_STATIC_METHOD(VOID, GetSystemInfo, 4, (void* systemInformation
+DECLARE_STATIC_METHOD(VOID, GetSystemTime, 4, (SYSTEMTIME* time
+DECLARE_STATIC_METHOD(VOID, GetSystemTimeAsFileTime, 4, (FILETIME* time
+DECLARE_STATIC_METHOD(VOID, PostQuitMessage, 4, (INT exitCode
+DECLARE_STATIC_METHOD(VOID, SHChangeNotify, 16, (LONG eventId, UINT flags, const void* item1, const void* item2
+DECLARE_STATIC_METHOD(VOID, SetLastError, 4, (DWORD error
+DECLARE_STATIC_METHOD(VOID, Sleep, 4, (DWORD milliseconds
+DECLARE_STATIC_METHOD(VOID, WSASetLastError, 4, (INT error
+DECLARE_STATIC_METHOD(VOID, freeaddrinfo, 4, (void* result
+DECLARE_STATIC_METHOD(WCHAR*, GetCommandLineW, 0, (
+DECLARE_STATIC_METHOD(WCHAR*, PathCombineW, 12, (WCHAR* destination, const WCHAR* directory, const WCHAR* file
+DECLARE_STATIC_METHOD(Wnd*, CreateDialogParamW, 20, (Instance* instance, const WCHAR* templateName, Wnd* parent, void* dialogProcedure, LPARAM parameter
+DECLARE_STATIC_METHOD(Wnd*, CreateWindowExW, 48, (DWORD extendedStyle, const WCHAR* className, const WCHAR* windowName, DWORD style, INT x, INT y, INT width, INT height, Wnd* parent, Menu* menu, Instance* instance, void* parameter
+DECLARE_STATIC_METHOD(Wnd*, FindWindowW, 8, (const WCHAR* className, const WCHAR* windowName
+DECLARE_STATIC_METHOD(Wnd*, GetActiveWindow, 0, (
+DECLARE_STATIC_METHOD(Wnd*, GetCapture, 0, (
+DECLARE_STATIC_METHOD(Wnd*, GetDesktopWindow, 0, (
+DECLARE_STATIC_METHOD(Wnd*, GetFocus, 0, (
+DECLARE_STATIC_METHOD(Wnd*, GetForegroundWindow, 0, (
+DECLARE_STATIC_METHOD(Wnd*, GetShellWindow, 0, (
+DECLARE_STATIC_METHOD(Wnd*, WindowFromPoint, 8, (POINT point
+DECLARE_STATIC_METHOD(void*, SHBrowseForFolderW, 4, (void* browseInfo
+DECLARE_STATIC_METHOD(void*, VirtualAlloc, 16, (void* address, SIZE_T size, DWORD allocationType, DWORD protection

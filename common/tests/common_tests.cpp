@@ -5,6 +5,7 @@
 #include "jsonc_edit.h"
 #include "package_file.h"
 
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -208,6 +209,133 @@ void LocateOverlayBeforeCertificateTable() {
     Require(std::string_view(payload.data(), payload.size()) == "hello", "Certificate alignment changed payload bytes");
 }
 
+void IndexedPackageOverlayLocatesExpandedDataAndAppBundle() {
+    std::vector<char> image{'M', 'Z', 's', 't', 'u', 'b'};
+    const auto append_integer = [&](std::uint64_t value, size_t width) {
+        for (size_t index = 0; index < width; ++index) {
+            image.push_back(static_cast<char>(value & 0xff));
+            value >>= 8;
+        }
+    };
+    const auto append = [&](std::string_view value) {
+        image.insert(image.end(), value.begin(), value.end());
+    };
+
+    // Decoy marker bytes in the expanded payload must not be mistaken for
+    // the indexed app bundle.
+    append("WINANDAB\0\0\0\0\0\0\0\0decoy");
+    const auto expanded_start = image.size();
+    append_integer(0, 4); // package index
+    append_integer(0, 4); // container length
+    append_integer(9, 4); // member name length
+    append_integer(3, 8); // member size
+    append("libfoo.so");
+    append("elf");
+    append("WINANDEX");
+    append_integer(1, 4);
+    append_integer(expanded_start, 8);
+    const auto app_bundle_offset = image.size();
+    append("WINANDAB");
+    append_integer(3, 8);
+    append("wfb");
+    append("WINANDI2");
+    append_integer(app_bundle_offset, 8);
+    const auto records_offset = image.size();
+    append_integer(8, 4);
+    append_integer(3, 8);
+    append("base.apk");
+    append("apk");
+    append("WINANDPK");
+    append_integer(1, 4);
+    append_integer(1, 4);
+    append_integer(records_offset, 8);
+
+    const auto expanded = winand::expanded_packages(image);
+    const auto bundle = winand::app_bundle(image);
+    const auto packages = winand::embedded_packages(image);
+    Require(winand::package_overlay_version(image) == 2,
+        "WPK v2 index extension was not recognized");
+    Require(expanded.size() == 1 && expanded.front().name == "libfoo.so" &&
+        std::string_view(expanded.front().bytes.data(), expanded.front().bytes.size()) == "elf",
+        "Indexed expanded package records were not located correctly");
+    Require(bundle && bundle->offset == app_bundle_offset + 16 && bundle->size == 3 &&
+        std::string_view(image.data() + bundle->offset, bundle->size) == "wfb",
+        "Indexed app bundle did not resolve to its exact payload");
+    Require(packages.size() == 1 && packages.front().name == L"base.apk",
+        "WPK v2 package records were not decoded");
+    const auto read_little_endian = [&](size_t offset, size_t width) {
+        std::uint64_t value = 0;
+        for (size_t index = 0; index < width; ++index)
+            value |= std::uint64_t(static_cast<unsigned char>(image[offset + index])) << (index * 8);
+        return value;
+    };
+    const auto legacy_footer_offset = image.size() - 24;
+    Require(std::string_view(image.data() + legacy_footer_offset, 8) == "WINANDPK" &&
+        read_little_endian(legacy_footer_offset + 8, 4) == 1 &&
+        read_little_endian(legacy_footer_offset + 16, 8) == records_offset,
+        "WPK v2 index extension did not preserve the original v1 footer for older runtimes");
+
+    std::vector<char> package_only{'M', 'Z'};
+    const auto append_package_only_integer = [&](std::uint64_t value, size_t width) {
+        for (size_t index = 0; index < width; ++index) {
+            package_only.push_back(static_cast<char>(value & 0xff));
+            value >>= 8;
+        }
+    };
+    package_only.insert(package_only.end(), {'W', 'I', 'N', 'A', 'N', 'D', 'I', '2'});
+    append_package_only_integer(0, 8);
+    const auto package_only_start = package_only.size();
+    append_package_only_integer(8, 4);
+    append_package_only_integer(1, 8);
+    package_only.insert(package_only.end(), {'b', 'a', 's', 'e', '.', 'a', 'p', 'k', 'x'});
+    package_only.insert(package_only.end(), {'W', 'I', 'N', 'A', 'N', 'D', 'P', 'K'});
+    append_package_only_integer(1, 4);
+    append_package_only_integer(1, 4);
+    append_package_only_integer(package_only_start, 8);
+    Require(winand::package_overlay_version(package_only) == 2 &&
+        winand::expanded_packages(package_only).empty() && !winand::app_bundle(package_only),
+        "WPK v2 without expanded data or an app bundle was misclassified");
+
+    // Existing WPK v1 packages retain their scan-based compatibility path.
+    std::vector<char> legacy{'M', 'Z'};
+    const auto append_legacy_integer = [&](std::uint64_t value, size_t width) {
+        for (size_t index = 0; index < width; ++index) {
+            legacy.push_back(static_cast<char>(value & 0xff));
+            value >>= 8;
+        }
+    };
+    const auto append_legacy = [&](std::string_view value) {
+        legacy.insert(legacy.end(), value.begin(), value.end());
+    };
+    const auto legacy_expanded_start = legacy.size();
+    append_legacy_integer(0, 4);
+    append_legacy_integer(0, 4);
+    append_legacy_integer(9, 4);
+    append_legacy_integer(3, 8);
+    append_legacy("libfoo.so");
+    append_legacy("elf");
+    append_legacy("WINANDEX");
+    append_legacy_integer(1, 4);
+    append_legacy_integer(legacy_expanded_start, 8);
+    append_legacy("WINANDAB");
+    append_legacy_integer(3, 8);
+    append_legacy("wfb");
+    const auto legacy_records = legacy.size();
+    append_legacy_integer(8, 4);
+    append_legacy_integer(1, 8);
+    append_legacy("base.apk");
+    append_legacy("x");
+    append_legacy("WINANDPK");
+    append_legacy_integer(1, 4);
+    append_legacy_integer(1, 4);
+    append_legacy_integer(legacy_records, 8);
+    const auto legacy_expanded = winand::expanded_packages(legacy);
+    Require(winand::package_overlay_version(legacy) == 1 &&
+        legacy_expanded.size() == 1 && legacy_expanded.front().name == "libfoo.so" &&
+        !winand::app_bundle(legacy),
+        "Legacy WPK v1 expanded package compatibility regressed");
+}
+
 void BionicConfigParsesExposureControls() {
     // Arrange: honest-by-default; only selectively-hidden keys are present.
     const auto document = winand::Value::deserializeJsonc(LR"({
@@ -264,6 +392,7 @@ int main() {
         AppConfigSavePreservesJsoncCommentsAndStyle();
         BionicConfigParsesExposureControls();
         LocateOverlayBeforeCertificateTable();
+        IndexedPackageOverlayLocatesExpandedDataAndAppBundle();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

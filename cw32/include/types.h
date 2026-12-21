@@ -8,6 +8,17 @@
 #include <cstdint>
 #include <type_traits>
 
+#ifndef GUID_DEFINED
+#define GUID_DEFINED
+typedef struct _GUID
+{
+	std::uint32_t data1;
+	std::uint16_t data2;
+	std::uint16_t data3;
+	std::uint8_t data4[8];
+} GUID;
+#endif
+
 namespace cw32
 {
 	using VOID = void;
@@ -42,13 +53,15 @@ namespace cw32
 	using ACCESS_MASK = DWORD;
 	using LANGID = WORD;
 	using LCID = DWORD;
-	using WCHAR16 = char16_t;
+	using HFILE = INT;
 
 	class BaseHandle;
 	class Wnd;
 	class Instance;
 	class Module;
 	class KernelObject;
+	class Process;
+	class Thread;
 	class DeviceContext;
 	class Bitmap;
 	class Brush;
@@ -64,13 +77,28 @@ namespace cw32
 	class GraphicsObject;
 	class RegistryKey;
 	class Service;
+	class ServiceManager;
+	class AccessToken;
 	class Socket;
 	class GlobalMemory;
 	class LocalMemory;
 	class Desktop;
 	class WindowStation;
+	class Event;
+	class Mutex;
+	class Semaphore;
+	class FileMapping;
+	class FindHandle;
+	class Thumbnail;
+	class ImageList;
+	class DropHandle;
+	class DpiAwarenessContext;
 
 	using FARPROC = INT_PTR (__stdcall*)();
+	using PROC = FARPROC;
+	using WNDPROC = LRESULT (__stdcall*)(Wnd*, UINT, WPARAM, LPARAM);
+	using TIMERPROC = VOID (__stdcall*)(Wnd*, UINT, UINT_PTR, DWORD);
+	using ENUMWINDOWSPROC = BOOL (__stdcall*)(Wnd*, LPARAM);
 
 	struct POINT { LONG x; LONG y; };
 	struct SIZE { LONG cx; LONG cy; };
@@ -82,13 +110,7 @@ namespace cw32
 		WORD hour, minute, second, milliseconds;
 	};
 	struct LARGE_INTEGER { LONGLONG quadPart; };
-	struct GUID
-	{
-		DWORD data1;
-		WORD data2;
-		WORD data3;
-		BYTE data4[8];
-	};
+	using GUID = ::GUID;
 	struct SECURITY_ATTRIBUTES
 	{
 		DWORD length;
@@ -101,6 +123,46 @@ namespace cw32
 		ULONG_PTR internalHigh;
 		union { struct { DWORD offset; DWORD offsetHigh; }; void* pointer; };
 		KernelObject* event;
+	};
+	struct WINDOWPLACEMENT
+	{
+		UINT length;
+		UINT flags;
+		UINT showCmd;
+		POINT minPosition;
+		POINT maxPosition;
+		RECT normalPosition;
+	};
+	struct MSG
+	{
+		Wnd* window;
+		UINT message;
+		WPARAM wParam;
+		LPARAM lParam;
+		DWORD time;
+		POINT point;
+		DWORD privateValue;
+	};
+	struct PAINTSTRUCT
+	{
+		DeviceContext* dc;
+		BOOL erase;
+		RECT paint;
+		BOOL restore;
+		BOOL incrementalUpdate;
+		BYTE reserved[32];
+	};
+	struct CREATESTRUCTW
+	{
+		void* createParameters;
+		Instance* instance;
+		Menu* menu;
+		Wnd* parent;
+		INT height, width, y, x;
+		LONG style;
+		const WCHAR* name;
+		const WCHAR* className;
+		DWORD extendedStyle;
 	};
 
 	static_assert(sizeof(BOOL) == 4);

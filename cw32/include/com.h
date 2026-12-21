@@ -1,20 +1,10 @@
 #pragma once
 
-// cw32_com.hpp -- header-only COM support for MSVC, C++23, and the Windows SDK.
-//
-// Public interfaces are ordinary COM interfaces. Implement<Derived, ...>
-// supplies QueryInterface; a host policy supplies AddRef/Release.
-// This header does not provide COM registration, marshaling, proxies/stubs,
-// apartment management, or a universal aggregation adapter.
+// Header-only COM object model. No Windows SDK headers are required.
+#include "types.h"
+#include "com/abi.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-
-#include <Windows.h>
-#include <Unknwn.h>
-#include <inspectable.h>
-
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <exception>
@@ -36,7 +26,7 @@ inline std::atomic<ULONG> g_server_locks{0};
 }
 
 [[nodiscard]] inline bool guid_equal(REFGUID left, REFGUID right) noexcept {
-	return InlineIsEqualGUID(left, right) != FALSE;
+	return left.data1 == right.data1 && left.data2 == right.data2 && left.data3 == right.data3 && std::equal(left.data4, left.data4 + 8, right.data4);
 }
 
 template<class... Interfaces>
@@ -169,7 +159,7 @@ namespace detail {
 			control_->release_weak();
 		}
 
-		HRESULT STDMETHODCALLTYPE QueryInterface(
+		HRESULT __stdcall QueryInterface(
 			REFIID iid, void** result) noexcept override {
 			if (!result)
 				return E_POINTER;
@@ -183,11 +173,11 @@ namespace detail {
 			return E_NOINTERFACE;
 		}
 
-		ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+		ULONG __stdcall AddRef() noexcept override {
 			return references_.fetch_add(1, std::memory_order_relaxed) + 1;
 		}
 
-		ULONG STDMETHODCALLTYPE Release() noexcept override {
+		ULONG __stdcall Release() noexcept override {
 			const ULONG remaining =
 				references_.fetch_sub(1, std::memory_order_acq_rel) - 1;
 			if (remaining == 0)
@@ -195,7 +185,7 @@ namespace detail {
 			return remaining;
 		}
 
-		HRESULT STDMETHODCALLTYPE Resolve(
+		HRESULT __stdcall Resolve(
 			REFIID iid, IInspectable** result) noexcept override {
 			if (!result)
 				return E_POINTER;
@@ -243,13 +233,13 @@ protected:
 	}
 
 public:
-	HRESULT STDMETHODCALLTYPE QueryInterface(
+	HRESULT __stdcall QueryInterface(
 		REFIID iid, void** result) noexcept override {
 		return internal_query_interface(iid, result);
 	}
 
-	ULONG STDMETHODCALLTYPE AddRef() noexcept override = 0;
-	ULONG STDMETHODCALLTYPE Release() noexcept override = 0;
+	ULONG __stdcall AddRef() noexcept override = 0;
+	ULONG __stdcall Release() noexcept override = 0;
 };
 
 // -----------------------------------------------------------------------------
@@ -417,15 +407,15 @@ public:
 		g_module_objects.fetch_add(1, std::memory_order_relaxed);
 	}
 
-	~HeapObject() override {
+	~HeapObject() {
 		g_module_objects.fetch_sub(1, std::memory_order_release);
 	}
 
-	ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+	ULONG __stdcall AddRef() noexcept override {
 		return references_.fetch_add(1, std::memory_order_relaxed) + 1;
 	}
 
-	ULONG STDMETHODCALLTYPE Release() noexcept override {
+	ULONG __stdcall Release() noexcept override {
 		const ULONG remaining =
 			references_.fetch_sub(1, std::memory_order_acq_rel) - 1;
 		if (remaining == 0)
@@ -462,11 +452,11 @@ public:
 		static_cast<IUnknown*>(unknown)->Release();
 	}
 
-	~WeakHeapObject() override {
+	~WeakHeapObject() {
 		g_module_objects.fetch_sub(1, std::memory_order_release);
 	}
 
-	HRESULT STDMETHODCALLTYPE QueryInterface(
+	HRESULT __stdcall QueryInterface(
 		REFIID iid, void** result) noexcept override {
 		if (!result)
 			return E_POINTER;
@@ -479,15 +469,15 @@ public:
 		return Impl::internal_query_interface(iid, result);
 	}
 
-	ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+	ULONG __stdcall AddRef() noexcept override {
 		return control_->add_strong();
 	}
 
-	ULONG STDMETHODCALLTYPE Release() noexcept override {
+	ULONG __stdcall Release() noexcept override {
 		return control_->release_strong();
 	}
 
-	HRESULT STDMETHODCALLTYPE GetWeakReference(
+	HRESULT __stdcall GetWeakReference(
 		IWeakReference** result) noexcept override {
 		if (!result)
 			return E_POINTER;
@@ -511,7 +501,7 @@ public:
 	explicit StackObject(Args&&... args)
 		: Impl(std::forward<Args>(args)...) {}
 
-	ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+	ULONG __stdcall AddRef() noexcept override {
 #ifndef NDEBUG
 		return references_.fetch_add(1, std::memory_order_relaxed) + 1;
 #else
@@ -519,7 +509,7 @@ public:
 #endif
 	}
 
-	ULONG STDMETHODCALLTYPE Release() noexcept override {
+	ULONG __stdcall Release() noexcept override {
 #ifndef NDEBUG
 		const ULONG remaining =
 			references_.fetch_sub(1, std::memory_order_acq_rel) - 1;
@@ -541,12 +531,12 @@ public:
 		g_module_objects.fetch_add(1, std::memory_order_relaxed);
 	}
 
-	~GlobalObject() override {
+	~GlobalObject() {
 		g_module_objects.fetch_sub(1, std::memory_order_release);
 	}
 
-	ULONG STDMETHODCALLTYPE AddRef() noexcept override { return 2; }
-	ULONG STDMETHODCALLTYPE Release() noexcept override { return 1; }
+	ULONG __stdcall AddRef() noexcept override { return 2; }
+	ULONG __stdcall Release() noexcept override { return 1; }
 };
 
 template<class Impl, class Arena>
@@ -559,11 +549,11 @@ public:
 	explicit ArenaObject(Arena& arena, Args&&... args)
 		: Impl(std::forward<Args>(args)...), arena_(&arena) {}
 
-	ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+	ULONG __stdcall AddRef() noexcept override {
 		return references_.fetch_add(1, std::memory_order_relaxed) + 1;
 	}
 
-	ULONG STDMETHODCALLTYPE Release() noexcept override {
+	ULONG __stdcall Release() noexcept override {
 		const ULONG remaining =
 			references_.fetch_sub(1, std::memory_order_acq_rel) - 1;
 		if (remaining == 0) {
@@ -589,16 +579,16 @@ class AggregatedObject final : public IUnknown {
 		explicit Inner(IUnknown* outer, Args&&... args)
 			: Impl(std::forward<Args>(args)...), outer_(outer) {}
 
-		HRESULT STDMETHODCALLTYPE QueryInterface(
+		HRESULT __stdcall QueryInterface(
 			REFIID iid, void** result) noexcept override {
 			return outer_->QueryInterface(iid, result);
 		}
 
-		ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+		ULONG __stdcall AddRef() noexcept override {
 			return outer_->AddRef();
 		}
 
-		ULONG STDMETHODCALLTYPE Release() noexcept override {
+		ULONG __stdcall Release() noexcept override {
 			return outer_->Release();
 		}
 
@@ -623,7 +613,7 @@ public:
 		g_module_objects.fetch_sub(1, std::memory_order_release);
 	}
 
-	HRESULT STDMETHODCALLTYPE QueryInterface(
+	HRESULT __stdcall QueryInterface(
 		REFIID iid, void** result) noexcept override {
 		if (!result)
 			return E_POINTER;
@@ -636,11 +626,11 @@ public:
 		return inner_.non_delegating_query_interface(iid, result);
 	}
 
-	ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+	ULONG __stdcall AddRef() noexcept override {
 		return references_.fetch_add(1, std::memory_order_relaxed) + 1;
 	}
 
-	ULONG STDMETHODCALLTYPE Release() noexcept override {
+	ULONG __stdcall Release() noexcept override {
 		const ULONG remaining =
 			references_.fetch_sub(1, std::memory_order_acq_rel) - 1;
 		if (remaining == 0)
@@ -662,12 +652,12 @@ public:
 			owner_->AddRef();
 	}
 
-	~TearOffObject() override {
+	~TearOffObject() {
 		if (owner_)
 			owner_->Release();
 	}
 
-	HRESULT STDMETHODCALLTYPE QueryInterface(
+	HRESULT __stdcall QueryInterface(
 		REFIID iid, void** result) noexcept override {
 		if (!result)
 			return E_POINTER;
@@ -678,11 +668,11 @@ public:
 			: hr;
 	}
 
-	ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+	ULONG __stdcall AddRef() noexcept override {
 		return references_.fetch_add(1, std::memory_order_relaxed) + 1;
 	}
 
-	ULONG STDMETHODCALLTYPE Release() noexcept override {
+	ULONG __stdcall Release() noexcept override {
 		const ULONG remaining =
 			references_.fetch_sub(1, std::memory_order_acq_rel) - 1;
 		if (remaining == 0)
@@ -746,7 +736,7 @@ public:
 
 	static constexpr REFCLSID clsid() noexcept { return ClassId; }
 
-	HRESULT STDMETHODCALLTYPE QueryInterface(
+	HRESULT __stdcall QueryInterface(
 		REFIID iid, void** result) noexcept override {
 		if (!result)
 			return E_POINTER;
@@ -760,11 +750,11 @@ public:
 		return E_NOINTERFACE;
 	}
 
-	ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+	ULONG __stdcall AddRef() noexcept override {
 		return references_.fetch_add(1, std::memory_order_relaxed) + 1;
 	}
 
-	ULONG STDMETHODCALLTYPE Release() noexcept override {
+	ULONG __stdcall Release() noexcept override {
 		const ULONG remaining =
 			references_.fetch_sub(1, std::memory_order_acq_rel) - 1;
 		if (remaining == 0)
@@ -772,7 +762,7 @@ public:
 		return remaining;
 	}
 
-	HRESULT STDMETHODCALLTYPE CreateInstance(
+	HRESULT __stdcall CreateInstance(
 		IUnknown* outer, REFIID iid, void** result) noexcept override {
 		if (!result)
 			return E_POINTER;
@@ -792,7 +782,7 @@ public:
 		}
 	}
 
-	HRESULT STDMETHODCALLTYPE LockServer(BOOL lock) noexcept override {
+	HRESULT __stdcall LockServer(BOOL lock) noexcept override {
 		if (lock) {
 			g_server_locks.fetch_add(1, std::memory_order_relaxed);
 			return S_OK;

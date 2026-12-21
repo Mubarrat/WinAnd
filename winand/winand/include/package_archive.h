@@ -39,7 +39,7 @@ private:
 };
 
 void CheckPackageExpansion(std::span<const std::filesystem::path> packages);
-void AppendExpandedPackages(const std::filesystem::path& executable, std::span<const PackageView> packages,
-                            ExpansionScan scan);
+std::uint64_t AppendExpandedPackages(const std::filesystem::path& executable,
+                                     std::span<const PackageView> packages, ExpansionScan scan);
 
 } // namespace winand::cli

@@ -298,8 +298,8 @@ void BuildApp(const fs::path& stub, const fs::path& output, std::span<const fs::
             inputs.push_back(std::make_unique<PackageFile>(path));
             views.push_back({path.filename().wstring(), inputs.back()->bytes()});
         }
-        AppendExpandedPackages(temporary, views, scan);
-        append_package_views(temporary, views);
+        const auto app_bundle_offset = AppendExpandedPackages(temporary, views, scan);
+        append_package_views(temporary, views, app_bundle_offset);
     });
 }
 
@@ -321,8 +321,9 @@ void UpdateApp(const fs::path& stub, const fs::path& exe) {
                 }
             });
         }
-        AppendExpandedPackages(temporary, packages, ExpansionScan::Enabled);
-        append_package_views(temporary, packages);
+        const auto app_bundle_offset = AppendExpandedPackages(
+            temporary, packages, ExpansionScan::Enabled);
+        append_package_views(temporary, packages, app_bundle_offset);
     });
 }
 

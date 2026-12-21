@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 foreach(required IN ITEMS WORKER BRIDGE BIONIC FRAMEWORK UNWINDER UNWINDER_PLAN
-        SYSTEM_ROOT OUTPUT)
+        SYSTEM_ROOT SOURCE_ROOT BINARY_ROOT OUTPUT)
     if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
         message(FATAL_ERROR "${required} is required to capture the staged framework bundle")
     endif()
@@ -45,10 +45,41 @@ if(build_fingerprint_line)
 endif()
 
 set(cache_identity "format=WFB1-v7\nimage_sha256=${image_sha256}\nbuild_prop_sha256=${build_prop_sha256}\nbuild_fingerprint=${build_fingerprint_line}\npreparation_generation=${preparation_generation}\n")
-foreach(runtime_file IN ITEMS "${WORKER}" "${BRIDGE}" "${BIONIC}" "${FRAMEWORK}"
-        "${UNWINDER}" "${UNWINDER_PLAN}" "${CMAKE_CURRENT_LIST_FILE}")
+
+function(winand_manifest_relative_path input_path output_variable)
+    get_filename_component(absolute_path "${input_path}" ABSOLUTE)
+    get_filename_component(binary_root "${BINARY_ROOT}" ABSOLUTE)
+    get_filename_component(source_root "${SOURCE_ROOT}" ABSOLUTE)
+    file(RELATIVE_PATH binary_relative "${binary_root}" "${absolute_path}")
+    file(RELATIVE_PATH source_relative "${source_root}" "${absolute_path}")
+    if(NOT IS_ABSOLUTE "${binary_relative}" AND
+       NOT binary_relative MATCHES "^\\.\\.")
+        set(relative_path "build/${binary_relative}")
+    elseif(NOT IS_ABSOLUTE "${source_relative}" AND
+           NOT source_relative MATCHES "^\\.\\.")
+        set(relative_path "source/${source_relative}")
+    else()
+        message(FATAL_ERROR "Framework manifest input is outside source and binary roots: ${input_path}")
+    endif()
+    file(TO_CMAKE_PATH "${relative_path}" relative_path)
+    set(${output_variable} "${relative_path}" PARENT_SCOPE)
+endfunction()
+
+set(runtime_files
+    "worker|${WORKER}"
+    "bridge|${BRIDGE}"
+    "bionic|${BIONIC}"
+    "framework|${FRAMEWORK}"
+    "unwinder|${UNWINDER}"
+    "unwinder_plan|${UNWINDER_PLAN}"
+    "capture_script|${CMAKE_CURRENT_LIST_FILE}")
+foreach(runtime_record IN LISTS runtime_files)
+    string(REPLACE "|" ";" runtime_fields "${runtime_record}")
+    list(GET runtime_fields 0 runtime_name)
+    list(GET runtime_fields 1 runtime_file)
+    winand_manifest_relative_path("${runtime_file}" runtime_relative_path)
     file(SHA256 "${runtime_file}" runtime_hash)
-    string(APPEND cache_identity "${runtime_file}=${runtime_hash}\n")
+    string(APPEND cache_identity "${runtime_name}=${runtime_relative_path}:${runtime_hash}\n")
 endforeach()
 string(SHA256 cache_key "${cache_identity}")
 

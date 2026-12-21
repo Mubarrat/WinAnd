@@ -3,9 +3,10 @@
 
 namespace cw32
 {
-	// Non-owning, zero-state facade base. A native handle is not a live C++ object;
-	// converting it to a facade pointer is an explicit ABI convention, not standard
-	// object-lifetime-safe C++.
+	// A facade is a non-owning, zero-state view over a native handle value.
+	// The pointer representation is an explicit ABI convention. It does not
+	// create a C++ object at the native handle address; member calls therefore
+	// rely on the compiler ABI and must be validated for each target architecture.
 	class BaseHandle
 	{
 	protected:
@@ -17,5 +18,7 @@ namespace cw32
 		BaseHandle& operator=(BaseHandle&&) = delete;
 	};
 
-
+	[[nodiscard]] inline Wnd* AsWnd(void* value) noexcept { return reinterpret_cast<Wnd*>(value); }
+	[[nodiscard]] inline DeviceContext* AsDeviceContext(void* value) noexcept { return reinterpret_cast<DeviceContext*>(value); }
+	[[nodiscard]] inline KernelObject* AsKernelObject(void* value) noexcept { return reinterpret_cast<KernelObject*>(value); }
 }

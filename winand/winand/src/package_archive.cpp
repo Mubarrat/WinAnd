@@ -192,12 +192,12 @@ void PackageArchive::VisitExpanded(const ExpandedEntry& visit, std::string_view 
     }
 }
 
-void AppendExpandedPackages(const std::filesystem::path& executable, std::span<const PackageView> packages,
-                            ExpansionScan scan) {
+std::uint64_t AppendExpandedPackages(const std::filesystem::path& executable,
+                                     std::span<const PackageView> packages, ExpansionScan scan) {
     ExpansionBudget budget{scan, std::filesystem::space(executable.parent_path()).available};
     // The staged PE already occupies disk space. Account for both overlay
     // footers and the complete original package records still to be written.
-    budget.RequireDisk(20 + 24);
+    budget.RequireDisk(20 + 16 + 24);
     for (const auto& package : packages) {
         budget.RequireDisk(12 + encode_text(package.name, Encoding::Utf8).size());
         budget.RequireDisk(package.bytes.size());
@@ -272,6 +272,7 @@ void AppendExpandedPackages(const std::filesystem::path& executable, std::span<c
     // Conditional app bundle: only when the package has native libraries.
     // Written between the WINANDEX footer and the WINANDPK records appended
     // by the caller; the runtime maps it directly from the overlay.
+    std::uint64_t app_bundle_offset = 0;
     if (!bundle_libraries.empty()) {
         std::vector<char> app_bundle;
         try {
@@ -283,12 +284,15 @@ void AppendExpandedPackages(const std::filesystem::path& executable, std::span<c
         }
         if (!app_bundle.empty()) {
             budget.RequireDisk(16 + app_bundle.size());
+            app_bundle_offset = static_cast<std::uint64_t>(
+                static_cast<std::streamoff>(output.tellp()));
             output.write("WINANDAB", 8);
             write_integer(app_bundle.size(), 8);
             output.write(app_bundle.data(), static_cast<std::streamsize>(app_bundle.size()));
         }
     }
     output.close();
+    return app_bundle_offset;
 }
 
 } // namespace winand::cli

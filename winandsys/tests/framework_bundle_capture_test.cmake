@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-foreach(required IN ITEMS CMAKE_COMMAND WORKER CAPTURE_SCRIPT TEST_ROOT)
+foreach(required IN ITEMS CMAKE_COMMAND WORKER CAPTURE_SCRIPT TEST_ROOT SOURCE_ROOT BINARY_ROOT)
     if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
         message(FATAL_ERROR "${required} is required for framework cache tests")
     endif()
@@ -29,6 +29,8 @@ set(capture_args
     "-DUNWINDER=${WORKER}"
     "-DUNWINDER_PLAN=${WORKER}"
     "-DSYSTEM_ROOT=${system_root}"
+    "-DSOURCE_ROOT=${SOURCE_ROOT}"
+    "-DBINARY_ROOT=${BINARY_ROOT}"
     "-DOUTPUT=${bundle}"
     "-P" "${CAPTURE_SCRIPT}")
 
@@ -45,8 +47,11 @@ file(SIZE "${bundle}" initial_size)
 file(READ "${bundle}.manifest" initial_manifest)
 if(NOT initial_manifest MATCHES "image_sha256=${image_hash}" OR
    NOT initial_manifest MATCHES "preparation_generation=${generation}" OR
+   NOT initial_manifest MATCHES "worker=build/" OR
+   NOT initial_manifest MATCHES "capture_script=source/winandsys/cmake/CaptureFrameworkBundle.cmake:" OR
    NOT initial_manifest MATCHES "bundle_size=${initial_size}" OR
-   NOT initial_manifest MATCHES "bundle_sha256=${initial_bundle_hash}")
+   NOT initial_manifest MATCHES "bundle_sha256=${initial_bundle_hash}" OR
+   initial_manifest MATCHES "[A-Za-z]:/")
     message(FATAL_ERROR "Framework cache identity does not record its input generation and output digest")
 endif()
 

@@ -774,27 +774,33 @@ public:
         if (!std::filesystem::is_regular_file(host_exe_, ec)) return;
         winand::PackageFile exe(host_exe_);
         const auto bytes = exe.bytes();
-        // Locate the WINANDAB section: magic, u64 payload size, then payload.
-        // Magic bytes can occur inside package payloads, so try candidates
-        // from the last occurrence backwards; the bundle parser's manifest
-        // hash check in OpenRange is the authoritative validation.
-        constexpr std::string_view magic = "WINANDAB";
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> candidates;
-        for (size_t pos = 0; pos + 16 <= bytes.size(); ++pos) {
-            if (std::memcmp(bytes.data() + pos, magic.data(), magic.size()) != 0)
-                continue;
-            std::uint64_t payload_size = 0;
-            std::memcpy(&payload_size, bytes.data() + pos + 8, sizeof(payload_size));
-            if (!payload_size || pos + 16 + payload_size > bytes.size())
-                continue;
-            candidates.emplace_back(pos + 16, payload_size);
-        }
+        // WPK v2 stores the exact WINANDAB payload offset. This avoids
+        // scanning and faulting every page of a potentially very large
+        // packaged executable merely to locate its app-native bundle.
+        const auto indexed_bundle = winand::app_bundle(bytes);
         bool opened = false;
-        for (auto it = candidates.rbegin(); it != candidates.rend() && !opened; ++it) {
+        if (indexed_bundle) {
             std::wstring error;
-            opened = app_bundle_.OpenRange(host_exe_, it->first, it->second, error);
-            if (!opened)
+            opened = app_bundle_.OpenRange(host_exe_, indexed_bundle->offset,
+                indexed_bundle->size, error);
+            if (!opened) app_bundle_.Close();
+        } else if (winand::package_overlay_version(bytes) == 1) {
+            // Compatibility for old WPK v1 packages, which have no bundle
+            // offset in their footer. Keep this legacy path isolated. A v2
+            // footer with offset zero means there is no app bundle; do not scan.
+            constexpr std::string_view magic = "WINANDAB";
+            for (size_t pos = 0; pos + 16 <= bytes.size(); ++pos) {
+                if (std::memcmp(bytes.data() + pos, magic.data(), magic.size()) != 0)
+                    continue;
+                std::uint64_t payload_size = 0;
+                std::memcpy(&payload_size, bytes.data() + pos + 8, sizeof(payload_size));
+                if (!payload_size || payload_size > bytes.size() - pos - 16)
+                    continue;
+                std::wstring error;
+                opened = app_bundle_.OpenRange(host_exe_, pos + 16, payload_size, error);
+                if (opened) break;
                 app_bundle_.Close();
+            }
         }
         if (!opened) return;
         const auto& data = app_bundle_.data();
@@ -1176,6 +1182,13 @@ public:
             size_t max_depth = 0;
             for (size_t i = 0; i < entries.size(); ++i)
                 max_depth = (std::max)(max_depth, depth_of(i));
+            // Build dependency levels once. Re-scanning the entire image list
+            // for every depth made a long dependency chain O(images * depth).
+            std::vector<std::vector<size_t>> level_indices(max_depth + 1);
+            for (size_t i = 0; i < entries.size(); ++i) {
+                if (!prepared[i].path.empty() && !images_.contains(prepared[i].path))
+                    level_indices[depths[i]].push_back(i);
+            }
             // Serial levels: parallel construction measured SLOWER
             // (2680ms vs 1570ms) -- per-image VirtualAlloc/VirtualProtect
             // and registry locks serialize on kernel locks.
@@ -1209,13 +1222,8 @@ public:
                 if (!constructed[index])
                     throw std::runtime_error("Bundle image construction failed");
             };
-            for (size_t level = 0; ok && level <= max_depth; ++level) {
-                std::vector<size_t> indices;
-                for (size_t i = 0; i < entries.size(); ++i) {
-                    if (depths[i] == level && !prepared[i].path.empty() &&
-                        !images_.contains(prepared[i].path))
-                        indices.push_back(i);
-                }
+            for (size_t level = 0; ok && level < level_indices.size(); ++level) {
+                const auto& indices = level_indices[level];
                 std::vector<std::exception_ptr> failures(indices.size());
                 std::atomic_size_t next{};
                 const auto run_one = [&](size_t slot_index) {

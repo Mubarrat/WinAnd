@@ -26,8 +26,28 @@ Two bundles exist:
 | `framework-bundle.bin` | build cache at `build/winand/winandsys/bin/android/framework-bundle.bin`, copied to staged system tree | captured by `winand_aot_worker` from the validated staged Android image and prepared libraries | ART + framework library graph; image set depends on staged image contents and capture success |
 | app bundle (`WINANDAB` section) | host `.exe` overlay between the `WINANDEX` and `WINANDPK` footers | `winand app build` / `winand app install`, only if the package has `lib/x86_64/*.so` | The APK's native libraries |
 
-Pure Java/Kotlin APKs (no `lib/x86_64/*.so`) get no app bundle; the `.exe`
-keeps only the `WINANDPK` records, exactly as before.
+Pure Java/Kotlin APKs (no `lib/x86_64/*.so`) get no `WINANDAB` app bundle;
+the `.exe` contains its ordinary package records plus the small WPK index
+extension (with a zero app-bundle offset).
+
+### Indexed executable overlay (WPK v2)
+
+New app builds write a WPK v2 index extension immediately before the package
+records. It stores the absolute offset of the optional `WINANDAB` header (zero
+means no app bundle). The original WPK v1 footer remains at EOF and its record
+span is unchanged, so older runtimes can still read package records and use
+their legacy lookup behavior. New readers locate the app bundle and preceding
+`WINANDEX` footer directly, without scanning the mapped executable. Existing
+WPK v1 files remain readable through the legacy scan-based fallback.
+This matters for large APKs: scanning the entire executable touched every
+mapped page merely to discover a small footer, inflating startup working-set
+residency despite the bundle itself being memory-mapped.
+
+The framework bundle's sidecar `.manifest` uses stable, root-relative input
+identifiers (`build/...` and `source/...`) rather than machine-specific
+absolute paths. Content hashes and the staged image identity remain part of
+the cache key, so relocating a checkout does not invalidate an otherwise
+identical capture solely because its drive letter or checkout directory changed.
 
 ## Canonical arenas and TLS module IDs
 
@@ -177,7 +197,9 @@ parallel construction measured no faster in either — the phdr registry
 mutex and per-image instruction-cache flush serialize it), initializer
 phase ≈ 0.05 s. Eager restore runs once; a done-flag prevents the
 per-`Load` re-scan that previously added ~16 ms to every dlopen during VM
-init. Segment protections are coalesced into maximal same-protection runs
+init. Dependency levels are bucketed in one pass before construction rather
+than rebuilding each level by rescanning all images (which was quadratic in
+image count for deep dependency chains). Segment protections are coalesced into maximal same-protection runs
 (one `VirtualProtect` per run, last-range-wins per page) and the eager path
 flushes the instruction cache once for the whole arena instead of per image.
 Hash-identical staged copies of the same library under different host paths

@@ -1,34 +1,40 @@
-# cw32 follows the conventional public-header/private-implementation layout:
-#   include/ -> consumer-visible headers, included relative to this directory
-#   src/     -> implementation files, compiled into cw32 and private to it
-set(CW32_PUBLIC_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
-set(CW32_PRIVATE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
+cmake_minimum_required(VERSION 3.25)
+project(cw32 VERSION 0.2.0 LANGUAGES CXX)
 
-file(GLOB_RECURSE CW32_SOURCES CONFIGURE_DEPENDS
-    "${CW32_PRIVATE_SOURCE_DIR}/*.c"
-    "${CW32_PRIVATE_SOURCE_DIR}/*.cc"
-    "${CW32_PRIVATE_SOURCE_DIR}/*.cpp"
-    "${CW32_PRIVATE_SOURCE_DIR}/*.cxx"
-)
-file(GLOB_RECURSE CW32_HEADERS CONFIGURE_DEPENDS
-    "${CW32_PUBLIC_INCLUDE_DIR}/*.h"
-    "${CW32_PUBLIC_INCLUDE_DIR}/*.hh"
-    "${CW32_PUBLIC_INCLUDE_DIR}/*.hpp"
-    "${CW32_PUBLIC_INCLUDE_DIR}/*.hxx"
-)
-
-add_library(cw32 STATIC ${CW32_SOURCES})
+add_library(cw32 INTERFACE)
 add_library(cw32::cw32 ALIAS cw32)
+target_compile_features(cw32 INTERFACE cxx_std_23)
+target_include_directories(cw32 INTERFACE
+	$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+	$<INSTALL_INTERFACE:include>)
 
-if(CW32_HEADERS)
-    target_sources(cw32 PUBLIC
-        FILE_SET HEADERS
-        BASE_DIRS "${CW32_PUBLIC_INCLUDE_DIR}"
-        FILES ${CW32_HEADERS}
-    )
+option(CW32_BUILD_TESTS "Build compile-time interface tests" ON)
+if(CW32_BUILD_TESTS)
+	enable_testing()
+	add_executable(cw32_compile_tests tests/compile.cpp)
+	target_link_libraries(cw32_compile_tests PRIVATE cw32::cw32)
+	add_test(NAME cw32_compile_tests COMMAND cw32_compile_tests)
+
+	add_executable(cw32_private_object_tests tests/private-object.cpp)
+	target_link_libraries(cw32_private_object_tests PRIVATE cw32::cw32)
+	add_test(NAME cw32_private_object_tests COMMAND cw32_private_object_tests)
 endif()
-target_include_directories(cw32
-    PUBLIC "${CW32_PUBLIC_INCLUDE_DIR}"
-    PRIVATE "${CW32_PRIVATE_SOURCE_DIR}"
-)
-winand_apply_defaults(cw32)
+
+include(GNUInstallDirs)
+install(TARGETS cw32 EXPORT cw32Targets)
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT cw32Targets NAMESPACE cw32:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cw32)
+
+add_custom_target(cw32_check_public_headers
+	COMMAND ${CMAKE_COMMAND} -DCW32_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
+		-P ${CMAKE_CURRENT_SOURCE_DIR}/tools/check-public-headers.cmake
+	VERBATIM)
+
+set(CW32_SDK_INCLUDE_DIR "" CACHE PATH "Selected Windows SDK Include/<version> directory")
+if(CW32_SDK_INCLUDE_DIR)
+	add_custom_target(cw32_sdk_header_inventory
+		COMMAND ${CMAKE_COMMAND} -DCW32_SDK_INCLUDE_DIR=${CW32_SDK_INCLUDE_DIR}
+			-P ${CMAKE_CURRENT_SOURCE_DIR}/tools/scan-sdk-headers.cmake
+		WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+		VERBATIM)
+endif()
