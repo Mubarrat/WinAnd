@@ -4191,6 +4191,105 @@ extern "C" BIONIC_API void* winand_guest_jit_guest_return(
     return shadow_return;
 }
 
+extern "C" BIONIC_API void* winand_guest_jit_guest_host_tail_transfer(
+        void* guest_stack_return_slot) {
+    auto* const execution = active_guest_call_execution;
+    auto* const active = active_guest_code_execution;
+    if (!execution || !execution->lease.opaque || !guest_stack_return_slot ||
+        execution->lease.opaque != active || !active || !active->entered ||
+        !active->shadow || active->owner_thread != ::GetCurrentThreadId()) {
+        errno = EINVAL;
+        return nullptr;
+    }
+
+    uintptr_t stack_return = 0;
+    SIZE_T transferred = 0;
+    if (!::ReadProcessMemory(::GetCurrentProcess(), guest_stack_return_slot,
+            &stack_return, sizeof(stack_return), &transferred) ||
+        transferred != sizeof(stack_return)) {
+        errno = EFAULT;
+        return nullptr;
+    }
+
+    // A PLT stub can be reached by an ordinary CALL inside the same shadow.
+    // In that case the hardware CALL already placed a native shadow PC on the
+    // stack and no generation frame needs to be transferred or retired.
+    const auto shadow_begin = reinterpret_cast<uintptr_t>(active->shadow->address);
+    if (stack_return >= shadow_begin &&
+        stack_return - shadow_begin < active->shadow->length) {
+        size_t guest_offset = 0;
+        if (!map_shadow_offset_to_guest(active->shadow->pc_map,
+                static_cast<size_t>(stack_return - shadow_begin), guest_offset)) {
+            errno = EACCES;
+            return nullptr;
+        }
+        if (!std::binary_search(active->shadow->instruction_entries.begin(),
+                active->shadow->instruction_entries.end(),
+                guest_offset)) {
+            errno = EACCES;
+            return nullptr;
+        }
+        return reinterpret_cast<void*>(stack_return);
+    }
+
+    if (!execution->guest_call || !execution->previous) {
+        errno = EINVAL;
+        return nullptr;
+    }
+
+    auto* const callee = active;
+    auto* const caller = static_cast<ActiveCodeExecution*>(
+        execution->previous->lease.opaque);
+    if (!callee->entered || !caller || !caller->entered ||
+        callee->owner_thread != ::GetCurrentThreadId() ||
+        caller->owner_thread != ::GetCurrentThreadId() ||
+        active_guest_code_execution != callee ||
+        callee->previous_active != caller ||
+        execution->guest_return_pc < caller->guest_begin ||
+        execution->guest_return_pc - caller->guest_begin >= caller->length ||
+        execution->guest_return_pc - caller->guest_begin >
+            UINT64_MAX - caller->source_backing_offset) {
+        errno = EACCES;
+        return nullptr;
+    }
+    if (stack_return != execution->guest_return_pc) {
+        errno = EFAULT;
+        return nullptr;
+    }
+
+    const auto source_offset = caller->source_backing_offset +
+        (execution->guest_return_pc - caller->guest_begin);
+    if (source_offset < caller->shadow->source_backing_begin ||
+        source_offset - caller->shadow->source_backing_begin > SIZE_MAX ||
+        !std::binary_search(caller->shadow->instruction_entries.begin(),
+            caller->shadow->instruction_entries.end(),
+            static_cast<size_t>(source_offset -
+                caller->shadow->source_backing_begin))) {
+        errno = EACCES;
+        return nullptr;
+    }
+    size_t shadow_offset = 0;
+    if (!map_backing_offset_to_shadow(*caller->shadow, source_offset,
+            shadow_offset) || shadow_offset >= caller->shadow->length) {
+        errno = EACCES;
+        return nullptr;
+    }
+    auto* const shadow_return = static_cast<unsigned char*>(caller->shadow->address) +
+        shadow_offset;
+    if (!::WriteProcessMemory(::GetCurrentProcess(), guest_stack_return_slot,
+            &shadow_return, sizeof(shadow_return), &transferred) ||
+        transferred != sizeof(shadow_return)) {
+        errno = EFAULT;
+        return nullptr;
+    }
+
+    // The native import returns directly into the caller's immutable shadow.
+    // Drop the PLT stub's generation and call frame before entering host code;
+    // the caller's lease remains active and pins the return continuation.
+    winand_guest_jit_call_end();
+    return shadow_return;
+}
+
 extern "C" BIONIC_API void* winand_guest_jit_guest_tail_transfer(
         const void* guest_entry) {
     auto* const frame = active_guest_call_execution;

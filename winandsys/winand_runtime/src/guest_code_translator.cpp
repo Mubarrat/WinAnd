@@ -896,6 +896,13 @@ int DispatchGuestControlFlow(uintptr_t guest_pc,
             if (!target || target > UINTPTR_MAX) return false;
             const auto* const guest_target = reinterpret_cast<const void*>(
                 static_cast<uintptr_t>(target));
+            if (winand_is_guest_host_function(static_cast<uintptr_t>(target))) {
+                auto* const shadow_return = winand_guest_jit_guest_host_tail_transfer(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(cpu.Rsp)));
+                if (!shadow_return) return false;
+                cpu.Rip = target;
+                return true;
+            }
             auto* entry = winand_guest_jit_current_shadow_entry(guest_target);
             if (!entry)
                 entry = winand_guest_jit_current_shadow_thunk_entry(guest_target);
@@ -965,6 +972,20 @@ int DispatchGuestControlFlow(uintptr_t guest_pc,
                         read_guest_call_target, nullptr, target, error))
                     return 0;
             }
+            if (target <= UINTPTR_MAX &&
+                winand_is_guest_host_function(static_cast<uintptr_t>(target))) {
+                auto* const shadow_return = winand_guest_jit_current_shadow_entry(
+                    reinterpret_cast<const void*>(guest_pc + decoded.length));
+                if (!shadow_return) return 0;
+                const uintptr_t guest_stack = static_cast<uintptr_t>(cpu.Rsp) -
+                    sizeof(uintptr_t);
+                if (!write_guest_stack_word(guest_stack,
+                        reinterpret_cast<uintptr_t>(shadow_return)))
+                    return 0;
+                cpu.Rsp = guest_stack;
+                cpu.Rip = static_cast<uintptr_t>(target);
+                return 1;
+            }
             auto* const entry = winand_guest_jit_guest_call_begin(
                 reinterpret_cast<const void*>(static_cast<uintptr_t>(target)),
                 reinterpret_cast<const void*>(guest_pc + decoded.length));
@@ -993,6 +1014,14 @@ int DispatchGuestControlFlow(uintptr_t guest_pc,
                     thread->guest_fs_base, thread->guest_gs_base,
                     read_guest_call_target, nullptr, target, error))
                 return 0;
+            if (target <= UINTPTR_MAX &&
+                winand_is_guest_host_function(static_cast<uintptr_t>(target))) {
+                auto* const shadow_return = winand_guest_jit_guest_host_tail_transfer(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(cpu.Rsp)));
+                if (!shadow_return) return 0;
+                cpu.Rip = static_cast<uintptr_t>(target);
+                return 1;
+            }
             const auto* const guest_target = reinterpret_cast<const void*>(
                 static_cast<uintptr_t>(target));
             auto* entry = winand_guest_jit_current_shadow_entry(guest_target);

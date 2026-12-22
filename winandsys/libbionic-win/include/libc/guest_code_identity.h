@@ -92,6 +92,11 @@ BIONIC_API void winand_guest_jit_cleanup_to_depth(size_t depth);
 BIONIC_API void* winand_guest_jit_guest_call_begin(const void* guest_entry,
     const void* guest_return_pc);
 BIONIC_API void* winand_guest_jit_guest_return(const void* guest_return_pc);
+// A guest PLT stub may tail-jump to a resolved native import. Replace the
+// guest return address on its stack with the caller's shadow continuation,
+// then retire the PLT stub's lease before native code returns into the caller.
+BIONIC_API void* winand_guest_jit_guest_host_tail_transfer(
+    void* guest_stack_return_slot);
 // Transfers the active guest call frame to a tail-jump target in another
 // published generation. The current guest return PC and call nesting remain
 // unchanged; the old execution lease is released only after the target lease

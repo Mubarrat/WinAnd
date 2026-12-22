@@ -61,6 +61,10 @@ void require_rejected(F&& operation,
     ::ExitProcess(3);
 }
 
+int BIONIC_CALL native_import_for_wuge_test() noexcept {
+    return 42;
+}
+
 uint8_t* make_dynamic_executable_shadow(uint8_t* source, size_t length);
 
 void guest_segment_base_operations_use_guest_thread_state() {
@@ -2756,6 +2760,80 @@ void static_guest_callback_uses_scoped_generation_dispatch() {
     require(::VirtualFree(guest, 0, MEM_RELEASE) != FALSE);
 }
 
+void imported_native_functions_dispatch_without_guest_image_lookup() {
+    auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(guest != nullptr);
+
+    // First entry calls the resolved import directly through a GOT-like
+    // absolute function pointer. Second entry calls a guest PLT stub whose
+    // indirect JMP resolves to that same native import.
+    constexpr size_t direct_offset = 0;
+    constexpr size_t direct_size = 24;
+    constexpr size_t plt_offset = 64;
+    constexpr size_t plt_size = 23;
+    constexpr size_t got_offset = 128;
+    std::array<uint8_t, direct_size> direct_code{
+        0x41, 0x54,                         // push r12
+        0x49, 0x89, 0xfc,                   // mov r12, rdi
+        0x48, 0xb8,                         // movabs rax, host import
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0xff, 0xd0,                         // call rax
+        0x41, 0x89, 0x04, 0x24,             // mov [r12], eax
+        0x41, 0x5c,                         // pop r12
+        0xc3};                              // ret
+    const auto native_target = reinterpret_cast<uintptr_t>(
+        &native_import_for_wuge_test);
+    std::memcpy(direct_code.data() + 7, &native_target, sizeof(native_target));
+    std::copy(direct_code.begin(), direct_code.end(), guest + direct_offset);
+
+    std::array<uint8_t, plt_size> plt_code{
+        0x41, 0x54,                         // push r12
+        0x49, 0x89, 0xfc,                   // mov r12, rdi
+        0xe8, 0x07, 0, 0, 0,               // call local PLT stub at +17
+        0x41, 0x89, 0x04, 0x24,             // mov [r12], eax
+        0x41, 0x5c,                         // pop r12
+        0xc3,                               // ret
+        0xff, 0x25, 0x29, 0, 0, 0};        // jmp qword ptr [rip + GOT]
+    std::copy(plt_code.begin(), plt_code.end(), guest + plt_offset);
+    std::memcpy(guest + got_offset, &native_target, sizeof(native_target));
+
+    DWORD previous = 0;
+    require(::VirtualProtect(guest, 4096, PAGE_EXECUTE_READ, &previous) != FALSE);
+    const winand_image_segment segment{
+        reinterpret_cast<uintptr_t>(guest),
+        reinterpret_cast<uintptr_t>(guest) + 4096, 0};
+    require(winand_register_image(guest, "wuge-host-import-dispatch-test",
+        &segment, 1) == 0);
+    require(winand_register_guest_image_code_range(guest,
+        guest + direct_offset, direct_size) == 0);
+    require(winand_register_guest_image_code_range(guest,
+        guest + plt_offset, plt_size) == 0);
+    const Elf64_Phdr header{
+        1, 5, 0, 0, 0, 4096, 4096, 4096};
+    require(winand_register_phdrs(guest, "wuge-host-import-dispatch-test",
+        &header, 1, 0, nullptr) == 0);
+    require(winand_register_guest_host_function(guest,
+        reinterpret_cast<const void*>(native_target)) == 1);
+    require(winand_is_guest_host_function(native_target));
+
+    require(winand::guest::PrepareStaticGuestFunction(
+        guest + direct_offset, direct_size) == 0);
+    require(winand::guest::PrepareStaticGuestFunction(
+        guest + plt_offset, plt_size) == 0);
+    int result = 0;
+    require(winand::guest::DispatchStaticGuestCallback(
+        guest + direct_offset, direct_size, &result) == 0);
+    require(result == 42);
+    result = 0;
+    require(winand::guest::DispatchStaticGuestCallback(
+        guest + plt_offset, plt_size, &result) == 0);
+    require(result == 42);
+
+    winand_unregister_phdrs(guest);
+    require(!winand_is_guest_host_function(native_target));
+}
+
 } // namespace
 
 int main() {
@@ -2792,6 +2870,7 @@ int main() {
         published_indirect_jump_stays_in_its_leased_generation();
         published_indirect_jump_transfers_lease_across_generations();
         static_guest_callback_uses_scoped_generation_dispatch();
+		imported_native_functions_dispatch_without_guest_image_lookup();
         static_elf_segment_thunk_uses_guest_thread_state();
 		static_guest_shadow_uses_reserved_bundle_arena();
         static_image_code_ranges_scale_without_linear_registration_scans();

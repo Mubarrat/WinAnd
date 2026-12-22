@@ -3,6 +3,8 @@ EXPORTS
     winand_register_guest_image_function
     winand_prepare_guest_image_code
     winand_dispatch_guest_image_callback
+    winand_register_guest_host_function
+    winand_is_guest_host_function
     modf=bionic_modf PRIVATE
     modff=bionic_modff PRIVATE
     dprintf=bionic_dprintf PRIVATE
@@ -92,6 +94,7 @@ EXPORTS
     winand_guest_jit_cleanup_to_depth
     winand_guest_jit_guest_call_begin
     winand_guest_jit_guest_return
+    winand_guest_jit_guest_host_tail_transfer
     winand_guest_jit_guest_tail_transfer
     winand_guest_jit_guest_root_return
     winand_guest_jit_cleanup_thread

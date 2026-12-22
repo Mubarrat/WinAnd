@@ -133,6 +133,12 @@ BIONIC_API int winand_register_guest_image_function(
 BIONIC_API int winand_prepare_guest_image_code(const void* guest_entry);
 BIONIC_API int winand_dispatch_guest_image_callback(
     const void* image_owner, const void* guest_entry, void* argument);
+// Native import entrypoints are callable from guest SysV code but do not
+// belong to a guest ELF image. Register their exact resolved addresses against
+// the importing image so WUGE can distinguish them from guest targets.
+BIONIC_API int winand_register_guest_host_function(
+    const void* importing_image_base, const void* host_function);
+BIONIC_API bool winand_is_guest_host_function(uintptr_t address);
 BIONIC_API bool winand_guest_pc_for_shadow(uintptr_t pc, uintptr_t* guest_pc,
                                            uintptr_t* thunk_offset);
 

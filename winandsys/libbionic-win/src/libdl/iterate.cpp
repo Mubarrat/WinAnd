@@ -14,7 +14,9 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <new>
 #include <string>
+#include <unordered_set>
 #include <unordered_map>
 #include <vector>
 
@@ -34,17 +36,13 @@ struct Image {
         winand_guest_image_callback_dispatcher dispatcher;
     };
     mutable std::map<uintptr_t, GuestFunction> guest_functions;
+    mutable std::unordered_set<uintptr_t> host_functions;
 
-    ~Image() {
-        if (!owns_mapping) return;
-        const auto* address = reinterpret_cast<const void*>(base);
-        winand_unregister_image(address);
-        if (tls_module) winand_tls_unregister(tls_module);
-        VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
-    }
+    ~Image();
 };
 
 std::recursive_mutex images_mutex;
+std::unordered_map<uintptr_t, size_t> host_function_refcounts;
 std::vector<std::shared_ptr<const Image>> images;
 std::unordered_map<uintptr_t, std::weak_ptr<const Image>> images_by_base;
 std::unordered_map<const Image*, std::weak_ptr<const Image>> image_owners;
@@ -90,6 +88,22 @@ std::map<uintptr_t, GuestShadowRange>& guest_shadow_ranges() {
 std::unordered_map<uintptr_t, std::vector<uintptr_t>> guest_thunks_by_owner;
 unsigned long long loads = 0;
 unsigned long long unloads = 0;
+
+Image::~Image() {
+    {
+        std::lock_guard lock(images_mutex);
+        for (const auto address : host_functions) {
+            const auto found = host_function_refcounts.find(address);
+            if (found == host_function_refcounts.end()) continue;
+            if (--found->second == 0) host_function_refcounts.erase(found);
+        }
+    }
+    if (!owns_mapping) return;
+    const auto* address = reinterpret_cast<const void*>(base);
+    winand_unregister_image(address);
+    if (tls_module) winand_tls_unregister(tls_module);
+    VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
+}
 
 } // namespace
 
@@ -201,6 +215,61 @@ extern "C" BIONIC_API int winand_dispatch_guest_image_callback(
         function = entry->second;
     }
     return function.dispatcher(guest_entry, function.size, argument);
+}
+
+extern "C" BIONIC_API int winand_register_guest_host_function(
+        const void* importing_image_base, const void* host_function) {
+    const auto image_base = reinterpret_cast<uintptr_t>(importing_image_base);
+    const auto target = reinterpret_cast<uintptr_t>(host_function);
+    if (!image_base || !target) return 0;
+
+    MEMORY_BASIC_INFORMATION memory{};
+    if (!::VirtualQuery(host_function, &memory, sizeof(memory)) ||
+        memory.State != MEM_COMMIT || memory.Type != MEM_IMAGE)
+        return 0;
+    const DWORD protection = memory.Protect & 0xff;
+    if (protection != PAGE_EXECUTE && protection != PAGE_EXECUTE_READ &&
+        protection != PAGE_EXECUTE_READWRITE &&
+        protection != PAGE_EXECUTE_WRITECOPY)
+        return 0;
+    if (winand_is_guest_code_range(target, 1)) return 0;
+
+    try {
+        std::lock_guard lock(images_mutex);
+        const auto indexed = images_by_base.find(image_base);
+        if (indexed == images_by_base.end()) return -1;
+        const auto owner = indexed->second.lock();
+        if (!owner) {
+            images_by_base.erase(indexed);
+            return -1;
+        }
+        // Never classify a guest ELF or published JIT address as a host
+        // import, even when a resolver returned it through the same callback.
+        const auto [registered, inserted] = owner->host_functions.insert(target);
+        if (!inserted) return 1;
+        try {
+            const auto [reference, reference_inserted] =
+                host_function_refcounts.try_emplace(target, 0);
+            if (reference->second == SIZE_MAX) {
+                owner->host_functions.erase(registered);
+                if (reference_inserted) host_function_refcounts.erase(reference);
+                return -1;
+            }
+            ++reference->second;
+        } catch (...) {
+            owner->host_functions.erase(registered);
+            throw;
+        }
+        return 1;
+    } catch (const std::bad_alloc&) {
+        return -1;
+    }
+}
+
+extern "C" BIONIC_API bool winand_is_guest_host_function(uintptr_t address) {
+    if (!address) return false;
+    std::lock_guard lock(images_mutex);
+    return host_function_refcounts.contains(address);
 }
 
 std::shared_ptr<const void> bionic::pin_elf_image(uintptr_t address) {

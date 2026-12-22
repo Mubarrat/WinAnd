@@ -753,6 +753,7 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
         std::set<std::string_view> missing_symbols;
         std::vector<std::uintptr_t> resolved_imports(count);
         std::vector<unsigned char> resolved_import_state(count);
+        std::vector<std::uintptr_t> host_function_imports;
         size_t import_resolution_calls = 0;
         size_t import_resolution_cache_hits = 0;
         const auto symbol_address = [&](std::uint64_t index) -> std::uintptr_t {
@@ -785,6 +786,12 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
                     }
                 }
             }
+            // Record every resolved undefined import here. The libdl registry
+            // admits only exact executable host addresses and rejects guest
+            // ELF/JIT ranges, so STT_NOTYPE function imports are covered too
+            // without accidentally treating imported data as callable.
+            if (address)
+                host_function_imports.push_back(address);
             if (!address && (kind >> 4) != 2)
                 missing_symbols.insert(name);
             return address;
@@ -844,6 +851,8 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
             } else {
                 throw std::runtime_error("Unsupported ELF relocation type " + std::to_string(kind));
             }
+            if (external_import && relocated)
+                host_function_imports.push_back(relocated);
             std::memcpy(base + address, &relocated, sizeof(relocated));
             if (capture && external_import)
                 capture->fixups.push_back({address, SnapshotFixupKind::kHostFunction,
@@ -1414,6 +1423,14 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
                 static_cast<uint16_t>(file.headers.size() / 56), tls_module_, FindFunction("__cfi_check")) != 0)
             throw std::runtime_error("Cannot register ELF program headers");
         phdrs_registered_ = true;
+        std::ranges::sort(host_function_imports);
+        host_function_imports.erase(std::unique(host_function_imports.begin(),
+            host_function_imports.end()), host_function_imports.end());
+        for (const auto address : host_function_imports) {
+            if (winand_register_guest_host_function(memory_,
+                    reinterpret_cast<const void*>(address)) < 0)
+                throw std::runtime_error("Cannot register resolved native ELF import");
+        }
         for (const auto& symbol : functions_) {
             if (!symbol.size) continue;
             if (winand_register_guest_image_function(memory_, symbol.address,
@@ -1637,6 +1654,8 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         const auto base_delta = static_cast<std::int64_t>(
             reinterpret_cast<std::uintptr_t>(base)) -
             static_cast<std::int64_t>(snapshot.capture_base);
+        std::vector<std::uintptr_t> host_function_imports;
+        host_function_imports.reserve(snapshot.fixups.size());
         for (const auto& fixup : snapshot.fixups) {
             switch (fixup.kind) {
             case SnapshotFixupKind::kHostFunction: {
@@ -1651,6 +1670,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                     target = reinterpret_cast<std::uintptr_t>(resolve ? resolve(name) : nullptr);
                 target += static_cast<std::uintptr_t>(fixup.extra);
                 std::memcpy(base + fixup.offset, &target, sizeof(target));
+                if (target) host_function_imports.push_back(target);
                 break;
             }
             case SnapshotFixupKind::kTlsLookup: {
@@ -1779,6 +1799,14 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                     FindFunction("__cfi_check")) != 0)
                 throw std::runtime_error("Cannot register ELF program headers");
             phdrs_registered_ = true;
+            std::ranges::sort(host_function_imports);
+            host_function_imports.erase(std::unique(host_function_imports.begin(),
+                host_function_imports.end()), host_function_imports.end());
+            for (const auto address : host_function_imports) {
+                if (winand_register_guest_host_function(memory_,
+                        reinterpret_cast<const void*>(address)) < 0)
+                    throw std::runtime_error("Cannot register restored native ELF import");
+            }
             for (const auto& symbol : functions_) {
                 if (!symbol.size) continue;
                 if (winand_register_guest_image_function(memory_, symbol.address,
