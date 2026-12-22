@@ -837,3 +837,25 @@ Static ELF function registrations and executable source ranges are indexed by gu
 Static ELF function/FDE ranges are registered in one batch per image rather than through one image-registry and mapping-registry transaction per function. The batch path stages immutable source snapshots, validates executable bounds and overlaps, and commits the per-image function index and global entry index only after source-range registration succeeds. Function lookup entries are published only after source-range registration succeeds, so a failed source transaction never exposes a partially registered batch. The single-function API delegates to the batch API, preserving existing callers.
 
 When diagnosing slow framework restoration, set `WINAND_PROFILE_ELF_PHASES=1`. The restore path reports slow individual images, allocation and segment payload sizes, static function/range counts, and separate unwind parsing and registration durations. The 134-second restore observed on 2026-12-22 has not yet been attributed to one phase; this optimization reduces per-entry registration overhead but does not claim that the full delay is fixed. The `libc++.so` initializer fault remains a separate execution failure.
+
+## Framework snapshot restore: protection-range construction
+
+Snapshot restoration reconstructs each image's page protections from its
+ordered segment list. Segment ranges are page-rounded, and later segment
+entries retain the existing last-range-wins behavior when page-rounded ranges
+overlap. Gaps across the complete reserved image allocation are explicitly
+restored to `PAGE_NOACCESS`.
+
+The restore path now resolves these protections with a boundary-event sweep.
+Its temporary storage and work are proportional to the number of segment
+ranges and resulting protection runs, rather than to the number of pages in
+the image's reserved virtual-address span. This matters for sparse ELF images:
+a large reservation can contain relatively few committed PT_LOAD ranges.
+
+With `WINAND_PROFILE_ELF_PHASES=1`, restore profiling aggregates per-image
+allocation, payload copy, fixup, symbol-index, protection, and registration
+times under a mutex because bundle restoration constructs images concurrently.
+Images taking at least 100 ms also emit an individual record containing the
+allocation span, segment payload, segment/fixup/function/FDE counts, and number
+of protection runs. These measurements identify expensive restore phases;
+they do not themselves establish that a restore regression is fixed.

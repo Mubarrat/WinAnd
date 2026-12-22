@@ -2,6 +2,7 @@
 #include "elf_debug_mapping.h"
 #include "elf_unwind_ranges.h"
 #include "elf_unwind_cfi.h"
+#include "elf_page_protection.h"
 #include "elf_plt_ranges.h"
 #include "winand/guest_instruction_decoder.h"
 #include "winand/guest_instruction_translation.h"
@@ -94,11 +95,20 @@ RestorePhaseTotals& PhaseTotals() {
     static RestorePhaseTotals totals;
     return totals;
 }
+
+std::mutex& PhaseTotalsMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
 } // namespace
 
 void PrintPhaseTotalsIfRequested() {
     if (!ProfileElfPhases()) return;
-    auto& t = PhaseTotals();
+    RestorePhaseTotals t;
+    {
+        const std::lock_guard lock(PhaseTotalsMutex());
+        t = PhaseTotals();
+    }
     std::fprintf(stderr,
         "[WinAnd ELF phases] images=%llu alloc=%lluus copy=%lluus fixups=%lluus "
         "symbols=%lluus protect=%lluus register=%lluus\n",
@@ -1759,7 +1769,9 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - since).count()) : 0;
     };
-    auto& totals = PhaseTotals();
+    RestorePhaseTotals image_totals{};
+    std::size_t protection_run_count = 0;
+    std::size_t unwind_fde_count = 0;
     // The arena is normally pre-reserved by the caller (commit only); when
     // restoring without a reservation, reserve+commit the exact range.
     memory_ = VirtualAlloc(
@@ -1775,11 +1787,10 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         throw std::runtime_error("Canonical guest arena base is unavailable");
     memory_size_ = snapshot.allocation_size;
     auto phase_mark = phase_t0;
-    if (phases) totals.alloc_us += phase_us(phase_mark);
+    if (phases) image_totals.alloc_us += phase_us(phase_mark);
     try {
         auto* base = static_cast<char*>(memory_);
         size_t cursor = 0;
-        std::uint64_t segments_end = 0;
         std::vector<winand_image_segment> regions;
         for (const auto& segment : snapshot.segments) {
             if (segment.memory_size > snapshot.segment_bytes.size() - cursor)
@@ -1791,7 +1802,6 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
             const auto start = segment.address / page * page;
             const auto length = RoundUp(segment.address + segment.memory_size, page) - start;
             load_ranges_.emplace_back(start, length);
-            segments_end = (std::max)(segments_end, start + length);
             if (segment.file_size) {
                 const auto mapped_start =
                     reinterpret_cast<std::uintptr_t>(base + start);
@@ -1803,7 +1813,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         }
         if (cursor != snapshot.segment_bytes.size())
             throw std::runtime_error("Snapshot payload size mismatch");
-        if (phases) { totals.copy_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
+        if (phases) { image_totals.copy_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
 
         // Register TLS before applying fixups so the bundle-uniform TLS
         // delta is known: the first TLS-bearing image restored from a
@@ -1890,7 +1900,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
             }
         }
 
-        if (phases) { totals.fixup_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
+        if (phases) { image_totals.fixup_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
         if (!snapshot.trap_sites.empty()) {
             static const GuestSyscallHandler handler;
             if (!handler.registration)
@@ -1914,7 +1924,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         object_index_.Build(objects_, [](const Symbol& symbol) -> const std::string& { return symbol.name; });
         tls_index_.Build(tls_symbols_, [](const auto& symbol) -> const std::string& { return symbol.first; });
 
-        if (phases) { totals.symbols_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
+        if (phases) { image_totals.symbols_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
         if (snapshot.entry_point_offset != UINT64_MAX)
             entry_point_ = base + snapshot.entry_point_offset;
         if (snapshot.program_headers_offset != UINT64_MAX)
@@ -1931,40 +1941,32 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         // page-rounded ranges resolve last-wins, matching sequential
         // per-segment protects.
         {
-            struct Range { std::uint64_t begin, end; DWORD protection; };
-            std::vector<Range> ranges;
+            std::vector<detail::ElfPageProtectionRange> ranges;
             ranges.reserve(snapshot.segments.size());
             for (const auto& segment : snapshot.segments) {
                 if (!segment.memory_size) continue;
                 ranges.push_back({segment.address / page * page,
                     RoundUp(segment.address + segment.memory_size, page),
-                    segment.protection});
+                    static_cast<std::uint32_t>(segment.protection)});
             }
-            // Resolve final per-page protections (last range wins, matching
-            // sequential per-segment protects), then emit maximal runs.
+            // Resolve final protections by segment boundaries rather than
+            // allocating and scanning one DWORD for every page in the ELF
+            // reservation. Large sparse images can reserve gigabytes while
+            // containing only a handful of PT_LOAD segments.
             const auto total_end = RoundUp(snapshot.allocation_size, page);
-            const auto page_count = static_cast<size_t>(total_end / page);
-            std::vector<DWORD> page_protection(page_count, PAGE_NOACCESS);
-            for (const auto& range : ranges) {
-                const auto first = static_cast<size_t>(range.begin / page);
-                const auto last = static_cast<size_t>(
-                    (std::min)(range.end, total_end) / page);
-                for (size_t p = first; p < last; ++p)
-                    page_protection[p] = range.protection;
-            }
-            for (size_t p = 0; p < page_count;) {
-                const auto protection = page_protection[p];
-                size_t run_end = p + 1;
-                while (run_end < page_count && page_protection[run_end] == protection)
-                    ++run_end;
-                if (!VirtualProtect(base + p * page,
-                                    (run_end - p) * static_cast<size_t>(page),
-                                    protection, &previous))
+            std::vector<detail::ElfPageProtectionRun> runs;
+            if (!detail::BuildElfPageProtectionRuns(total_end, page, ranges,
+                    PAGE_NOACCESS, runs))
+                throw std::runtime_error("Cannot resolve ELF segment page protections");
+            protection_run_count = runs.size();
+            for (const auto& run : runs) {
+                if (!VirtualProtect(base + run.begin,
+                                    static_cast<size_t>(run.end - run.begin),
+                                    static_cast<DWORD>(run.protection), &previous))
                     throw std::runtime_error("Cannot protect ELF load segment");
-                p = run_end;
             }
         }
-        if (phases) { totals.protect_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
+        if (phases) { image_totals.protect_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
         if (flush_immediate &&
             !FlushInstructionCache(GetCurrentProcess(), memory_,
                                    static_cast<size_t>(snapshot.allocation_size)))
@@ -1985,6 +1987,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
             const auto unwind_programs = ReadMappedUnwindPrograms(memory_,
                 snapshot.allocation_size, base + snapshot.program_headers_offset,
                 snapshot.program_header_count);
+            unwind_fde_count = unwind_programs.size();
             const auto unwind_read_elapsed = std::chrono::duration_cast<
                 std::chrono::milliseconds>(std::chrono::steady_clock::now() -
                     unwind_read_started).count();
@@ -2058,9 +2061,43 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         for (const auto offset : snapshot.initializers)
             initializers_.push_back(reinterpret_cast<std::uintptr_t>(base + offset));
         if (phases) {
-            totals.register_us += phase_us(phase_mark);
-            ++totals.images;
-            if (totals.images % 64 == 0) PrintPhaseTotalsIfRequested();
+            image_totals.register_us += phase_us(phase_mark);
+            std::uint64_t completed_images = 0;
+            {
+                const std::lock_guard lock(PhaseTotalsMutex());
+                auto& totals = PhaseTotals();
+                totals.alloc_us += image_totals.alloc_us;
+                totals.copy_us += image_totals.copy_us;
+                totals.fixup_us += image_totals.fixup_us;
+                totals.symbols_us += image_totals.symbols_us;
+                totals.protect_us += image_totals.protect_us;
+                totals.register_us += image_totals.register_us;
+                totals.images += 1;
+                completed_images = totals.images;
+            }
+            const auto total_us = phase_us(phase_t0);
+            if (total_us >= 100'000) {
+                std::fprintf(stderr,
+                    "[WinAnd ELF phases] slow-image path=%s total=%lluus alloc=%lluus "
+                    "copy=%lluus fixups=%lluus symbols=%lluus protect=%lluus "
+                    "register=%lluus allocation=%llu segment-bytes=%zu segments=%zu "
+                    "fixups-count=%zu functions=%zu guest-ranges=%zu FDEs=%zu "
+                    "protection-runs=%zu\n",
+                    path_.c_str(), static_cast<unsigned long long>(total_us),
+                    static_cast<unsigned long long>(image_totals.alloc_us),
+                    static_cast<unsigned long long>(image_totals.copy_us),
+                    static_cast<unsigned long long>(image_totals.fixup_us),
+                    static_cast<unsigned long long>(image_totals.symbols_us),
+                    static_cast<unsigned long long>(image_totals.protect_us),
+                    static_cast<unsigned long long>(image_totals.register_us),
+                    static_cast<unsigned long long>(snapshot.allocation_size),
+                    snapshot.segment_bytes.size(), snapshot.segments.size(),
+                    snapshot.fixups.size(), snapshot.functions.size(),
+                    snapshot.guest_code_ranges.size(), unwind_fde_count,
+                    protection_run_count);
+                std::fflush(stderr);
+            }
+            if (completed_images % 32 == 0) PrintPhaseTotalsIfRequested();
         }
         if (initialization == Initialization::immediate) Initialize();
     } catch (...) {
