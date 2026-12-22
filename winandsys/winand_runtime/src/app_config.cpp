@@ -140,9 +140,9 @@ std::optional<std::size_t> ElfWorkerLimitFromAppConfig(const winand::Value& conf
     if (!workers_value) return std::nullopt;
     const auto* workers = std::get_if<double>(&workers_value->data);
     if (!workers || !std::isfinite(*workers) || std::floor(*workers) != *workers ||
-        *workers < 1 || *workers > 32)
+        *workers < 1 || *workers > 64)
         throw std::runtime_error(
-            "App config 'runtime.loading.elf_workers' must be an integer from 1 to 32");
+            "App config 'runtime.loading.elf_workers' must be an integer from 1 to 64");
     return static_cast<std::size_t>(*workers);
 }
 

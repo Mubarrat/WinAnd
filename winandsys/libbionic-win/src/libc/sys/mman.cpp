@@ -4259,6 +4259,21 @@ extern "C" BIONIC_API void* winand_guest_jit_guest_tail_transfer(
     return next_entry;
 }
 
+extern "C" BIONIC_API void* winand_guest_jit_current_shadow_thunk_entry(
+        const void* thunk_entry) {
+    auto* const active = active_guest_code_execution;
+    const auto target = reinterpret_cast<uintptr_t>(thunk_entry);
+    if (!active || !active->entered || !active->shadow || !target ||
+        active->owner_thread != ::GetCurrentThreadId() ||
+        !winand_is_guest_shadow_thunk_for_owner(target, active->shadow->address)) {
+        errno = EACCES;
+        return nullptr;
+    }
+    // The active generation lease pins the owner shadow, and the registry
+    // proves that this exact address belongs to one of its published thunks.
+    return const_cast<void*>(thunk_entry);
+}
+
 extern "C" BIONIC_API void* winand_guest_jit_current_shadow_entry(
         const void* guest_entry) {
     auto* const active = active_guest_code_execution;

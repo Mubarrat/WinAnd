@@ -120,6 +120,9 @@ BIONIC_API int winand_guest_jit_record_control_flow_site(
 // generation-pinned shadow. Returns nullptr unless the target is a verified
 // instruction entry owned by that active lease.
 BIONIC_API void* winand_guest_jit_current_shadow_entry(const void* guest_entry);
+// Resolves a helper thunk only when its published owner is the active shadow
+// generation. The current execution lease pins that owner for the transfer.
+BIONIC_API void* winand_guest_jit_current_shadow_thunk_entry(const void* thunk_entry);
 BIONIC_API uint64_t winand_guest_jit_invalidate(void* code, size_t length);
 BIONIC_API bool winand_guest_jit_handle_write_fault(const void* address);
 BIONIC_API uint64_t winand_guest_jit_generation(const void* code, size_t length);

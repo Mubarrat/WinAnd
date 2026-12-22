@@ -67,6 +67,11 @@ BIONIC_API int winand_register_guest_thunk_range(const void* begin, size_t size,
 BIONIC_API int winand_register_guest_shadow_thunk_range(const void* begin,
     size_t size, uintptr_t guest_pc, const void* owner_shadow_begin);
 BIONIC_API void winand_unregister_guest_thunk_range(const void* begin, size_t size);
+// True only when pc is inside a published owner-bound thunk belonging to the
+// supplied immutable shadow. Used to admit intra-generation transfers into
+// helper thunks without treating them as independent guest code generations.
+BIONIC_API bool winand_is_guest_shadow_thunk_for_owner(uintptr_t pc,
+    const void* owner_shadow_begin);
 // Register an immutable translated-code range while its owning shadow is
 // alive. Registration is pending until activate succeeds, so metadata appears
 // atomically with the published generation. Guest PCs are reconstructed

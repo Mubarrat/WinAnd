@@ -365,9 +365,12 @@ The app-config parser has an implemented foundation: it accepts
 `runtime.optimization.mode` as `interpreted` or `aot`, with `interpreted` as
 the default, plus an optional absolute `runtime.optimization.cache_directory`.
 Without an override, the cache resolves to `<WinAnd data root>/dalvik-cache`.
-`runtime.loading.elf_workers` independently selects a bounded 1–32 worker
-limit for parallel ELF mapping (default 16, clamped to available hardware
-threads); initializers remain dependency-ordered.
+`runtime.loading.elf_workers` independently selects a bounded 1–64 worker
+limit for parallel ELF preparation and mapping (default 64, clamped to the
+active logical-processor count and current dependency wave). Windows reports
+SMT siblings as logical processors, so Hyper-Threading systems can use up to
+two workers per physical core without double-counting. Initializers remain
+dependency-ordered.
 WinAndSys also now has a bounded `WNAOT001` cache manifest, SHA-256 cache keys
 covering ordered APK splits, system and boot-image inputs, compiler identity,
 compiler options, and translator version, plus artifact validation for ODEX,

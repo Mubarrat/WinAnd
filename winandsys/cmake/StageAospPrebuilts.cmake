@@ -545,6 +545,9 @@ rule prepare
     if(jobs GREATER 0)
         cmake_host_system_information(RESULT cores QUERY NUMBER_OF_LOGICAL_CORES)
         cmake_host_system_information(RESULT available_ram QUERY AVAILABLE_PHYSICAL_MEMORY)
+        # NUMBER_OF_LOGICAL_CORES includes SMT siblings. With Hyper-Threading
+        # enabled this already provides roughly two workers per physical core;
+        # do not multiply the logical count a second time.
         # Reserve 2 GiB for the host and budget 3 GiB per decoder.
         math(EXPR workers "${cores}")
         math(EXPR memory_workers "(${available_ram} - 2048) / 3072")

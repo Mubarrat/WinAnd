@@ -159,7 +159,7 @@ void ElfWorkerLimitIsIndependentAndBounded() {
     const auto empty = winand::Value{winand::Value::Object{}};
     Require(!winand::runtime::ElfWorkerLimitFromAppConfig(empty),
         "Missing ELF worker setting should use the runtime default");
-    for (const auto workers : {1, 8, 16, 32}) {
+    for (const auto workers : {1, 8, 16, 32, 48, 64}) {
         const auto config = winand::Value::deserializeJsonc(
             L"{\"runtime\":{\"loading\":{\"elf_workers\":" +
             std::to_wstring(workers) + L"}}}");
@@ -170,7 +170,7 @@ void ElfWorkerLimitIsIndependentAndBounded() {
     for (const auto* json : {
              LR"({"runtime":{"loading":true}})",
              LR"({"runtime":{"loading":{"elf_workers":0}}})",
-             LR"({"runtime":{"loading":{"elf_workers":33}}})",
+             LR"({"runtime":{"loading":{"elf_workers":65}}})",
              LR"({"runtime":{"loading":{"elf_workers":2.5}}})",
              LR"({"runtime":{"loading":{"elf_workers":"8"}}})"}) {
         bool rejected = false;

@@ -812,6 +812,8 @@ int DispatchGuestControlFlow(uintptr_t guest_pc,
             const auto* const guest_target = reinterpret_cast<const void*>(
                 static_cast<uintptr_t>(target));
             auto* entry = winand_guest_jit_current_shadow_entry(guest_target);
+            if (!entry)
+                entry = winand_guest_jit_current_shadow_thunk_entry(guest_target);
             if (!entry) entry = winand_guest_jit_guest_tail_transfer(guest_target);
             if (!entry) return false;
             cpu.Rip = reinterpret_cast<uintptr_t>(entry);
@@ -906,12 +908,12 @@ int DispatchGuestControlFlow(uintptr_t guest_pc,
                     thread->guest_fs_base, thread->guest_gs_base,
                     read_guest_call_target, nullptr, target, error))
                 return 0;
-            auto* const entry = winand_guest_jit_current_shadow_entry(
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(target)));
-            auto* const dispatch_entry = entry ? entry : [&] {
-                return winand_guest_jit_guest_tail_transfer(
-                    reinterpret_cast<const void*>(static_cast<uintptr_t>(target)));
-            }();
+            const auto* const guest_target = reinterpret_cast<const void*>(
+                static_cast<uintptr_t>(target));
+            auto* entry = winand_guest_jit_current_shadow_entry(guest_target);
+            if (!entry) entry = winand_guest_jit_current_shadow_thunk_entry(guest_target);
+            auto* const dispatch_entry = entry ? entry :
+                winand_guest_jit_guest_tail_transfer(guest_target);
             if (!dispatch_entry) return 0;
             cpu.Rip = reinterpret_cast<uintptr_t>(dispatch_entry);
             return 1;

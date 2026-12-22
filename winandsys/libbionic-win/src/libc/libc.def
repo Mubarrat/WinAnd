@@ -79,6 +79,7 @@ EXPORTS
     winand_guest_jit_set_control_flow_dispatcher
     winand_guest_jit_record_control_flow_site
     winand_guest_jit_current_shadow_entry
+    winand_guest_jit_current_shadow_thunk_entry
     winand_guest_jit_invalidate
     winand_guest_jit_handle_write_fault
     winand_guest_jit_generation
@@ -102,6 +103,7 @@ EXPORTS
     winand_guest_jit_track_alias
     winand_register_guest_thunk_range
     winand_register_guest_shadow_thunk_range
+    winand_is_guest_shadow_thunk_for_owner
     winand_unregister_guest_thunk_range
     winand_guest_pc_for_shadow
     winand_register_guest_shadow_range

@@ -68,6 +68,13 @@
 namespace {
 
 constexpr bool kStockArtSupportsCompiledAppOat = false;
+constexpr size_t kMaximumElfWorkers = 64;
+
+size_t ActiveLogicalProcessorCount() noexcept {
+    const auto active = ::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (active) return static_cast<size_t>(active);
+    return static_cast<size_t>((std::max)(1u, std::thread::hardware_concurrency()));
+}
 
 void RecordDiagnostic(std::wstring event, std::wstring stage, std::wstring severity,
                       std::wstring message, std::wstring module = {}, std::wstring symbol = {}) noexcept {
@@ -682,7 +689,7 @@ public:
                  const std::filesystem::path& app_root, MissingImports* missing = nullptr,
                  winand::runtime::AngleEglBridge* graphics_bridge = nullptr,
                  bool angle_gpu_provider = false, bool capture_android_logs = false,
-                 size_t elf_worker_limit = 16, SnapshotSink* snapshot_sink = nullptr)
+                 size_t elf_worker_limit = 64, SnapshotSink* snapshot_sink = nullptr)
         : system_(system), dirs_(dirs), app_roots_(app_root.empty()
               ? std::vector<std::filesystem::path>{}
               : std::vector<std::filesystem::path>{app_root}),
@@ -855,6 +862,7 @@ public:
     };
     std::unordered_map<FileHashKey, std::array<unsigned char, 32>, FileHashKeyHash>
         file_hash_cache_;
+    std::mutex file_hash_cache_mutex_;
 
     std::optional<std::array<unsigned char, 32>> CachedFileHash(
             const std::filesystem::path& path) {
@@ -867,11 +875,18 @@ public:
             .time_since_epoch().count();
         if (ec) return std::nullopt;
         const FileHashKey key{canonical, size, static_cast<std::uint64_t>(mtime)};
-        if (const auto it = file_hash_cache_.find(key); it != file_hash_cache_.end())
-            return it->second;
+        {
+            const std::lock_guard lock(file_hash_cache_mutex_);
+            if (const auto it = file_hash_cache_.find(key); it != file_hash_cache_.end())
+                return it->second;
+        }
         winand::PackageFile copy(canonical);
         auto digest = winand::elf::BundleSha256(copy.bytes());
-        file_hash_cache_.emplace(key, digest);
+        {
+            const std::lock_guard lock(file_hash_cache_mutex_);
+            const auto [entry, inserted] = file_hash_cache_.emplace(key, digest);
+            if (!inserted) digest = entry->second;
+        }
         return digest;
     }
 
@@ -915,10 +930,11 @@ public:
             const auto size = std::filesystem::file_size(canonical, ec);
             const auto mtime = std::filesystem::last_write_time(canonical, ec)
                 .time_since_epoch().count();
-            if (!ec)
-                file_hash_cache_.emplace(
-                    FileHashKey{canonical, size, static_cast<std::uint64_t>(mtime)},
-                    digest);
+            if (!ec) {
+                const std::lock_guard lock(file_hash_cache_mutex_);
+                file_hash_cache_.insert_or_assign(
+                    FileHashKey{canonical, size, static_cast<std::uint64_t>(mtime)}, digest);
+            }
         }
         if (digest != entry_image.original_sha256) {
             RecordDiagnostic(L"bundle.original_hash.mismatch", L"elf.loading", L"warning",
@@ -1068,11 +1084,16 @@ public:
         // unaffected because construction stays serial in manifest order.
         struct Prepared { std::filesystem::path path; bool ready = false; };
         std::vector<Prepared> prepared(bundle.data().images.size());
+        size_t prepare_workers = 1;
         {
             const auto& entries = bundle.data().images;
-            const size_t worker_count = missing_ ? 1
-                : (std::min)(entries.size(),
-                    static_cast<size_t>((std::max)(1u, std::thread::hardware_concurrency())));
+            // Windows reports active logical processors across processor groups.
+            // On SMT-enabled systems this exposes the second hardware thread
+            // per physical core; use that capacity, bounded to avoid
+            // unbounded thread creation on large multi-group workstations.
+            prepare_workers = missing_ ? 1
+                : (std::min)({entries.size(), kMaximumElfWorkers,
+                    ActiveLogicalProcessorCount()});
             const auto prepare_one = [&](size_t index) {
                 auto& slot = prepared[index];
                 auto& entry = const_cast<winand::elf::BundleImage&>(entries[index]);
@@ -1084,13 +1105,13 @@ public:
                     slot.ready = false;
                 }
             };
-            if (worker_count < 2) {
+            if (prepare_workers < 2) {
                 for (size_t i = 0; i < entries.size(); ++i) prepare_one(i);
             } else {
                 std::atomic_size_t next{};
                 std::vector<std::jthread> workers;
-                workers.reserve(worker_count);
-                for (size_t worker = 0; worker < worker_count; ++worker) {
+                workers.reserve(prepare_workers);
+                for (size_t worker = 0; worker < prepare_workers; ++worker) {
                     workers.emplace_back([&] {
                         for (size_t index = next.fetch_add(1, std::memory_order_relaxed);
                              index < entries.size();
@@ -1116,7 +1137,8 @@ public:
         };
         auto segment_start = std::chrono::steady_clock::now();
         RecordDiagnostic(L"bundle.prepare.completed", L"elf.loading", L"information",
-            L"Prepared " + std::to_wstring(prepared.size()) + L" bundle images in " +
+            L"Prepared " + std::to_wstring(prepared.size()) + L" bundle images with " +
+            std::to_wstring(prepare_workers) + L" workers in " +
             std::to_wstring(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - restore_started).count()) + L" ms");
         // Phase 2a (serial, manifest order): pre-register TLS modules so
@@ -1549,9 +1571,9 @@ public:
                     }
                 };
 
-                const auto hardware_threads = (std::max)(1u, std::thread::hardware_concurrency());
-                const size_t worker_count = missing_ ? 1 : (std::min)({paths.size(), elf_worker_limit_,
-                    static_cast<size_t>(hardware_threads)});
+                const size_t hardware_threads = ActiveLogicalProcessorCount();
+                const size_t worker_count = missing_ ? 1 : (std::min)({paths.size(),
+                    elf_worker_limit_, hardware_threads, kMaximumElfWorkers});
                 maximum_workers = (std::max)(maximum_workers, worker_count);
                 if (worker_count < 2) {
                     for (size_t i = 0; i < paths.size(); ++i) load_one(i);
@@ -3031,7 +3053,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             runtime->libraries = std::make_unique<ArtLibraries>(system, runtime->library_dirs,
                 std::filesystem::path{}, nullptr, runtime->graphics_bridge.get(),
                 runtime->graphics_requested, runtime->graphics_requested,
-                winand::runtime::ElfWorkerLimitFromAppConfig(*app_config).value_or(16));
+                winand::runtime::ElfWorkerLimitFromAppConfig(*app_config).value_or(
+                    kMaximumElfWorkers));
             auto& libraries = *runtime->libraries;
             libraries.SetHostExe(guest->host_exe);
             const auto optimization = winand::runtime::OptimizationFromAppConfig(*app_config);
