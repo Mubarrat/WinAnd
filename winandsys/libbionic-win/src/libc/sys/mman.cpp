@@ -147,7 +147,14 @@ struct GuestCallExecution {
     winand_guest_code_lease lease{};
     GuestCallExecution* previous = nullptr;
     uintptr_t guest_return_pc = 0;
+    DWORD owner_thread = 0;
+    HMODULE native_module = nullptr;
     bool guest_call = false;
+    // Exact ELF imports registered by the owning image are native host
+    // entrypoints, not guest addresses. They still participate in the
+    // host-to-guest call-depth stack so scoped cleanup remains LIFO, but do
+    // not acquire a guest shadow lease.
+    bool native_host = false;
     bool guest_root_returned = false;
 };
 
@@ -4071,6 +4078,33 @@ extern "C" BIONIC_API void* winand_guest_jit_call_begin(const void* guest_entry)
         return nullptr;
     }
 
+    const auto guest_address = reinterpret_cast<uintptr_t>(guest_entry);
+    if (winand_is_guest_host_function(guest_address)) {
+        HMODULE native_module = nullptr;
+        if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(guest_entry), &native_module)) {
+            delete execution;
+            errno = ENOENT;
+            return nullptr;
+        }
+        // The import may have been unregistered while its module was being
+        // pinned. Recheck the exact registration after acquiring the module
+        // reference; otherwise an address reused by a newly loaded image
+        // could be mistaken for the old import.
+        if (!winand_is_guest_host_function(guest_address)) {
+            ::FreeLibrary(native_module);
+            delete execution;
+            errno = EACCES;
+            return nullptr;
+        }
+        execution->owner_thread = ::GetCurrentThreadId();
+        execution->native_module = native_module;
+        execution->native_host = true;
+        execution->previous = active_guest_call_execution;
+        active_guest_call_execution = execution;
+        return const_cast<void*>(guest_entry);
+    }
+
     winand_guest_code_identity identity{};
     if (winand_guest_jit_acquire_guest_entry(guest_entry, &identity,
             &execution->lease) != 0) {
@@ -4105,6 +4139,14 @@ extern "C" BIONIC_API void* winand_guest_jit_guest_call_begin(
     if (!caller || !caller->entered || !guest_entry || !return_pc ||
         caller->owner_thread != ::GetCurrentThreadId()) {
         errno = EINVAL;
+        return nullptr;
+    }
+    // Guest CALL targets must resolve to guest code. Native imports are
+    // dispatched by the translated CALL gateway, which preserves the guest
+    // return continuation while entering the host ABI. Do not create a
+    // host-call frame here: that would put a native address on a guest stack.
+    if (winand_is_guest_host_function(reinterpret_cast<uintptr_t>(guest_entry))) {
+        errno = EACCES;
         return nullptr;
     }
 
@@ -4298,6 +4340,10 @@ extern "C" BIONIC_API void* winand_guest_jit_guest_tail_transfer(
         errno = EINVAL;
         return nullptr;
     }
+    if (winand_is_guest_host_function(target)) {
+        errno = EACCES;
+        return nullptr;
+    }
     auto* const previous_active = static_cast<ActiveCodeExecution*>(
         frame->lease.opaque);
     if (!previous_active->entered ||
@@ -4469,6 +4515,14 @@ extern "C" BIONIC_API int winand_guest_jit_guest_root_return(
 extern "C" BIONIC_API void winand_guest_jit_call_end(void) {
     auto* execution = active_guest_call_execution;
     if (!execution) return;
+
+    if (execution->native_host) {
+        if (execution->owner_thread != ::GetCurrentThreadId()) return;
+        active_guest_call_execution = execution->previous;
+        if (execution->native_module) ::FreeLibrary(execution->native_module);
+        delete execution;
+        return;
+    }
 
     auto* active = static_cast<ActiveCodeExecution*>(execution->lease.opaque);
     if (execution->guest_root_returned) {

@@ -9,7 +9,8 @@
 #include <utility>
 
 // Invoke callbacks that may be guest-owned through the generation-aware WUGE
-// dispatcher. Native adapter callbacks retain their ordinary host call path.
+// dispatcher. Unregistered native callbacks retain their ordinary host call
+// path; exact ELF-imported native targets use a module-pinned host-call frame.
 // These helpers deliberately keep SEH scopes free of C++ objects: Windows
 // structured exceptions bypass ordinary C++ destructors and must explicitly
 // unwind only the leases acquired by this callback boundary. C++ exceptions
@@ -106,7 +107,9 @@ template <typename Callback, typename... Args>
               (std::is_trivially_destructible_v<Args> && ...))
 inline bool winand_invoke_guest_callback(Callback callback, Args... args) {
     if (!callback) return false;
-    if (!winand_is_guest_code_range(reinterpret_cast<uintptr_t>(callback), 1)) {
+    const auto address = reinterpret_cast<uintptr_t>(callback);
+    if (!winand_is_guest_code_range(address, 1) &&
+        !winand_is_guest_host_function(address)) {
         callback(args...);
         return true;
     }
@@ -135,7 +138,9 @@ inline bool winand_invoke_guest_callback(
         Callback callback, std::invoke_result_t<Callback, Args...>& result,
         Args... args) {
     if (!callback) return false;
-    if (!winand_is_guest_code_range(reinterpret_cast<uintptr_t>(callback), 1)) {
+    const auto address = reinterpret_cast<uintptr_t>(callback);
+    if (!winand_is_guest_code_range(address, 1) &&
+        !winand_is_guest_host_function(address)) {
         result = callback(args...);
         return true;
     }

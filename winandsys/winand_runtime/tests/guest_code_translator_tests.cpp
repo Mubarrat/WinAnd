@@ -2,6 +2,7 @@
 #include "winand/invoke_published_guest_code.h"
 #include "winand/jni_guest_dispatch.h"
 #include "libc/link.h"
+#include "libc/guest_callback.h"
 #include "libc/sys/mman.h"
 #include "libc/tls.h"
 #include "winand/guest_thread_state.h"
@@ -2414,6 +2415,9 @@ void loop_family_dispatch_preserves_count_width_and_flags() {
     std::memcpy(source + 288, loopne_not_taken, sizeof(loopne_not_taken));
 
     require(winand_register_guest_jit_code_range(source, page_size) == 0);
+    require(winand_register_guest_jit_code_range(source + 64, 64) != 0);
+    require(winand_is_guest_code_range(
+        reinterpret_cast<uintptr_t>(source + 64), 1));
     winand_guest_jit_set_translator(
         winand::guest::TranslatePublishedGuestCodeToShadow);
     winand_guest_jit_set_control_flow_dispatcher(
@@ -2805,10 +2809,14 @@ void imported_native_functions_dispatch_without_guest_image_lookup() {
         reinterpret_cast<uintptr_t>(guest) + 4096, 0};
     require(winand_register_image(guest, "wuge-host-import-dispatch-test",
         &segment, 1) == 0);
-    require(winand_register_guest_image_code_range(guest,
-        guest + direct_offset, direct_size) == 0);
-    require(winand_register_guest_image_code_range(guest,
-        guest + plt_offset, plt_size) == 0);
+    require(winand_register_guest_image_function(guest,
+        guest + direct_offset, direct_size,
+        winand::guest::PrepareStaticGuestFunction,
+        winand::guest::DispatchStaticGuestCallback) == 0);
+    require(winand_register_guest_image_function(guest,
+        guest + plt_offset, plt_size,
+        winand::guest::PrepareStaticGuestFunction,
+        winand::guest::DispatchStaticGuestCallback) == 0);
     const Elf64_Phdr header{
         1, 5, 0, 0, 0, 4096, 4096, 4096};
     require(winand_register_phdrs(guest, "wuge-host-import-dispatch-test",
@@ -2817,10 +2825,10 @@ void imported_native_functions_dispatch_without_guest_image_lookup() {
         reinterpret_cast<const void*>(native_target)) == 1);
     require(winand_is_guest_host_function(native_target));
 
-    require(winand::guest::PrepareStaticGuestFunction(
-        guest + direct_offset, direct_size) == 0);
-    require(winand::guest::PrepareStaticGuestFunction(
-        guest + plt_offset, plt_size) == 0);
+    // Resolve interior PCs through the global ordered function index. The
+    // preparer must still receive the owning function's true entry and extent.
+    require(winand_prepare_guest_image_code(guest + direct_offset + 1) == 0);
+    require(winand_prepare_guest_image_code(guest + plt_offset + 1) == 0);
     int result = 0;
     require(winand::guest::DispatchStaticGuestCallback(
         guest + direct_offset, direct_size, &result) == 0);
@@ -2830,8 +2838,37 @@ void imported_native_functions_dispatch_without_guest_image_lookup() {
         guest + plt_offset, plt_size, &result) == 0);
     require(result == 42);
 
+    // Host-side callback adapters may receive a function pointer that was
+    // resolved from this image's native import table. It is not guest code:
+    // call_begin must return the exact native address without trying to find
+    // an ELF shadow, while still participating in scoped call-depth cleanup.
+    const auto initial_call_depth = winand_guest_jit_call_depth();
+    auto* native_entry = winand_guest_jit_call_begin(
+        reinterpret_cast<const void*>(native_target));
+    require(native_entry == reinterpret_cast<void*>(native_target));
+    require(winand_guest_jit_call_depth() == initial_call_depth + 1);
+    using NativeImport = int (BIONIC_CALL*)() noexcept;
+    require(reinterpret_cast<NativeImport>(native_entry)() == 42);
+
+    auto* nested_native_entry = winand_guest_jit_call_begin(
+        reinterpret_cast<const void*>(native_target));
+    require(nested_native_entry == reinterpret_cast<void*>(native_target));
+    require(winand_guest_jit_call_depth() == initial_call_depth + 2);
+    require(reinterpret_cast<NativeImport>(nested_native_entry)() == 42);
+    winand_guest_jit_call_end();
+    require(winand_guest_jit_call_depth() == initial_call_depth + 1);
+    winand_guest_jit_call_end();
+    require(winand_guest_jit_call_depth() == initial_call_depth);
+
+    int callback_result = 0;
+    require(winand_invoke_guest_callback(
+        &native_import_for_wuge_test, callback_result));
+    require(callback_result == 42);
+    require(winand_guest_jit_call_depth() == initial_call_depth);
+
     winand_unregister_phdrs(guest);
     require(!winand_is_guest_host_function(native_target));
+    require(winand_prepare_guest_image_code(guest + direct_offset) != 0);
 }
 
 } // namespace

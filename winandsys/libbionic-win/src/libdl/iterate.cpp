@@ -46,11 +46,16 @@ std::unordered_map<uintptr_t, size_t> host_function_refcounts;
 std::vector<std::shared_ptr<const Image>> images;
 std::unordered_map<uintptr_t, std::weak_ptr<const Image>> images_by_base;
 std::unordered_map<const Image*, std::weak_ptr<const Image>> image_owners;
+// Global ordered index for exact registered guest function starts. The old
+// lookup walked every loaded ELF image and then performed a per-image tree
+// lookup. Framework restore can register a large number of functions, so
+// dispatch admission should be O(log N), independent of image count.
+std::map<uintptr_t, std::weak_ptr<const Image>> guest_functions_by_entry;
 struct GuestCodeRange {
     uintptr_t begin;
     size_t size;
 };
-std::vector<GuestCodeRange> guest_jit_ranges;
+std::map<uintptr_t, GuestCodeRange> guest_jit_ranges;
 
 // Shadow-code (thunk) ranges emitted by the ELF loader to implement single
 // guest instructions. A fault inside a thunk faults at a host PC that is not
@@ -89,9 +94,23 @@ std::unordered_map<uintptr_t, std::vector<uintptr_t>> guest_thunks_by_owner;
 unsigned long long loads = 0;
 unsigned long long unloads = 0;
 
+const GuestCodeRange* find_guest_jit_range_locked(uintptr_t address) noexcept {
+    auto found = guest_jit_ranges.upper_bound(address);
+    if (found == guest_jit_ranges.begin()) return nullptr;
+    --found;
+    const auto& range = found->second;
+    return address >= range.begin && address - range.begin < range.size
+        ? &range : nullptr;
+}
+
 Image::~Image() {
     {
         std::lock_guard lock(images_mutex);
+        for (const auto& [entry, _] : guest_functions) {
+            const auto indexed = guest_functions_by_entry.find(entry);
+            if (indexed != guest_functions_by_entry.end() && indexed->second.expired())
+                guest_functions_by_entry.erase(indexed);
+        }
         for (const auto address : host_functions) {
             const auto found = host_function_refcounts.find(address);
             if (found == host_function_refcounts.end()) continue;
@@ -118,6 +137,7 @@ extern "C" BIONIC_API int winand_register_guest_image_function(
         return -1;
     try {
         std::shared_ptr<const Image> owner;
+        bool inserted_function = false;
         {
             std::lock_guard lock(images_mutex);
             const auto image = images_by_base.find(base);
@@ -143,19 +163,43 @@ extern "C" BIONIC_API int winand_register_guest_image_function(
                     function.dispatcher != dispatcher)
                     return -1;
             } else {
-                owner->guest_functions.emplace(begin,
-                    Image::GuestFunction{begin, code_size, preparer, dispatcher});
+                const auto indexed = guest_functions_by_entry.find(begin);
+                if (indexed != guest_functions_by_entry.end()) {
+                    const auto indexed_owner = indexed->second.lock();
+                    if (indexed_owner && indexed_owner != owner) return -1;
+                    if (!indexed_owner) guest_functions_by_entry.erase(indexed);
+                }
+                const auto [function, function_inserted] = owner->guest_functions.emplace(
+                    begin, Image::GuestFunction{begin, code_size, preparer, dispatcher});
+                (void)function;
+                if (!function_inserted) return -1;
+                try {
+                    if (!guest_functions_by_entry.emplace(begin, owner).second) {
+                        owner->guest_functions.erase(begin);
+                        return -1;
+                    }
+                } catch (...) {
+                    owner->guest_functions.erase(begin);
+                    throw;
+                }
+                inserted_function = true;
             }
         }
         if (winand_register_guest_image_code_range(
                 image_base, guest_entry, code_size) != 0) {
-            std::lock_guard lock(images_mutex);
-            const auto registered = owner->guest_functions.find(begin);
-            if (registered != owner->guest_functions.end() &&
-                registered->second.size == code_size &&
-                registered->second.preparer == preparer &&
-                registered->second.dispatcher == dispatcher)
-                owner->guest_functions.erase(registered);
+            if (inserted_function) {
+                std::lock_guard lock(images_mutex);
+                const auto registered = owner->guest_functions.find(begin);
+                if (registered != owner->guest_functions.end() &&
+                    registered->second.size == code_size &&
+                    registered->second.preparer == preparer &&
+                    registered->second.dispatcher == dispatcher)
+                    owner->guest_functions.erase(registered);
+                const auto indexed = guest_functions_by_entry.find(begin);
+                if (indexed != guest_functions_by_entry.end() &&
+                    indexed->second.lock() == owner)
+                    guest_functions_by_entry.erase(indexed);
+            }
             return -1;
         }
         return 0;
@@ -171,16 +215,21 @@ extern "C" BIONIC_API int winand_prepare_guest_image_code(const void* guest_entr
     Image::GuestFunction function{};
     {
         std::lock_guard lock(images_mutex);
-        for (const auto& image : images) {
-            auto found = image->guest_functions.upper_bound(entry);
-            if (found == image->guest_functions.begin()) continue;
+        auto found = guest_functions_by_entry.upper_bound(entry);
+        if (found != guest_functions_by_entry.begin()) {
             --found;
-            const auto& candidate = found->second;
-            if (entry < candidate.begin || entry - candidate.begin >= candidate.size)
-                continue;
-            owner = image;
-            function = candidate;
-            break;
+            owner = found->second.lock();
+            if (!owner) {
+                guest_functions_by_entry.erase(found);
+            } else {
+                const auto candidate = owner->guest_functions.find(found->first);
+                if (candidate != owner->guest_functions.end() &&
+                    entry >= candidate->second.begin &&
+                    entry - candidate->second.begin < candidate->second.size)
+                    function = candidate->second;
+                else
+                    owner.reset();
+            }
         }
     }
     if (!owner) {
@@ -299,14 +348,10 @@ extern "C" BIONIC_API int winand_describe_guest_address(uintptr_t pc, char* buff
             // temporarily recursing without the thunk check would loop;
             // inline the image search for the guest PC instead.
             bool described = false;
-            for (const auto& range : guest_jit_ranges) {
-                if (thunk.guest_pc >= range.begin &&
-                    thunk.guest_pc - range.begin < range.size) {
-                    std::snprintf(guest_desc, sizeof(guest_desc), "jit-cache+0x%llx",
-                        static_cast<unsigned long long>(thunk.guest_pc - range.begin));
-                    described = true;
-                    break;
-                }
+            if (const auto* range = find_guest_jit_range_locked(thunk.guest_pc)) {
+                std::snprintf(guest_desc, sizeof(guest_desc), "jit-cache+0x%llx",
+                    static_cast<unsigned long long>(thunk.guest_pc - range->begin));
+                described = true;
             }
             if (!described) {
                 for (const auto& image : images) {
@@ -354,12 +399,10 @@ extern "C" BIONIC_API int winand_describe_guest_address(uintptr_t pc, char* buff
             return written > 0 && static_cast<size_t>(written) < size ? written : -1;
         }
     }
-    for (const auto& range : guest_jit_ranges) {
-        if (pc >= range.begin && pc - range.begin < range.size) {
-            const int written = std::snprintf(buffer, size, "jit-cache+0x%llx",
-                static_cast<unsigned long long>(pc - range.begin));
-            return written > 0 && static_cast<size_t>(written) < size ? written : -1;
-        }
+    if (const auto* range = find_guest_jit_range_locked(pc)) {
+        const int written = std::snprintf(buffer, size, "jit-cache+0x%llx",
+            static_cast<unsigned long long>(pc - range->begin));
+        return written > 0 && static_cast<size_t>(written) < size ? written : -1;
     }
     for (const auto& image : images) {
         if (pc < image->base) continue;
@@ -386,11 +429,9 @@ extern "C" BIONIC_API bool winand_is_guest_code_range(uintptr_t pc, size_t lengt
             length <= shadow.size - (pc - shadow.begin))
             return true;
     }
-    for (const auto& range : guest_jit_ranges) {
-        if (pc >= range.begin && pc - range.begin < range.size &&
-            length <= range.size - (pc - range.begin))
-            return true;
-    }
+    if (const auto* range = find_guest_jit_range_locked(pc);
+        range && length <= range->size - (pc - range->begin))
+        return true;
     for (const auto& image : images) {
         if (pc < image->base) continue;
         const auto offset = pc - image->base;
@@ -409,12 +450,17 @@ extern "C" BIONIC_API int winand_register_guest_jit_code_range(const void* begin
     if (!address || !size || size > UINTPTR_MAX - address) return -1;
     try {
         std::lock_guard lock(images_mutex);
-        const auto duplicate = std::ranges::find_if(guest_jit_ranges, [&](const auto& range) {
-            return range.begin == address && range.size == size;
-        });
-        if (duplicate != guest_jit_ranges.end()) return -1;
-        guest_jit_ranges.push_back({address, size});
-        return 0;
+        const auto end = address + size;
+        const auto next = guest_jit_ranges.lower_bound(address);
+        if (next != guest_jit_ranges.end() && next->second.begin < end) return -1;
+        if (next != guest_jit_ranges.begin()) {
+            const auto previous = std::prev(next);
+            if (previous->second.size > UINTPTR_MAX - previous->second.begin ||
+                previous->second.begin + previous->second.size > address)
+                return -1;
+        }
+        return guest_jit_ranges.emplace(address, GuestCodeRange{address, size}).second
+            ? 0 : -1;
     } catch (const std::bad_alloc&) {
         return -1;
     }
@@ -423,10 +469,9 @@ extern "C" BIONIC_API int winand_register_guest_jit_code_range(const void* begin
 extern "C" BIONIC_API void winand_unregister_guest_jit_code_range(const void* begin, size_t size) {
     const auto address = reinterpret_cast<uintptr_t>(begin);
     std::lock_guard lock(images_mutex);
-    const auto range = std::ranges::find_if(guest_jit_ranges, [&](const auto& entry) {
-        return entry.begin == address && entry.size == size;
-    });
-    if (range != guest_jit_ranges.end()) guest_jit_ranges.erase(range);
+    const auto range = guest_jit_ranges.find(address);
+    if (range != guest_jit_ranges.end() && range->second.size == size)
+        guest_jit_ranges.erase(range);
 }
 
 extern "C" BIONIC_API int winand_register_guest_thunk_range(const void* begin, size_t size,
