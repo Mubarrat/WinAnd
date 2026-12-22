@@ -44,15 +44,14 @@ if(build_fingerprint_line)
     list(GET build_fingerprint_line 0 build_fingerprint_line)
 endif()
 
-set(cache_identity "format=WFB1-v7\nimage_sha256=${image_sha256}\nbuild_prop_sha256=${build_prop_sha256}\nbuild_fingerprint=${build_fingerprint_line}\npreparation_generation=${preparation_generation}\n")
+set(cache_identity "format=WFB1-v8\nimage_sha256=${image_sha256}\nbuild_prop_sha256=${build_prop_sha256}\nbuild_fingerprint=${build_fingerprint_line}\npreparation_generation=${preparation_generation}\n")
 
 get_filename_component(output_directory "${OUTPUT}" DIRECTORY)
 get_filename_component(output_directory "${output_directory}" ABSOLUTE)
 
-# The manifest is a distributable artifact. Its paths are resolved from the
-# directory containing framework-bundle.bin, never from the source/build tree.
-# Runtime files are expected in this WinAndSys bin layout; paths may use .. to
-# refer to sibling files in the parent bin directory.
+# The manifest is part of the relocatable Windows distribution. Resolve every
+# runtime input from the directory containing framework-bundle.bin, not from
+# the source tree or the machine-specific build directory.
 function(winand_manifest_relative_path input_path output_variable)
     get_filename_component(absolute_path "${input_path}" ABSOLUTE)
     file(RELATIVE_PATH relative_path "${output_directory}" "${absolute_path}")
@@ -60,7 +59,7 @@ function(winand_manifest_relative_path input_path output_variable)
         message(FATAL_ERROR "Framework manifest input cannot be represented as a relative path: ${input_path}")
     endif()
     file(TO_CMAKE_PATH "${relative_path}" relative_path)
-    if(NOT relative_path MATCHES "^\.\./" AND NOT relative_path MATCHES "^\./")
+    if(NOT relative_path MATCHES "^\\.\\./" AND NOT relative_path MATCHES "^\\./")
         set(relative_path "./${relative_path}")
     endif()
     set(${output_variable} "${relative_path}" PARENT_SCOPE)
@@ -97,9 +96,9 @@ if(EXISTS "${OUTPUT}" AND EXISTS "${manifest}")
     file(READ "${OUTPUT}" cached_header LIMIT 8 HEX)
     set(expected_manifest "${cache_identity}cache_key=${cache_key}\nbundle_size=${cached_size}\nbundle_sha256=${cached_sha256}\n")
     file(READ "${manifest}" cached_manifest)
-    if(cached_header STREQUAL "5746423107000000" AND
+    if(cached_header STREQUAL "5746423108000000" AND
        cached_manifest STREQUAL expected_manifest)
-        message(STATUS "Reusing WFB1 v7 framework cache for AOSP generation ${preparation_generation}")
+        message(STATUS "Reusing WFB1 v8 framework cache for AOSP generation ${preparation_generation}")
         file(TOUCH "${OUTPUT}" "${manifest}")
         return()
     endif()
@@ -123,9 +122,9 @@ if(bundle_size LESS 128)
     message(FATAL_ERROR "Captured framework bundle is truncated (${bundle_size} bytes)")
 endif()
 file(READ "${temporary}" bundle_header LIMIT 8 HEX)
-if(NOT bundle_header STREQUAL "5746423107000000")
+if(NOT bundle_header STREQUAL "5746423108000000")
     file(REMOVE "${temporary}")
-    message(FATAL_ERROR "Captured framework bundle is not a supported WFB1 v7 artifact")
+    message(FATAL_ERROR "Captured framework bundle is not a supported WFB1 v8 artifact")
 endif()
 file(SHA256 "${temporary}" bundle_sha256)
 set(cache_manifest "${cache_identity}cache_key=${cache_key}\nbundle_size=${bundle_size}\nbundle_sha256=${bundle_sha256}\n")
@@ -176,4 +175,4 @@ if(NOT rename_result STREQUAL "0")
     message(FATAL_ERROR "Cannot publish framework cache identity: ${rename_result}")
 endif()
 file(REMOVE "${previous}" "${manifest_previous}")
-message(STATUS "Cached WFB1 v7 framework bundle (${bundle_size} bytes, key ${cache_key}): ${OUTPUT}")
+message(STATUS "Cached WFB1 v8 framework bundle (${bundle_size} bytes, key ${cache_key}): ${OUTPUT}")

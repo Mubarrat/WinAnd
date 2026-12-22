@@ -132,7 +132,7 @@ public:
         std::uint32_t number;
     };
     // Post-load snapshot of a mapped image, captured after relocations and
-    // prepared patches but before initializers run. Guest-relative pointers
+    // loader metadata setup but before initializers run. Guest-relative pointers
     // are correct at the canonical base; process-local values are recorded
     // as fixups and rebound by Restore().
     enum class SnapshotFixupKind : std::uint32_t {

@@ -79,19 +79,19 @@ Recorded per image at capture and applied at restore:
 | Kind | Meaning |
 | --- | --- |
 | `kHostFunction` | 8-byte host or cross-image import address, re-resolved by symbol name (addend preserved) |
-| `kTlsLookup` | 8-byte `winand_guest_thread_state_current` helper address, rebound at restore |
+| `kTlsLookup` | Legacy snapshot fixup for pre-v8 loader-emitted TLS thunks; v8 emits TLS thunks only into WUGE shadows |
 | `kDispatcher` | 8-byte fused-syscall dispatcher address in the syscall bridge |
 | `kGuestPointer` | 8-byte absolute pointer into the same image (RELATIVE/RELR/internal-symbol/PLT-internal writes), adjusted by `restore_base - capture_base` |
 | `kTlsModule` | 8-byte `DTPMOD` module ID, adjusted by the bundle TLS delta |
 
 No absolute host pointers are baked into a bundle: every captured pointer to
-host code is a fixup slot. WFB1 version 7 bundles use the documented
+host code is a fixup slot. WFB1 version 8 bundles use the documented
 GuestThreadState lookup helper for translated guest FS/GS code. Older versions
 are rejected; regenerate staged framework bundles after upgrading because
 they can encode guest segment accesses through Windows static TLS vectors or
 the removed inline TEB anchor.
 
-## Bundle format (WFB1 version 7)
+## Bundle format (WFB1 version 8)
 
 64-byte-aligned header (128 bytes), manifest, then 64 KiB-aligned per-image
 payloads. The manifest is SHA-256 hashed into the header; payloads point into
@@ -135,7 +135,7 @@ ELF loading; a partially restored image is never published.
 
 The build captures the framework graph after AOSP staging and native
 preparation complete. `winand_aot_worker --capture-bundle` writes a temporary
-WFB1 v7 file, and CMake validates its header and size before publishing it to
+WFB1 v8 file, and CMake validates its header and size before publishing it to
 `build/winand/winandsys/bin/android/framework-bundle.bin`. That generated file
 is the build cache: Ninja reruns capture when the staged-image stamp, worker,
 or capture script changes. CMake copies the cached file into
@@ -144,11 +144,13 @@ preparation. Release installation uses that generated staged copy.
 
 The adjacent build-only `.manifest` binds the bundle size and SHA-256 to the
 staged image SHA-256, staged build metadata, AOSP preparation generation,
-WFB1 format version, capture script, and hashes of the worker and runtime
-capture dependencies. A cache hit requires both a matching identity and a
-valid bundle digest/header. WFB1 v7 extends the manifest with source-bound
-execution admission, so the cache identity and bundle header reject snapshots
-that lack this provenance. If the image or preparation generation changes,
+WFB1 format version and hashes of the worker and runtime capture dependencies.
+The CMake capture script remains a build dependency but is deliberately absent
+from the distributable manifest. A cache hit requires both a matching identity and a
+valid bundle digest/header. WFB1 v8 extends the manifest with source-bound
+execution admission and requires pristine mapped TLS instruction bytes, so
+v7 snapshots containing loader-installed TLS branches are rejected and must
+be recaptured before execution. If the image or preparation generation changes,
 capture must succeed for the new key before the build can stage or install a
 replacement. An older cached artifact is retained only for rollback and is
 not accepted as the current generation. These local hashes detect staleness
@@ -231,7 +233,7 @@ to cold loads.
   staged framework images have this shape today.
 - Framework capture is a Windows build step and requires the staged image,
   prepared libraries, and a successfully built `winand_aot_worker`. Capture or
-  WFB1 v7 validation failure stops the prepared build; there is no source-tree
+  WFB1 v8 validation failure stops the prepared build; there is no source-tree
   bundle fallback.
 - The bundle is an integrity mechanism (SHA-256 of manifest, payloads, and
   original ELFs), not a signature: it detects corruption and staleness, it

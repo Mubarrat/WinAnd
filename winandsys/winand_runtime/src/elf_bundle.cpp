@@ -17,9 +17,10 @@ constexpr char kMagic[4] = {'W', 'F', 'B', '1'};
 // v3 appends shadow-PC thunk sites; v4 removes Windows TLS-vector fixups;
 // v5 binds generated guest-state thunks through the documented TLS API;
 // v6 carries private local ELF code ranges for lazy WUGE dispatch; v7 binds
-// every snapshot to a source- and policy-validated execution admission.
-constexpr std::uint32_t kFormatVersion = 7;
-constexpr std::uint32_t kMinReadableVersion = 7;
+// snapshots to source-validated admission; v8 preserves pristine TLS code for
+// translation into generation-owned executable shadows.
+constexpr std::uint32_t kFormatVersion = 8;
+constexpr std::uint32_t kMinReadableVersion = 8;
 constexpr std::uint32_t kHeaderSize = 128;
 constexpr std::uint64_t kAlignment = 64 * 1024;
 

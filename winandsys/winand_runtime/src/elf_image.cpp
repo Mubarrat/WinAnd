@@ -238,6 +238,7 @@ std::vector<LocalGuestCodeRange> ReadLocalGuestCodeRanges(Bytes bytes) {
         throw std::runtime_error("Truncated ELF section table for WUGE code ranges");
 
     struct Section {
+        std::uint32_t name_offset;
         std::uint32_t type;
         std::uint64_t flags;
         std::uint64_t address;
@@ -250,11 +251,26 @@ std::vector<LocalGuestCodeRange> ReadLocalGuestCodeRanges(Bytes bytes) {
     sections.reserve(static_cast<size_t>(section_count));
     for (std::uint64_t index = 0; index < section_count; ++index) {
         const auto header = section_offset + index * section_entry_size;
-        sections.push_back({static_cast<std::uint32_t>(Number(bytes, header + 4, 4)),
+        sections.push_back({static_cast<std::uint32_t>(Number(bytes, header, 4)),
+            static_cast<std::uint32_t>(Number(bytes, header + 4, 4)),
             Number(bytes, header + 8, 8), Number(bytes, header + 16, 8),
             Number(bytes, header + 24, 8), Number(bytes, header + 32, 8),
             static_cast<std::uint32_t>(Number(bytes, header + 40, 4)),
             Number(bytes, header + 56, 8)});
+    }
+
+    auto section_names_index = Number(bytes, 62, 2);
+    if (section_names_index == 0xffff)
+        section_names_index = sections.front().link;
+    Bytes section_names{};
+    if (section_names_index) {
+        if (section_names_index >= sections.size())
+            throw std::runtime_error("Invalid ELF section-name table for WUGE code ranges");
+        const auto& names = sections[static_cast<size_t>(section_names_index)];
+        if (names.type != 3 || names.offset > bytes.size() ||
+            names.size > bytes.size() - names.offset)
+            throw std::runtime_error("Truncated ELF section-name table for WUGE code ranges");
+        section_names = Slice(bytes, names.offset, names.size);
     }
 
     struct Symbol {
@@ -347,6 +363,17 @@ std::vector<LocalGuestCodeRange> ReadLocalGuestCodeRanges(Bytes bytes) {
             symbols[next].address <= symbol.address)
             continue;
         ranges.emplace_back(symbol.address, symbols[next].address);
+    }
+    if (!section_names.empty()) {
+        for (const auto& section : sections) {
+            if (section.type != 1 || !(section.flags & 4) || !section.size ||
+                section.address > UINT64_MAX - section.size)
+                continue;
+            const auto name = Text(section_names, section.name_offset);
+            if (name == ".plt" || name == ".plt.sec" || name == ".plt.got" ||
+                name == ".iplt")
+                ranges.emplace_back(section.address, section.address + section.size);
+        }
     }
     std::ranges::sort(ranges);
     std::vector<LocalGuestCodeRange> result;
@@ -635,7 +662,10 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
     if (gs_sites.size() > max_thunks || fs_sites.size() > max_thunks - gs_sites.size() ||
         prepared_tls.size() > max_thunks - gs_sites.size() - fs_sites.size())
         throw std::runtime_error("Too many guest TLS sites");
-    const auto tls_thunk_count = prepared_tls.empty() ? gs_sites.size() + fs_sites.size() : prepared_tls.size();
+    // TLS instructions remain immutable in the mapped guest image. Their
+    // GuestThreadState thunks are emitted into the WUGE shadow during lazy
+    // publication, where their continuation can target the shadow generation.
+    const std::uint64_t tls_thunk_count = 0;
     if (fused_syscalls.size() > (limit - end - tls_thunk_count * thunk_stride) / 16)
         throw std::runtime_error("Too many fused guest syscall sites");
     constexpr size_t syscall_bridge_capacity = 256;
@@ -1052,21 +1082,14 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
                     throw std::runtime_error("Invalid prepared guest TLS patch in " + path_ +
                                              " at guest address " + std::to_string(address));
                 (fs ? previous_fs_end : previous_gs_end) = address + length;
-                auto* destination = base + target;
                 uintptr_t placeholder = 1;
                 std::memcpy(&placeholder, patch.thunk.data() + patch.helper_offset,
                             sizeof(placeholder));
                 if (placeholder != 0)
                     throw std::runtime_error("Invalid prepared TLS helper placeholder");
-                std::memcpy(destination, patch.thunk.data(), patch.thunk_size);
-                const auto helper = reinterpret_cast<uintptr_t>(
-                    &winand_guest_thread_state_current_ms_abi);
-                std::memcpy(destination + patch.helper_offset, &helper, sizeof(helper));
-                std::memcpy(base + address, patch.replacement.data(), length);
-                RegisterThunkRange(address, target, patch.thunk_size, capture);
-                if (capture)
-                    capture->fixups.push_back({target + patch.helper_offset,
-                                               SnapshotFixupKind::kTlsLookup, 0, 0});
+                // Validate the prepared template, but do not install it into
+                // the guest image. The shared WUGE translator emits the
+                // owner-bound thunk into the immutable executable shadow.
             }
             // GS and FS plan records are each ordered by address. Merge the two
             // sequences to catch cross-plan overlaps without allocating or sorting.
@@ -1084,13 +1107,9 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
         }
 
         if (prepared_tls.empty() && (!gs_sites.empty() || !fs_sites.empty())) {
-            if (!winand_guest_thread_state_current())
-                throw std::runtime_error("Cannot initialize GuestThreadState for legacy ELF TLS sites");
-            const auto helper_address = reinterpret_cast<uintptr_t>(
-                &winand_guest_thread_state_current_ms_abi);
-            const auto translate_sites = [&](std::span<const uint64_t> sites,
-                                             winand::guest::SegmentRegister expected_segment,
-                                             uint64_t first_thunk) {
+            const auto validate_sites = [&](std::span<const uint64_t> sites,
+                                            winand::guest::SegmentRegister expected_segment,
+                                            uint64_t first_thunk) {
                 uint64_t previous_site_end = 0;
                 for (size_t index = 0; index < sites.size(); ++index) {
                     const auto address = sites[index];
@@ -1145,41 +1164,28 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
                     winand::guest::GuestInstructionSemantics semantics{};
                     std::string translation_error;
                     if (!winand::guest::ClassifyGuestInstruction(
-                            decoded, semantics, translation_error))
+                            decoded, semantics, translation_error) ||
+                        semantics.kind != winand::guest::GuestInstructionKind::segment)
                         throw std::runtime_error("Unsupported legacy ELF guest TLS instruction: " +
                             (translation_error.empty() ? "not a segment instruction" :
                                                          translation_error));
-                    if (semantics.kind == winand::guest::GuestInstructionKind::control_flow)
-                        throw std::runtime_error(
-                            "indirect guest control flow requires generation-aware dispatch");
-                    if (semantics.kind != winand::guest::GuestInstructionKind::segment)
-                        throw std::runtime_error("Unsupported legacy ELF guest TLS instruction: " +
-                            (translation_error.empty() ? "not a segment instruction" :
-                                                         translation_error));
-                    const auto thunk_address = first_thunk + index * thunk_stride;
+                    const auto thunk_offset = first_thunk + index * thunk_stride;
+                    if (thunk_offset > UINTPTR_MAX - reinterpret_cast<uintptr_t>(base))
+                        throw std::runtime_error("Legacy ELF guest TLS thunk address overflows");
                     winand::guest::GuestSegmentTranslation translation;
-                    if (!winand::guest::EmitGuestInstruction(
-                            decoded, semantics,
-                            reinterpret_cast<uintptr_t>(base + address),
-                            reinterpret_cast<uintptr_t>(base + thunk_address),
-                            helper_address, translation, translation_error) ||
+                    if (!winand::guest::EmitGuestInstruction(decoded, semantics,
+                            reinterpret_cast<uintptr_t>(base) + address,
+                            reinterpret_cast<uintptr_t>(base) + thunk_offset, 0,
+                            translation, translation_error) ||
                         translation.replacement.size() != decoded.length ||
                         translation.thunk.empty() || translation.thunk.size() > thunk_stride)
-                        throw std::runtime_error("Cannot emit legacy ELF guest TLS instruction: " +
+                        throw std::runtime_error("Cannot validate legacy ELF guest TLS instruction: " +
                                                  translation_error);
-                    std::memcpy(base + thunk_address, translation.thunk.data(),
-                                translation.thunk.size());
-                    std::memcpy(base + address, translation.replacement.data(),
-                                translation.replacement.size());
-                    if (capture)
-                        capture->fixups.push_back({thunk_address + translation.helper_fixup,
-                                                   SnapshotFixupKind::kTlsLookup, 0, 0});
-                    RegisterThunkRange(address, thunk_address, translation.thunk.size(), capture);
                     previous_site_end = address + decoded.length;
                 }
             };
-            translate_sites(gs_sites, winand::guest::SegmentRegister::gs, end);
-            translate_sites(fs_sites, winand::guest::SegmentRegister::fs,
+            validate_sites(gs_sites, winand::guest::SegmentRegister::gs, end);
+            validate_sites(fs_sites, winand::guest::SegmentRegister::fs,
                 end + gs_sites.size() * thunk_stride);
         }
 

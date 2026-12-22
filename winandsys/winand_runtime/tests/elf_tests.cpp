@@ -12,6 +12,7 @@
 #include "libc/sys/ucontext.h"
 #include "guest_fs_patch.h"
 #include "winand/guest_segment_base_thunk.h"
+#include "winand/invoke_published_guest_code.h"
 
 #include <Windows.h>
 #include <immintrin.h>
@@ -701,6 +702,75 @@ static std::vector<uint64_t> fixture_fs_sites(const winand::PackageFile& file,
 
 static void check_imported_dynamic_tls(const winand::elf::Image& module);
 
+static void check_plt_sections_are_wuge_code(
+        std::span<const char> bytes,
+        const winand::elf::Image::SnapshotCapture& capture) {
+    if (bytes.size() < 64) throw std::runtime_error("Truncated ELF fixture header");
+    const auto read = [&](size_t offset, size_t width) {
+        if (offset > bytes.size() || width > bytes.size() - offset || width > 8)
+            throw std::runtime_error("ELF fixture section metadata is out of range");
+        std::uint64_t value = 0;
+        std::memcpy(&value, bytes.data() + offset, width);
+        return value;
+    };
+    const auto section_offset = read(40, 8);
+    const auto section_entry_size = read(58, 2);
+    const auto section_count = read(60, 2);
+    const auto names_index = read(62, 2);
+    if (!section_offset || section_entry_size != 64 || !section_count ||
+        names_index >= section_count || section_offset > bytes.size() ||
+        section_count > (bytes.size() - section_offset) / section_entry_size)
+        return;
+    const auto names_header = section_offset + names_index * section_entry_size;
+    const auto names_offset = read(static_cast<size_t>(names_header + 24), 8);
+    const auto names_size = read(static_cast<size_t>(names_header + 32), 8);
+    if (names_offset > bytes.size() || names_size > bytes.size() - names_offset)
+        throw std::runtime_error("Truncated ELF fixture section-name table");
+
+    size_t plt_count = 0;
+    for (std::uint64_t index = 0; index < section_count; ++index) {
+        const auto header = static_cast<size_t>(section_offset + index * section_entry_size);
+        const auto name_offset = read(header, 4);
+        const auto type = read(header + 4, 4);
+        const auto flags = read(header + 8, 8);
+        const auto address = read(header + 16, 8);
+        const auto size = read(header + 32, 8);
+        if (type != 1 || !(flags & 4) || !size || name_offset >= names_size ||
+            address > UINT64_MAX - size)
+            continue;
+        const auto* const name_begin = bytes.data() + names_offset + name_offset;
+        const auto remaining = static_cast<size_t>(names_size - name_offset);
+        const auto* const name_end = static_cast<const char*>(
+            std::memchr(name_begin, 0, remaining));
+        if (!name_end) throw std::runtime_error("Unterminated ELF section name");
+        const std::string_view name(name_begin, static_cast<size_t>(name_end - name_begin));
+        if (name != ".plt" && name != ".plt.sec" && name != ".plt.got" &&
+            name != ".iplt")
+            continue;
+        ++plt_count;
+        const bool registered = std::ranges::any_of(capture.guest_code_ranges,
+            [&](const auto& range) {
+                return range.offset <= address && range.size >= size &&
+                    address - range.offset <= range.size - size;
+            });
+        if (!registered)
+            throw std::runtime_error("ELF PLT section was not registered for WUGE dispatch");
+        const auto entry_offset = name == ".plt" ? std::uint64_t{16} : std::uint64_t{0};
+        if ((name == ".plt" || name == ".plt.sec") && size >= entry_offset + 16) {
+            const auto* const entry = reinterpret_cast<const void*>(address + entry_offset);
+            auto* const shadow = winand_guest_jit_call_begin(entry);
+            if (!shadow)
+                throw std::runtime_error("ELF PLT entry did not receive a WUGE shadow");
+            const bool distinct_shadow = shadow != entry;
+            winand_guest_jit_call_end();
+            if (!distinct_shadow)
+                throw std::runtime_error("ELF PLT entry bypassed its WUGE shadow");
+        }
+    }
+    if (!plt_count)
+        throw std::runtime_error("ELF fixture has no PLT section to test WUGE admission");
+}
+
 // Captures both fixtures at the framework canonical base, round-trips them
 // through a bundle file, restores at the (different) app canonical base,
 // and verifies byte/symbol/behavior equivalence plus corruption rejection.
@@ -730,6 +800,7 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
         [&](std::string_view name) { return dependency->FindTlsSymbol(name); },
         {}, {}, {}, {}, {}, {}, {}, true,
         capture_base + slot, &main_capture);
+    check_plt_sections_are_wuge_code(main_file.bytes(), main_capture);
 
     winand::elf::BundleData data;
     data.canonical_base = capture_base;
@@ -787,20 +858,19 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
         if (written.bytes().size() < 8)
             throw std::runtime_error("Written framework bundle header is truncated");
         std::memcpy(&version, written.bytes().data() + 4, sizeof(version));
-        if (version != 7)
-            throw std::runtime_error("Framework bundle writer did not emit WFB1 version 7");
+        if (version != 8)
+            throw std::runtime_error("Framework bundle writer did not emit WFB1 version 8");
     }
 
-    // The v7 bundle contract carries source-bound WUGE execution admission.
-    // Older bundle versions must be rebuilt from their source images instead
-    // of being silently restored under the new admission contract.
+    // The v8 bundle contract stores pristine guest code bytes; v7 snapshots
+    // may contain loader-patched TLS instructions and must be rebuilt.
     {
         const winand::PackageFile source(bundle_path);
-        for (const std::uint32_t legacy_version : {3u, 6u}) {
+        for (const std::uint32_t legacy_version : {3u, 4u, 5u, 6u, 7u}) {
             std::vector<char> legacy(source.bytes().begin(), source.bytes().end());
             std::memcpy(legacy.data() + 4, &legacy_version, sizeof(legacy_version));
             const auto legacy_path = bundle_path.wstring() +
-                (legacy_version == 3 ? L".v3" : L".v6");
+                L".v" + std::to_wstring(legacy_version);
             struct LegacyCleanup {
                 std::filesystem::path path;
                 ~LegacyCleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); }
@@ -812,7 +882,7 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
             winand::elf::FrameworkBundle legacy_bundle;
             std::wstring legacy_error;
             if (legacy_bundle.Open(legacy_path, legacy_error))
-                throw std::runtime_error("Framework bundle reader accepted an obsolete pre-admission version");
+                throw std::runtime_error("Framework bundle reader accepted an obsolete snapshot version");
         }
     }
 
@@ -825,19 +895,19 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
     const auto* bundled_main = bundle.Find("elf_fixture.so");
     if (!bundled_main || bundled_main->capture.guest_code_ranges.size() !=
             main_capture.guest_code_ranges.size())
-        throw std::runtime_error("WFB1 v7 did not round-trip local WUGE code ranges");
+        throw std::runtime_error("WFB1 v8 did not round-trip local WUGE code ranges");
     if (!bundled_main->capture.admission.IsValid() ||
         !bundled_main->capture.admission.MatchesSourceDigest(bundled_main->original_sha256) ||
         bundled_main->capture.admission.TlsPlanSha256() ==
             std::array<unsigned char, 32>{} ||
         bundled_main->capture.admission.SyscallPlanSha256() ==
             std::array<unsigned char, 32>{})
-        throw std::runtime_error("WFB1 v7 did not preserve WUGE admission provenance");
+        throw std::runtime_error("WFB1 v8 did not preserve WUGE admission provenance");
     for (size_t index = 0; index < main_capture.guest_code_ranges.size(); ++index) {
         const auto& expected = main_capture.guest_code_ranges[index];
         const auto& actual = bundled_main->capture.guest_code_ranges[index];
         if (actual.offset != expected.offset || actual.size != expected.size)
-            throw std::runtime_error("WFB1 v7 changed a local WUGE code range");
+            throw std::runtime_error("WFB1 v8 changed a local WUGE code range");
     }
 
     std::int64_t tls_delta = INT64_MIN;
@@ -1032,18 +1102,20 @@ static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
     const Image rewritten(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {}, Image::Initialization::immediate,
         {}, {}, sites, {}, {}, Image::SyscallEncoding::original, {}, {}, true,
         std::nullopt, &capture);
+    if (!capture.thunk_sites.empty() || std::ranges::any_of(capture.fixups,
+            [](const auto& fixup) {
+                return fixup.kind == Image::SnapshotFixupKind::kTlsLookup;
+            }))
+        throw std::runtime_error("ELF load eagerly materialized guest TLS thunks");
     for (const auto site : sites) {
-        const auto thunk = std::ranges::find(capture.thunk_sites, site,
-                                             &Image::SnapshotCapture::ThunkSite::site_offset);
-        if (thunk == capture.thunk_sites.end())
-            throw std::runtime_error("Captured GS site has no shadow thunk");
-        const auto fixup = std::ranges::find_if(capture.fixups, [&](const auto& item) {
-            return item.kind == Image::SnapshotFixupKind::kTlsLookup &&
-                   item.offset >= thunk->thunk_offset &&
-                   item.offset + sizeof(uintptr_t) <= thunk->thunk_offset + thunk->thunk_size;
-        });
-        if (fixup == capture.fixups.end())
-            throw std::runtime_error("Captured GS thunk has no GuestThreadState API fixup");
+        const auto* const original_bytes =
+            static_cast<const uint8_t*>(original.MappingBase()) + site;
+        const auto* const loaded_bytes =
+            static_cast<const uint8_t*>(rewritten.MappingBase()) + site;
+        const auto decoded = winand::guest::DecodeGuestInstruction(
+            std::span<const uint8_t>(original_bytes, 15), site);
+        if (std::memcmp(original_bytes, loaded_bytes, decoded.length) != 0)
+            throw std::runtime_error("ELF load modified an authoritative guest TLS instruction");
     }
     const auto load = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_load_fixture"));
     const auto store = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_store_fixture"));
@@ -1054,11 +1126,11 @@ static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
     uintptr_t values[] = {0x1234, 0xabcd};
     const auto teb = NtCurrentTeb();
     if (!load || !syscall || syscall(158, 0x1001, values) != 0 ||
-        load() != values[1] || NtCurrentTeb() != teb)
-        throw std::runtime_error("Patched ELF GS load did not read guest TLS");
+        winand::guest::InvokeGuestCodeEntry(load) != values[1] || NtCurrentTeb() != teb)
+        throw std::runtime_error("Translated ELF GS load did not read guest TLS");
     auto* guest_state = winand_guest_thread_state_current();
     if (!guest_state)
-        throw std::runtime_error("Patched ELF GS load has no GuestThreadState");
+        throw std::runtime_error("Translated ELF GS load has no GuestThreadState");
     const auto original_gs = guest_state->guest_gs_base;
     {
         auto* caller = original.FindFunction("elf_gs_call_fixture");
@@ -1076,48 +1148,55 @@ static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
     }
     uintptr_t state_only_values[]{0x4321, 0x9876};
     guest_state->guest_gs_base = reinterpret_cast<uintptr_t>(state_only_values);
-    if (load() != state_only_values[1])
-        throw std::runtime_error("Patched ELF GS load did not use GuestThreadState::guest_gs_base");
+    if (winand::guest::InvokeGuestCodeEntry(load) != state_only_values[1])
+        throw std::runtime_error("Translated ELF GS load did not use GuestThreadState::guest_gs_base");
     winand_set_guest_gs_base(original_gs);
-    if (!store || store() != values[1] || load() != values[1] || NtCurrentTeb() != teb)
-        throw std::runtime_error("Patched ELF GS store did not preserve the original stack pointer");
+    if (!store || winand::guest::InvokeGuestCodeEntry(store) != values[1] ||
+        winand::guest::InvokeGuestCodeEntry(load) != values[1] || NtCurrentTeb() != teb)
+        throw std::runtime_error("Translated ELF GS store did not preserve the original stack pointer");
     const auto narrow = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_compare_fixture"));
     const auto wide = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_compare_wide_fixture"));
     values[1] = UINT32_MAX;
-    if (!narrow || !wide || narrow() != 1 || wide() != 0)
-        throw std::runtime_error("Patched ELF GS comparisons did not preserve operand width or flags");
+    if (!narrow || !wide ||
+        winand::guest::InvokeGuestCodeEntry(narrow) != 1 ||
+        winand::guest::InvokeGuestCodeEntry(wide) != 0)
+        throw std::runtime_error("Translated ELF GS comparisons did not preserve operand width or flags");
     values[1] = UINT64_MAX;
-    if (narrow() != 1 || wide() != 1)
-        throw std::runtime_error("Patched ELF GS comparisons did not sign-extend the immediate");
+    if (winand::guest::InvokeGuestCodeEntry(narrow) != 1 || winand::guest::InvokeGuestCodeEntry(wide) != 1)
+        throw std::runtime_error("Translated ELF GS comparisons did not sign-extend the immediate");
     using Compare = uintptr_t (BIONIC_CALL *)(unsigned);
     const auto compare = reinterpret_cast<Compare>(rewritten.FindFunction("elf_gs_compare_register_fixture"));
-    if (!compare || compare(UINT32_MAX) != 1 || compare(0) != 0)
-        throw std::runtime_error("Patched ELF GS register comparison returned incorrect flags");
+    if (!compare || winand::guest::InvokeGuestCodeEntry(compare, UINT32_MAX) != 1 ||
+        winand::guest::InvokeGuestCodeEntry(compare, 0) != 0)
+        throw std::runtime_error("Translated ELF GS register comparison returned incorrect flags");
     const auto test = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_test_fixture"));
-    if (!test || test() != 0)
-        throw std::runtime_error("Patched ELF GS test lost a set bit");
+    if (!test || winand::guest::InvokeGuestCodeEntry(test) != 0)
+        throw std::runtime_error("Translated ELF GS test lost a set bit");
     values[1] = 8;
-    if (test() != 1 || values[1] != 8)
-        throw std::runtime_error("Patched ELF GS test did not preserve masked result or source");
+    if (winand::guest::InvokeGuestCodeEntry(test) != 1 || values[1] != 8)
+        throw std::runtime_error("Translated ELF GS test did not preserve masked result or source");
     using StoreWord = void (BIONIC_CALL *)(unsigned);
     const auto load_word = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_word_load_fixture"));
     const auto store_word = reinterpret_cast<StoreWord>(rewritten.FindFunction("elf_gs_word_store_fixture"));
     values[1] = 0x123456789abcffff;
-    if (!load_word || !store_word || load_word() != 0xffff)
-        throw std::runtime_error("Patched ELF GS word load failed to zero-extend");
-    store_word(0xabcda123);
-    if (values[1] != 0x123456789abca123 || load_word() != 0xa123)
-        throw std::runtime_error("Patched ELF GS word store modified adjacent bytes");
+    if (!load_word || !store_word ||
+        winand::guest::InvokeGuestCodeEntry(load_word) != 0xffff)
+        throw std::runtime_error("Translated ELF GS word load failed to zero-extend");
+    winand::guest::InvokeGuestCodeEntry(store_word, 0xabcda123);
+    if (values[1] != 0x123456789abca123 ||
+        winand::guest::InvokeGuestCodeEntry(load_word) != 0xa123)
+        throw std::runtime_error("Translated ELF GS word store modified adjacent bytes");
     const auto dword = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_dword_fixture"));
-    if (!dword || dword() != 0x89abcdef || values[1] != 0x1234567889abcdef)
-        throw std::runtime_error("Patched ELF GS dword moves failed to preserve operand width");
+    if (!dword || winand::guest::InvokeGuestCodeEntry(dword) != 0x89abcdef ||
+        values[1] != 0x1234567889abcdef)
+        throw std::runtime_error("Translated ELF GS dword moves failed to preserve operand width");
     const auto push = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_push_fixture"));
     values[1] = 0x123456789abcdef0;
-    if (!push || push() != (values[1] ^ 123))
-        throw std::runtime_error("Patched ELF GS push did not preserve the value or scratch register");
+    if (!push || winand::guest::InvokeGuestCodeEntry(push) != (values[1] ^ 123))
+        throw std::runtime_error("Translated ELF GS push did not preserve the value or scratch register");
     const auto indexed = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_indexed_fixture"));
-    if (!indexed || indexed() != values[1])
-        throw std::runtime_error("Patched ELF GS indexed load did not zero-extend the address index");
+    if (!indexed || winand::guest::InvokeGuestCodeEntry(indexed) != values[1])
+        throw std::runtime_error("Translated ELF GS indexed load did not zero-extend the address index");
 }
 
 static void check_inline_syscall_execution(const winand::PackageFile& file) {
@@ -1367,6 +1446,11 @@ static void check_prepared_tls_api_execution(const winand::PackageFile& file) {
         throw std::runtime_error("ELF loader accepted an oversized prepared TLS instruction");
     const Image translated(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {}, Image::Initialization::immediate,
         {}, {}, gs_sites, {}, fs_sites, Image::SyscallEncoding::original, patches);
+    for (const auto& patch : patches) {
+        if (std::memcmp(static_cast<const unsigned char*>(translated.MappingBase()) +
+                patch.address, patch.expected.data(), patch.expected_size) != 0)
+            throw std::runtime_error("Prepared TLS plan modified the mapped guest source bytes");
+    }
     const auto guard = reinterpret_cast<Load>(translated.FindFunction("elf_fs_guard_fixture"));
     const auto segment_base = reinterpret_cast<Load>(
         translated.FindFunction("elf_segment_base_roundtrip_fixture"));
@@ -1387,7 +1471,7 @@ static void check_prepared_tls_api_execution(const winand::PackageFile& file) {
         const auto old_gs = guest_state->guest_gs_base;
         const auto old_generation = winand_guest_thread_state_gs_generation();
         constexpr uintptr_t expected_base = 0x123456789abcdef0ULL;
-        if (!segment_base || segment_base() != expected_base ||
+        if (!segment_base || winand::guest::InvokeGuestCodeEntry(segment_base) != expected_base ||
             guest_state->guest_gs_base != expected_base ||
             winand_guest_thread_state_gs_generation() != old_generation + 1)
             throw std::runtime_error("Prepared WRGSBASE/RDGSBASE did not use guest state");
@@ -1395,7 +1479,7 @@ static void check_prepared_tls_api_execution(const winand::PackageFile& file) {
             throw std::runtime_error("Prepared guest code changed Windows thread state");
         const auto old_fs = guest_state->guest_fs_base;
         const auto old_fs_generation = guest_state->guest_fs_generation;
-        if (!fs_segment_base || fs_segment_base() != expected_base ||
+        if (!fs_segment_base || winand::guest::InvokeGuestCodeEntry(fs_segment_base) != expected_base ||
             guest_state->guest_fs_base != expected_base ||
             guest_state->guest_fs_generation != old_fs_generation + 1)
             throw std::runtime_error("Prepared WRFSBASE/RDFSBASE did not use guest state");
@@ -1410,11 +1494,11 @@ static void check_prepared_tls_api_execution(const winand::PackageFile& file) {
     }
     {
         const winand::GuestFsScope scope;
-        if (!guard || !scope.active() || !guard())
+        if (!guard || !scope.active() || !winand::guest::InvokeGuestCodeEntry(guard))
             throw std::runtime_error("API-backed prepared FS template did not read guest TLS");
-        const auto expected = guard();
+        const auto expected = winand::guest::InvokeGuestCodeEntry(guard);
         clear_fs_base();
-        if (guard() != expected)
+        if (winand::guest::InvokeGuestCodeEntry(guard) != expected)
             throw std::runtime_error("Anchor FS template lost guest TLS after a callback");
     }
 }
@@ -1432,7 +1516,8 @@ static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
             throw std::runtime_error("Could not locate guest FS fixture");
         return reinterpret_cast<uintptr_t>(function) - reinterpret_cast<uintptr_t>(location.base);
     };
-    uint64_t sites[] = {address("elf_fs_guard_fixture"), address("elf_fs_self_fixture"),
+    const auto guard_site = address("elf_fs_guard_fixture");
+    uint64_t sites[] = {guard_site, address("elf_fs_self_fixture"),
         address("elf_fs_extended_fixture") + 3};
     std::ranges::sort(sites);
     const Image translated(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {}, Image::Initialization::immediate,
@@ -1444,13 +1529,16 @@ static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
     const auto check = [&]() -> uintptr_t {
         const winand::GuestFsScope scope;
         if (!scope.active()) return 0;
-        const auto expected = self();
-        const auto canary = guard();
+        const auto expected = winand::guest::InvokeGuestCodeEntry(self);
+        const auto canary = winand::guest::InvokeGuestCodeEntry(guard);
         if (!expected || !canary || reinterpret_cast<const uintptr_t*>(expected)[5] != canary)
             return 0;
         // Verify the guest TLS state survives a native callback boundary.
         clear_fs_base();
-        if (self() != expected || guard() != canary || extended() != canary) return 0;
+        if (winand::guest::InvokeGuestCodeEntry(self) != expected ||
+            winand::guest::InvokeGuestCodeEntry(guard) != canary ||
+            winand::guest::InvokeGuestCodeEntry(extended) != canary)
+            return 0;
         return expected;
     };
     const auto first = check();
@@ -1459,9 +1547,14 @@ static void check_guest_fs_patch_execution(const winand::PackageFile& file) {
     worker.join();
     if (!first || !other || first == other || first != check())
         throw std::runtime_error("Translated guest FS load lost TLS isolation or flags");
-    // The original instruction must be a direct branch, not a VEH-recovered load.
-    if (*reinterpret_cast<const unsigned char*>(translated.FindFunction("elf_fs_guard_fixture")) != 0xe9)
-        throw std::runtime_error("Guest FS load was not rewritten");
+    // The mapped guest image remains byte-for-byte authoritative; the shared
+    // translator installs the FS thunk only in its executable shadow.
+    const auto* const original_guard =
+        static_cast<const unsigned char*>(original.MappingBase()) + guard_site;
+    const auto* const loaded_guard =
+        static_cast<const unsigned char*>(translated.MappingBase()) + guard_site;
+    if (std::memcmp(original_guard, loaded_guard, 9) != 0)
+        throw std::runtime_error("ELF load rewrote the original guest FS instruction");
 
 }
 

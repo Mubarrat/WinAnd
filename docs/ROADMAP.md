@@ -26,7 +26,7 @@ Windows TLS API helper and bind it through WATLS007, while Windows FS/GS bases
 remain unchanged. Older WATLS plans must be regenerated. Fused syscalls use
 direct-call bridges, while standalone sites retain VEH dispatch. BoringCrypto
 plans include mode-specific integrity hashes. Staging validates the pinned
-Android 17 image and captures a canonical WFB1 v7 `framework-bundle.bin` with
+Android 17 image and captures a canonical WFB1 v8 `framework-bundle.bin` with
 `winand_aot_worker`. The generated cache lives under
 `build/winand/winandsys/bin/android` and is copied into the staged system tree;
 it is not tracked or fetched as a source artifact. The snapshot is restored at
