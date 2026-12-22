@@ -937,13 +937,22 @@ int DispatchGuestControlFlow(uintptr_t guest_pc,
 
 int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
                                           size_t code_size) noexcept {
-    if (!guest_entry || !code_size || code_size > 1024 * 1024) return -1;
+    const auto reject = [&](const char* reason) noexcept {
+        std::fprintf(stderr,
+            "[WinAnd WUGE] static function preparation failed: entry=%p size=%zu reason=%s\n",
+            guest_entry, code_size, reason);
+        std::fflush(stderr);
+        return -1;
+    };
+    if (!guest_entry || !code_size || code_size > 1024 * 1024)
+        return reject("invalid source range or size limit exceeded");
     const auto page_size = [] {
         SYSTEM_INFO info{};
         ::GetSystemInfo(&info);
         return static_cast<size_t>(info.dwPageSize);
     }();
-    if (!page_size || code_size > (SIZE_MAX - (page_size - 1)) / 3) return -1;
+    if (!page_size || code_size > (SIZE_MAX - (page_size - 1)) / 3)
+        return reject("invalid page size or shadow-size overflow");
     const size_t shadow_capacity = code_size * 3;
     const size_t allocation_size =
         (shadow_capacity + page_size - 1) / page_size * page_size;
@@ -951,7 +960,7 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
     ::GetSystemInfo(&allocation_info);
     void* shadow = AllocateShadowNear(reinterpret_cast<uintptr_t>(guest_entry),
         allocation_size, allocation_info.dwAllocationGranularity);
-    if (!shadow) return -1;
+    if (!shadow) return reject("could not allocate a nearby shadow mapping");
     size_t shadow_metadata_size = 0;
     auto release_shadow = [&] {
         if (shadow) {
@@ -979,12 +988,12 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
                     reinterpret_cast<uintptr_t>(shadow),
                     reinterpret_cast<uintptr_t>(guest_entry), translated.bytes)) {
                 release_shadow();
-                return -1;
+                return reject("could not publish a guest segment-base thunk");
             }
         }
         if (translated.bytes.size() > allocation_size) {
             release_shadow();
-            return -1;
+            return reject("translated code exceeds the shadow allocation");
         }
         std::memcpy(shadow, translated.bytes.data(), translated.bytes.size());
         DWORD previous = 0;
@@ -992,7 +1001,7 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
             !::FlushInstructionCache(::GetCurrentProcess(), shadow,
                 translated.bytes.size())) {
             release_shadow();
-            return -1;
+            return reject("could not protect or flush the translated shadow");
         }
 
         std::vector<winand_guest_pc_map_entry> pc_map;
@@ -1021,10 +1030,18 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
             return 0;
         }
         release_shadow();
-        return publication == 1 ? 0 : publication;
+        if (publication == 1) return 0;
+        return reject("WUGE publication transaction rejected the translated range");
+    } catch (const std::exception& failure) {
+        release_shadow();
+        std::fprintf(stderr,
+            "[WinAnd WUGE] static function translation threw: entry=%p size=%zu error=%s\n",
+            guest_entry, code_size, failure.what());
+        std::fflush(stderr);
+        return -1;
     } catch (...) {
         release_shadow();
-        return -1;
+        return reject("unknown translation failure");
     }
 }
 

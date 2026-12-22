@@ -76,6 +76,10 @@ struct Fixture {
 
 void parses_real_fused_syscall_plan_and_binds_it_to_both_images() {
     Fixture fixture;
+    require_rejected([&] {
+        (void)winand::runtime::ParsePreparedSyscallPlan(
+            fixture.plan, fixture.original, std::nullopt);
+    });
     const auto parsed = winand::runtime::ParsePreparedSyscallPlan(
         fixture.plan, fixture.original, std::span<const char>(fixture.translated));
     require(parsed.encoding == winand::elf::Image::SyscallEncoding::prepared);
@@ -153,9 +157,25 @@ void accepts_empty_plan_only_when_no_image_change_is_claimed() {
     const auto parsed = winand::runtime::ParsePreparedSyscallPlan(plan, original, std::nullopt);
     require(parsed.encoding == winand::elf::Image::SyscallEncoding::prepared);
     require(parsed.sites.empty() && parsed.fused_sites.empty());
+
+    // Artifact transport may retain a byte-identical executable sidecar even
+    // when no syscall instruction needed rewriting. Its presence is harmless
+    // only when both the bytes and committed digest are exactly the source.
+    const auto identical = winand::runtime::ParsePreparedSyscallPlan(
+        plan, original, std::span<const char>(original));
+    require(identical.sites.empty() && identical.fused_sites.empty());
+
+    const std::array<uint64_t, 1> unexpected_site{0x1000};
     require_rejected([&] {
         (void)winand::runtime::ParsePreparedSyscallPlan(
-            plan, original, std::span<const char>(original));
+            plan, original, std::nullopt, unexpected_site);
+    });
+
+    auto changed = original;
+    changed[0] ^= 1;
+    require_rejected([&] {
+        (void)winand::runtime::ParsePreparedSyscallPlan(
+            plan, original, std::span<const char>(changed));
     });
 }
 

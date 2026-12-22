@@ -95,8 +95,24 @@ static void check_deferred_initializers(const winand::PackageFile& dependency) {
     const auto* value = static_cast<const int*>(image.FindSymbol("fixture_dependency_value"));
     auto* reader = image.FindSymbol("fixture_dependency_read");
     auto* guest_getpid = image.FindSymbol("fixture_dependency_getpid");
-    if (!value || !reader || !guest_getpid || *value != 0)
+    auto* hidden_code_pointer = static_cast<int (**)(void)>(
+        image.FindSymbol("fixture_hidden_global_code_pointer"));
+    if (!value || !reader || !guest_getpid || !hidden_code_pointer ||
+        !*hidden_code_pointer || *value != 0)
         throw std::runtime_error("Deferred image initialized before publication");
+
+    // Hidden internal functions must be registered even though they are not
+    // exported through .dynsym.
+    auto* hidden_shadow = winand_guest_jit_call_begin(
+        reinterpret_cast<const void*>(*hidden_code_pointer));
+    if (!hidden_shadow || hidden_shadow == *hidden_code_pointer)
+        throw std::runtime_error(
+            "Hidden global ELF function did not enter a translated generation");
+    using HiddenFunction = int (__attribute__((sysv_abi)) *)();
+    const auto hidden_result = reinterpret_cast<HiddenFunction>(hidden_shadow)();
+    winand_guest_jit_call_end();
+    if (hidden_result != 71)
+        throw std::runtime_error("Hidden global ELF function returned an incorrect result");
 
     // Static ELF SYSCALL instructions must be translated to registered UD2
     // gateway sites and dispatched through the guest syscall layer.

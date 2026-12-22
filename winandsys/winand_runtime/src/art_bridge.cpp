@@ -436,8 +436,16 @@ winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
     if (std::filesystem::exists(image_path)) prepared.emplace(image_path);
     translated_syscall_image = prepared
         ? std::optional<std::span<const char>>(prepared->bytes()) : std::nullopt;
-    auto parsed = winand::runtime::ParsePreparedSyscallPlan(
-        plan.bytes(), source.bytes, translated_syscall_image, sites);
+    winand::runtime::PreparedSyscallPlan parsed;
+    try {
+        parsed = winand::runtime::ParsePreparedSyscallPlan(
+            plan.bytes(), source.bytes, translated_syscall_image, sites);
+    } catch (const std::exception& failure) {
+        throw std::runtime_error(
+            "Prepared syscall artifacts for '" +
+            winand::encode_text(path.wstring(), winand::Encoding::Utf8) +
+            "' failed validation: " + failure.what());
+    }
     executable = prepared ? prepared->bytes() : source.bytes;
     sites = std::move(parsed.sites);
     fused = std::move(parsed.fused_sites);

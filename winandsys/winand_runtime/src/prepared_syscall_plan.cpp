@@ -150,13 +150,28 @@ PreparedSyscallPlan ParsePreparedSyscallPlan(
     result.executable_coverage_verified = true;
     const bool has_records = total_records != 0;
     if (!has_records) {
-        if (translated || !digest_matches(plan, 88, original_digest))
-            throw std::runtime_error("Prepared guest syscall image failed integrity verification");
+        if (!digest_matches(plan, 88, original_digest))
+            throw std::runtime_error(
+                "Empty prepared syscall plan does not bind the original executable digest");
+        if (translated && (translated->size() != original.size() ||
+                !std::ranges::equal(*translated, original) ||
+                !digest_matches(plan, 88, sha256(*translated))))
+            throw std::runtime_error(
+                "Empty prepared syscall plan has a non-identical translated image");
+        if (!expected_sites.empty())
+            throw std::runtime_error(
+                "Empty prepared syscall plan disagrees with the TLS syscall-site list");
         return result;
     }
-    if (!translated || translated->size() != original.size() ||
-        !digest_matches(plan, 88, sha256(*translated)))
-        throw std::runtime_error("Prepared guest syscall image failed integrity verification");
+    if (!translated)
+        throw std::runtime_error(
+            "Prepared syscall records require their translated executable image");
+    if (translated->size() != original.size())
+        throw std::runtime_error(
+            "Prepared syscall executable image has a different size from its source");
+    if (!digest_matches(plan, 88, sha256(*translated)))
+        throw std::runtime_error(
+            "Prepared syscall executable image digest does not match its binary plan");
 
     std::vector<std::pair<size_t, size_t>> ranges;
     ranges.reserve(total_records);

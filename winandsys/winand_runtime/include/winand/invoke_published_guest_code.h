@@ -3,8 +3,9 @@
 #include "libc/guest_code_identity.h"
 
 #include <cstddef>
-#include <functional>
 #include <cstdint>
+#include <format>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -104,10 +105,13 @@ decltype(auto) InvokeGuestCodeEntry(Function function, Args&&... args) {
     if (!function)
         throw std::invalid_argument("Guest function entry is null");
 
+    const auto guest_address = reinterpret_cast<std::uintptr_t>(function);
     auto* entry = winand_guest_jit_call_begin(
         reinterpret_cast<const void*>(function));
     if (!entry)
-        throw std::runtime_error("Guest function has no dispatchable code generation");
+        throw std::runtime_error(std::format(
+            "Guest function at {:#x} has no dispatchable code generation",
+            guest_address));
 
     struct CallEnd final {
         ~CallEnd() { winand_guest_jit_call_end(); }

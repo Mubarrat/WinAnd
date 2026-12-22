@@ -169,7 +169,13 @@ extern "C" BIONIC_API int winand_prepare_guest_image_code(const void* guest_entr
             break;
         }
     }
-    if (!owner) return -1;
+    if (!owner) {
+        std::fprintf(stderr,
+            "[WinAnd WUGE] no registered static ELF code range contains guest entry %p\n",
+            guest_entry);
+        std::fflush(stderr);
+        return -1;
+    }
     return function.preparer(reinterpret_cast<const void*>(function.begin),
                              function.size);
 }

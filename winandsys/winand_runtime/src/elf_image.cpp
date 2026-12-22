@@ -269,6 +269,8 @@ std::vector<LocalGuestCodeRange> ReadLocalGuestCodeRanges(Bytes bytes) {
     constexpr std::uint8_t kNoType = 0;
     constexpr std::uint8_t kFunction = 2;
     constexpr std::uint8_t kLocalBinding = 0;
+    constexpr std::uint8_t kGlobalBinding = 1;
+    constexpr std::uint8_t kWeakBinding = 2;
     for (const auto& table : sections) {
         if (table.type != kSymbolTable || !table.size) continue;
         if (table.entry_size != 24 || table.size % table.entry_size ||
@@ -284,8 +286,17 @@ std::vector<LocalGuestCodeRange> ReadLocalGuestCodeRanges(Bytes bytes) {
             const auto binding = static_cast<std::uint8_t>(info >> 4);
             const auto type = static_cast<std::uint8_t>(info & 0x0f);
             const auto section = static_cast<std::uint32_t>(Number(bytes, symbol_offset + 6, 2));
-            if (binding != kLocalBinding || section == 0 || section >= sections.size() ||
-                (type != kFunction && type != kNoType) ||
+            // Local function symbols describe ordinary internal code, while
+            // hidden/protected global function symbols can be absent from
+            // .dynsym and are therefore otherwise invisible to the callback
+            // registry. Include all ELF function bindings from .symtab; the
+            // export-overlap pass below removes aliases already covered by
+            // the dynamic symbol table. STT_NOTYPE remains local-only because
+            // global NOTYPE entries also describe linker labels and data.
+            if ((binding != kLocalBinding && binding != kGlobalBinding &&
+                    binding != kWeakBinding) ||
+                section == 0 || section >= sections.size() ||
+                (type != kFunction && (type != kNoType || binding != kLocalBinding)) ||
                 !(sections[section].flags & 4))
                 continue;
             const auto address = Number(bytes, symbol_offset + 8, 8);

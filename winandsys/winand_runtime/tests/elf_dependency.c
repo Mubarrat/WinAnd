@@ -13,6 +13,15 @@ int fixture_dependency_read(void) {
     return fixture_dependency_value;
 }
 
+// An internal hidden function is absent from the exported .dynsym surface.
+// WUGE must still discover and register its static code range so function
+// pointers to internal guest code can be dispatched.
+__attribute__((visibility("hidden"), noinline)) int fixture_hidden_global_code(void) {
+    return 71;
+}
+__attribute__((visibility("default")))
+int (*fixture_hidden_global_code_pointer)(void) = fixture_hidden_global_code;
+
 void fixture_tls_destructor(void* argument) {
     int** pair = argument;
     *pair[0] = *pair[0] * 10 + *pair[1];
