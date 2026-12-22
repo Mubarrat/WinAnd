@@ -1,4 +1,5 @@
 #include "elf_unwind_ranges.h"
+#include "elf_plt_ranges.h"
 
 #include <algorithm>
 #include <array>
@@ -145,6 +146,215 @@ void FindsEhFrameWithoutSectionHeaders() {
 	Require(ranges.front().second == code_address + 0x30);
 }
 
+
+void FindsPltEntriesWithoutSectionHeaders() {
+	constexpr std::size_t dynamic_offset = 0x200;
+	constexpr std::uint64_t dynamic_address = 0x1200;
+	constexpr std::size_t relocation_offset = 0x280;
+	constexpr std::uint64_t relocation_address = 0x1280;
+	constexpr std::size_t code_offset = 0x1000;
+	constexpr std::uint64_t code_address = 0x2000;
+	constexpr std::uint64_t got_address = 0x3000;
+	std::vector<char> elf(code_offset + 0x100);
+	elf[0] = '\x7f';
+	elf[1] = 'E';
+	elf[2] = 'L';
+	elf[3] = 'F';
+	elf[4] = 2;
+	elf[5] = 1;
+	elf[6] = 1;
+	Write16(elf, 16, 3);
+	Write16(elf, 18, 62);
+	Write32(elf, 20, 1);
+	Write64(elf, 32, 64);
+	Write16(elf, 54, 56);
+	Write16(elf, 56, 4);
+	WriteProgramHeader(elf, 0, 1, 5, code_offset, code_address, 0x100, 0x100);
+	WriteProgramHeader(elf, 1, 1, 4, dynamic_offset, dynamic_address, 0x100, 0x100);
+	WriteProgramHeader(elf, 2, 2, 4, dynamic_offset, dynamic_address, 64, 64);
+	WriteProgramHeader(elf, 3, 1, 6, 0x400, got_address, 0x100, 0x100);
+
+	// DT_JMPREL, DT_PLTRELSZ, DT_PLTREL=DT_RELA, DT_NULL.
+	Write64(elf, dynamic_offset, 23);
+	Write64(elf, dynamic_offset + 8, relocation_address);
+	Write64(elf, dynamic_offset + 16, 2);
+	Write64(elf, dynamic_offset + 24, 24);
+	Write64(elf, dynamic_offset + 32, 20);
+	Write64(elf, dynamic_offset + 40, 7);
+	Write64(elf, dynamic_offset + 48, 0);
+	Write64(elf, dynamic_offset + 56, 0);
+
+	// One R_X86_64_JUMP_SLOT relocation points at the GOT slot used by PLT0.
+	Write64(elf, relocation_offset, got_address);
+	Write64(elf, relocation_offset + 8, (std::uint64_t{1} << 32) | 7);
+	Write64(elf, relocation_offset + 16, 0);
+
+	// Classic 16-byte PLT entry: jmp *GOT(%rip); push relocation-index; jmp PLT0.
+	elf[code_offset] = static_cast<char>(0xff);
+	elf[code_offset + 1] = static_cast<char>(0x25);
+	const auto displacement = static_cast<std::int32_t>(
+		got_address - (code_address + 6));
+	std::memcpy(elf.data() + code_offset + 2, &displacement, sizeof(displacement));
+	elf[code_offset + 6] = 0x68;
+	Write32(elf, code_offset + 7, 0);
+	elf[code_offset + 11] = static_cast<char>(0xe9);
+	Write32(elf, code_offset + 12, 0);
+
+	const auto ranges = winand::elf::detail::ReadPltFunctionRangesFromProgramHeaders(elf);
+	Require(ranges.size() == 1);
+	Require(ranges.front().first == code_address);
+	Require(ranges.front().second == code_address + 16);
+
+	// A RIP-relative indirect jump that misses the verified GOT slot is not
+	// admitted as a PLT entry.
+	const auto unrelated_displacement = static_cast<std::int32_t>(displacement + 1);
+	std::memcpy(elf.data() + code_offset + 2, &unrelated_displacement,
+		sizeof(unrelated_displacement));
+	Require(winand::elf::detail::ReadPltFunctionRangesFromProgramHeaders(elf).empty());
+}
+
+
+void FindsEndbrBndPltEntries() {
+	constexpr std::size_t dynamic_offset = 0x200;
+	constexpr std::uint64_t dynamic_address = 0x1200;
+	constexpr std::size_t relocation_offset = 0x280;
+	constexpr std::uint64_t relocation_address = 0x1280;
+	constexpr std::size_t code_offset = 0x1000;
+	constexpr std::uint64_t code_address = 0x2000;
+	constexpr std::uint64_t got_address = 0x3000;
+	std::vector<char> elf(code_offset + 0x100);
+	elf[0] = '\x7f';
+	elf[1] = 'E';
+	elf[2] = 'L';
+	elf[3] = 'F';
+	elf[4] = 2;
+	elf[5] = 1;
+	elf[6] = 1;
+	Write16(elf, 16, 3);
+	Write16(elf, 18, 62);
+	Write32(elf, 20, 1);
+	Write64(elf, 32, 64);
+	Write16(elf, 54, 56);
+	Write16(elf, 56, 4);
+	WriteProgramHeader(elf, 0, 1, 5, code_offset, code_address, 0x100, 0x100);
+	WriteProgramHeader(elf, 1, 1, 4, dynamic_offset, dynamic_address, 0x100, 0x100);
+	WriteProgramHeader(elf, 2, 2, 4, dynamic_offset, dynamic_address, 64, 64);
+	WriteProgramHeader(elf, 3, 1, 6, 0x400, got_address, 0x100, 0x100);
+	Write64(elf, dynamic_offset, 23);
+	Write64(elf, dynamic_offset + 8, relocation_address);
+	Write64(elf, dynamic_offset + 16, 2);
+	Write64(elf, dynamic_offset + 24, 24);
+	Write64(elf, dynamic_offset + 32, 20);
+	Write64(elf, dynamic_offset + 40, 7);
+	Write64(elf, dynamic_offset + 48, 0);
+	Write64(elf, dynamic_offset + 56, 0);
+	Write64(elf, relocation_offset, got_address);
+	Write64(elf, relocation_offset + 8, (std::uint64_t{1} << 32) | 7);
+	Write64(elf, relocation_offset + 16, 0);
+
+	// CET PLT entry: ENDBR64; BND JMPQ *GOT(%rip).
+	elf[code_offset] = static_cast<char>(0xf3);
+	elf[code_offset + 1] = 0x0f;
+	elf[code_offset + 2] = 0x1e;
+	elf[code_offset + 3] = static_cast<char>(0xfa);
+	elf[code_offset + 4] = static_cast<char>(0xf2);
+	elf[code_offset + 5] = static_cast<char>(0xff);
+	elf[code_offset + 6] = 0x25;
+	const auto displacement = static_cast<std::int32_t>(
+		got_address - (code_address + 11));
+	std::memcpy(elf.data() + code_offset + 7, &displacement, sizeof(displacement));
+
+	const auto ranges = winand::elf::detail::ReadPltFunctionRangesFromProgramHeaders(elf);
+	Require(ranges.size() == 1);
+	Require(ranges.front().first == code_address);
+	Require(ranges.front().second == code_address + 11);
+}
+
+
+void FindsPltGotEntriesWithoutSectionHeaders() {
+	constexpr std::size_t dynamic_offset = 0x200;
+	constexpr std::uint64_t dynamic_address = 0x1200;
+	constexpr std::size_t relocation_offset = 0x280;
+	constexpr std::uint64_t relocation_address = 0x1280;
+	constexpr std::size_t code_offset = 0x1000;
+	constexpr std::uint64_t code_address = 0x2000;
+	constexpr std::uint64_t got_address = 0x3000;
+	std::vector<char> elf(code_offset + 0x100);
+	elf[0] = '\x7f';
+	elf[1] = 'E';
+	elf[2] = 'L';
+	elf[3] = 'F';
+	elf[4] = 2;
+	elf[5] = 1;
+	elf[6] = 1;
+	Write16(elf, 16, 3);
+	Write16(elf, 18, 62);
+	Write32(elf, 20, 1);
+	Write64(elf, 32, 64);
+	Write16(elf, 54, 56);
+	Write16(elf, 56, 4);
+	WriteProgramHeader(elf, 0, 1, 5, code_offset, code_address, 0x100, 0x100);
+	WriteProgramHeader(elf, 1, 1, 4, dynamic_offset, dynamic_address, 0x100, 0x100);
+	WriteProgramHeader(elf, 2, 2, 4, dynamic_offset, dynamic_address, 64, 64);
+	WriteProgramHeader(elf, 3, 1, 6, 0x400, got_address, 0x100, 0x100);
+
+	// A .plt.got-style entry is backed by DT_RELA / R_X86_64_GLOB_DAT,
+	// rather than a DT_JMPREL / R_X86_64_JUMP_SLOT record.
+	Write64(elf, dynamic_offset, 7);
+	Write64(elf, dynamic_offset + 8, relocation_address);
+	Write64(elf, dynamic_offset + 16, 8);
+	Write64(elf, dynamic_offset + 24, 24);
+	Write64(elf, dynamic_offset + 32, 9);
+	Write64(elf, dynamic_offset + 40, 24);
+	Write64(elf, dynamic_offset + 48, 0);
+	Write64(elf, dynamic_offset + 56, 0);
+	Write64(elf, relocation_offset, got_address);
+	Write64(elf, relocation_offset + 8, (std::uint64_t{1} << 32) | 6);
+	Write64(elf, relocation_offset + 16, 0);
+
+	elf[code_offset] = static_cast<char>(0xff);
+	elf[code_offset + 1] = static_cast<char>(0x25);
+	const auto displacement = static_cast<std::int32_t>(
+		got_address - (code_address + 6));
+	std::memcpy(elf.data() + code_offset + 2, &displacement, sizeof(displacement));
+
+	const auto ranges = winand::elf::detail::ReadPltFunctionRangesFromProgramHeaders(elf);
+	Require(ranges.size() == 1);
+	Require(ranges.front().first == code_address);
+	Require(ranges.front().second == code_address + 6);
+}
+
+void RejectsMalformedPltRelocationTables() {
+	constexpr std::size_t dynamic_offset = 0x200;
+	constexpr std::uint64_t dynamic_address = 0x1200;
+	std::vector<char> elf(0x1100);
+	elf[0] = '\x7f';
+	elf[1] = 'E';
+	elf[2] = 'L';
+	elf[3] = 'F';
+	elf[4] = 2;
+	elf[5] = 1;
+	elf[6] = 1;
+	Write16(elf, 16, 3);
+	Write16(elf, 18, 62);
+	Write32(elf, 20, 1);
+	Write64(elf, 32, 64);
+	Write16(elf, 54, 56);
+	Write16(elf, 56, 3);
+	WriteProgramHeader(elf, 0, 1, 5, 0x1000, 0x2000, 0x100, 0x100);
+	WriteProgramHeader(elf, 1, 1, 4, dynamic_offset, dynamic_address, 0x100, 0x100);
+	WriteProgramHeader(elf, 2, 2, 4, dynamic_offset, dynamic_address, 64, 64);
+	Write64(elf, dynamic_offset, 23);
+	Write64(elf, dynamic_offset + 8, 0x1280);
+	Write64(elf, dynamic_offset + 16, 2);
+	Write64(elf, dynamic_offset + 24, 25); // Not a whole RELA record.
+	Write64(elf, dynamic_offset + 32, 20);
+	Write64(elf, dynamic_offset + 40, 7);
+	Write64(elf, dynamic_offset + 48, 0);
+	Write64(elf, dynamic_offset + 56, 0);
+	Require(winand::elf::detail::ReadPltFunctionRangesFromProgramHeaders(elf).empty());
+}
+
 void IgnoresTruncatedRecords() {
 	auto eh_frame = MakeEhFrame();
 	eh_frame.resize(30);
@@ -162,6 +372,10 @@ int main() {
 	RejectsRangesOutsideExecutableSections();
 	RejectsIndirectFdeEncodings();
 	FindsEhFrameWithoutSectionHeaders();
+	FindsPltEntriesWithoutSectionHeaders();
+	FindsEndbrBndPltEntries();
+	FindsPltGotEntriesWithoutSectionHeaders();
+	RejectsMalformedPltRelocationTables();
 	IgnoresTruncatedRecords();
 	std::cout << "ELF .eh_frame code-range tests passed\n";
 }

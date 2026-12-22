@@ -1,6 +1,7 @@
 #include "elf_bundle.h"
 #include "guest_execution_admission_test_helpers.h"
 #include "elf_image.h"
+#include "elf_plt_ranges.h"
 #include "encoding.h"
 #include "package_file.h"
 #include "libc/fcntl.h"
@@ -825,6 +826,42 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
         {}, {}, {}, {}, {}, {}, {}, true,
         capture_base + slot, &main_capture);
     check_plt_sections_are_wuge_code(main_file.bytes(), main_capture);
+
+    // Exercise the production loader's program-header-only fallback. Removing
+    // the section table must not remove PLT entry admission from WUGE.
+    std::vector<char> sectionless_bytes(main_file.bytes().begin(), main_file.bytes().end());
+    std::fill(sectionless_bytes.begin() + 40, sectionless_bytes.begin() + 48, 0);
+    std::fill(sectionless_bytes.begin() + 58, sectionless_bytes.begin() + 64, 0);
+    Image::SnapshotCapture sectionless_capture;
+    const Image sectionless(sectionless_bytes, AdmitForTest(sectionless_bytes),
+        [&](std::string_view name) { return dependency->FindSymbol(name); },
+        [&](std::string_view name) {
+            if (name != "elf_dependency.so")
+                throw std::runtime_error("Unexpected sectionless fixture dependency");
+        }, "/apex/fixture/lib64/elf_fixture-sectionless.so", {},
+        Image::Initialization::deferred,
+        [&](std::string_view name) { return dependency->FindTlsSymbol(name); },
+        {}, {}, {}, {}, {}, {}, {}, true, std::nullopt, &sectionless_capture);
+    const auto sectionless_plt =
+        winand::elf::detail::ReadPltFunctionRangesFromProgramHeaders(sectionless_bytes);
+    if (sectionless_plt.empty())
+        throw std::runtime_error("Sectionless ELF fixture has no discoverable PLT entries");
+    for (const auto& [begin, end] : sectionless_plt) {
+        const bool captured = std::ranges::any_of(sectionless_capture.guest_code_ranges,
+            [&](const auto& range) {
+                return range.offset <= begin && range.size >= end - begin &&
+                    begin - range.offset <= range.size - (end - begin);
+            });
+        if (!captured)
+            throw std::runtime_error("Sectionless PLT entry was not registered for WUGE");
+        auto* const guest_entry = static_cast<const unsigned char*>(sectionless.MappingBase()) + begin;
+        auto* const shadow_entry = winand_guest_jit_call_begin(guest_entry);
+        if (!shadow_entry || shadow_entry == guest_entry) {
+            if (shadow_entry) winand_guest_jit_call_end();
+            throw std::runtime_error("Sectionless PLT entry did not receive a WUGE shadow");
+        }
+        winand_guest_jit_call_end();
+    }
 
     winand::elf::BundleData data;
     data.canonical_base = capture_base;

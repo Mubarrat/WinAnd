@@ -1,6 +1,7 @@
 #include "elf_image.h"
 #include "elf_debug_mapping.h"
 #include "elf_unwind_ranges.h"
+#include "elf_plt_ranges.h"
 #include "winand/guest_instruction_decoder.h"
 #include "winand/guest_instruction_translation.h"
 #include "winand/guest_segment_base_thunk.h"
@@ -235,7 +236,23 @@ std::vector<LocalGuestCodeRange> ReadLocalGuestCodeRanges(Bytes bytes) {
                 detail::ReadEhFrameFunctionRangesFromProgramHeaders(bytes)) {
             if (begin < end) result.push_back({begin, end - begin});
         }
-        return result;
+        for (const auto& [begin, end] :
+                detail::ReadPltFunctionRangesFromProgramHeaders(bytes)) {
+            if (begin < end) result.push_back({begin, end - begin});
+        }
+        std::ranges::sort(result, {}, &LocalGuestCodeRange::address);
+        std::vector<LocalGuestCodeRange> merged;
+        for (const auto& range : result) {
+            if (!merged.empty() && range.address <=
+                    merged.back().address + merged.back().size) {
+                const auto end = (std::max)(merged.back().address + merged.back().size,
+                    range.address + range.size);
+                merged.back().size = end - merged.back().address;
+            } else {
+                merged.push_back(range);
+            }
+        }
+        return merged;
     }
     if (section_entry_size != 64 || section_offset > bytes.size() ||
         section_entry_size > bytes.size() - section_offset)
@@ -372,6 +389,7 @@ std::vector<LocalGuestCodeRange> ReadLocalGuestCodeRanges(Bytes bytes) {
             continue;
         ranges.emplace_back(symbol.address, symbols[next].address);
     }
+    bool found_plt_sections = false;
     if (!section_names.empty()) {
         for (const auto& section : sections) {
             if (section.type != 1 || !(section.flags & 4) || !section.size ||
@@ -379,8 +397,10 @@ std::vector<LocalGuestCodeRange> ReadLocalGuestCodeRanges(Bytes bytes) {
                 continue;
             const auto name = Text(section_names, section.name_offset);
             if (name == ".plt" || name == ".plt.sec" || name == ".plt.got" ||
-                name == ".iplt")
+                name == ".iplt") {
                 ranges.emplace_back(section.address, section.address + section.size);
+                found_plt_sections = true;
+            }
         }
     }
     // Symbol tables are commonly stripped from production AOSP and APK
@@ -413,6 +433,10 @@ std::vector<LocalGuestCodeRange> ReadLocalGuestCodeRanges(Bytes bytes) {
     if (!found_fde_ranges) {
         const auto fde_ranges = detail::ReadEhFrameFunctionRangesFromProgramHeaders(bytes);
         ranges.insert(ranges.end(), fde_ranges.begin(), fde_ranges.end());
+    }
+    if (!found_plt_sections) {
+        const auto plt_ranges = detail::ReadPltFunctionRangesFromProgramHeaders(bytes);
+        ranges.insert(ranges.end(), plt_ranges.begin(), plt_ranges.end());
     }
 
     std::ranges::sort(ranges);

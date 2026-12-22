@@ -533,14 +533,29 @@ an executable `PT_LOAD` segment. It locates `.eh_frame` through section names
 when available and falls back to `PT_GNU_EH_FRAME` when section headers are
 absent. This recovers local function extents from stripped and sectionless
 production ELF files, while keeping unsupported FDE pointer encodings
-fail-closed. The dedicated stripped-fixture test
-removes `.symtab`, retains `.eh_frame`, and calls an exported function that
-makes a direct call to an otherwise undiscoverable local function. The parser
-has passed standalone synthetic-record tests and a real stripped x86-64 ELF
-fixture in the development environment; the Windows loader integration test
-has not yet run. FDE-derived ranges are entry-discovery metadata only: they do
-not yet rewrite DWARF CFI location advances for expanded shadow instruction
-layouts, and therefore do not claim complete exception unwinding.
+fail-closed. When section headers are absent, the loader now also reconstructs
+PLT entry extents from `PT_DYNAMIC`: it validates `DT_JMPREL`, `DT_PLTRELSZ`,
+and `DT_PLTREL`, accepts only x86-64 RELA `JUMP_SLOT`/`IRELATIVE` records,
+and also considers `GLOB_DAT`/`IRELATIVE` slots from validated `DT_RELA`
+metadata for `.plt.got`-style entries. It matches those GOT slots against
+executable RIP-relative indirect-jump stubs. It recognizes classic resolver
+stubs and `ENDBR64`/BND-prefixed entries
+without registering an entire executable load segment; sectionless fallback
+scans at most 128 MiB of file-backed executable bytes and otherwise adds no PLT
+ranges. Duplicate or malformed
+dynamic tags, truncated relocation tables, non-executable resolver targets,
+and unverified GOT references do not expand the entry set. The dedicated
+stripped-fixture test removes `.symtab`, retains `.eh_frame`, and calls an
+exported function that makes a direct call to an otherwise undiscoverable local
+function. Portable synthetic tests now cover sectionless classic and CET/BND
+PLT and `.plt.got` entries, mismatched GOT targets, and malformed relocation
+lengths. The ELF
+integration regression also removes the fixture's section table, verifies that
+each recovered PLT range is retained in snapshot metadata, and requests its
+immutable WUGE shadow; this Windows test has not yet run. FDE- and PLT-derived
+ranges are entry-discovery metadata
+only: they do not yet rewrite DWARF CFI location advances for expanded shadow
+instruction layouts, and therefore do not claim complete exception unwinding.
 
 | Entry path | Current behavior | WUGE-009 gap |
 | --- | --- | --- |
