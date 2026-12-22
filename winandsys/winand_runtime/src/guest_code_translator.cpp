@@ -1,6 +1,7 @@
 #include "winand/guest_code_translator.h"
 
 #include "winand/guest_instruction_decoder.h"
+#include "winand/guest_segment_base_thunk.h"
 #include "libc/link.h"
 #include "libc/sys/mman.h"
 #include "libc/tls.h"
@@ -231,7 +232,8 @@ bool publish_shadow_thunk(const DynamicShadowInstruction& shadow,
     const uintptr_t site = shadow_base + shadow.shadow_offset;
     ThunkSlot* slot = nullptr;
     if (!acquire_thunk_slot(site, slot)) return false;
-    if (!winand_guest_thread_state_current()) return false;
+    // The helper resolves GuestThreadState on the executing host thread. A
+    // translation worker does not need (and must not be required) to own one.
     const auto helper_address = reinterpret_cast<uintptr_t>(
         &winand_guest_thread_state_current_ms_abi);
 
@@ -270,6 +272,89 @@ bool publish_shadow_thunk(const DynamicShadowInstruction& shadow,
         return false;
     std::copy(translation.replacement.begin(), translation.replacement.end(),
               output.begin() + static_cast<std::ptrdiff_t>(shadow.shadow_offset));
+    return true;
+}
+
+// Static ELF shadows are immutable after publication and are commonly carved
+// out of the bundle's already-reserved address arena. Mapping a second section
+// view near such a shadow fails because the surrounding address range is
+// reserved by the arena. Keep each static segment thunk in the unused tail of
+// its owning shadow allocation instead. The thunk range is registered
+// separately, so guest-PC mapping still covers only translated instructions.
+bool publish_static_shadow_thunk(const DynamicShadowInstruction& shadow,
+        uintptr_t shadow_base, uintptr_t guest_base,
+        size_t translated_code_size, size_t allocation_size,
+        std::vector<uint8_t>& output, std::string& error) {
+    error.clear();
+    const auto replacement_length = shadow.replacement_length
+        ? shadow.replacement_length : shadow.instruction_length;
+    if (shadow.shadow_offset > translated_code_size ||
+        replacement_length > translated_code_size - shadow.shadow_offset ||
+        shadow.site_offset > UINTPTR_MAX - guest_base ||
+        shadow.shadow_offset > UINTPTR_MAX - shadow_base) {
+        error = "segment instruction lies outside the translated shadow";
+        return false;
+    }
+
+    constexpr size_t alignment = 16;
+    if (output.size() > SIZE_MAX - (alignment - 1)) {
+        error = "segment thunk alignment overflows";
+        return false;
+    }
+    const size_t thunk_offset = (output.size() + alignment - 1) & ~(alignment - 1);
+    if (thunk_offset > allocation_size ||
+        winand::guest::kGuestTlsThunkStride > allocation_size - thunk_offset) {
+        error = "static shadow allocation has no room for its segment thunk";
+        return false;
+    }
+    if (thunk_offset > UINTPTR_MAX - shadow_base) {
+        error = "segment thunk address overflows";
+        return false;
+    }
+
+    const uintptr_t site = shadow_base + shadow.shadow_offset;
+    const uintptr_t thunk_address = shadow_base + thunk_offset;
+    const auto helper_address = reinterpret_cast<uintptr_t>(
+        &winand_guest_thread_state_current_ms_abi);
+    GuestSegmentTranslation translation;
+    if (!EmitGuestSegmentInstruction(shadow, site, thunk_address,
+            helper_address, translation, error))
+        return false;
+    if (translation.replacement.size() != replacement_length ||
+        translation.thunk.empty() ||
+        translation.thunk.size() > winand::guest::kGuestTlsThunkStride ||
+        translation.thunk.size() > allocation_size - thunk_offset) {
+        error = "emitted segment thunk exceeds its reserved shadow tail";
+        return false;
+    }
+
+    output.resize(thunk_offset + translation.thunk.size(), 0x90);
+    std::copy(translation.thunk.begin(), translation.thunk.end(),
+        output.begin() + static_cast<std::ptrdiff_t>(thunk_offset));
+
+    const int metadata_result = winand_guest_jit_record_shadow_thunk_range(
+        reinterpret_cast<const void*>(thunk_address), translation.thunk.size(),
+        guest_base + shadow.site_offset,
+        reinterpret_cast<const void*>(shadow_base));
+    if (metadata_result < 0) {
+        error = "WUGE rejected segment-thunk metadata";
+        return false;
+    }
+    if (metadata_result > 0 && winand_register_guest_shadow_thunk_range(
+            reinterpret_cast<const void*>(thunk_address), translation.thunk.size(),
+            guest_base + shadow.site_offset,
+            reinterpret_cast<const void*>(shadow_base)) != 0) {
+        error = "could not register the owner-bound segment thunk";
+        return false;
+    }
+
+    if (shadow.shadow_offset > output.size() ||
+        translation.replacement.size() > output.size() - shadow.shadow_offset) {
+        error = "segment replacement lies outside the translated shadow";
+        return false;
+    }
+    std::copy(translation.replacement.begin(), translation.replacement.end(),
+        output.begin() + static_cast<std::ptrdiff_t>(shadow.shadow_offset));
     return true;
 }
 
@@ -973,11 +1058,11 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
     if (!page_size || code_size > (SIZE_MAX - (page_size - 1)) / 3)
         return reject("invalid page size or shadow-size overflow");
     const size_t shadow_capacity = code_size * 3;
-    const size_t allocation_size =
+    size_t allocation_size =
         (shadow_capacity + page_size - 1) / page_size * page_size;
     SYSTEM_INFO allocation_info{};
     ::GetSystemInfo(&allocation_info);
-	const auto allocation = AllocateShadowNear(reinterpret_cast<uintptr_t>(guest_entry),
+	auto allocation = AllocateShadowNear(reinterpret_cast<uintptr_t>(guest_entry),
         allocation_size, allocation_info.dwAllocationGranularity);
 	void* shadow = allocation.address;
 	if (!shadow) return reject("could not allocate a nearby shadow mapping");
@@ -1001,17 +1086,61 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
         bytes.assign(source, source + code_size);
         auto translated = TranslatePublishedGuestCode(bytes, nullptr,
             reinterpret_cast<uintptr_t>(guest_entry), reinterpret_cast<uintptr_t>(shadow));
+        // Reserve a full fixed-stride slot for every emitted segment thunk.
+        // If the initial code allocation has insufficient tail space, grow the
+        // same shadow allocation before registering any metadata, then
+        // retranslate because PC-relative fixups depend on its final address.
+        size_t required_tail = 0;
+        for (size_t index = 0; index < translated.shadow_instructions.size(); ++index) {
+            constexpr size_t slot_overhead = winand::guest::kGuestTlsThunkStride + 15;
+            if (required_tail > SIZE_MAX - slot_overhead)
+                throw std::runtime_error("static segment-thunk capacity overflows");
+            required_tail += slot_overhead;
+        }
+        if (translated.bytes.size() > SIZE_MAX - required_tail)
+            throw std::runtime_error("static shadow capacity overflows");
+        const size_t required_size = translated.bytes.size() + required_tail;
+        if (required_size > allocation_size) {
+            if (required_size > SIZE_MAX - (page_size - 1))
+                throw std::runtime_error("static shadow page alignment overflows");
+            release_shadow();
+            allocation_size = (required_size + page_size - 1) / page_size * page_size;
+            allocation = AllocateShadowNear(reinterpret_cast<uintptr_t>(guest_entry),
+                allocation_size, allocation_info.dwAllocationGranularity);
+            shadow = allocation.address;
+            if (!shadow)
+                return reject("could not grow the shadow allocation for segment thunks");
+            translated = TranslatePublishedGuestCode(bytes, nullptr,
+                reinterpret_cast<uintptr_t>(guest_entry),
+                reinterpret_cast<uintptr_t>(shadow));
+            const size_t retranslated_tail =
+                translated.shadow_instructions.size() *
+                    (winand::guest::kGuestTlsThunkStride + 15);
+            if (translated.bytes.size() > SIZE_MAX - retranslated_tail ||
+                translated.bytes.size() + retranslated_tail > allocation_size ||
+                translated.shadow_instructions.size() != required_tail /
+                    (winand::guest::kGuestTlsThunkStride + 15)) {
+                release_shadow();
+                return reject("retranslated shadow changed its segment-thunk requirements");
+            }
+        }
         // Static-image publication now stages syscall gateway records in the
         // same atomic transaction as its source map and control-flow traps.
         // Segment-base instructions continue to use owner-bound GuestThreadState
         // thunks shared with dynamic code.
-        shadow_metadata_size = translated.bytes.size();
+        const size_t translated_code_size = translated.bytes.size();
+        shadow_metadata_size = translated_code_size;
         for (const auto& instruction : translated.shadow_instructions) {
-            if (!publish_shadow_thunk(instruction,
+            std::string thunk_error;
+            if (!publish_static_shadow_thunk(instruction,
                     reinterpret_cast<uintptr_t>(shadow),
-                    reinterpret_cast<uintptr_t>(guest_entry), translated.bytes)) {
+                    reinterpret_cast<uintptr_t>(guest_entry),
+                    translated_code_size, allocation_size,
+                    translated.bytes, thunk_error)) {
                 release_shadow();
-                return reject("could not publish a guest segment-base thunk");
+                return reject(thunk_error.empty()
+                    ? "could not publish a guest segment-base thunk"
+                    : thunk_error.c_str());
             }
         }
         if (translated.bytes.size() > allocation_size) {
@@ -1043,7 +1172,7 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
                 static_cast<uint8_t>(site.kind)});
         }
         const int publication = winand_guest_jit_publish_image_code_with_dispatcher_and_syscalls(
-            guest_entry, code_size, shadow, allocation_size, translated.bytes.size(),
+            guest_entry, code_size, shadow, allocation_size, translated_code_size,
             pc_map.data(), pc_map.size(), translated.instruction_entries.data(),
             translated.instruction_entries.size(), translated.syscall_sites.data(),
             translated.syscall_sites.size(), control_flow_sites.data(),

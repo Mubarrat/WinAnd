@@ -2571,13 +2571,16 @@ void static_guest_shadow_uses_reserved_bundle_arena() {
 	constexpr size_t image_offset = 32 * 1024 * 1024;
 	constexpr size_t page_size = 4096;
 	constexpr size_t code_size = 6;
+	constexpr uintptr_t expected_fs = 0x123456789abcdef0ull;
 	auto* arena = static_cast<uint8_t*>(::VirtualAlloc(nullptr, arena_size,
 		MEM_RESERVE, PAGE_NOACCESS));
 	require(arena != nullptr);
 	auto* guest = static_cast<uint8_t*>(::VirtualAlloc(arena + image_offset,
 		page_size, MEM_COMMIT, PAGE_READWRITE));
 	require(guest == arena + image_offset);
-	const uint8_t code[]{0xb8, 42, 0, 0, 0, 0xc3};
+	// RDFSBASE RAX; RET forces static preparation to publish a segment thunk
+	// beside the shadow, inside the bundle's pre-reserved address arena.
+	const uint8_t code[]{0xf3, 0x48, 0x0f, 0xae, 0xc0, 0xc3};
 	std::memcpy(guest, code, sizeof(code));
 	DWORD previous = 0;
 	require(::VirtualProtect(guest, page_size, PAGE_EXECUTE_READ, &previous) != FALSE);
@@ -2588,6 +2591,10 @@ void static_guest_shadow_uses_reserved_bundle_arena() {
 	require(winand_register_image(arena, "wuge-reserved-arena-shadow-test",
 		&segment, 1) == 0);
 	require(winand_register_guest_image_code_range(arena, guest, code_size) == 0);
+	auto* const thread = winand_guest_thread_state_current();
+	require(thread != nullptr);
+	const auto previous_fs = thread->guest_fs_base;
+	thread->guest_fs_base = expected_fs;
 	require(winand::guest::PrepareStaticGuestFunction(guest, code_size) == 0);
 
 	auto* const entry = winand_guest_jit_call_begin(guest);
@@ -2598,9 +2605,26 @@ void static_guest_shadow_uses_reserved_bundle_arena() {
 	require(shadow_region.AllocationBase == arena);
 	require(shadow_region.State == MEM_COMMIT);
 	require(reinterpret_cast<uintptr_t>(entry) != reinterpret_cast<uintptr_t>(guest));
-	const auto result = reinterpret_cast<int (BIONIC_CALL *)()>(entry)();
+	int32_t thunk_displacement = 0;
+	std::memcpy(&thunk_displacement, static_cast<uint8_t*>(entry) + 1,
+		sizeof(thunk_displacement));
+	auto* const thunk = static_cast<uint8_t*>(entry) + 5 + thunk_displacement;
+	MEMORY_BASIC_INFORMATION thunk_region{};
+	require(::VirtualQuery(thunk, &thunk_region, sizeof(thunk_region)) ==
+		sizeof(thunk_region));
+	require(thunk_region.AllocationBase == arena);
+	require(thunk_region.State == MEM_COMMIT);
+	require(winand_is_guest_shadow_thunk_for_owner(
+		reinterpret_cast<uintptr_t>(thunk), entry));
+	uintptr_t mapped_guest_pc = 0;
+	uintptr_t thunk_offset = 0;
+	require(winand_guest_pc_for_shadow(reinterpret_cast<uintptr_t>(thunk),
+		&mapped_guest_pc, &thunk_offset));
+	require(mapped_guest_pc == reinterpret_cast<uintptr_t>(guest));
+	const auto result = reinterpret_cast<uintptr_t (BIONIC_CALL *)()>(entry)();
 	winand_guest_jit_call_end();
-	require(result == 42);
+	require(result == expected_fs);
+	thread->guest_fs_base = previous_fs;
 
 	void* const shadow_entry = entry;
 	winand_unregister_image(arena);
