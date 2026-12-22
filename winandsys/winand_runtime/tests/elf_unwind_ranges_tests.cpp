@@ -1,18 +1,25 @@
 #include "elf_unwind_ranges.h"
+#include "elf_unwind_cfi.h"
 #include "elf_plt_ranges.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
+#include <source_location>
 #include <iostream>
 #include <span>
 #include <vector>
 
 namespace {
 
-void Require(bool value) {
-	if (!value) std::abort();
+void Require(bool value, std::source_location location = std::source_location::current()) {
+	if (!value) {
+		std::fprintf(stderr, "Requirement failed at %s:%u\n",
+			location.file_name(), location.line());
+		std::abort();
+	}
 }
 
 void Append32(std::vector<char>& bytes, std::uint32_t value) {
@@ -355,6 +362,200 @@ void RejectsMalformedPltRelocationTables() {
 	Require(winand::elf::detail::ReadPltFunctionRangesFromProgramHeaders(elf).empty());
 }
 
+
+std::vector<char> MakeEhFrameWithCfi(std::uint64_t section_address = 0x1000) {
+	constexpr std::uint64_t function_address = 0x2000;
+	std::vector<char> bytes;
+	// CIE: zR, code alignment 1, data alignment -8, return register 16,
+	// PC-relative signed-32 FDE pointers. Initial CFA is rsp+8 and RIP is
+	// saved at CFA-8.
+	Append32(bytes, 18);
+	Append32(bytes, 0);
+	bytes.insert(bytes.end(), {'\x01', 'z', 'R', '\0', '\x01', '\x78', '\x10',
+		'\x01', static_cast<char>(0x1b), '\x0c', '\x07', '\x08',
+		static_cast<char>(0x90), '\x01'});
+
+	// FDE begins at byte 22. Its CIE pointer is relative to its own ID field.
+	Append32(bytes, 20);
+	Append32(bytes, 26);
+	const auto initial_field = section_address + bytes.size();
+	Append32(bytes, static_cast<std::uint32_t>(
+		function_address - initial_field));
+	Append32(bytes, 0x20);
+	bytes.push_back('\0'); // Empty FDE augmentation.
+	bytes.insert(bytes.end(), {'\x44', '\x0e', '\x10', '\x02', '\x04',
+		'\x0e', '\x18'});
+	Append32(bytes, 0);
+	return bytes;
+}
+
+void FindsCfiProgramsWithoutSectionHeaders() {
+	constexpr std::size_t header_offset = 0x200;
+	constexpr std::uint64_t header_address = 0x1200;
+	constexpr std::size_t eh_frame_offset = 0x300;
+	constexpr std::uint64_t eh_frame_address = 0x1300;
+	constexpr std::size_t code_offset = 0x1000;
+	constexpr std::uint64_t code_address = 0x2000;
+	const auto eh_frame = MakeEhFrameWithCfi(eh_frame_address);
+	std::vector<char> elf(code_offset + 0x100);
+	elf[0] = '\x7f';
+	elf[1] = 'E';
+	elf[2] = 'L';
+	elf[3] = 'F';
+	elf[4] = 2;
+	elf[5] = 1;
+	elf[6] = 1;
+	Write16(elf, 16, 3);
+	Write16(elf, 18, 62);
+	Write32(elf, 20, 1);
+	Write64(elf, 32, 64);
+	Write16(elf, 54, 56);
+	Write16(elf, 56, 3);
+	WriteProgramHeader(elf, 0, 1, 5, code_offset, code_address, 0x100, 0x100);
+	WriteProgramHeader(elf, 1, 1, 4, eh_frame_offset, eh_frame_address,
+		0x100, 0x100);
+	WriteProgramHeader(elf, 2, 0x6474e550, 4, header_offset,
+		header_address, 12, 12);
+	elf[header_offset] = 1;
+	elf[header_offset + 1] = static_cast<char>(0x1b);
+	elf[header_offset + 2] = 0x03;
+	elf[header_offset + 3] = static_cast<char>(0x3b);
+	Write32(elf, header_offset + 4, static_cast<std::uint32_t>(
+		eh_frame_address - (header_address + 4)));
+	Write32(elf, header_offset + 8, 1);
+	std::copy(eh_frame.begin(), eh_frame.end(), elf.begin() + eh_frame_offset);
+
+	const auto programs = winand::elf::detail::ReadEhFrameCfiProgramsFromProgramHeaders(elf);
+	Require(programs.size() == 1);
+	Require(programs.front().function_begin == code_address);
+	Require(programs.front().function_end == code_address + 0x20);
+	Require(!programs.front().fde_instructions.empty());
+}
+
+void ReadsCfiProgramsAndMapsLocationChangesToExpandedShadowPcs() {
+	const auto eh_frame = MakeEhFrameWithCfi();
+	const std::array executable{
+		winand::elf::detail::ElfExecutableRange{0x2000, 0x2020}};
+	const auto programs = winand::elf::detail::ReadEhFrameCfiPrograms(
+		eh_frame, 0x1000, executable);
+	Require(programs.size() == 1);
+	const auto& program = programs.front();
+	Require(program.function_begin == 0x2000);
+	Require(program.function_end == 0x2020);
+	Require(program.code_alignment == 1);
+	Require(program.data_alignment == -8);
+	Require(program.return_register == 16);
+	Require(!program.cie_instructions.empty());
+	Require(!program.fde_instructions.empty());
+
+	const auto operations = winand::elf::detail::DecodeEhFrameCfiOperations(
+		program.fde_instructions, program.function_begin, program.function_end,
+		program.code_alignment);
+	Require(operations.has_value());
+	Require(operations->size() == 4);
+	Require((*operations)[0].changes_location);
+	Require((*operations)[0].guest_pc == 0x2004);
+	Require((*operations)[1].guest_pc == 0x2004);
+	Require((*operations)[2].changes_location);
+	Require((*operations)[2].guest_pc == 0x2008);
+	Require((*operations)[3].guest_pc == 0x2008);
+
+	const std::array mappings{
+		winand::elf::detail::EhFrameShadowPcMapping{0, 4, 0, 4, true, false},
+		winand::elf::detail::EhFrameShadowPcMapping{4, 6, 4, 1, false, false},
+		winand::elf::detail::EhFrameShadowPcMapping{10, 27, 5, 27, true, false}};
+	const auto mapped = winand::elf::detail::MapEhFrameCfiToShadow(
+		*operations, program.function_begin, mappings);
+	Require(mapped.has_value());
+	Require(mapped->size() == operations->size());
+	Require((*mapped)[0].shadow_offset == 4);
+	Require((*mapped)[1].shadow_offset == 4);
+	Require((*mapped)[2].shadow_offset == 13);
+	Require((*mapped)[3].shadow_offset == 13);
+
+	const auto rewritten = winand::elf::detail::RewriteEhFrameCfiForShadow(
+		program.fde_instructions, program.function_begin, program.function_end,
+		program.code_alignment, mappings, 0x7000);
+	Require(rewritten.has_value());
+	const auto shadow_operations = winand::elf::detail::DecodeEhFrameCfiOperations(
+		*rewritten, 0x7000, 0x7025, program.code_alignment);
+	Require(shadow_operations.has_value());
+	Require(shadow_operations->size() == 4);
+	Require((*shadow_operations)[0].guest_pc == 0x7004);
+	Require((*shadow_operations)[1].guest_pc == 0x7004);
+	Require((*shadow_operations)[2].guest_pc == 0x700d);
+	Require((*shadow_operations)[3].guest_pc == 0x700d);
+	Require(!winand::elf::detail::RewriteEhFrameCfiForShadow(
+		program.fde_instructions, program.function_begin, program.function_end,
+		program.code_alignment, mappings, UINT64_MAX - 4));
+
+	const std::array continuation_mappings{
+		winand::elf::detail::EhFrameShadowPcMapping{0, 4, 0, 4, true, false},
+		winand::elf::detail::EhFrameShadowPcMapping{4, 5, 4, 0, false, true}};
+	const std::array continuation_operation{
+		winand::elf::detail::EhFrameCfiOperation{0x2004, 0x00, false, {'\0'}}};
+	const auto continuation = winand::elf::detail::MapEhFrameCfiToShadow(
+		continuation_operation, program.function_begin, continuation_mappings);
+	Require(continuation.has_value());
+	Require(continuation->front().shadow_offset == 4);
+}
+
+void DecodesScaledAdvancesAndSetLocation() {
+	const std::array<char, 3> advance{
+		static_cast<char>(0x42), static_cast<char>(0x02), static_cast<char>(0x03)};
+	const auto scaled = winand::elf::detail::DecodeEhFrameCfiOperations(
+		advance, 0x2000, 0x2020, 2);
+	Require(scaled.has_value());
+	Require(scaled->size() == 2);
+	Require((*scaled)[0].guest_pc == 0x2004);
+	Require((*scaled)[1].guest_pc == 0x200a);
+
+	std::array<char, 9> set_location{};
+	set_location[0] = 0x01;
+	const std::uint64_t target = 0x2010;
+	std::memcpy(set_location.data() + 1, &target, sizeof(target));
+	const auto absolute = winand::elf::detail::DecodeEhFrameCfiOperations(
+		set_location, 0x2000, 0x2020, 1);
+	Require(absolute.has_value());
+	Require(absolute->size() == 1);
+	Require(absolute->front().changes_location);
+	Require(absolute->front().guest_pc == target);
+}
+
+void RejectsCfiLocationsInsideExpandedGuestInstructions() {
+	const std::array operations{
+		winand::elf::detail::EhFrameCfiOperation{0x2002, 0x02, true, {'\x02', '\x02'}}};
+	const std::array mappings{
+		winand::elf::detail::EhFrameShadowPcMapping{0, 6, 0, 4, false, false},
+		winand::elf::detail::EhFrameShadowPcMapping{6, 8, 4, 8, true, false}};
+	Require(!winand::elf::detail::MapEhFrameCfiToShadow(
+		operations, 0x2000, mappings));
+}
+
+void RejectsAmbiguousShadowPcMaps() {
+	const std::array overlapping{
+		winand::elf::detail::EhFrameShadowPcMapping{0, 8, 0, 8, true, false},
+		winand::elf::detail::EhFrameShadowPcMapping{8, 8, 4, 8, true, false}};
+	const std::array operations{
+		winand::elf::detail::EhFrameCfiOperation{0x2000, 0x00, false, {'\0'}}};
+	Require(!winand::elf::detail::MapEhFrameCfiToShadow(
+		operations, 0x2000, overlapping));
+
+	const std::array inconsistent_linear{
+		winand::elf::detail::EhFrameShadowPcMapping{0, 8, 0, 4, true, false}};
+	Require(!winand::elf::detail::MapEhFrameCfiToShadow(
+		operations, 0x2000, inconsistent_linear));
+}
+
+void RejectsMalformedCfiOpcodesAndOutOfRangeAdvances() {
+	const std::array<char, 2> unknown{static_cast<char>(0x17), 0};
+	Require(!winand::elf::detail::DecodeEhFrameCfiOperations(
+		unknown, 0x2000, 0x2020, 1));
+	const std::array<char, 2> overflow_advance{static_cast<char>(0x44), 0};
+	Require(!winand::elf::detail::DecodeEhFrameCfiOperations(
+		overflow_advance, 0x201e, 0x2020, 1));
+}
+
 void IgnoresTruncatedRecords() {
 	auto eh_frame = MakeEhFrame();
 	eh_frame.resize(30);
@@ -377,5 +578,11 @@ int main() {
 	FindsPltGotEntriesWithoutSectionHeaders();
 	RejectsMalformedPltRelocationTables();
 	IgnoresTruncatedRecords();
-	std::cout << "ELF .eh_frame code-range tests passed\n";
+	ReadsCfiProgramsAndMapsLocationChangesToExpandedShadowPcs();
+	FindsCfiProgramsWithoutSectionHeaders();
+	DecodesScaledAdvancesAndSetLocation();
+	RejectsCfiLocationsInsideExpandedGuestInstructions();
+	RejectsAmbiguousShadowPcMaps();
+	RejectsMalformedCfiOpcodesAndOutOfRangeAdvances();
+	std::cout << "ELF .eh_frame range and CFI mapping tests passed\n";
 }

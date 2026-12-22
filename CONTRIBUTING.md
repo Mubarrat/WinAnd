@@ -42,6 +42,6 @@ remaining imports, and how far startup progressed. See the
 
 Explain the problem, what changed, and how you verified it. Mention any behavior that still needs testing on Windows or with an Android runtime. Keep unrelated changes out of the review.
 
-Preserve existing copyright and license notices. For imported code or test fixtures, document the source, applicable terms, and any modifications. Keep local build output, downloaded system images, and proprietary application binaries out of the submission. See the [licensing guide](LICENSE.md).
+Preserve existing copyright and license notices. For imported code or test fixtures, document the source, applicable terms, and any modifications. Keep local build output, downloaded system images, and proprietary application binaries out of the submission. See the [licensing guide](LICENSING.md).
 
 General project questions can be sent to [contact@mubarrat.com](mailto:contact@mubarrat.com).
