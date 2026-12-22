@@ -73,10 +73,10 @@ inline bool ReadBlock(std::span<const char> bytes, std::size_t& offset,
 	return true;
 }
 
-inline bool DecodeOperations(std::span<const char> bytes,
+template<typename Emit>
+inline bool VisitOperations(std::span<const char> bytes,
 		std::uint64_t initial_pc, std::uint64_t function_end,
-		std::uint64_t code_alignment,
-		std::vector<EhFrameCfiOperation>& result) {
+		std::uint64_t code_alignment, Emit&& emit) {
 	using namespace unwind_detail;
 	std::size_t offset = 0;
 	std::uint64_t pc = initial_pc;
@@ -152,11 +152,32 @@ inline bool DecodeOperations(std::span<const char> bytes,
 				return false;
 			}
 		}
-		result.push_back({pc, opcode, changes_location,
-			std::vector<char>(bytes.begin() + static_cast<std::ptrdiff_t>(begin),
-				bytes.begin() + static_cast<std::ptrdiff_t>(offset))});
+		if (!emit(pc, opcode, changes_location,
+				bytes.subspan(begin, offset - begin))) return false;
 	}
 	return true;
+}
+
+inline bool ValidateOperations(std::span<const char> bytes,
+		std::uint64_t initial_pc, std::uint64_t function_end,
+		std::uint64_t code_alignment) {
+	return VisitOperations(bytes, initial_pc, function_end, code_alignment,
+		[](std::uint64_t, std::uint8_t, bool, std::span<const char>) {
+			return true;
+		});
+}
+
+inline bool DecodeOperations(std::span<const char> bytes,
+		std::uint64_t initial_pc, std::uint64_t function_end,
+		std::uint64_t code_alignment,
+		std::vector<EhFrameCfiOperation>& result) {
+	return VisitOperations(bytes, initial_pc, function_end, code_alignment,
+		[&](std::uint64_t pc, std::uint8_t opcode, bool changes_location,
+				std::span<const char> encoding) {
+			result.push_back({pc, opcode, changes_location,
+				std::vector<char>(encoding.begin(), encoding.end())});
+			return true;
+		});
 }
 
 inline bool ReadDetailedCie(std::span<const char> bytes,
@@ -297,6 +318,7 @@ inline std::vector<EhFrameCfiProgram> ReadEhFrameCfiPrograms(
 		std::uint64_t return_register;
 		std::size_t instructions;
 		std::size_t end;
+		bool instructions_valid;
 		bool has_personality;
 		bool has_lsda;
 		bool has_signal_frame;
@@ -330,7 +352,12 @@ inline std::vector<EhFrameCfiProgram> ReadEhFrameCfiPrograms(
 				detail.has_personality, detail.has_lsda, detail.has_signal_frame,
 				detail.has_legacy_eh)) {
 				detail.end = record_end;
-				cies.emplace(record_start, detail);
+				detail.instructions_valid = detail.instructions <= detail.end &&
+					cfi_detail::ValidateOperations(
+						bytes.subspan(detail.instructions, detail.end - detail.instructions),
+						0, 0, detail.code_alignment);
+				if (detail.instructions_valid)
+					cies.emplace(record_start, detail);
 			}
 			offset = record_end;
 			continue;
@@ -365,14 +392,14 @@ inline std::vector<EhFrameCfiProgram> ReadEhFrameCfiPrograms(
 				return *initial >= range.begin && end <= range.end;
 			});
 		if (executable) {
-			std::vector<EhFrameCfiOperation> cie_operations;
-			std::vector<EhFrameCfiOperation> fde_operations;
-			const auto cie_bytes = bytes.subspan(cie.instructions, cie.end - cie.instructions);
 			const auto fde_bytes = bytes.subspan(offset, record_end - offset);
-			if (!cfi_detail::DecodeOperations(cie_bytes, *initial, *initial,
-					cie.code_alignment, cie_operations) ||
-				!cfi_detail::DecodeOperations(fde_bytes, *initial, end,
-					cie.code_alignment, fde_operations)) {
+			// Validate in place. Materializing an operation vector (and a separate
+			// byte vector for every operation) for every FDE made framework bundle
+			// restore allocate millions of short-lived objects. CIE programs are
+			// immutable and were validated once when their record was encountered.
+			if (!cie.instructions_valid ||
+				!cfi_detail::ValidateOperations(fde_bytes, *initial, end,
+					cie.code_alignment)) {
 				offset = record_end;
 				continue;
 			}

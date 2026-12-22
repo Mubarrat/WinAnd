@@ -1225,6 +1225,7 @@ public:
             const size_t worker_count = 1;
             const auto construct_one = [&](size_t index) {
                 const auto& entry = entries[index];
+                const auto image_started = std::chrono::steady_clock::now();
                 std::vector<const winand::elf::Image*> dependencies;
                 bool uses_bionic = entry.uses_bionic;
                 for (const auto& dep_name : entry.dependencies) {
@@ -1251,6 +1252,24 @@ public:
                     preassigned[index], false);
                 if (!constructed[index])
                     throw std::runtime_error("Bundle image construction failed");
+                if (profile_phases) {
+                    const auto elapsed = std::chrono::duration_cast<
+                        std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                            image_started).count();
+                    if (elapsed >= 100) {
+                        std::fprintf(stderr,
+                            "[WinAnd bundle image] %s: construct=%lld ms, allocation=%llu, "
+                            "segment_bytes=%zu, functions=%zu, static_ranges=%zu, "
+                            "fixups=%zu, dependencies=%zu\n",
+                            entry.name.c_str(), static_cast<long long>(elapsed),
+                            static_cast<unsigned long long>(entry.capture.allocation_size),
+                            entry.capture.segment_bytes.size(),
+                            entry.capture.functions.size(),
+                            entry.capture.guest_code_ranges.size(),
+                            entry.capture.fixups.size(), entry.dependencies.size());
+                        std::fflush(stderr);
+                    }
+                }
             };
             for (size_t level = 0; ok && level < level_indices.size(); ++level) {
                 const auto& indices = level_indices[level];

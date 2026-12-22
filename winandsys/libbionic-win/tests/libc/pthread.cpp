@@ -2689,6 +2689,62 @@ void* BIONIC_CALL begin_and_abandon_guest_call(void* argument) {
     return nullptr;
 }
 
+int static_image_prepare_calls = 0;
+
+int BIONIC_CALL test_static_image_prepare(const void*, size_t) {
+    ++static_image_prepare_calls;
+    return 0;
+}
+
+int BIONIC_CALL test_static_image_dispatch(const void*, size_t, void*) {
+    return 0;
+}
+
+void wuge_static_image_function_registration_is_batched() {
+    auto* guest = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(guest != nullptr);
+    std::memset(guest, 0x90, 4096);
+    DWORD previous = 0;
+    require(VirtualProtect(guest, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    const winand_image_segment segment{
+        reinterpret_cast<uintptr_t>(guest),
+        reinterpret_cast<uintptr_t>(guest) + 4096, 0};
+    require(winand_register_image(guest, "wuge-batched-function-test",
+        &segment, 1) == 0);
+    Elf64_Phdr header{};
+    header.p_type = 1;
+    header.p_flags = 1;
+    header.p_vaddr = 0;
+    header.p_filesz = 4096;
+    header.p_memsz = 4096;
+    require(winand_register_phdrs(guest, "wuge-batched-function-test",
+        &header, 1, 0, nullptr) == 0);
+
+    const winand_guest_image_function functions[] = {
+        {guest, 6, &test_static_image_prepare, &test_static_image_dispatch},
+        {guest + 16, 6, &test_static_image_prepare, &test_static_image_dispatch}};
+    static_image_prepare_calls = 0;
+    require(winand_register_guest_image_functions(guest, functions,
+        std::size(functions)) == 0);
+    require(winand_prepare_guest_image_code(guest) == 0);
+    require(winand_prepare_guest_image_code(guest + 16) == 0);
+    require(static_image_prepare_calls == 2);
+
+    const winand_guest_image_function overlapping[] = {
+        {guest + 32, 6, &test_static_image_prepare, &test_static_image_dispatch},
+        {guest + 34, 6, &test_static_image_prepare, &test_static_image_dispatch}};
+    require(winand_register_guest_image_functions(guest, overlapping,
+        std::size(overlapping)) == -1);
+    // Failed batch registration must leave both indexes untouched.
+    require(winand_register_guest_image_function(guest, guest + 32, 6,
+        &test_static_image_prepare, &test_static_image_dispatch) == 0);
+    require(winand_prepare_guest_image_code(guest + 32) == 0);
+    require(static_image_prepare_calls == 3);
+
+    winand_unregister_phdrs(guest);
+}
+
 void wuge_static_image_code_uses_generation_leases() {
     constexpr size_t code_size = 6;
     constexpr size_t second_offset = code_size;
@@ -2705,9 +2761,20 @@ void wuge_static_image_code_uses_generation_leases() {
         reinterpret_cast<uintptr_t>(guest),
         reinterpret_cast<uintptr_t>(guest) + 4096, 0};
     require(winand_register_image(guest, "wuge-static-test", &segment, 1) == 0);
-    require(winand_register_guest_image_code_range(guest, guest, code_size) == 0);
-    require(winand_register_guest_image_code_range(
-        guest, guest + second_offset, code_size) == 0);
+    const winand_guest_image_code_range initial_ranges[] = {
+        {guest, code_size}, {guest + second_offset, code_size}};
+    require(winand_register_guest_image_code_ranges(guest, initial_ranges,
+        std::size(initial_ranges)) == 0);
+    const winand_guest_image_code_range overlapping_ranges[] = {
+        {guest + 3 * code_size, code_size},
+        {guest + 3 * code_size + 2, code_size}};
+    require(winand_register_guest_image_code_ranges(guest, overlapping_ranges,
+        std::size(overlapping_ranges)) == -1);
+    // A rejected batch must not leave its first entry partially registered.
+    require(winand_register_guest_image_code_range(guest,
+        guest + 3 * code_size, code_size) == 0);
+    require(winand_register_guest_image_code_range(guest,
+        guest + 3 * code_size + 2, code_size) == -1);
     constexpr size_t mutated_offset = 2 * code_size;
     const winand_guest_pc_map_entry pc_map{0, code_size, 0, code_size, 1, 0};
     const size_t instruction_entries[] = {0, 5};
@@ -3615,6 +3682,7 @@ int main(int argc, char** argv) {
         wuge_guest_write_fault_invalidates_and_resumes();
         wuge_host_write_fault_waits_for_concurrent_retirement();
         wuge_jit_publication_translates_only_instruction_prefix();
+        wuge_static_image_function_registration_is_batched();
         wuge_static_image_code_uses_generation_leases();
         wuge_nested_guest_calls_keep_distinct_generations_leased();
         wuge_guest_call_return_resolves_guest_pc_in_caller_generation();
@@ -3679,6 +3747,7 @@ int main(int argc, char** argv) {
     wuge_guest_write_fault_invalidates_and_resumes();
     wuge_host_write_fault_waits_for_concurrent_retirement();
     wuge_jit_publication_translates_only_instruction_prefix();
+    wuge_static_image_function_registration_is_batched();
     wuge_static_image_code_uses_generation_leases();
     wuge_jit_partial_invalidation_preserves_unaffected_ranges();
     wuge_jit_execution_leases_drain_before_invalidation();

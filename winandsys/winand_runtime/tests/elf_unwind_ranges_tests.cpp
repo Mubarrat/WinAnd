@@ -93,6 +93,29 @@ void Write64(std::vector<char>& bytes, std::size_t offset, std::uint64_t value) 
 		bytes[offset + index] = static_cast<char>(value >> (index * 8));
 }
 
+std::vector<char> MakeManyFdes(std::size_t count) {
+	std::vector<char> bytes;
+	Append32(bytes, 13);
+	Append32(bytes, 0);
+	bytes.insert(bytes.end(), {'\x01', 'z', 'R', '\0', '\x01', '\x78', '\x10',
+		'\x01', static_cast<char>(0x1b)});
+	for (std::size_t index = 0; index < count; ++index) {
+		const auto record_start = bytes.size();
+		Append32(bytes, 14);
+		Append32(bytes, static_cast<std::uint32_t>(record_start + 4));
+		const auto function_begin = std::uint64_t{0x2000} + index * 16;
+		const auto location_field = std::uint64_t{0x1000} + record_start + 8;
+		Append32(bytes, static_cast<std::uint32_t>(
+			static_cast<std::int32_t>(static_cast<std::int64_t>(function_begin) -
+				static_cast<std::int64_t>(location_field))));
+		Append32(bytes, 16);
+		bytes.push_back('\0');
+		bytes.push_back(static_cast<char>(0x4f)); // advance_loc 15
+	}
+	Append32(bytes, 0);
+	return bytes;
+}
+
 void WriteProgramHeader(std::vector<char>& elf, std::size_t index,
 		std::uint32_t type, std::uint32_t flags,
 		std::uint64_t file_offset, std::uint64_t virtual_address,
@@ -654,6 +677,25 @@ void RejectsMalformedCfiOpcodesAndOutOfRangeAdvances() {
 		overflow_advance, 0x201e, 0x2020, 1));
 }
 
+void ParsesLargeFdeTablesWithoutAllocatingDecodedOperations() {
+	constexpr std::size_t fde_count = 25000;
+	const auto eh_frame = MakeManyFdes(fde_count);
+	const std::array executable{
+		winand::elf::detail::ElfExecutableRange{
+			0x2000, 0x2000 + fde_count * 16}};
+	const auto programs = winand::elf::detail::ReadEhFrameCfiPrograms(
+		eh_frame, 0x1000, executable);
+	Require(programs.size() == fde_count);
+	Require(programs.front().function_begin == 0x2000);
+	Require(programs.back().function_begin == 0x2000 + (fde_count - 1) * 16);
+	for (const auto& program : programs) {
+		Require(program.fde_instructions.size() == 1);
+		Require(winand::elf::detail::cfi_detail::ValidateOperations(
+			program.fde_instructions, program.function_begin,
+			program.function_end, program.code_alignment));
+	}
+}
+
 void IgnoresTruncatedRecords() {
 	auto eh_frame = MakeEhFrame();
 	eh_frame.resize(30);
@@ -685,5 +727,6 @@ int main() {
 	RejectsCfiLocationsInsideExpandedGuestInstructions();
 	RejectsAmbiguousShadowPcMaps();
 	RejectsMalformedCfiOpcodesAndOutOfRangeAdvances();
+	ParsesLargeFdeTablesWithoutAllocatingDecodedOperations();
 	std::cout << "ELF .eh_frame range and CFI mapping tests passed\n";
 }

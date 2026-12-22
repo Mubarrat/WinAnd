@@ -36,6 +36,7 @@ struct Image {
         winand_guest_image_callback_dispatcher dispatcher;
     };
     mutable std::map<uintptr_t, GuestFunction> guest_functions;
+    mutable std::mutex guest_function_registration_mutex;
     mutable std::unordered_set<uintptr_t> host_functions;
 
     ~Image();
@@ -126,86 +127,135 @@ Image::~Image() {
 
 } // namespace
 
-extern "C" BIONIC_API int winand_register_guest_image_function(
-    const void* image_base, const void* guest_entry, size_t code_size,
-    winand_guest_image_code_preparer preparer,
-    winand_guest_image_callback_dispatcher dispatcher) {
+extern "C" BIONIC_API int winand_register_guest_image_functions(
+        const void* image_base, const winand_guest_image_function* functions,
+        size_t count) {
     const auto base = reinterpret_cast<uintptr_t>(image_base);
-    const auto begin = reinterpret_cast<uintptr_t>(guest_entry);
-    if (!base || !begin || !code_size || !preparer || !dispatcher ||
-        code_size > UINTPTR_MAX - begin)
-        return -1;
+    if (!base || (count && !functions) || count > 1'000'000) return -1;
+    if (!count) return 0;
+
     try {
         std::shared_ptr<const Image> owner;
-        bool inserted_function = false;
         {
             std::lock_guard lock(images_mutex);
             const auto image = images_by_base.find(base);
-            if (image == images_by_base.end() || begin < base) return -1;
+            if (image == images_by_base.end()) return -1;
             owner = image->second.lock();
             if (!owner) {
                 images_by_base.erase(image);
                 return -1;
             }
-            const auto offset = begin - base;
-            const bool executable = std::ranges::any_of(owner->headers,
-                [&](const auto& header) {
-                    return header.p_type == 1 && (header.p_flags & 1) &&
-                        offset >= header.p_vaddr &&
-                        offset - header.p_vaddr < header.p_memsz &&
-                        code_size <= header.p_memsz - (offset - header.p_vaddr);
-                });
-            if (!executable) return -1;
-            const auto duplicate = owner->guest_functions.find(begin);
-            if (duplicate != owner->guest_functions.end()) {
-                const auto& function = duplicate->second;
-                if (function.size != code_size || function.preparer != preparer ||
-                    function.dispatcher != dispatcher)
+        }
+
+        // Serialize registration batches for this image without holding the
+        // global image registry lock while the mapping registry snapshots bytes.
+        std::lock_guard registration_lock(owner->guest_function_registration_mutex);
+        std::map<uintptr_t, Image::GuestFunction> staged;
+        std::map<uintptr_t, std::weak_ptr<const Image>> staged_index;
+        std::vector<winand_guest_image_code_range> code_ranges;
+        code_ranges.reserve(count);
+
+        {
+            std::lock_guard lock(images_mutex);
+            const auto image = images_by_base.find(base);
+            if (image == images_by_base.end() || image->second.lock() != owner)
+                return -1;
+
+            for (size_t index = 0; index < count; ++index) {
+                const auto& source = functions[index];
+                const auto begin = reinterpret_cast<uintptr_t>(source.guest_entry);
+                if (!begin || begin < base || !source.code_size ||
+                    source.code_size > UINTPTR_MAX - begin ||
+                    !source.preparer || !source.dispatcher)
                     return -1;
-            } else {
+
+                const auto offset = begin - base;
+                const bool executable = std::ranges::any_of(owner->headers,
+                    [&](const auto& header) {
+                        return header.p_type == 1 && (header.p_flags & 1) &&
+                            offset >= header.p_vaddr &&
+                            offset - header.p_vaddr < header.p_memsz &&
+                            source.code_size <= header.p_memsz -
+                                (offset - header.p_vaddr);
+                    });
+                if (!executable) return -1;
+
+                const Image::GuestFunction function{
+                    begin, source.code_size, source.preparer, source.dispatcher};
+                const auto existing = owner->guest_functions.find(begin);
+                if (existing != owner->guest_functions.end()) {
+                    const auto& registered = existing->second;
+                    if (registered.size != function.size ||
+                        registered.preparer != function.preparer ||
+                        registered.dispatcher != function.dispatcher)
+                        return -1;
+                } else {
+                    const auto [entry, inserted] = staged.emplace(begin, function);
+                    if (!inserted && (entry->second.size != function.size ||
+                        entry->second.preparer != function.preparer ||
+                        entry->second.dispatcher != function.dispatcher))
+                        return -1;
+                }
+
                 const auto indexed = guest_functions_by_entry.find(begin);
                 if (indexed != guest_functions_by_entry.end()) {
                     const auto indexed_owner = indexed->second.lock();
                     if (indexed_owner && indexed_owner != owner) return -1;
                     if (!indexed_owner) guest_functions_by_entry.erase(indexed);
                 }
-                const auto [function, function_inserted] = owner->guest_functions.emplace(
-                    begin, Image::GuestFunction{begin, code_size, preparer, dispatcher});
-                (void)function;
-                if (!function_inserted) return -1;
-                try {
-                    if (!guest_functions_by_entry.emplace(begin, owner).second) {
-                        owner->guest_functions.erase(begin);
-                        return -1;
-                    }
-                } catch (...) {
-                    owner->guest_functions.erase(begin);
-                    throw;
-                }
-                inserted_function = true;
+                if (!guest_functions_by_entry.contains(begin))
+                    staged_index.emplace(begin, owner);
+
+                code_ranges.push_back({source.guest_entry, source.code_size});
             }
         }
-        if (winand_register_guest_image_code_range(
-                image_base, guest_entry, code_size) != 0) {
-            if (inserted_function) {
-                std::lock_guard lock(images_mutex);
-                const auto registered = owner->guest_functions.find(begin);
-                if (registered != owner->guest_functions.end() &&
-                    registered->second.size == code_size &&
-                    registered->second.preparer == preparer &&
-                    registered->second.dispatcher == dispatcher)
-                    owner->guest_functions.erase(registered);
-                const auto indexed = guest_functions_by_entry.find(begin);
-                if (indexed != guest_functions_by_entry.end() &&
-                    indexed->second.lock() == owner)
-                    guest_functions_by_entry.erase(indexed);
-            }
+
+        // The mapping registry snapshots and validates every source range as
+        // one transaction. Publish no function lookup entry until that succeeds.
+        if (winand_register_guest_image_code_ranges(image_base,
+                code_ranges.data(), code_ranges.size()) != 0)
             return -1;
+
+        {
+            std::lock_guard lock(images_mutex);
+            const auto image = images_by_base.find(base);
+            if (image == images_by_base.end() || image->second.lock() != owner)
+                return -1;
+
+            // Per-image batches are serialized above. Recheck the process-wide
+            // index before merging the staged nodes into both lookup maps.
+            for (const auto& [begin, _] : staged) {
+                const auto indexed = guest_functions_by_entry.find(begin);
+                if (indexed == guest_functions_by_entry.end()) continue;
+                const auto indexed_owner = indexed->second.lock();
+                if (indexed_owner && indexed_owner != owner) return -1;
+                if (!indexed_owner) guest_functions_by_entry.erase(indexed);
+            }
+            for (const auto& [begin, _] : staged_index) {
+                const auto indexed = guest_functions_by_entry.find(begin);
+                if (indexed == guest_functions_by_entry.end()) continue;
+                const auto indexed_owner = indexed->second.lock();
+                if (indexed_owner && indexed_owner != owner) return -1;
+                if (!indexed_owner) guest_functions_by_entry.erase(indexed);
+            }
+
+            owner->guest_functions.merge(staged);
+            guest_functions_by_entry.merge(staged_index);
+            if (!staged.empty() || !staged_index.empty()) return -1;
         }
         return 0;
     } catch (const std::bad_alloc&) {
         return -1;
     }
+}
+
+extern "C" BIONIC_API int winand_register_guest_image_function(
+        const void* image_base, const void* guest_entry, size_t code_size,
+        winand_guest_image_code_preparer preparer,
+        winand_guest_image_callback_dispatcher dispatcher) {
+    const winand_guest_image_function function{
+        guest_entry, code_size, preparer, dispatcher};
+    return winand_register_guest_image_functions(image_base, &function, 1);
 }
 
 extern "C" BIONIC_API int winand_prepare_guest_image_code(const void* guest_entry) {

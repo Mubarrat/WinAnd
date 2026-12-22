@@ -1666,83 +1666,109 @@ int winand_register_image(const void* base, const char* path,
     }
 }
 
-int winand_register_guest_image_code_range(const void* image_base,
-        const void* guest_entry, size_t code_size) {
+int winand_register_guest_image_code_ranges(const void* image_base,
+        const winand_guest_image_code_range* ranges, size_t count) {
+    if (!image_base || (count && !ranges) || count > 1'000'000) return -1;
+    if (!count) return 0;
     const auto base = reinterpret_cast<uintptr_t>(image_base);
-    const auto begin = reinterpret_cast<uintptr_t>(guest_entry);
-    if (!base || !begin || !code_size || code_size > UINTPTR_MAX - begin || begin < base)
-        return -1;
+    if (!base) return -1;
     try {
+        std::map<uintptr_t, StaticImageCodeRange> staged;
+        for (size_t index = 0; index < count; ++index) {
+            const auto begin = reinterpret_cast<uintptr_t>(ranges[index].guest_entry);
+            const auto code_size = ranges[index].code_size;
+            if (!begin || !code_size || begin < base ||
+                code_size > UINTPTR_MAX - begin)
+                return -1;
+            if (!currently_immutable_readable(begin, code_size))
+                return -1;
+            StaticImageCodeRange code_range{};
+            code_range.begin = begin;
+            code_range.end = begin + code_size;
+            code_range.backing_begin = static_cast<uint64_t>(begin - base);
+            code_range.source_bytes.resize(code_size);
+            std::memcpy(code_range.source_bytes.data(), ranges[index].guest_entry,
+                code_size);
+            const auto [found, inserted] = staged.emplace(begin,
+                std::move(code_range));
+            if (!inserted) {
+                const auto& duplicate = found->second;
+                if (duplicate.end != begin + code_size ||
+                    duplicate.source_bytes.size() != code_size ||
+                    std::memcmp(duplicate.source_bytes.data(),
+                        ranges[index].guest_entry, code_size) != 0)
+                    return -1;
+            }
+        }
+
         std::lock_guard lock(mapping_mutex);
         const auto image = loaded_images.find(image_base);
         if (image == loaded_images.end()) {
-            std::fprintf(stderr, "[WinAnd WUGE] static code registration has no image %p\n",
+            std::fprintf(stderr,
+                "[WinAnd WUGE] static code registration has no image %p\n",
                 image_base);
             return -1;
         }
-        const auto segment = std::ranges::find_if(image->second.regions,
-            [begin, code_size](const auto& region) {
-                return begin >= region.start && begin < region.end &&
-                    code_size <= region.end - begin;
-            });
-        if (segment == image->second.regions.end()) {
-            std::fprintf(stderr,
-                "[WinAnd WUGE] static code range %p+%zu is outside file-backed image regions\n",
-                guest_entry, code_size);
-            return -1;
-        }
-        const auto end = begin + code_size;
-        if (!currently_immutable_readable(begin, code_size)) {
-            std::fprintf(stderr,
-                "[WinAnd WUGE] static code range %p+%zu is not immutable readable memory\n",
-                guest_entry, code_size);
-            return -1;
-        }
-        auto next = image->second.code_ranges.lower_bound(begin);
-        if (next != image->second.code_ranges.end() && next->first == begin) {
-            const auto& duplicate = next->second;
-            return duplicate.end == end && duplicate.source_bytes.size() == code_size &&
-                std::memcmp(duplicate.source_bytes.data(), guest_entry, code_size) == 0
-                ? 0 : -1;
-        }
-        const StaticImageCodeRange* overlapping = nullptr;
-        if (next != image->second.code_ranges.end() && next->first < end)
-            overlapping = &next->second;
-        if (!overlapping && next != image->second.code_ranges.begin()) {
-            const auto previous = std::prev(next);
-            if (previous->second.end > begin) overlapping = &previous->second;
-        }
-        if (overlapping) {
-            std::fprintf(stderr,
-                "[WinAnd WUGE] static code range %p+%zu overlaps registered range %#llx-%#llx\n",
-                guest_entry, code_size,
-                static_cast<unsigned long long>(overlapping->begin),
-                static_cast<unsigned long long>(overlapping->end));
-            return -1;
-        }
-        StaticImageCodeRange code_range{};
-        code_range.begin = begin;
-        code_range.end = end;
-        code_range.backing_begin = static_cast<uint64_t>(begin - base);
-        code_range.source_bytes.resize(code_size);
-        std::memcpy(code_range.source_bytes.data(), guest_entry, code_size);
-        const auto [registered, inserted] =
-            image->second.code_ranges.emplace(begin, std::move(code_range));
-        if (!inserted) return -1;
-        try {
-            if (!static_guest_code_ranges.emplace(begin,
-                    StaticGuestCodeRangeRef{image_base, &registered->second}).second) {
-                image->second.code_ranges.erase(registered);
+
+        std::vector<uintptr_t> idempotent;
+        idempotent.reserve(staged.size());
+        uintptr_t previous_end = 0;
+        bool first = true;
+        for (const auto& [begin, range] : staged) {
+            if (!first && begin < previous_end) return -1;
+            previous_end = range.end;
+            first = false;
+            const auto segment = std::ranges::find_if(image->second.regions,
+                [&](const auto& region) {
+                    return begin >= region.start && begin < region.end &&
+                        range.end - begin <= region.end - begin;
+                });
+            if (segment == image->second.regions.end() ||
+                !currently_immutable_readable(begin, range.end - begin)) {
+                std::fprintf(stderr,
+                    "[WinAnd WUGE] static code range %p+%zu is outside immutable image memory\n",
+                    reinterpret_cast<const void*>(begin),
+                    static_cast<size_t>(range.end - begin));
                 return -1;
             }
-        } catch (...) {
-            image->second.code_ranges.erase(registered);
-            throw;
+            const auto next = image->second.code_ranges.lower_bound(begin);
+            if (next != image->second.code_ranges.end() && next->first == begin) {
+                const auto& duplicate = next->second;
+                if (duplicate.end != range.end ||
+                    duplicate.source_bytes != range.source_bytes)
+                    return -1;
+                idempotent.push_back(begin);
+                continue;
+            }
+            if (next != image->second.code_ranges.end() && next->first < range.end)
+                return -1;
+            if (next != image->second.code_ranges.begin() &&
+                std::prev(next)->second.end > begin)
+                return -1;
+            if (static_guest_code_ranges.contains(begin)) return -1;
         }
+        for (const auto address : idempotent) staged.erase(address);
+
+        std::map<uintptr_t, StaticGuestCodeRangeRef> staged_refs;
+        for (auto& [begin, range] : staged) {
+            if (static_guest_code_ranges.contains(begin) ||
+                !staged_refs.emplace(begin,
+                    StaticGuestCodeRangeRef{image_base, &range}).second)
+                return -1;
+        }
+        image->second.code_ranges.merge(staged);
+        static_guest_code_ranges.merge(staged_refs);
+        if (!staged.empty() || !staged_refs.empty()) return -1;
         return 0;
     } catch (const std::bad_alloc&) {
         return -1;
     }
+}
+
+int winand_register_guest_image_code_range(const void* image_base,
+        const void* guest_entry, size_t code_size) {
+    const winand_guest_image_code_range range{guest_entry, code_size};
+    return winand_register_guest_image_code_ranges(image_base, &range, 1);
 }
 
 void winand_unregister_image(const void* base) {

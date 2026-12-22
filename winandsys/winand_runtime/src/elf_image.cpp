@@ -1616,26 +1616,25 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
                     reinterpret_cast<const void*>(address)) < 0)
                 throw std::runtime_error("Cannot register resolved native ELF import");
         }
+        std::vector<winand_guest_image_function> guest_functions;
+        guest_functions.reserve(functions_.size() + guest_code_ranges_.size());
         for (const auto& symbol : functions_) {
             if (!symbol.size) continue;
-            if (winand_register_guest_image_function(memory_, symbol.address,
-                    static_cast<size_t>(symbol.size),
-                    &winand::guest::PrepareStaticGuestFunction,
-                    &winand::guest::DispatchStaticGuestCallback) != 0)
-                throw std::runtime_error(std::format(
-                    "Cannot register WUGE ELF callback function {} at {:#x} ({} bytes)",
-                    symbol.name, reinterpret_cast<std::uintptr_t>(symbol.address),
-                    symbol.size));
+            guest_functions.push_back({symbol.address,
+                static_cast<size_t>(symbol.size),
+                &winand::guest::PrepareStaticGuestFunction,
+                &winand::guest::DispatchStaticGuestCallback});
         }
         for (const auto& [address, size] : guest_code_ranges_) {
-            if (winand_register_guest_image_function(memory_, address,
-                    static_cast<size_t>(size),
-                    &winand::guest::PrepareStaticGuestFunction,
-                    &winand::guest::DispatchStaticGuestCallback) != 0)
-                throw std::runtime_error(std::format(
-                    "Cannot register WUGE local ELF code range at {:#x} ({} bytes)",
-                    reinterpret_cast<std::uintptr_t>(address), size));
+            guest_functions.push_back({address, static_cast<size_t>(size),
+                &winand::guest::PrepareStaticGuestFunction,
+                &winand::guest::DispatchStaticGuestCallback});
         }
+        if (!guest_functions.empty() && winand_register_guest_image_functions(
+                memory_, guest_functions.data(), guest_functions.size()) != 0)
+            throw std::runtime_error(std::format(
+                "Cannot batch-register {} WUGE ELF code ranges",
+                guest_functions.size()));
         if (profile) {
             const auto done = ::GetTickCount64();
             std::fprintf(stderr, "[WinAnd ELF] %s: deps(inclusive)=%llu ms, map+reloc=%llu ms, "
@@ -1982,13 +1981,35 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                 snapshot.program_header_count >
                     (snapshot.allocation_size - snapshot.program_headers_offset) / 56)
                 throw std::runtime_error("Restored ELF program-header table is outside the image");
+            const auto unwind_read_started = std::chrono::steady_clock::now();
             const auto unwind_programs = ReadMappedUnwindPrograms(memory_,
                 snapshot.allocation_size, base + snapshot.program_headers_offset,
                 snapshot.program_header_count);
+            const auto unwind_read_elapsed = std::chrono::duration_cast<
+                std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                    unwind_read_started).count();
+            if (ProfileElfPhases()) {
+                std::fprintf(stderr,
+                    "[WinAnd ELF phases] %s: unwind-parse=%lld ms, FDEs=%zu\n",
+                    path_.c_str(), static_cast<long long>(unwind_read_elapsed),
+                    unwind_programs.size());
+                std::fflush(stderr);
+            }
+            const auto unwind_register_started = std::chrono::steady_clock::now();
             if (RegisterUnwindPrograms(memory_, unwind_programs) != 0) {
                 std::fprintf(stderr,
                     "[WinAnd ELF] restored static unwind metadata was unavailable for %s\n",
                     path_.c_str());
+                std::fflush(stderr);
+            }
+            if (ProfileElfPhases()) {
+                const auto elapsed = std::chrono::duration_cast<
+                    std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                        unwind_register_started).count();
+                std::fprintf(stderr,
+                    "[WinAnd ELF phases] %s: unwind-register=%lld ms, FDEs=%zu\n",
+                    path_.c_str(), static_cast<long long>(elapsed),
+                    unwind_programs.size());
                 std::fflush(stderr);
             }
             if (winand_register_phdrs(memory_, path_.c_str(),
@@ -2005,26 +2026,25 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                         reinterpret_cast<const void*>(address)) < 0)
                     throw std::runtime_error("Cannot register restored native ELF import");
             }
+            std::vector<winand_guest_image_function> guest_functions;
+            guest_functions.reserve(functions_.size() + guest_code_ranges_.size());
             for (const auto& symbol : functions_) {
                 if (!symbol.size) continue;
-                if (winand_register_guest_image_function(memory_, symbol.address,
-                        static_cast<size_t>(symbol.size),
-                        &winand::guest::PrepareStaticGuestFunction,
-                        &winand::guest::DispatchStaticGuestCallback) != 0)
-                    throw std::runtime_error(std::format(
-                        "Cannot register WUGE ELF callback function {} at {:#x} ({} bytes)",
-                        symbol.name, reinterpret_cast<std::uintptr_t>(symbol.address),
-                        symbol.size));
+                guest_functions.push_back({symbol.address,
+                    static_cast<size_t>(symbol.size),
+                    &winand::guest::PrepareStaticGuestFunction,
+                    &winand::guest::DispatchStaticGuestCallback});
             }
             for (const auto& [address, size] : guest_code_ranges_) {
-                if (winand_register_guest_image_function(memory_, address,
-                        static_cast<size_t>(size),
-                        &winand::guest::PrepareStaticGuestFunction,
-                        &winand::guest::DispatchStaticGuestCallback) != 0)
-                    throw std::runtime_error(std::format(
-                        "Cannot restore WUGE local ELF code range at {:#x} ({} bytes)",
-                        reinterpret_cast<std::uintptr_t>(address), size));
+                guest_functions.push_back({address, static_cast<size_t>(size),
+                    &winand::guest::PrepareStaticGuestFunction,
+                    &winand::guest::DispatchStaticGuestCallback});
             }
+            if (!guest_functions.empty() && winand_register_guest_image_functions(
+                    memory_, guest_functions.data(), guest_functions.size()) != 0)
+                throw std::runtime_error(std::format(
+                    "Cannot batch-register {} restored WUGE ELF code ranges",
+                    guest_functions.size()));
         }
         // Register trap PCs only once the code is executable and flushed, so
         // a faulting trap site can never dispatch into unbound fixups.
@@ -2081,9 +2101,24 @@ void Image::Initialize() {
         const auto pc = DescribeAddress(reinterpret_cast<void*>(fault.instruction), location)
             ? std::format("image+{:#x}", fault.instruction - base)
             : std::format("{:#x}", fault.instruction);
+        uintptr_t guest_pc = 0;
+        uint64_t source_object_id = 0;
+        uint64_t source_backing_offset = 0;
+        uint64_t source_generation = 0;
+        uintptr_t translated_offset = 0;
+        const bool has_guest_pc = winand_guest_shadow_location_for_pc(
+            fault.instruction, &guest_pc, &source_object_id,
+            &source_backing_offset, &source_generation, &translated_offset);
         throw std::runtime_error(std::format(
-            "ELF initializer in {} at image+{:#x} faulted ({:#010x}, PC {}, accessed {:#x})",
-            path_, entry - base, fault.code, pc, fault.accessed));
+            "ELF initializer in {} at image+{:#x} faulted ({:#010x}, PC {}, "
+            "guest PC {}, source object {}, backing offset {:#x}, generation {}, "
+            "translated offset {:#x}, accessed {:#x})",
+            path_, entry - base, fault.code, pc,
+            has_guest_pc ? std::format("{:#x}", guest_pc) : std::string("unmapped"),
+            has_guest_pc ? source_object_id : 0,
+            has_guest_pc ? source_backing_offset : 0,
+            has_guest_pc ? source_generation : 0,
+            has_guest_pc ? translated_offset : 0, fault.accessed));
     }
     if (profile) {
         std::fprintf(stderr, "[WinAnd ELF] %s: initializers(total)=%llu ms\n", path_.c_str(),

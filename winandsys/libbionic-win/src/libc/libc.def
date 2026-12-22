@@ -1,6 +1,7 @@
 EXPORTS
     __libc_init
     winand_register_guest_image_function
+    winand_register_guest_image_functions
     winand_prepare_guest_image_code
     winand_dispatch_guest_image_callback
     winand_register_guest_host_function

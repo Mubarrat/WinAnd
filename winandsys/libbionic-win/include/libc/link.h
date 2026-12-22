@@ -126,10 +126,19 @@ typedef int (BIONIC_CALL *winand_guest_image_callback_dispatcher)(
     const void* guest_entry, size_t code_size, void* argument);
 typedef int (BIONIC_CALL *winand_guest_image_code_preparer)(
     const void* guest_entry, size_t code_size);
+struct winand_guest_image_function {
+    const void* guest_entry;
+    size_t code_size;
+    winand_guest_image_code_preparer preparer;
+    winand_guest_image_callback_dispatcher dispatcher;
+};
 BIONIC_API int winand_register_guest_image_function(
     const void* image_base, const void* guest_entry, size_t code_size,
     winand_guest_image_code_preparer preparer,
     winand_guest_image_callback_dispatcher dispatcher);
+BIONIC_API int winand_register_guest_image_functions(
+    const void* image_base, const struct winand_guest_image_function* functions,
+    size_t count);
 BIONIC_API int winand_prepare_guest_image_code(const void* guest_entry);
 BIONIC_API int winand_dispatch_guest_image_callback(
     const void* image_owner, const void* guest_entry, void* argument);
