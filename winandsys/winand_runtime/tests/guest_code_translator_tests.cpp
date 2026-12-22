@@ -2566,6 +2566,52 @@ void static_elf_segment_thunk_uses_guest_thread_state() {
     require(::VirtualFree(guest, 0, MEM_RELEASE) != FALSE);
 }
 
+void static_guest_shadow_uses_reserved_bundle_arena() {
+	constexpr size_t arena_size = 64 * 1024 * 1024;
+	constexpr size_t image_offset = 32 * 1024 * 1024;
+	constexpr size_t page_size = 4096;
+	constexpr size_t code_size = 6;
+	auto* arena = static_cast<uint8_t*>(::VirtualAlloc(nullptr, arena_size,
+		MEM_RESERVE, PAGE_NOACCESS));
+	require(arena != nullptr);
+	auto* guest = static_cast<uint8_t*>(::VirtualAlloc(arena + image_offset,
+		page_size, MEM_COMMIT, PAGE_READWRITE));
+	require(guest == arena + image_offset);
+	const uint8_t code[]{0xb8, 42, 0, 0, 0, 0xc3};
+	std::memcpy(guest, code, sizeof(code));
+	DWORD previous = 0;
+	require(::VirtualProtect(guest, page_size, PAGE_EXECUTE_READ, &previous) != FALSE);
+
+	const winand_image_segment segment{
+		reinterpret_cast<uintptr_t>(guest),
+		reinterpret_cast<uintptr_t>(guest) + page_size, 0};
+	require(winand_register_image(arena, "wuge-reserved-arena-shadow-test",
+		&segment, 1) == 0);
+	require(winand_register_guest_image_code_range(arena, guest, code_size) == 0);
+	require(winand::guest::PrepareStaticGuestFunction(guest, code_size) == 0);
+
+	auto* const entry = winand_guest_jit_call_begin(guest);
+	require(entry != nullptr);
+	MEMORY_BASIC_INFORMATION shadow_region{};
+	require(::VirtualQuery(entry, &shadow_region, sizeof(shadow_region)) ==
+		sizeof(shadow_region));
+	require(shadow_region.AllocationBase == arena);
+	require(shadow_region.State == MEM_COMMIT);
+	require(reinterpret_cast<uintptr_t>(entry) != reinterpret_cast<uintptr_t>(guest));
+	const auto result = reinterpret_cast<int (BIONIC_CALL *)()>(entry)();
+	winand_guest_jit_call_end();
+	require(result == 42);
+
+	void* const shadow_entry = entry;
+	winand_unregister_image(arena);
+	MEMORY_BASIC_INFORMATION retired_shadow_region{};
+	require(::VirtualQuery(shadow_entry, &retired_shadow_region,
+		sizeof(retired_shadow_region)) == sizeof(retired_shadow_region));
+	require(retired_shadow_region.State == MEM_RESERVE);
+	require(retired_shadow_region.AllocationBase == arena);
+	require(::VirtualFree(arena, 0, MEM_RELEASE) != FALSE);
+}
+
 void static_image_code_ranges_scale_without_linear_registration_scans() {
     constexpr size_t image_size = 1024 * 1024;
     constexpr size_t range_count = 4096;
@@ -2702,6 +2748,7 @@ int main() {
         published_indirect_jump_transfers_lease_across_generations();
         static_guest_callback_uses_scoped_generation_dispatch();
         static_elf_segment_thunk_uses_guest_thread_state();
+		static_guest_shadow_uses_reserved_bundle_arena();
         static_image_code_ranges_scale_without_linear_registration_scans();
         decodes_jcc_and_dispatches_loop_family();
         local_short_branch_promotes_when_shadow_expansion_exceeds_rel8();

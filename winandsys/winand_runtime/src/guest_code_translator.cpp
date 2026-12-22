@@ -23,12 +23,22 @@
 namespace winand::guest {
 namespace {
 
-void* AllocateShadowNear(uintptr_t guest_address, size_t size,
-                         size_t allocation_granularity) noexcept {
+struct ShadowAllocation final {
+	void* address = nullptr;
+	bool decommit_on_release = false;
+};
+
+ShadowAllocation AllocateShadowNear(uintptr_t guest_address, size_t size,
+									 size_t allocation_granularity) noexcept {
     SYSTEM_INFO info{};
     ::GetSystemInfo(&info);
     const auto minimum = reinterpret_cast<uintptr_t>(info.lpMinimumApplicationAddress);
     const auto maximum = reinterpret_cast<uintptr_t>(info.lpMaximumApplicationAddress);
+	MEMORY_BASIC_INFORMATION source_region{};
+	if (::VirtualQuery(reinterpret_cast<const void*>(guest_address), &source_region,
+			sizeof(source_region)) != sizeof(source_region))
+		return {};
+	const auto source_allocation = source_region.AllocationBase;
     const uintptr_t lower = guest_address > static_cast<uintptr_t>(INT32_MAX)
         ? (std::max)(minimum, guest_address - static_cast<uintptr_t>(INT32_MAX))
         : minimum;
@@ -36,17 +46,20 @@ void* AllocateShadowNear(uintptr_t guest_address, size_t size,
         ? (std::min)(maximum, guest_address + static_cast<uintptr_t>(INT32_MAX))
         : maximum;
 
-    auto scan = [&](bool upward) -> void* {
+    auto scan = [&](bool upward) -> ShadowAllocation {
         uintptr_t cursor = guest_address & ~(static_cast<uintptr_t>(allocation_granularity) - 1);
         for (;;) {
             MEMORY_BASIC_INFORMATION region{};
             if (::VirtualQuery(reinterpret_cast<const void*>(cursor), &region,
                                sizeof(region)) != sizeof(region))
-                return nullptr;
+                return {};
             const uintptr_t region_begin = reinterpret_cast<uintptr_t>(region.BaseAddress);
-            if (region.RegionSize > UINTPTR_MAX - region_begin) return nullptr;
+            if (region.RegionSize > UINTPTR_MAX - region_begin) return {};
             const uintptr_t region_end = region_begin + region.RegionSize;
-            if (region.State == MEM_FREE && region_end >= size) {
+			const bool free_region = region.State == MEM_FREE;
+			const bool reusable_arena_region = region.State == MEM_RESERVE &&
+				region.AllocationBase == source_allocation;
+			if ((free_region || reusable_arena_region) && region_end >= size) {
                 uintptr_t candidate = 0;
                 if (upward) {
                     const uintptr_t start = (std::max)(region_begin, lower);
@@ -54,37 +67,41 @@ void* AllocateShadowNear(uintptr_t guest_address, size_t size,
                         candidate = (start + allocation_granularity - 1) &
                             ~(static_cast<uintptr_t>(allocation_granularity) - 1);
                     }
-                    if (candidate && candidate <= upper && candidate <= region_end &&
+					if (candidate && candidate <= upper && candidate <= region_end &&
                         size <= region_end - candidate) {
-                        if (void* result = ::VirtualAlloc(reinterpret_cast<void*>(candidate),
-                                size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
-                            return result;
+						const DWORD allocation_type = free_region
+							? MEM_RESERVE | MEM_COMMIT : MEM_COMMIT;
+						if (void* result = ::VirtualAlloc(reinterpret_cast<void*>(candidate),
+								size, allocation_type, PAGE_READWRITE))
+							return {result, reusable_arena_region};
                     }
                 } else {
                     const uintptr_t end = (std::min)(region_end, upper);
                     if (end >= size) {
                         candidate = (end - size) &
                             ~(static_cast<uintptr_t>(allocation_granularity) - 1);
-                        if (candidate >= lower && candidate >= region_begin) {
-                            if (void* result = ::VirtualAlloc(
-                                    reinterpret_cast<void*>(candidate), size,
-                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
-                                return result;
+						if (candidate >= lower && candidate >= region_begin) {
+							const DWORD allocation_type = free_region
+								? MEM_RESERVE | MEM_COMMIT : MEM_COMMIT;
+							if (void* result = ::VirtualAlloc(
+									reinterpret_cast<void*>(candidate), size,
+									allocation_type, PAGE_READWRITE))
+								return {result, reusable_arena_region};
                         }
                     }
                 }
             }
             if (upward) {
-                if (region_end <= cursor || region_end > upper) return nullptr;
+                if (region_end <= cursor || region_end > upper) return {};
                 cursor = region_end;
             } else {
-                if (region_begin >= cursor || region_begin <= lower) return nullptr;
+                if (region_begin >= cursor || region_begin <= lower) return {};
                 cursor = region_begin - 1;
             }
         }
     };
 
-    if (void* result = scan(true)) return result;
+	if (auto result = scan(true); result.address) return result;
     return scan(false);
 }
 
@@ -958,9 +975,10 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
         (shadow_capacity + page_size - 1) / page_size * page_size;
     SYSTEM_INFO allocation_info{};
     ::GetSystemInfo(&allocation_info);
-    void* shadow = AllocateShadowNear(reinterpret_cast<uintptr_t>(guest_entry),
+	const auto allocation = AllocateShadowNear(reinterpret_cast<uintptr_t>(guest_entry),
         allocation_size, allocation_info.dwAllocationGranularity);
-    if (!shadow) return reject("could not allocate a nearby shadow mapping");
+	void* shadow = allocation.address;
+	if (!shadow) return reject("could not allocate a nearby shadow mapping");
     size_t shadow_metadata_size = 0;
     auto release_shadow = [&] {
         if (shadow) {
@@ -968,7 +986,10 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
             // any later step fails, remove their pending owner metadata too.
             if (shadow_metadata_size)
                 winand_unregister_guest_shadow_range(shadow, shadow_metadata_size);
-            ::VirtualFree(shadow, 0, MEM_RELEASE);
+			if (allocation.decommit_on_release)
+				::VirtualFree(shadow, allocation_size, MEM_DECOMMIT);
+			else
+				::VirtualFree(shadow, 0, MEM_RELEASE);
             shadow = nullptr;
         }
     };

@@ -92,6 +92,7 @@ using PublishedCodeRanges = std::map<uint64_t, PublishedCodeRange>;
 struct ShadowCode {
     winand_guest_control_flow_dispatcher image_dispatcher = nullptr;
     void* address = nullptr;
+	bool decommit_on_release = false;
     size_t length = 0;
     size_t registered_length = 0;
     size_t source_instruction_length = 0;
@@ -515,7 +516,12 @@ ShadowCode::~ShadowCode() {
     retire_dynamic_control_flow_traps(control_flow_sites);
     if (address)
         winand_unregister_guest_shadow_range(address, registered_length);
-    if (address) VirtualFree(address, 0, MEM_RELEASE);
+	if (address) {
+		if (decommit_on_release)
+			VirtualFree(address, length, MEM_DECOMMIT);
+		else
+			VirtualFree(address, 0, MEM_RELEASE);
+	}
 }
 
 void commit_dynamic_syscall_traps(const DynamicTranslationContext& context,
@@ -1694,12 +1700,32 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
 
     MEMORY_BASIC_INFORMATION shadow_region{};
     if (::VirtualQuery(shadow_address, &shadow_region, sizeof(shadow_region)) !=
-            sizeof(shadow_region) || shadow_region.State != MEM_COMMIT ||
-        shadow_region.AllocationBase != shadow_address ||
-        shadow_region.Protect != PAGE_EXECUTE_READ ||
-        shadow_allocation_size > shadow_region.RegionSize ||
+			sizeof(shadow_region) || shadow_region.State != MEM_COMMIT ||
+		(shadow_region.AllocationBase != shadow_address &&
+			shadow_region.Type != MEM_PRIVATE) ||
         !currently_immutable_readable(guest_begin, source_size))
         return -1;
+	const auto shadow_allocation_base = shadow_region.AllocationBase;
+	const bool shadow_is_suballocation = shadow_allocation_base != shadow_address;
+	uintptr_t verified_shadow_end = shadow_begin;
+	if (shadow_allocation_size > UINTPTR_MAX - shadow_begin) return -1;
+	const uintptr_t shadow_end = shadow_begin + shadow_allocation_size;
+	while (verified_shadow_end < shadow_end) {
+		MEMORY_BASIC_INFORMATION region{};
+		if (::VirtualQuery(reinterpret_cast<const void*>(verified_shadow_end),
+				&region, sizeof(region)) != sizeof(region) ||
+			region.State != MEM_COMMIT ||
+			region.AllocationBase != shadow_allocation_base ||
+			region.Protect != PAGE_EXECUTE_READ ||
+			!region.RegionSize ||
+			region.RegionSize > UINTPTR_MAX -
+				reinterpret_cast<uintptr_t>(region.BaseAddress))
+			return -1;
+		const uintptr_t region_end = reinterpret_cast<uintptr_t>(region.BaseAddress) +
+			region.RegionSize;
+		if (region_end <= verified_shadow_end) return -1;
+		verified_shadow_end = (std::min)(region_end, shadow_end);
+	}
 
     try {
         std::vector<winand_guest_pc_map_entry> copied_pc_map(
@@ -1798,6 +1824,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
         auto shadow = std::make_shared<ShadowCode>();
         shadow->image_dispatcher = dispatcher;
         shadow->length = shadow_allocation_size;
+		shadow->decommit_on_release = shadow_is_suballocation;
         shadow->registered_length = translated_size;
         shadow->source_instruction_length = source_size;
         shadow->source_guest_begin = guest_begin;
