@@ -3,6 +3,7 @@
 #include <new>
 
 #include "export.h"
+#include "libc/guest_code_identity.h"
 
 // Itanium C++ ABI unwind entry points. WinAnd guests execute translated
 // x86-64 code; exception propagation across host frames is handled by the
@@ -149,8 +150,22 @@ extern "C" BIONIC_CALL void* bionic__Unwind_FindEnclosingFunction(void* pc) {
     return pc;
 }
 extern "C" BIONIC_CALL void* bionic__Unwind_Find_FDE(void* pc, void* bases) {
-    (void)bases;
-    return pc ? pc : nullptr;
+    struct DwarfEhBases {
+        void* text_base;
+        void* data_base;
+        void* function_base;
+    };
+    void* fde = nullptr;
+    void* function_base = nullptr;
+    if (winand_guest_jit_find_unwind_info(pc, &fde, &function_base) != 1)
+        return nullptr;
+    if (bases) {
+        auto* result = static_cast<DwarfEhBases*>(bases);
+        result->text_base = nullptr;
+        result->data_base = nullptr;
+        result->function_base = function_base;
+    }
+    return fde;
 }
 extern "C" BIONIC_CALL int bionic__Unwind_Backtrace(void* trace_fn, void* trace_arg) {
     (void)trace_fn; (void)trace_arg;

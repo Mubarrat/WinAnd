@@ -2,6 +2,8 @@
 
 #include "winand/guest_instruction_decoder.h"
 #include "winand/guest_segment_base_thunk.h"
+#include "elf_unwind_cfi.h"
+#include "libc/guest_code_identity.h"
 #include "libc/link.h"
 #include "libc/sys/mman.h"
 #include "libc/tls.h"
@@ -16,6 +18,10 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -1068,6 +1074,68 @@ int DispatchGuestControlFlow(uintptr_t guest_pc,
     return 0;
 }
 
+namespace {
+
+template<class TTranslated>
+std::optional<std::vector<char>> BuildStaticShadowUnwindFrame(
+        const void* guest_entry, size_t code_size, uintptr_t shadow_base,
+        const TTranslated& translated, size_t& fde_offset) {
+    winand_guest_unwind_program_info info{};
+    const int query = winand_guest_jit_copy_static_unwind_program(
+        guest_entry, &info, nullptr, 0, nullptr, 0);
+    if (query <= 0 || info.function_begin != reinterpret_cast<uintptr_t>(guest_entry) ||
+        info.function_end <= info.function_begin ||
+        info.function_end - info.function_begin > code_size ||
+        !info.code_alignment ||
+        info.cie_instruction_size > 1024 * 1024 ||
+        info.fde_instruction_size > 1024 * 1024)
+        return std::nullopt;
+
+    std::vector<char> cie(info.cie_instruction_size);
+    std::vector<char> fde(info.fde_instruction_size);
+    if (winand_guest_jit_copy_static_unwind_program(guest_entry, &info,
+            cie.data(), cie.size(), fde.data(), fde.size()) != 1)
+        return std::nullopt;
+
+    winand::elf::detail::EhFrameCfiProgram program{};
+    program.function_begin = info.function_begin;
+    program.function_end = info.function_end;
+    program.code_alignment = info.code_alignment;
+    program.data_alignment = info.data_alignment;
+    program.return_register = info.return_register;
+    program.cie_instructions = std::move(cie);
+    program.fde_instructions = std::move(fde);
+    program.has_personality_augmentation = info.has_personality_augmentation != 0;
+    program.has_lsda_encoding = info.has_lsda_encoding != 0;
+    program.has_fde_augmentation = info.has_fde_augmentation != 0;
+    program.has_signal_frame = info.has_signal_frame != 0;
+    program.has_legacy_eh_augmentation = info.has_legacy_eh_augmentation != 0;
+
+    std::vector<winand::elf::detail::EhFrameShadowPcMapping> mappings;
+    mappings.reserve(translated.pc_map.size());
+    for (const auto& entry : translated.pc_map) {
+        mappings.push_back({entry.shadow_offset, entry.shadow_length,
+            entry.guest_offset, entry.guest_length, entry.linear, entry.continuation});
+    }
+    size_t shadow_function_end = 0;
+    if (!winand::elf::detail::cfi_detail::MapGuestOffsetToShadow(mappings,
+            static_cast<size_t>(info.function_end - info.function_begin),
+            shadow_function_end) || !shadow_function_end)
+        return std::nullopt;
+    auto frame = winand::elf::detail::BuildShadowEhFrame(program, mappings,
+        shadow_base, shadow_function_end);
+    if (!frame || frame->size() < 12) return std::nullopt;
+    std::uint32_t cie_length = 0;
+    for (unsigned index = 0; index < 4; ++index)
+        cie_length |= static_cast<std::uint32_t>(
+            static_cast<unsigned char>((*frame)[index])) << (index * 8);
+    if (cie_length > frame->size() - 8) return std::nullopt;
+    fde_offset = 4 + cie_length;
+    return frame;
+}
+
+} // namespace
+
 int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
                                           size_t code_size) noexcept {
     const auto reject = [&](const char* reason) noexcept {
@@ -1200,6 +1268,25 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
                 site.shadow_offset, site.instruction_length,
                 static_cast<uint8_t>(site.kind)});
         }
+        size_t unwind_fde_offset = 0;
+        auto unwind_frame = BuildStaticShadowUnwindFrame(guest_entry, code_size,
+            reinterpret_cast<uintptr_t>(shadow), translated, unwind_fde_offset);
+        bool unwind_staged = false;
+        if (unwind_frame) {
+            if (winand_guest_jit_stage_unwind_info(guest_entry, unwind_frame->data(),
+                    unwind_frame->size(), unwind_fde_offset) != 0) {
+                release_shadow();
+                return reject("could not stage translated shadow unwind metadata");
+            }
+            unwind_staged = true;
+        }
+        struct PendingUnwindCleanup final {
+            const void* guest_entry;
+            bool active;
+            ~PendingUnwindCleanup() {
+                if (active) winand_guest_jit_cancel_staged_unwind_info(guest_entry);
+            }
+        } pending_unwind_cleanup{guest_entry, unwind_staged};
         const int publication = winand_guest_jit_publish_image_code_with_dispatcher_and_syscalls(
             guest_entry, code_size, shadow, allocation_size, translated_code_size,
             pc_map.data(), pc_map.size(), translated.instruction_entries.data(),

@@ -28,9 +28,63 @@ typedef int (*winand_guest_control_flow_dispatcher)(uintptr_t guest_pc,
     const uint8_t* original_instruction, size_t instruction_length,
     uint8_t control_flow_kind, void* host_context);
 
+typedef struct winand_guest_unwind_program {
+    uint64_t function_begin;
+    uint64_t function_end;
+    uint64_t code_alignment;
+    int64_t data_alignment;
+    uint64_t return_register;
+    const void* cie_instructions;
+    size_t cie_instruction_size;
+    const void* fde_instructions;
+    size_t fde_instruction_size;
+    uint8_t has_personality_augmentation;
+    uint8_t has_lsda_encoding;
+    uint8_t has_fde_augmentation;
+    uint8_t has_signal_frame;
+    uint8_t has_legacy_eh_augmentation;
+} winand_guest_unwind_program;
+
+typedef struct winand_guest_unwind_program_info {
+    uintptr_t function_begin;
+    uintptr_t function_end;
+    uint64_t code_alignment;
+    int64_t data_alignment;
+    uint64_t return_register;
+    size_t cie_instruction_size;
+    size_t fde_instruction_size;
+    uint8_t has_personality_augmentation;
+    uint8_t has_lsda_encoding;
+    uint8_t has_fde_augmentation;
+    uint8_t has_signal_frame;
+    uint8_t has_legacy_eh_augmentation;
+} winand_guest_unwind_program_info;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+
+// Register validated source FDE programs for an already registered image.
+// Instruction bytes are copied; the caller may release its input immediately.
+BIONIC_API int winand_register_image_unwind_programs(const void* image_base,
+    const winand_guest_unwind_program* programs, size_t count);
+// Two-call copy API: pass null instruction buffers to obtain required sizes,
+// then call again with buffers of those sizes. Returns 1 when an exact FDE is
+// available, 0 when no FDE covers the entry, and -1 on invalid arguments.
+BIONIC_API int winand_guest_jit_copy_static_unwind_program(const void* guest_entry,
+    winand_guest_unwind_program_info* info, void* cie_buffer, size_t cie_capacity,
+    void* fde_buffer, size_t fde_capacity);
+// Stage a synthetic .eh_frame record for the next publication of guest_entry.
+// The publisher validates and installs it in the same transaction as the shadow.
+// fde_offset identifies the FDE record (not the CIE) within frame_data.
+BIONIC_API int winand_guest_jit_stage_unwind_info(const void* guest_entry,
+    const void* frame_data, size_t frame_size, size_t fde_offset);
+BIONIC_API void winand_guest_jit_cancel_staged_unwind_info(const void* guest_entry);
+// Resolve a translated PC to its generation-owned FDE. The returned pointer
+// remains valid while the caller holds the corresponding guest execution lease.
+BIONIC_API int winand_guest_jit_find_unwind_info(const void* shadow_pc,
+    void** fde, void** function_base);
 
 // Returns the backing identity and code-range generation for a published,
 // executable range contained in one WinAnd-managed mapping. The complete

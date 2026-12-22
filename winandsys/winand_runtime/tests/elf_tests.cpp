@@ -2,6 +2,7 @@
 #include "guest_execution_admission_test_helpers.h"
 #include "elf_image.h"
 #include "elf_plt_ranges.h"
+#include "elf_unwind_cfi.h"
 #include "encoding.h"
 #include "package_file.h"
 #include "libc/fcntl.h"
@@ -9,6 +10,7 @@
 #include "libdl/dlfcn.h"
 #include "libc/android/dlext.h"
 #include "libc/link.h"
+#include "libc/guest_code_identity.h"
 #include "libc/tls.h"
 #include "libc/sys/ucontext.h"
 #include "guest_fs_patch.h"
@@ -632,6 +634,20 @@ static void check_guest_cpp_unwind(const wchar_t* fixture_path, const wchar_t* l
             throw std::runtime_error("Unexpected libc++ dependency");
     });
     const winand::PackageFile fixture_file(fixture_path);
+    const auto fixture_cfi = winand::elf::detail::ReadEhFrameCfiProgramsFromProgramHeaders(
+        fixture_file.bytes());
+    const bool has_simple_fde = std::ranges::any_of(fixture_cfi, [](const auto& program) {
+        return !program.has_personality_augmentation && !program.has_lsda_encoding &&
+            !program.has_fde_augmentation && !program.has_signal_frame &&
+            !program.has_legacy_eh_augmentation;
+    });
+    const bool has_exception_fde = std::ranges::any_of(fixture_cfi, [](const auto& program) {
+        return program.has_personality_augmentation || program.has_lsda_encoding ||
+            program.has_fde_augmentation || program.has_signal_frame ||
+            program.has_legacy_eh_augmentation;
+    });
+    if (!has_simple_fde || !has_exception_fde)
+        throw std::runtime_error("Unwind fixture did not expose both simple and exception FDEs");
     const winand::elf::Image fixture(fixture_file.bytes(), AdmitForTest(fixture_file.bytes()),
         [&](std::string_view name) -> void* {
         if (auto* symbol = libcxx.FindSymbol(name)) return symbol;
@@ -640,11 +656,30 @@ static void check_guest_cpp_unwind(const wchar_t* fixture_path, const wchar_t* l
         if (name != "libc++.so") throw std::runtime_error("Unexpected unwind fixture dependency");
     });
 
-    // Act
-    using Catch = int (BIONIC_CALL *)();
-    const auto run = reinterpret_cast<Catch>(fixture.FindFunction("fixture_catch_exception"));
+    // Act: first verify that a non-personality guest FDE is copied to the
+    // translated shadow and remains discoverable through the Itanium ABI.
     const winand::GuestFsScope tls;
     if (!tls.active()) throw std::runtime_error("Unable to initialize guest thread state");
+    const auto probe = fixture.FindFunction("fixture_unwind_probe");
+    auto* shadow = probe ? winand_guest_jit_call_begin(probe) : nullptr;
+    if (!shadow) throw std::runtime_error("Static guest unwind probe was not dispatched");
+    struct GuestCallEnd final { bool active = true; ~GuestCallEnd() { if (active) winand_guest_jit_call_end(); } } call_end;
+    void* fde = nullptr;
+    void* function_base = nullptr;
+    if (winand_guest_jit_find_unwind_info(shadow, &fde, &function_base) != 1 ||
+        !fde || function_base != shadow)
+        throw std::runtime_error("Translated guest FDE was not generation-owned");
+    struct DwarfEhBases { void* text_base; void* data_base; void* function_base; } bases{};
+    using FindFde = void* (BIONIC_CALL *)(void*, void*);
+    const auto find_fde = reinterpret_cast<FindFde>(resolve_bionic("_Unwind_Find_FDE"));
+    if (!find_fde || find_fde(shadow, &bases) != fde || bases.function_base != shadow)
+        throw std::runtime_error("Itanium _Unwind_Find_FDE did not resolve the shadow FDE");
+    winand_guest_jit_call_end();
+    call_end.active = false;
+
+    // Then retain the existing end-to-end guest C++ exception cleanup test.
+    using Catch = int (BIONIC_CALL *)();
+    const auto run = reinterpret_cast<Catch>(fixture.FindFunction("fixture_catch_exception"));
     const int result = run ? run() : -1;
 
     // Assert

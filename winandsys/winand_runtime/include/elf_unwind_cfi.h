@@ -22,6 +22,11 @@ struct EhFrameCfiProgram final {
 	std::uint64_t return_register = 0;
 	std::vector<char> cie_instructions;
 	std::vector<char> fde_instructions;
+	bool has_personality_augmentation = false;
+	bool has_lsda_encoding = false;
+	bool has_fde_augmentation = false;
+	bool has_signal_frame = false;
+	bool has_legacy_eh_augmentation = false;
 };
 
 struct EhFrameCfiOperation final {
@@ -158,7 +163,9 @@ inline bool ReadDetailedCie(std::span<const char> bytes,
 		std::size_t content, std::size_t end,
 		std::uint64_t section_address, unwind_detail::Cie& cie,
 		std::uint64_t& code_alignment, std::int64_t& data_alignment,
-		std::uint64_t& return_register, std::size_t& instructions) noexcept {
+		std::uint64_t& return_register, std::size_t& instructions,
+		bool& has_personality, bool& has_lsda, bool& has_signal_frame,
+		bool& has_legacy_eh) noexcept {
 	std::size_t offset = content;
 	if (offset >= end) return false;
 	const auto version = static_cast<unsigned char>(bytes[offset++]);
@@ -175,6 +182,7 @@ inline bool ReadDetailedCie(std::span<const char> bytes,
 		offset += 2;
 	}
 	if (augmentation == "eh") {
+		has_legacy_eh = true;
 		if (end - offset < 8) return false;
 		offset += 8;
 	}
@@ -200,12 +208,14 @@ inline bool ReadDetailedCie(std::span<const char> bytes,
 			case 'L':
 				if (offset >= augmentation_end) return false;
 				++offset;
+				has_lsda = true;
 				break;
 			case 'R':
 				if (offset >= augmentation_end) return false;
 				cie.fde_encoding = static_cast<std::uint8_t>(bytes[offset++]);
 				break;
 			case 'P': {
+				has_personality = true;
 				if (offset >= augmentation_end) return false;
 				const auto encoding = static_cast<std::uint8_t>(bytes[offset++]);
 				if (!unwind_detail::ReadEncoded(bytes.first(augmentation_end),
@@ -213,7 +223,7 @@ inline bool ReadDetailedCie(std::span<const char> bytes,
 					section_address)) return false;
 				break;
 			}
-			case 'S': break;
+			case 'S': has_signal_frame = true; break;
 			default: return false;
 			}
 		}
@@ -287,6 +297,10 @@ inline std::vector<EhFrameCfiProgram> ReadEhFrameCfiPrograms(
 		std::uint64_t return_register;
 		std::size_t instructions;
 		std::size_t end;
+		bool has_personality;
+		bool has_lsda;
+		bool has_signal_frame;
+		bool has_legacy_eh;
 	};
 	std::vector<EhFrameCfiProgram> result;
 	std::unordered_map<std::size_t, DetailedCie> cies;
@@ -312,7 +326,9 @@ inline std::vector<EhFrameCfiProgram> ReadEhFrameCfiPrograms(
 			DetailedCie detail{};
 			if (cfi_detail::ReadDetailedCie(bytes, offset, record_end,
 				section_address, detail.cie, detail.code_alignment,
-				detail.data_alignment, detail.return_register, detail.instructions)) {
+				detail.data_alignment, detail.return_register, detail.instructions,
+				detail.has_personality, detail.has_lsda, detail.has_signal_frame,
+				detail.has_legacy_eh)) {
 				detail.end = record_end;
 				cies.emplace(record_start, detail);
 			}
@@ -333,12 +349,14 @@ inline std::vector<EhFrameCfiProgram> ReadEhFrameCfiPrograms(
 			offset = record_end;
 			continue;
 		}
+		bool has_fde_augmentation = false;
 		if (cie.cie.has_augmentation_length) {
 			const auto length = ReadUleb(bytes.first(record_end), offset);
 			if (!length || *length > record_end - offset) {
 				offset = record_end;
 				continue;
 			}
+			has_fde_augmentation = *length != 0;
 			offset += static_cast<std::size_t>(*length);
 		}
 		const auto end = *initial + *range;
@@ -371,6 +389,11 @@ inline std::vector<EhFrameCfiProgram> ReadEhFrameCfiPrograms(
 			program.fde_instructions.assign(
 				bytes.begin() + static_cast<std::ptrdiff_t>(offset),
 				bytes.begin() + static_cast<std::ptrdiff_t>(record_end));
+			program.has_personality_augmentation = cie.has_personality;
+			program.has_lsda_encoding = cie.has_lsda;
+			program.has_fde_augmentation = has_fde_augmentation;
+			program.has_signal_frame = cie.has_signal_frame;
+			program.has_legacy_eh_augmentation = cie.has_legacy_eh;
 			result.push_back(std::move(program));
 		}
 		offset = record_end;
@@ -440,6 +463,99 @@ inline std::optional<std::vector<char>> RewriteEhFrameCfiForShadow(
 		for (unsigned index = 0; index < 8; ++index)
 			result.push_back(static_cast<char>(shadow_pc >> (index * 8)));
 	}
+	return result;
+}
+
+inline void AppendUleb(std::vector<char>& bytes, std::uint64_t value) {
+	while (value >= 0x80) {
+		bytes.push_back(static_cast<char>((value & 0x7f) | 0x80));
+		value >>= 7;
+	}
+	bytes.push_back(static_cast<char>(value));
+}
+
+inline void AppendSleb(std::vector<char>& bytes, std::int64_t value) {
+	bool more = true;
+	while (more) {
+		auto byte = static_cast<std::uint8_t>(value & 0x7f);
+		value >>= 7;
+		const bool sign = (byte & 0x40) != 0;
+		more = !((value == 0 && !sign) || (value == -1 && sign));
+		if (more) byte |= 0x80;
+		bytes.push_back(static_cast<char>(byte));
+	}
+}
+
+inline void AppendU64(std::vector<char>& bytes, std::uint64_t value) {
+	for (unsigned index = 0; index < 8; ++index)
+		bytes.push_back(static_cast<char>(value >> (index * 8)));
+}
+
+// Build an owned, self-contained .eh_frame record for a translated function.
+// The deliberately narrow profile uses absolute 64-bit FDE addresses and
+// refuses personality, LSDA, signal-frame, and legacy augmentation until
+// those records can be preserved without changing exception semantics.
+inline std::optional<std::vector<char>> BuildShadowEhFrame(
+		const EhFrameCfiProgram& program,
+		std::span<const EhFrameShadowPcMapping> mappings,
+		std::uint64_t shadow_base, std::uint64_t shadow_size) {
+	if (program.function_begin >= program.function_end || !program.code_alignment ||
+		!shadow_base || !shadow_size || shadow_base > UINT64_MAX - shadow_size ||
+		program.has_personality_augmentation || program.has_lsda_encoding ||
+		program.has_fde_augmentation || program.has_signal_frame ||
+		program.has_legacy_eh_augmentation) return std::nullopt;
+	std::size_t mapped_function_end = 0;
+	if (program.function_end - program.function_begin > SIZE_MAX ||
+		!cfi_detail::MapGuestOffsetToShadow(mappings,
+			static_cast<std::size_t>(program.function_end - program.function_begin),
+			mapped_function_end) || mapped_function_end != shadow_size)
+		return std::nullopt;
+	const auto rewritten = RewriteEhFrameCfiForShadow(program.fde_instructions,
+		program.function_begin, program.function_end, program.code_alignment,
+		mappings, shadow_base);
+	if (!rewritten) return std::nullopt;
+
+	std::vector<char> cie;
+	cie.reserve(program.cie_instructions.size() + 32);
+	cie.push_back('\3'); // CIE version 3: ULEB128 return-register encoding.
+	cie.insert(cie.end(), {'z', 'R', '\0'});
+	AppendUleb(cie, program.code_alignment);
+	AppendSleb(cie, program.data_alignment);
+	AppendUleb(cie, program.return_register);
+	AppendUleb(cie, 1); // augmentation data length
+	cie.push_back('\0'); // DW_EH_PE_absptr
+	cie.insert(cie.end(), program.cie_instructions.begin(),
+		program.cie_instructions.end());
+	if (cie.size() > UINT32_MAX - 4) return std::nullopt;
+
+	std::vector<char> result;
+	result.reserve(cie.size() + rewritten->size() + 48);
+	const auto cie_record_start = result.size();
+	result.insert(result.end(), 4, '\0'); // CIE length placeholder
+	result.insert(result.end(), 4, '\0'); // CIE identifier
+	result.insert(result.end(), cie.begin(), cie.end());
+	const auto cie_length = result.size() - cie_record_start - 4;
+	if (cie_length > UINT32_MAX) return std::nullopt;
+	for (unsigned index = 0; index < 4; ++index)
+		result[cie_record_start + index] = static_cast<char>(cie_length >> (index * 8));
+
+	const auto fde_record_start = result.size();
+	result.insert(result.end(), 4, '\0'); // FDE length
+	const auto cie_pointer_field = result.size();
+	if (cie_pointer_field < cie_record_start ||
+		cie_pointer_field - cie_record_start > UINT32_MAX) return std::nullopt;
+	const auto cie_delta = cie_pointer_field - cie_record_start;
+	for (unsigned index = 0; index < 4; ++index)
+		result.push_back(static_cast<char>(cie_delta >> (index * 8)));
+	AppendU64(result, shadow_base);
+	AppendU64(result, shadow_size);
+	AppendUleb(result, 0); // no FDE augmentation
+	result.insert(result.end(), rewritten->begin(), rewritten->end());
+	const auto fde_length = result.size() - fde_record_start - 4;
+	if (fde_length > UINT32_MAX) return std::nullopt;
+	for (unsigned index = 0; index < 4; ++index)
+		result[fde_record_start + index] = static_cast<char>(fde_length >> (index * 8));
+	result.insert(result.end(), 4, '\0'); // .eh_frame terminator
 	return result;
 }
 

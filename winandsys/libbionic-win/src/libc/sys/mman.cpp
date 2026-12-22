@@ -100,6 +100,9 @@ struct ShadowCode {
     uint64_t source_backing_begin = 0;
     std::vector<winand_guest_pc_map_entry> pc_map;
     std::vector<size_t> instruction_entries;
+    std::vector<char> unwind_frame;
+    size_t unwind_fde_offset = 0;
+    size_t unwind_length = 0;
     std::vector<uintptr_t> syscall_sites;
     std::vector<uintptr_t> control_flow_sites;
     std::vector<unsigned char> source_bytes;
@@ -202,6 +205,87 @@ bool map_backing_offset_to_shadow(const ShadowCode& shadow, uint64_t backing_off
 thread_local ActiveCodeExecution* active_guest_code_execution = nullptr;
 thread_local GuestCallExecution* active_guest_call_execution = nullptr;
 
+struct PendingShadowUnwindInfo {
+    uintptr_t guest_begin = 0;
+    std::vector<char> frame;
+    size_t fde_offset = 0;
+    bool active = false;
+};
+thread_local PendingShadowUnwindInfo pending_shadow_unwind_info;
+
+bool validate_shadow_unwind_frame(std::span<const char> frame, size_t fde_offset,
+        uintptr_t shadow_begin, size_t translated_size, size_t& unwind_length) noexcept {
+    unwind_length = 0;
+    if (!shadow_begin || !translated_size || frame.size() < 16 ||
+        frame.size() > 16 * 1024 * 1024 || fde_offset >= frame.size() ||
+        fde_offset > frame.size() - 25) return false;
+    const auto read_u32 = [&](size_t offset) -> uint32_t {
+        uint32_t value = 0;
+        for (unsigned index = 0; index < 4; ++index)
+            value |= uint32_t(static_cast<unsigned char>(frame[offset + index])) <<
+                (index * 8);
+        return value;
+    };
+    const auto fde_length = read_u32(fde_offset);
+    if (fde_length < 21 || fde_length > frame.size() - fde_offset - 4)
+        return false;
+    const auto cie_pointer_field = fde_offset + 4;
+    const auto cie_delta = read_u32(cie_pointer_field);
+    if (!cie_delta || cie_delta > cie_pointer_field) return false;
+    const auto cie_offset = cie_pointer_field - cie_delta;
+    if (cie_offset > frame.size() - 12 || read_u32(cie_offset) < 8 ||
+        read_u32(cie_offset) > frame.size() - cie_offset - 4 ||
+        read_u32(cie_offset + 4) != 0 ||
+        static_cast<unsigned char>(frame[cie_offset + 8]) != 3 ||
+        frame[cie_offset + 9] != 'z' || frame[cie_offset + 10] != 'R' ||
+        frame[cie_offset + 11] != '\0') return false;
+    const auto cie_end = cie_offset + 4 + read_u32(cie_offset);
+    if (cie_end != fde_offset || cie_end > frame.size()) return false;
+    const auto read_uleb = [&](size_t& cursor, size_t end, uint64_t& value) {
+        value = 0;
+        for (unsigned shift = 0; shift < 64; shift += 7) {
+            if (cursor >= end) return false;
+            const auto byte = static_cast<unsigned char>(frame[cursor++]);
+            if (shift == 63 && (byte & 0xfe)) return false;
+            value |= uint64_t(byte & 0x7f) << shift;
+            if (!(byte & 0x80)) return true;
+        }
+        return false;
+    };
+    const auto read_sleb = [&](size_t& cursor, size_t end) {
+        for (unsigned shift = 0; shift < 64; shift += 7) {
+            if (cursor >= end) return false;
+            const auto byte = static_cast<unsigned char>(frame[cursor++]);
+            if (shift == 63 && byte != 0 && byte != 0x7f) return false;
+            if (!(byte & 0x80)) return true;
+        }
+        return false;
+    };
+    size_t cie_cursor = cie_offset + 12;
+    uint64_t encoded_value = 0;
+    if (!read_uleb(cie_cursor, cie_end, encoded_value) || !encoded_value ||
+        !read_sleb(cie_cursor, cie_end) ||
+        !read_uleb(cie_cursor, cie_end, encoded_value) ||
+        !read_uleb(cie_cursor, cie_end, encoded_value) || encoded_value != 1 ||
+        cie_cursor >= cie_end || static_cast<unsigned char>(frame[cie_cursor++]) != 0)
+        return false;
+    const auto fde_end = fde_offset + 4 + fde_length;
+    if (fde_end != frame.size() - 4 || read_u32(fde_end) != 0) return false;
+    const auto read_u64 = [&](size_t offset) -> uint64_t {
+        uint64_t value = 0;
+        for (unsigned index = 0; index < 8; ++index)
+            value |= uint64_t(static_cast<unsigned char>(frame[offset + index])) <<
+                (index * 8);
+        return value;
+    };
+    if (read_u64(fde_offset + 8) != shadow_begin ||
+        !read_u64(fde_offset + 16) ||
+        read_u64(fde_offset + 16) > translated_size ||
+        static_cast<unsigned char>(frame[fde_offset + 24]) != 0) return false;
+    unwind_length = static_cast<size_t>(read_u64(fde_offset + 16));
+    return true;
+}
+
 class CodeExecutionGatePause {
 public:
     explicit CodeExecutionGatePause(std::shared_ptr<CodeExecutionGate> gate,
@@ -234,12 +318,28 @@ struct StaticImageCodeRange {
     std::vector<unsigned char> source_bytes;
 };
 
+struct StaticUnwindProgram {
+    uintptr_t begin = 0;
+    uintptr_t end = 0;
+    uint64_t code_alignment = 0;
+    int64_t data_alignment = 0;
+    uint64_t return_register = 0;
+    std::vector<char> cie_instructions;
+    std::vector<char> fde_instructions;
+    bool has_personality_augmentation = false;
+    bool has_lsda_encoding = false;
+    bool has_fde_augmentation = false;
+    bool has_signal_frame = false;
+    bool has_legacy_eh_augmentation = false;
+};
+
 struct StaticGuestImage {
     uintptr_t base;
     uint64_t object_id;
     uint64_t generation;
     std::vector<bionic::vfs::MappingRegion> regions;
     std::map<uintptr_t, StaticImageCodeRange> code_ranges;
+    std::map<uintptr_t, StaticUnwindProgram> unwind_programs;
 };
 
 struct StaticGuestCodeRangeRef {
@@ -269,6 +369,10 @@ struct DynamicControlFlowTrap {
 std::mutex dynamic_control_flow_traps_mutex;
 std::map<uintptr_t, DynamicControlFlowTrap> dynamic_control_flow_traps;
 std::atomic<winand_guest_control_flow_dispatcher> guest_control_flow_dispatcher{nullptr};
+// Must outlive published_code_ranges because ShadowCode destructors remove
+// their unwind index entries while the published registry is being destroyed.
+std::mutex published_unwind_ranges_mutex;
+std::map<uintptr_t, std::weak_ptr<ShadowCode>> published_unwind_ranges;
 std::map<uint64_t, PublishedCodeRanges> published_code_ranges;
 std::map<uint64_t, std::shared_ptr<CodeExecutionGate>> code_execution_gates;
 std::mutex sealed_write_pages_mutex;
@@ -519,6 +623,15 @@ void retire_dynamic_control_flow_traps(const std::vector<uintptr_t>& sites) {
 }
 
 ShadowCode::~ShadowCode() {
+    if (address) {
+        const std::lock_guard lock(published_unwind_ranges_mutex);
+        const auto found = published_unwind_ranges.find(
+            reinterpret_cast<uintptr_t>(address));
+        if (found != published_unwind_ranges.end()) {
+            const auto owner = found->second.lock();
+            if (!owner || owner.get() == this) published_unwind_ranges.erase(found);
+        }
+    }
     retire_dynamic_syscall_traps(syscall_sites);
     retire_dynamic_control_flow_traps(control_flow_sites);
     if (address)
@@ -1658,6 +1771,175 @@ void winand_unregister_image(const void* base) {
     loaded_images.erase(image);
 }
 
+extern "C" BIONIC_API int winand_register_image_unwind_programs(
+    const void* image_base, const winand_guest_unwind_program* programs,
+    size_t count) {
+    if (!image_base || (count && !programs) || count > 65536)
+        return -1;
+    try {
+        size_t total_instruction_bytes = 0;
+        std::map<uintptr_t, StaticUnwindProgram> staged;
+        for (size_t index = 0; index < count; ++index) {
+            const auto& source = programs[index];
+            if (!source.function_begin || source.function_begin >= source.function_end ||
+                !source.code_alignment ||
+                (source.cie_instruction_size && !source.cie_instructions) ||
+                (source.fde_instruction_size && !source.fde_instructions) ||
+                source.function_end > UINTPTR_MAX ||
+                source.cie_instruction_size > 1024 * 1024 ||
+                source.fde_instruction_size > 1024 * 1024 ||
+                source.cie_instruction_size > 64 * 1024 * 1024 - total_instruction_bytes ||
+                source.fde_instruction_size > 64 * 1024 * 1024 -
+                    total_instruction_bytes - source.cie_instruction_size ||
+                source.has_personality_augmentation > 1 ||
+                source.has_lsda_encoding > 1 || source.has_fde_augmentation > 1 ||
+                source.has_signal_frame > 1 || source.has_legacy_eh_augmentation > 1)
+                return -1;
+            StaticUnwindProgram program{};
+            program.begin = static_cast<uintptr_t>(source.function_begin);
+            program.end = static_cast<uintptr_t>(source.function_end);
+            program.code_alignment = source.code_alignment;
+            program.data_alignment = source.data_alignment;
+            program.return_register = source.return_register;
+                if (source.cie_instruction_size)
+                program.cie_instructions.assign(
+                    static_cast<const char*>(source.cie_instructions),
+                    static_cast<const char*>(source.cie_instructions) +
+                        source.cie_instruction_size);
+            program.fde_instructions.assign(
+                static_cast<const char*>(source.fde_instructions),
+                static_cast<const char*>(source.fde_instructions) +
+                    source.fde_instruction_size);
+            total_instruction_bytes += source.cie_instruction_size +
+                source.fde_instruction_size;
+            program.has_personality_augmentation = source.has_personality_augmentation != 0;
+            program.has_lsda_encoding = source.has_lsda_encoding != 0;
+            program.has_fde_augmentation = source.has_fde_augmentation != 0;
+            program.has_signal_frame = source.has_signal_frame != 0;
+            program.has_legacy_eh_augmentation = source.has_legacy_eh_augmentation != 0;
+            if (!staged.emplace(program.begin, std::move(program)).second)
+                return -1;
+        }
+        uintptr_t previous_end = 0;
+        bool first_program = true;
+        for (const auto& [begin, program] : staged) {
+            if (!first_program && begin < previous_end) return -1;
+            previous_end = program.end;
+            first_program = false;
+        }
+        std::lock_guard lock(mapping_mutex);
+        const auto image = loaded_images.find(image_base);
+        if (image == loaded_images.end()) return -1;
+        for (const auto& [_, program] : staged) {
+            if (program.end <= program.begin ||
+                !std::ranges::any_of(image->second.regions,
+                    [&](const auto& region) {
+                        return program.begin >= region.start &&
+                            program.end <= region.end;
+                    })) return -1;
+        }
+        image->second.unwind_programs = std::move(staged);
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" BIONIC_API int winand_guest_jit_copy_static_unwind_program(
+    const void* guest_entry, winand_guest_unwind_program_info* info,
+    void* cie_buffer, size_t cie_capacity, void* fde_buffer,
+    size_t fde_capacity) {
+    if (!guest_entry || !info || (cie_capacity && !cie_buffer) ||
+        (fde_capacity && !fde_buffer)) return -1;
+    *info = {};
+    const auto address = reinterpret_cast<uintptr_t>(guest_entry);
+    std::lock_guard lock(mapping_mutex);
+    for (const auto& [_, image] : loaded_images) {
+        auto found = image.unwind_programs.upper_bound(address);
+        if (found == image.unwind_programs.begin()) continue;
+        --found;
+        const auto& program = found->second;
+        if (address < program.begin || address >= program.end) continue;
+        info->function_begin = program.begin;
+        info->function_end = program.end;
+        info->code_alignment = program.code_alignment;
+        info->data_alignment = program.data_alignment;
+        info->return_register = program.return_register;
+        info->cie_instruction_size = program.cie_instructions.size();
+        info->fde_instruction_size = program.fde_instructions.size();
+        info->has_personality_augmentation = program.has_personality_augmentation;
+        info->has_lsda_encoding = program.has_lsda_encoding;
+        info->has_fde_augmentation = program.has_fde_augmentation;
+        info->has_signal_frame = program.has_signal_frame;
+        info->has_legacy_eh_augmentation = program.has_legacy_eh_augmentation;
+        if (!cie_buffer && !fde_buffer && !cie_capacity && !fde_capacity) return 1;
+        if (cie_capacity < program.cie_instructions.size() ||
+            fde_capacity < program.fde_instructions.size()) return -1;
+        if (!program.cie_instructions.empty())
+            std::memcpy(cie_buffer, program.cie_instructions.data(),
+                program.cie_instructions.size());
+        if (!program.fde_instructions.empty())
+            std::memcpy(fde_buffer, program.fde_instructions.data(),
+                program.fde_instructions.size());
+        return 1;
+    }
+    return 0;
+}
+
+extern "C" BIONIC_API int winand_guest_jit_stage_unwind_info(
+    const void* guest_entry, const void* frame_data, size_t frame_size,
+    size_t fde_offset) {
+    if (!guest_entry || !frame_data || frame_size < 16 ||
+        frame_size > 16 * 1024 * 1024 || fde_offset >= frame_size)
+        return -1;
+    if (pending_shadow_unwind_info.active) return -1;
+    try {
+        std::vector<char> staged(static_cast<const char*>(frame_data),
+            static_cast<const char*>(frame_data) + frame_size);
+        pending_shadow_unwind_info.guest_begin = reinterpret_cast<uintptr_t>(guest_entry);
+        pending_shadow_unwind_info.frame = std::move(staged);
+        pending_shadow_unwind_info.fde_offset = fde_offset;
+        pending_shadow_unwind_info.active = true;
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" BIONIC_API void winand_guest_jit_cancel_staged_unwind_info(
+    const void* guest_entry) {
+    if (!pending_shadow_unwind_info.active ||
+        pending_shadow_unwind_info.guest_begin != reinterpret_cast<uintptr_t>(guest_entry))
+        return;
+    pending_shadow_unwind_info = {};
+}
+
+extern "C" BIONIC_API int winand_guest_jit_find_unwind_info(
+    const void* shadow_pc, void** fde, void** function_base) {
+    if (fde) *fde = nullptr;
+    if (function_base) *function_base = nullptr;
+    if (!shadow_pc || !fde || !function_base) return -1;
+    const auto address = reinterpret_cast<uintptr_t>(shadow_pc);
+    std::shared_ptr<ShadowCode> owner;
+    {
+        std::lock_guard lock(published_unwind_ranges_mutex);
+        auto found = published_unwind_ranges.upper_bound(address);
+        if (found == published_unwind_ranges.begin()) return 0;
+        --found;
+        owner = found->second.lock();
+        if (!owner || !owner->address || owner->unwind_frame.empty() ||
+            address < reinterpret_cast<uintptr_t>(owner->address) ||
+            address - reinterpret_cast<uintptr_t>(owner->address) >= owner->unwind_length)
+            return 0;
+        if (owner->unwind_fde_offset >= owner->unwind_frame.size()) return -1;
+        *fde = owner->unwind_frame.data() + owner->unwind_fde_offset;
+        *function_base = owner->address;
+    }
+    // The active guest execution lease owns the same ShadowCode. Release the
+    // temporary strong reference only after dropping the registry mutex.
+    return 1;
+}
+
 extern "C" BIONIC_API int winand_guest_jit_publish_image_code(
     const void* guest_entry, size_t source_size, void* shadow_address,
     size_t shadow_allocation_size, size_t translated_size,
@@ -1840,6 +2122,17 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
             instruction_entries, instruction_entries + instruction_entry_count);
         shadow->source_bytes.resize(source_size);
         std::memcpy(shadow->source_bytes.data(), guest_entry, source_size);
+        if (pending_shadow_unwind_info.active) {
+            if (pending_shadow_unwind_info.guest_begin != guest_begin) return -1;
+            size_t unwind_length = 0;
+            if (!validate_shadow_unwind_frame(pending_shadow_unwind_info.frame,
+                    pending_shadow_unwind_info.fde_offset, shadow_begin, translated_size,
+                    unwind_length)) return -1;
+            shadow->unwind_frame = std::move(pending_shadow_unwind_info.frame);
+            shadow->unwind_fde_offset = pending_shadow_unwind_info.fde_offset;
+            shadow->unwind_length = unwind_length;
+            pending_shadow_unwind_info = {};
+        }
 
         std::lock_guard lock(mapping_mutex);
         const auto indexed_range = static_guest_code_ranges.find(guest_begin);
@@ -1880,6 +2173,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
         registered_syscall_sites.reserve(syscall_shadow_sites.size());
         bool shadow_range_registered = false;
         bool code_range_inserted = false;
+        bool unwind_range_registered = false;
         bool publication_committed = false;
         const auto rollback_publication = [&]() noexcept {
             if (publication_committed) return;
@@ -1892,6 +2186,15 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
                 const std::lock_guard trap_lock(dynamic_syscall_traps_mutex);
                 for (const auto site : registered_syscall_sites)
                     dynamic_syscall_traps.erase(site);
+            }
+            if (unwind_range_registered) {
+                const std::lock_guard unwind_lock(published_unwind_ranges_mutex);
+                const auto found = published_unwind_ranges.find(shadow_begin);
+                if (found != published_unwind_ranges.end()) {
+                    const auto owner = found->second.lock();
+                    if (!owner || owner.get() == shadow.get())
+                        published_unwind_ranges.erase(found);
+                }
             }
             if (code_range_inserted) {
                 erase_published_code_ranges_for_shadow(ranges, shadow);
@@ -1972,6 +2275,12 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
         if (!sites_registered) return -1;
         if (!winand_activate_guest_shadow_range(shadow_address, translated_size))
             return -1;
+        if (!shadow->unwind_frame.empty()) {
+            std::lock_guard unwind_lock(published_unwind_ranges_mutex);
+            if (!published_unwind_ranges.emplace(shadow_begin, shadow).second)
+                return -1;
+            unwind_range_registered = true;
+        }
         shadow->syscall_sites = std::move(syscall_shadow_sites);
         shadow->control_flow_sites = std::move(control_flow_shadow_sites);
         shadow->address = shadow_address;

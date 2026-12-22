@@ -23,3 +23,10 @@ extern "C" int fixture_catch_exception() {
     }
     return -1;
 }
+
+extern "C" __attribute__((visibility("default"), noinline)) int
+fixture_unwind_probe(int value) {
+    volatile int first = value + 3;
+    volatile int second = first * 7;
+    return second - 5;
+}
