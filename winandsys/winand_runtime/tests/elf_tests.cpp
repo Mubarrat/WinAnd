@@ -72,6 +72,30 @@ static winand::elf::GuestExecutionAdmission AdmitForTest(
     return winand::runtime::test::CreateVerifiedEmptyAdmission(bytes);
 }
 
+static void check_stripped_code_ranges(const std::filesystem::path& fixture_path) {
+    const winand::PackageFile fixture(fixture_path);
+    const auto execute = [](std::span<const char> bytes, std::string_view guest_path) {
+        winand::elf::Image image(bytes, AdmitForTest(bytes), {}, {}, guest_path);
+        using Entry = int (BIONIC_CALL *)(int);
+        auto* const entry = image.FindFunction("fixture_stripped_entry");
+        if (!entry)
+            throw std::runtime_error("Stripped ELF fixture lost its dynamic entrypoint");
+        const auto result = winand::guest::InvokeGuestCodeEntry(
+            reinterpret_cast<Entry>(entry), 13);
+        if (result != 42)
+            throw std::runtime_error(
+                "A hidden function without symbol metadata was not dispatched from its .eh_frame FDE");
+    };
+    execute(fixture.bytes(), "/system/lib64/libstripped-code-ranges.so");
+
+    // Repeat after removing the optional section-header table. The loader must
+    // discover .eh_frame through PT_GNU_EH_FRAME and PT_LOAD alone.
+    std::vector<char> sectionless(fixture.bytes().begin(), fixture.bytes().end());
+    std::fill(sectionless.begin() + 40, sectionless.begin() + 48, 0);
+    std::fill(sectionless.begin() + 58, sectionless.begin() + 64, 0);
+    execute(sectionless, "/system/lib64/libsectionless-code-ranges.so");
+}
+
 static void check_program_header_iteration(const winand::PackageFile& dependency) {
     // Arrange
     char path[] = "/apex/fixture/lib64/elf_dependency.so";
@@ -1574,6 +1598,17 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 6 && std::wstring_view(argv[1]) == L"--preparation")
         return RunPreparationTests(argv);
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--stripped-code-ranges") {
+        try {
+            if (!SetEnvironmentVariableW(L"WINAND_DISABLE_TEB_ANCHOR_FAST_PATH", L"1"))
+                throw std::runtime_error("Cannot force documented TLS API for stripped ELF test");
+            check_stripped_code_ranges(argv[2]);
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+        return 0;
+    }
     if (argc == 4 && std::wstring_view(argv[1]) == L"--bundle-round-trip") {
         try {
             if (!SetEnvironmentVariableW(L"WINAND_DISABLE_TEB_ANCHOR_FAST_PATH", L"1"))

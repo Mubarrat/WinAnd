@@ -1,5 +1,6 @@
 #include "elf_image.h"
 #include "elf_debug_mapping.h"
+#include "elf_unwind_ranges.h"
 #include "winand/guest_instruction_decoder.h"
 #include "winand/guest_instruction_translation.h"
 #include "winand/guest_segment_base_thunk.h"
@@ -228,7 +229,14 @@ std::vector<LocalGuestCodeRange> ReadLocalGuestCodeRanges(Bytes bytes) {
     const auto section_offset = Number(bytes, 40, 8);
     const auto section_entry_size = Number(bytes, 58, 2);
     std::uint64_t section_count = Number(bytes, 60, 2);
-    if (!section_offset || !section_entry_size) return {};
+    if (!section_offset || !section_entry_size) {
+        std::vector<LocalGuestCodeRange> result;
+        for (const auto& [begin, end] :
+                detail::ReadEhFrameFunctionRangesFromProgramHeaders(bytes)) {
+            if (begin < end) result.push_back({begin, end - begin});
+        }
+        return result;
+    }
     if (section_entry_size != 64 || section_offset > bytes.size() ||
         section_entry_size > bytes.size() - section_offset)
         throw std::runtime_error("Invalid ELF section table for WUGE code ranges");
@@ -375,6 +383,38 @@ std::vector<LocalGuestCodeRange> ReadLocalGuestCodeRanges(Bytes bytes) {
                 ranges.emplace_back(section.address, section.address + section.size);
         }
     }
+    // Symbol tables are commonly stripped from production AOSP and APK
+    // shared objects. Their .eh_frame FDEs still describe function extents,
+    // so use validated unwind ranges as an additional source of static guest
+    // entrypoints. The parser accepts only supported encodings and only FDEs
+    // fully contained in executable sections; malformed or indirect records
+    // never expand the executable admission surface.
+    std::vector<detail::ElfExecutableRange> executable_sections;
+    for (const auto& section : sections) {
+        if (!(section.flags & 4) || !section.size ||
+            section.address > UINT64_MAX - section.size)
+            continue;
+        executable_sections.push_back({section.address, section.address + section.size});
+    }
+    bool found_fde_ranges = false;
+    if (!section_names.empty()) {
+        for (const auto& section : sections) {
+            if (section.type != 1 || Text(section_names, section.name_offset) != ".eh_frame" ||
+                !section.size || section.offset > bytes.size() ||
+                section.size > bytes.size() - section.offset)
+                continue;
+            const auto fde_ranges = detail::ReadEhFrameFunctionRanges(
+                Slice(bytes, section.offset, section.size), section.address,
+                executable_sections);
+            found_fde_ranges = found_fde_ranges || !fde_ranges.empty();
+            ranges.insert(ranges.end(), fde_ranges.begin(), fde_ranges.end());
+        }
+    }
+    if (!found_fde_ranges) {
+        const auto fde_ranges = detail::ReadEhFrameFunctionRangesFromProgramHeaders(bytes);
+        ranges.insert(ranges.end(), fde_ranges.begin(), fde_ranges.end());
+    }
+
     std::ranges::sort(ranges);
     std::vector<LocalGuestCodeRange> result;
     for (const auto& range : ranges) {

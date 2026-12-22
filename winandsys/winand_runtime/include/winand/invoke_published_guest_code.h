@@ -1,6 +1,7 @@
 #pragma once
 
 #include "libc/guest_code_identity.h"
+#include "libc/guest_callback.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -96,7 +97,8 @@ private:
 // complete source range is registered with the WUGE image or publication
 // registry; it does not make an unregistered function pointer safe.
 template <typename Function, typename... Args>
-decltype(auto) InvokeGuestCodeEntry(Function function, Args&&... args) {
+auto InvokeGuestCodeEntry(Function function, Args&&... args)
+    -> std::invoke_result_t<Function, Args...> {
     static_assert(std::is_pointer_v<Function> &&
                   std::is_function_v<std::remove_pointer_t<Function>>,
                   "function must be a typed guest function pointer");
@@ -106,18 +108,26 @@ decltype(auto) InvokeGuestCodeEntry(Function function, Args&&... args) {
         throw std::invalid_argument("Guest function entry is null");
 
     const auto guest_address = reinterpret_cast<std::uintptr_t>(function);
-    auto* entry = winand_guest_jit_call_begin(
-        reinterpret_cast<const void*>(function));
-    if (!entry)
-        throw std::runtime_error(std::format(
-            "Guest function at {:#x} has no dispatchable code generation",
-            guest_address));
-
-    struct CallEnd final {
-        ~CallEnd() { winand_guest_jit_call_end(); }
-    } call_end;
-    return std::invoke(reinterpret_cast<Function>(entry),
-                       std::forward<Args>(args)...);
+    using Result = std::invoke_result_t<Function, Args...>;
+    if constexpr (std::is_void_v<Result>) {
+        if (!winand_invoke_guest_entry(function, std::forward<Args>(args)...))
+            throw std::runtime_error(std::format(
+                "Guest function at {:#x} has no dispatchable generation or raised a structured exception",
+                guest_address));
+    } else {
+        static_assert(std::is_trivially_destructible_v<Result> &&
+                      std::is_trivially_copyable_v<Result> &&
+                      std::is_default_constructible_v<Result> &&
+                      std::is_copy_assignable_v<Result>,
+            "Guest entry adapters require a default-constructible, trivially destructible result");
+        Result result{};
+        if (!winand_invoke_guest_entry(function, result,
+                std::forward<Args>(args)...))
+            throw std::runtime_error(std::format(
+                "Guest function at {:#x} has no dispatchable generation or raised a structured exception",
+                guest_address));
+        return result;
+    }
 }
 
 // Invoke a typed entry within the exact published range while its generation

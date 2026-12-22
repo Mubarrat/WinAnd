@@ -237,6 +237,11 @@ target_link_libraries(winand_elf PRIVATE libbionic-win bcrypt
     winand_guest_code_translator winand_guest_instruction_translation)
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
 
+add_executable(winand_elf_unwind_ranges_tests tests/elf_unwind_ranges_tests.cpp)
+winand_apply_defaults(winand_elf_unwind_ranges_tests)
+target_include_directories(winand_elf_unwind_ranges_tests PRIVATE include)
+add_test(NAME winand_runtime.elf_unwind_ranges COMMAND winand_elf_unwind_ranges_tests)
+
 add_executable(winand_elf_export_index_tests tests/elf_export_index_tests.cpp)
 winand_apply_defaults(winand_elf_export_index_tests)
 target_include_directories(winand_elf_export_index_tests PRIVATE include)
@@ -514,6 +519,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
     find_program(WINAND_ELF_TEST_LLD NAMES ld.lld HINTS "${compiler_dir}")
     if(WINAND_ELF_TEST_CLANG AND WINAND_ELF_TEST_LLD)
         set(elf_fixture "${CMAKE_CURRENT_BINARY_DIR}/elf_fixture.so")
+        set(elf_stripped_code_ranges_fixture
+            "${CMAKE_CURRENT_BINARY_DIR}/elf_stripped_code_ranges_fixture.so")
         set(elf_dependency "${CMAKE_CURRENT_BINARY_DIR}/elf_dependency.so")
         set(elf_process_fixture "${CMAKE_CURRENT_BINARY_DIR}/elf_process_fixture")
         set(guest_process_entry_fixture "${CMAKE_CURRENT_BINARY_DIR}/guest_process_entry_fixture")
@@ -532,6 +539,16 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
                 -o "${elf_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/elf_fixture.c" "${elf_dependency}"
             DEPENDS tests/elf_fixture.c "${elf_dependency}" VERBATIM)
         add_custom_target(winand_elf_fixture DEPENDS "${elf_fixture}")
+        add_custom_command(OUTPUT "${elf_stripped_code_ranges_fixture}"
+            COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
+                "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
+                -fasynchronous-unwind-tables -fPIC -fvisibility=hidden -nostdlib -shared
+                "-Wl,--hash-style=sysv,--eh-frame-hdr,--strip-all,-z,separate-code"
+                -o "${elf_stripped_code_ranges_fixture}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/elf_stripped_code_ranges_fixture.c"
+            DEPENDS tests/elf_stripped_code_ranges_fixture.c VERBATIM)
+        add_custom_target(winand_elf_stripped_code_ranges_fixture
+            DEPENDS "${elf_stripped_code_ranges_fixture}")
         add_custom_command(OUTPUT "${elf_process_fixture}"
             COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
                 "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
@@ -596,8 +613,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
         target_link_libraries(winand_elf_tests PRIVATE winand_elf winand_common
             winand_guest_code_translator winand_guest_instruction_translation
             libbionic-win bcrypt)
-        add_dependencies(winand_elf_tests winand_elf_fixture winand_elf_process_fixture)
+        add_dependencies(winand_elf_tests winand_elf_fixture winand_elf_process_fixture
+            winand_elf_stripped_code_ranges_fixture)
         add_test(NAME winand_runtime.elf_execution COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}" "${elf_process_fixture}")
+        add_test(NAME winand_runtime.elf_stripped_code_ranges
+            COMMAND winand_elf_tests --stripped-code-ranges
+                "${elf_stripped_code_ranges_fixture}")
         add_test(NAME winand_runtime.framework_bundle_round_trip
             COMMAND winand_elf_tests --bundle-round-trip "${elf_fixture}" "${elf_dependency}")
 

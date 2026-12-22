@@ -2638,7 +2638,7 @@ void static_image_code_ranges_scale_without_linear_registration_scans() {
 }
 
 void static_guest_callback_uses_scoped_generation_dispatch() {
-    constexpr size_t code_size = 26;
+    constexpr size_t code_size = 29;
     auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     require(guest != nullptr);
@@ -2650,7 +2650,9 @@ void static_guest_callback_uses_scoped_generation_dispatch() {
         0x89, 0x07,             // mov dword ptr [rdi], eax
         0xc3,                   // ret
         0xb8, 42, 0, 0, 0,      // callee: mov eax, 42
-        0xc3};                  // ret
+        0xc3,                   // ret
+        0x0f, 0x0b,             // faulting guest entry: UD2
+        0xc3};                  // unreachable ret
     const uint64_t target = reinterpret_cast<uintptr_t>(guest) + 12;
     std::memcpy(code.data() + 2, &target, sizeof(target));
     std::memcpy(guest, code.data(), code.size());
@@ -2706,6 +2708,25 @@ void static_guest_callback_uses_scoped_generation_dispatch() {
         missing_entry_rejected = true;
     }
     require(missing_entry_rejected);
+
+    // A guest SEH fault must release only leases created by the failing JNI
+    // entry. The already-active caller generation remains entered and leased.
+    auto* const root_shadow = winand_guest_jit_call_begin(guest);
+    require(root_shadow != nullptr);
+    const auto caller_depth = winand_guest_jit_call_depth();
+    require(caller_depth == 1);
+    using FaultingGuestCallback = void (BIONIC_CALL *)();
+    bool guest_fault_reported = false;
+    try {
+        winand::guest::InvokeGuestCodeEntry(
+            reinterpret_cast<FaultingGuestCallback>(guest + 26));
+    } catch (const std::runtime_error&) {
+        guest_fault_reported = true;
+    }
+    require(guest_fault_reported);
+    require(winand_guest_jit_call_depth() == caller_depth);
+    winand_guest_jit_call_end();
+    require(winand_guest_jit_call_depth() == 0);
 
     winand_unregister_image(guest);
     require(::VirtualFree(guest, 0, MEM_RELEASE) != FALSE);

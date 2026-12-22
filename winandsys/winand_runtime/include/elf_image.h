@@ -177,9 +177,10 @@ public:
             std::uint64_t size = 0;
         };
         std::vector<SymbolInfo> functions;
-        // Local executable entry ranges from the ELF symbol table. These do
-        // not enter the public symbol index, but do receive lazy WUGE
-        // preparation and generation-aware dispatch after bundle restore.
+        // Non-exported executable entry ranges discovered from ELF symbol or
+        // unwind metadata. These do not enter the public symbol index, but do
+        // receive lazy WUGE preparation and generation-aware dispatch after
+        // bundle restore.
         struct GuestCodeRange {
             std::uint64_t offset = 0;
             std::uint64_t size = 0;
