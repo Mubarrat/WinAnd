@@ -1285,12 +1285,12 @@ static void check_inline_syscall_execution(const winand::PackageFile& file) {
         throw std::runtime_error("Could not locate inline syscall fixture");
     const uint64_t site = reinterpret_cast<uintptr_t>(function) -
         reinterpret_cast<uintptr_t>(location.base) + 5;
-    const Image rewritten(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {}, Image::Initialization::immediate,
-        {}, {}, {&site, 1});
+    const Image rewritten(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {},
+        Image::Initialization::immediate, {}, {}, {&site, 1});
     const auto duplicate = reinterpret_cast<Dup>(rewritten.FindFunction("elf_inline_dup_fixture"));
-    if (!duplicate || duplicate(-1) != -9)
-        throw std::runtime_error("Inline syscall did not return Linux EBADF");
-    const auto fd = duplicate(1);
+    if (!duplicate || winand::guest::InvokeGuestCodeEntry(duplicate, -1) != -9)
+        throw std::runtime_error("Inline syscall did not return Linux EBADF through shadow dispatch");
+    const auto fd = winand::guest::InvokeGuestCodeEntry(duplicate, 1);
     if (fd < 3)
         throw std::runtime_error("Inline syscall did not duplicate the guest descriptor");
     const auto bionic = GetModuleHandleW(L"libbionic-win.dll");
@@ -1299,20 +1299,32 @@ static void check_inline_syscall_execution(const winand::PackageFile& file) {
     if (!close_guest || close_guest(static_cast<int>(fd)) != 0)
         throw std::runtime_error("Inline syscall did not use the guest descriptor table");
 
-    // The test fixture's naked function contains this exact instruction
-    // sequence. Change only the syscall opcode in a separate file image.
-    constexpr char sequence[] = {static_cast<char>(0xb8), 32, 0, 0, 0, 0x0f, 0x05, static_cast<char>(0xc3)};
-    std::vector<char> prepared(file.bytes().begin(), file.bytes().end());
-    auto found = std::search(prepared.begin(), prepared.end(), std::begin(sequence), std::end(sequence));
-    if (found == prepared.end() ||
-        std::search(found + 1, prepared.end(), std::begin(sequence), std::end(sequence)) != prepared.end())
-        throw std::runtime_error("Could not identify unique prepared syscall fixture bytes");
-    found[6] = 0x0b;
-    const Image ahead_of_time(prepared, AdmitForTest(prepared), {}, {}, {}, {}, Image::Initialization::immediate,
-        {}, {}, {&site, 1}, {}, Image::SyscallEncoding::prepared);
-    const auto prepared_duplicate = reinterpret_cast<Dup>(ahead_of_time.FindFunction("elf_inline_dup_fixture"));
-    if (!prepared_duplicate || prepared_duplicate(-1) != -9)
-        throw std::runtime_error("Prepared syscall did not dispatch to the Linux syscall handler");
+    // The admitted ELF mapping remains the original source. SYSCALL becomes
+    // UD2 only in the immutable shadow emitted by the shared translator.
+    auto prepared_source = std::vector<char>(file.bytes().begin(), file.bytes().end());
+    constexpr char inline_sequence[] = {
+        static_cast<char>(0xb8), 32, 0, 0, 0, 0x0f, 0x05, static_cast<char>(0xc3)};
+    const auto prepared_site = std::search(prepared_source.begin(), prepared_source.end(),
+        std::begin(inline_sequence), std::end(inline_sequence));
+    if (prepared_site == prepared_source.end())
+        throw std::runtime_error("Could not locate inline syscall bytes for prepared-image rejection");
+    prepared_site[6] = 0x0b;
+    bool prepared_source_rejected = false;
+    try {
+        const Image invalid(prepared_source, AdmitForTest(prepared_source), {}, {}, {}, {},
+            Image::Initialization::immediate, {}, {}, {&site, 1}, {},
+            Image::SyscallEncoding::prepared);
+    } catch (const std::runtime_error& error) {
+        prepared_source_rejected = std::string_view(error.what()).find(
+            "Prepared syscall-mutated ELF images are not executable sources") != std::string_view::npos;
+    }
+    if (!prepared_source_rejected)
+        throw std::runtime_error("ELF loader accepted a syscall-mutated prepared source image");
+
+    const auto* const mapped_syscall =
+        static_cast<const unsigned char*>(rewritten.MappingBase()) + site;
+    if (mapped_syscall[0] != 0x0f || mapped_syscall[1] != 0x05)
+        throw std::runtime_error("ELF loading modified authoritative inline syscall bytes");
 
     const auto fused_function = original.FindFunction("elf_fused_getpid_fixture");
     Image::AddressInfo fused_location{};
@@ -1322,57 +1334,56 @@ static void check_inline_syscall_execution(const winand::PackageFile& file) {
         reinterpret_cast<uintptr_t>(fused_location.base);
     constexpr char fused_sequence[] = {static_cast<char>(0xb8), 39, 0, 0, 0, 0x0f, 0x05,
                                        static_cast<char>(0xc3)};
-    std::vector<char> fused_prepared(file.bytes().begin(), file.bytes().end());
-    auto fused_bytes = std::search(fused_prepared.begin(), fused_prepared.end(),
-                                   std::begin(fused_sequence), std::end(fused_sequence));
-    if (fused_bytes == fused_prepared.end() ||
-        std::search(fused_bytes + 1, fused_prepared.end(), std::begin(fused_sequence),
-                    std::end(fused_sequence)) != fused_prepared.end())
-        throw std::runtime_error("Could not identify unique fused syscall fixture bytes");
-    fused_bytes[6] = 0x0b;
     const Image::FusedSyscallSite fused_record{fused_site, 39};
-    const auto load_fused = [&](bool direct) {
-        return Image(fused_prepared, AdmitForTest(fused_prepared), {}, {}, {}, {}, Image::Initialization::immediate,
-                     {}, {}, {}, {}, Image::SyscallEncoding::prepared, {}, {&fused_record, 1},
-                     direct);
-    };
-    const auto direct = load_fused(true);
-    const auto getpid_direct = reinterpret_cast<long (BIONIC_CALL *)(void)>(
-        direct.FindFunction("elf_fused_getpid_fixture"));
-    const long direct_pid = getpid_direct ? getpid_direct() : -1;
-    if (direct_pid != static_cast<long>(GetCurrentProcessId()))
-        throw std::runtime_error("Fused syscall direct bridge did not dispatch getpid");
-    const auto fallback = load_fused(false);
-    const auto getpid_fallback = reinterpret_cast<long (BIONIC_CALL *)(void)>(
-        fallback.FindFunction("elf_fused_getpid_fixture"));
-    const long fallback_pid = getpid_fallback ? getpid_fallback() : -1;
-    if (fallback_pid != static_cast<long>(GetCurrentProcessId()))
-        throw std::runtime_error("Fused syscall fallback did not dispatch getpid");
-    const auto reject_sites = [&](std::span<const char> image, std::span<const uint64_t> sites) {
+    const Image fused_image(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {},
+        Image::Initialization::immediate, {}, {}, {}, {},
+        Image::SyscallEncoding::original, {}, {&fused_record, 1}, false);
+    const auto getpid = reinterpret_cast<long (BIONIC_CALL *)(void)>(
+        fused_image.FindFunction("elf_fused_getpid_fixture"));
+    const long guest_pid = getpid ? winand::guest::InvokeGuestCodeEntry(getpid) : -1;
+    if (guest_pid != static_cast<long>(GetCurrentProcessId()))
+        throw std::runtime_error("Fused syscall did not dispatch through its immutable shadow");
+    const auto* const mapped_fused =
+        static_cast<const unsigned char*>(fused_image.MappingBase()) + fused_site;
+    if (std::memcmp(mapped_fused, fused_sequence, sizeof(fused_sequence) - 1) != 0)
+        throw std::runtime_error("ELF loading rewrote the fused syscall source sequence");
+
+    bool direct_rejected = false;
+    try {
+        const Image invalid(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {},
+            Image::Initialization::immediate, {}, {}, {}, {},
+            Image::SyscallEncoding::original, {}, {&fused_record, 1}, true);
+    } catch (const std::runtime_error& error) {
+        direct_rejected = std::string_view(error.what()).find(
+            "Direct fused-syscall source rewriting is disabled") != std::string_view::npos;
+    }
+    if (!direct_rejected)
+        throw std::runtime_error("ELF loader still accepted direct fused-syscall source rewriting");
+
+    const auto reject_sites = [&](std::span<const uint64_t> sites) {
         try {
-            const Image invalid(image, AdmitForTest(image), {}, {}, {}, {}, Image::Initialization::immediate,
-                {}, {}, sites, {}, Image::SyscallEncoding::prepared);
+            const Image invalid(file.bytes(), AdmitForTest(file.bytes()), {}, {}, {}, {},
+                Image::Initialization::immediate, {}, {}, sites);
         } catch (const std::runtime_error& error) {
             if (std::string_view(error.what()) == "Invalid inline guest syscall site") return;
             throw;
         }
-        throw std::runtime_error("Prepared syscall mode accepted invalid sites");
+        throw std::runtime_error("ELF loader accepted invalid inline syscall-site metadata");
     };
-    reject_sites(file.bytes(), {&site, 1});
     const uint64_t duplicate_sites[] = {site, site};
-    reject_sites(prepared, duplicate_sites);
+    reject_sites(duplicate_sites);
     const uint64_t overlapping_sites[] = {site, site + 1};
-    reject_sites(prepared, overlapping_sites);
+    reject_sites(overlapping_sites);
     const uint64_t reversed_sites[] = {site, site - 1};
-    reject_sites(prepared, reversed_sites);
+    reject_sites(reversed_sites);
     const uint64_t outside = UINT64_MAX;
-    reject_sites(prepared, {&outside, 1});
+    reject_sites({&outside, 1});
     const uint64_t shifted = site + 1;
-    reject_sites(prepared, {&shifted, 1});
+    reject_sites({&shifted, 1});
 
-    // A rejected plan must not leave stale trap registrations behind.
-    if (prepared_duplicate(-1) != -9)
-        throw std::runtime_error("Rejecting a prepared syscall plan broke an existing image");
+    // Rejected metadata must not invalidate an already published shadow.
+    if (winand::guest::InvokeGuestCodeEntry(duplicate, -1) != -9)
+        throw std::runtime_error("Rejecting syscall-site metadata broke an existing shadow generation");
 }
 
 static void check_prepared_tls_without_api_lookup_rejected(const winand::PackageFile& file) {

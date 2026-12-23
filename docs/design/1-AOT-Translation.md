@@ -505,13 +505,18 @@ winand_native_prep.exe fips-plan <libcrypto.so> [--layout <layout.bin>]
 ~~~
 
 The original module must pass its embedded expected HMAC before
-`.winand-fips.bin` is published. Version 2 (`WAFIPS02`) binds the source ELF
-hash, exact linker symbol addresses, original HMAC, translated HMAC for the
-AOT FS and legacy WRFSBASE paths. Both translated hashes project only verified
-syscall and TLS instruction changes. No source file is modified. Runtime
-selects the expected hash for the supported guest-state-thunk path,
-validates the original and translated HMAC with Windows CNG, and updates only
-the digest field in a private executable copy.
+`.winand-fips.bin` is published. Version 3 (`WAFIPS03`) binds the source ELF
+hash, exact linker symbol addresses, original HMAC, and translated HMAC for
+the AOT FS and legacy WRFSBASE paths. The translated integrity reference
+projects the verified syscall sidecar's UD2 gateways and validated TLS
+instruction changes; it no longer includes the runtime-only direct CALL patch
+for fused syscalls. The mapped ELF remains the original source image, while
+static WUGE translation emits syscall gateways in immutable shadows. Runtime
+validates the original and translated HMAC with Windows CNG and updates only
+the digest field in a private source-image copy. WAFIPS02 plans used the old
+CALL-patched fused-syscall projection and must be regenerated with
+`fips-plan`; WAFIPS01 remains readable for legacy plans that used the trap
+path.
 
 Unstripped ELF symbols can be read directly. For stripped libraries, pass
 `--layout <layout.bin>` or set `WINAND_FIPS_LAYOUT_DIR` to a directory

@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "winand/guest_syscall_fast_path.h"
 
 namespace winand::elf {
 
@@ -55,34 +54,6 @@ inline FipsRange FipsFileRange(std::span<const char> image, uint64_t address,
     }
     if (!result) throw std::runtime_error("BoringCrypto integrity range is not file-backed");
     return *result;
-}
-
-// Build the exact fused-syscall bytes the ELF loader installs. Staging uses
-// this projection when it records the transformed HMAC, and runtime uses the
-// same validation and patch builder before selecting that HMAC.
-template<class Sites>
-std::vector<char> ProjectFusedSyscallCalls(std::span<const char> original,
-    std::span<const char> executable, const Sites& sites, uint64_t syscall_area) {
-    if (original.size() != executable.size())
-        throw std::runtime_error("Invalid fused guest syscall image size");
-    std::vector<char> projected(executable.begin(), executable.end());
-    for (size_t i = 0; i < sites.size(); ++i) {
-        const auto address = sites[i].address;
-        const auto number = sites[i].number;
-        if (i > (UINT64_MAX - syscall_area) / 16)
-            throw std::runtime_error("Guest syscall stub area overflows ELF");
-        const auto range = FipsFileRange(original, address, 7, true);
-        const auto* source = reinterpret_cast<const unsigned char*>(original.data() + range.offset);
-        const auto* prepared = reinterpret_cast<const unsigned char*>(executable.data() + range.offset);
-        uint32_t encoded_number{};
-        std::memcpy(&encoded_number, source + 1, sizeof(encoded_number));
-        if (source[0] != 0xb8 || encoded_number != number || source[5] != 0x0f || source[6] != 0x05 ||
-            std::memcmp(source, prepared, 5) || prepared[5] != 0x0f || prepared[6] != 0x0b)
-            throw std::runtime_error("Fused guest syscall bytes do not match the validated plan");
-        const auto patch = BuildGuestSyscallCallPatch(address, syscall_area + i * 16);
-        std::memcpy(projected.data() + range.offset, patch.data(), patch.size());
-    }
-    return projected;
 }
 
 inline bool FipsOverlap(FipsRange a, FipsRange b) {

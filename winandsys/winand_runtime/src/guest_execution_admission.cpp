@@ -37,12 +37,14 @@ winand::elf::GuestExecutionAdmission GuestExecutionAdmissionFactory::Create(
         throw std::runtime_error("Guest execution admission plans do not share the original ELF identity");
     }
     if (!fips_translation_verified) {
-        const auto& expected_executable = translated_syscall_image
-            ? *translated_syscall_image : original;
-        if (executable.size() != expected_executable.size() ||
-            !std::equal(executable.begin(), executable.end(), expected_executable.begin())) {
+        const bool is_original = executable.size() == original.size() &&
+            std::equal(executable.begin(), executable.end(), original.begin());
+        const bool is_verified_translation = translated_syscall_image &&
+            executable.size() == translated_syscall_image->size() &&
+            std::equal(executable.begin(), executable.end(), translated_syscall_image->begin());
+        if (!is_original && !is_verified_translation) {
             throw std::runtime_error(
-                "Mapped ELF bytes are not the source image or its verified syscall translation");
+                "Mapped ELF bytes are neither the admitted source nor its verified syscall artifact");
         }
     }
 

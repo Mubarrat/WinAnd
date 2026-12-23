@@ -8,7 +8,6 @@
 #include "winand/guest_instruction_translation.h"
 #include "winand/guest_segment_base_thunk.h"
 #include "winand/guest_code_translator.h"
-#include "winand/guest_syscall_fast_path.h"
 #include "winand/guest_syscall_instruction.h"
 #include "libc/tls.h"
 #include "libc/guest_code_identity.h"
@@ -909,14 +908,11 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
     // GuestThreadState thunks are emitted into the WUGE shadow during lazy
     // publication, where their continuation can target the shadow generation.
     const std::uint64_t tls_thunk_count = 0;
-    if (fused_syscalls.size() > (limit - end - tls_thunk_count * thunk_stride) / 16)
-        throw std::runtime_error("Too many fused guest syscall sites");
-    constexpr size_t syscall_bridge_capacity = 256;
-    const auto syscall_thunk_bytes = fused_syscalls.empty() ? 0 :
-        fused_syscalls.size() * 16 + syscall_bridge_capacity;
-    if (syscall_thunk_bytes > limit - end - tls_thunk_count * thunk_stride)
-        throw std::runtime_error("Too many fused guest syscall sites");
-    const auto allocation_size = end + RoundUp(tls_thunk_count * thunk_stride + syscall_thunk_bytes, page);
+    // Guest syscall instructions are translated into generation-owned UD2
+    // gateways by the shared static-code translator. The ELF mapping remains
+    // byte-identical to its admitted executable; no per-image syscall stubs
+    // are appended to the mapping.
+    const auto allocation_size = end + RoundUp(tls_thunk_count * thunk_stride, page);
     // A preferred base is used by snapshot capture/restore: the caller has
     // reserved the canonical arena, so commit exactly there. Any other
     // result would bake wrong absolute pointers into the snapshot.
@@ -1427,151 +1423,40 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
                 end + gs_sites.size() * thunk_stride);
         }
 
-        if (!syscall_sites.empty() || (!syscall_direct && !fused_syscalls.empty())) {
-            static const GuestSyscallHandler handler;
-            if (!handler.registration) throw std::runtime_error("Cannot install guest syscall handler");
-        }
-        syscall_traps_.reserve(syscall_sites.size() + (syscall_direct ? 0 : fused_syscalls.size()));
-        const bool prepared = syscall_encoding == SyscallEncoding::prepared;
-        const unsigned char instruction[] = {0x0f, static_cast<unsigned char>(prepared ? 0x0b : 0x05)};
+        if (syscall_encoding != SyscallEncoding::original)
+            throw std::runtime_error(
+                "Prepared syscall-mutated ELF images are not executable sources; load the admitted original ELF");
+        if (syscall_direct && !fused_syscalls.empty())
+            throw std::runtime_error(
+                "Direct fused-syscall source rewriting is disabled; use generation-owned WUGE dispatch");
         uint64_t previous_site_end = 0;
-        const auto register_trap = [&](uintptr_t pc) {
-            const std::lock_guard lock(syscall_traps_mutex);
-            if (!syscall_traps.insert(pc).second)
-                throw std::runtime_error("Duplicate guest syscall trap address");
-            syscall_traps_.push_back(pc);
-        };
         for (const auto address : syscall_sites) {
+            constexpr unsigned char instruction[] = {0x0f, 0x05};
             if (address < previous_site_end || !segment_at(address, sizeof(instruction), 1) ||
                 std::memcmp(base + address, instruction, sizeof(instruction)) != 0)
                 throw std::runtime_error("Invalid inline guest syscall site");
-            const auto original = file.At(address, sizeof(instruction));
+            const auto source = file.At(address, sizeof(instruction));
             const auto decoded = winand::guest::DecodeGuestInstruction(
-                {reinterpret_cast<const uint8_t*>(original.data()), original.size()}, address);
-            if (decoded.length != sizeof(instruction) ||
-                (prepared ? !decoded.is_ud2 : !decoded.is_syscall))
+                {reinterpret_cast<const uint8_t*>(source.data()), source.size()}, address);
+            if (decoded.length != sizeof(instruction) || !decoded.is_syscall)
                 throw std::runtime_error("Invalid decoded ELF guest syscall site");
-            auto* site = reinterpret_cast<unsigned char*>(base + address);
-            // Prepared images already contain UD2. Register the trap without
-            // modifying their instruction bytes.
-            if (!prepared) {
-                const auto source_bytes = std::span<const uint8_t>(
-                    reinterpret_cast<const uint8_t*>(original.data()),
-                    original.size());
-                const auto destination_bytes = std::span<uint8_t>(
-                    reinterpret_cast<uint8_t*>(site), sizeof(instruction));
-                if (!winand::guest::EmitGuestSyscallGatewayTrap(
-                        source_bytes, destination_bytes))
-                    throw std::runtime_error("Cannot emit guest syscall gateway trap");
-            }
-            if (capture) capture->trap_sites.push_back(address);
-            register_trap(reinterpret_cast<uintptr_t>(site));
+            // The original SYSCALL bytes remain authoritative here. The
+            // shared static translator emits the UD2 gateway in its immutable
+            // shadow and registers it with that shadow's generation.
             previous_site_end = address + sizeof(instruction);
         }
-        if (!fused_syscalls.empty()) {
-            const auto syscall_area = end + tls_thunk_count * thunk_stride;
-            if (syscall_direct) {
-                const auto bridge_address = syscall_area + fused_syscalls.size() * 16;
-                auto* bridge = reinterpret_cast<unsigned char*>(base + bridge_address);
-                std::vector<unsigned char> code{0x9c}; // pushfq
-                for (const unsigned char op : {0x50, 0x51, 0x52, 0x53, 0x55, 0x56, 0x57})
-                    code.push_back(op); // rax, rcx, rdx, rbx, rbp, rsi, rdi
-                for (const unsigned char op : {0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57}) {
-                    code.push_back(0x41);
-                    code.push_back(op); // r8 through r15
-                }
-                code.insert(code.end(), {0x49, 0x89, 0xe4, // r12 = saved frame
-                                         0x48, 0x83, 0xe4, 0xf0, // align the host stack
-                                         0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00, // shadow space plus XMM save area
-                                         0x49, 0x89, 0xe5}); // r13 = aligned save area
-                for (unsigned reg = 0; reg < 6; ++reg) {
-                    const unsigned char modrm = static_cast<unsigned char>(0x44 + (reg << 3));
-                    code.insert(code.end(), {0xf3, 0x0f, 0x7f, modrm, 0x24,
-                                             static_cast<unsigned char>(0x20 + 16 * reg)});
-                }
-                code.insert(code.end(), {0x4c, 0x89, 0xe1, // rcx = saved frame
-                                         0x48, 0xb8}); // mov rax, dispatcher
-                if (capture)
-                    capture->fixups.push_back({bridge_address + code.size(),
-                                               SnapshotFixupKind::kDispatcher, 0, 0});
-                const auto dispatcher = reinterpret_cast<uint64_t>(&DispatchDirectGuestSyscall);
-                const auto* dispatcher_bytes = reinterpret_cast<const unsigned char*>(&dispatcher);
-                code.insert(code.end(), dispatcher_bytes, dispatcher_bytes + sizeof(dispatcher));
-                code.insert(code.end(), {0xff, 0xd0, // call rax
-                                         0x4c, 0x89, 0xec}); // rsp = aligned save area
-                for (unsigned reg = 0; reg < 6; ++reg) {
-                    const unsigned char modrm = static_cast<unsigned char>(0x44 + (reg << 3));
-                    code.insert(code.end(), {0xf3, 0x0f, 0x6f, modrm, 0x24,
-                                             static_cast<unsigned char>(0x20 + 16 * reg)});
-                }
-                code.insert(code.end(), {0x4c, 0x89, 0xe4, // restore the saved-frame stack
-                                         0x48, 0x89, 0x44, 0x24, 0x70}); // saved rax = result
-                for (int reg = 7; reg >= 0; --reg) {
-                    code.push_back(0x41);
-                    code.push_back(static_cast<unsigned char>(0x58 + reg)); // r15 down to r8
-                }
-                code.insert(code.end(), {0x5f, 0x5e, 0x5d, 0x5b, 0x5a, 0x59, 0x58, 0x9d, 0xc3});
-                if (code.size() > syscall_bridge_capacity)
-                    throw std::runtime_error("Guest syscall bridge exceeds reserved storage");
-                std::memcpy(bridge, code.data(), code.size());
-
-                uint64_t previous_fused_end = 0;
-                for (size_t i = 0; i < fused_syscalls.size(); ++i) {
-                    const auto& fused = fused_syscalls[i];
-                    if (fused.address < previous_fused_end || !segment_at(fused.address, 7, 1))
-                        throw std::runtime_error("Invalid or overlapping fused guest syscall site");
-                    const auto source = file.At(fused.address, 7);
-                    const auto* original = reinterpret_cast<const unsigned char*>(source.data());
-                    uint32_t number{};
-                    std::memcpy(&number, original + 1, sizeof(number));
-                    const unsigned char expected_syscall = prepared ? 0x0b : 0x05;
-                    if (original[0] != 0xb8 || number != fused.number || original[5] != 0x0f ||
-                        original[6] != expected_syscall || std::memcmp(base + fused.address, original, 7))
-                        throw std::runtime_error("Fused guest syscall does not match the verified ELF");
-
-                    const auto stub_address = syscall_area + i * 16;
-                    auto* stub = reinterpret_cast<unsigned char*>(base + stub_address);
-                    stub[0] = 0xb8;
-                    std::memcpy(stub + 1, &fused.number, sizeof(fused.number));
-                    const auto patch = BuildGuestSyscallCallPatch(fused.address, stub_address);
-                    std::memcpy(base + fused.address, patch.data(), patch.size());
-                    stub[5] = 0xe9;
-                    const auto jump_from = stub_address + 5;
-                    const auto displacement = bridge_address - (jump_from + 5);
-                    if (displacement > INT32_MAX)
-                        throw std::runtime_error("Guest syscall bridge is outside rel32 range");
-                    const auto relative = static_cast<uint32_t>(displacement);
-                    std::memcpy(stub + 6, &relative, sizeof(relative));
-                    RegisterThunkRange(fused.address + 5, stub_address, 16, capture);
-                    previous_fused_end = fused.address + 7;
-                }
-            } else {
-                uint64_t previous_fused_end = 0;
-                for (const auto& fused : fused_syscalls) {
-                    if (fused.address < previous_fused_end || !segment_at(fused.address, 7, 1))
-                        throw std::runtime_error("Invalid or overlapping fused guest syscall site");
-                    const auto source = file.At(fused.address, 7);
-                    const auto* original = reinterpret_cast<const unsigned char*>(source.data());
-                    uint32_t number{};
-                    std::memcpy(&number, original + 1, sizeof(number));
-                    const unsigned char expected_syscall = prepared ? 0x0b : 0x05;
-                    if (original[0] != 0xb8 || number != fused.number || original[5] != 0x0f ||
-                        original[6] != expected_syscall || std::memcmp(base + fused.address, original, 7))
-                        throw std::runtime_error("Fused guest syscall does not match the verified ELF");
-                    if (!prepared) {
-                        const auto source_syscall = std::span<const uint8_t>(
-                            reinterpret_cast<const uint8_t*>(original + 5), 2);
-                        const auto destination_syscall = std::span<uint8_t>(
-                            reinterpret_cast<uint8_t*>(base + fused.address + 5), 2);
-                        if (!winand::guest::EmitGuestSyscallGatewayTrap(
-                                source_syscall, destination_syscall))
-                            throw std::runtime_error("Cannot emit fused guest syscall gateway trap");
-                    }
-                    if (capture) capture->trap_sites.push_back(fused.address + 5);
-                    register_trap(reinterpret_cast<uintptr_t>(base + fused.address + 5));
-                    previous_fused_end = fused.address + 7;
-                }
-            }
+        uint64_t previous_fused_end = 0;
+        for (const auto& fused : fused_syscalls) {
+            if (fused.address < previous_fused_end || !segment_at(fused.address, 7, 1))
+                throw std::runtime_error("Invalid or overlapping fused guest syscall site");
+            const auto source = file.At(fused.address, 7);
+            const auto* original = reinterpret_cast<const unsigned char*>(source.data());
+            uint32_t number{};
+            std::memcpy(&number, original + 1, sizeof(number));
+            if (original[0] != 0xb8 || number != fused.number || original[5] != 0x0f ||
+                original[6] != 0x05 || std::memcmp(base + fused.address, original, 7))
+                throw std::runtime_error("Fused guest syscall does not match the admitted original ELF");
+            previous_fused_end = fused.address + 7;
         }
         const auto translation_done = profile ? ::GetTickCount64() : 0;
 

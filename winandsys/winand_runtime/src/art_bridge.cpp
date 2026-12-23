@@ -358,27 +358,6 @@ void ValidatePreparedControlFlowSites(
     }
 }
 
-uint64_t MappedImageEnd(std::span<const char> image) {
-    const auto offset = ReadImageField(image, 32, 8);
-    const auto stride = ReadImageField(image, 54, 2);
-    const auto count = ReadImageField(image, 56, 2);
-    if (stride != 56 || offset > image.size() || count > (image.size() - offset) / stride)
-        throw std::runtime_error("Invalid ELF program headers");
-    uint64_t end = 0;
-    for (uint64_t i = 0; i < count; ++i) {
-        const auto header = static_cast<size_t>(offset + i * stride);
-        if (ReadImageField(image, header, 4) != 1) continue;
-        const auto address = ReadImageField(image, header + 16, 8);
-        const auto size = ReadImageField(image, header + 40, 8);
-        if (size > UINT64_MAX - address)
-            throw std::runtime_error("ELF load segment address overflow");
-        end = (std::max)(end, address + size);
-    }
-    if (end > UINT64_MAX - 4095)
-        throw std::runtime_error("ELF mapped image extent overflow");
-    return (end + 4095) & ~uint64_t{4095};
-}
-
 struct OriginalElf {
     std::span<const char> bytes;
     mutable std::optional<std::wstring> digest;
@@ -453,18 +432,23 @@ winand::elf::Image::SyscallEncoding ReadPreparedSyscalls(
             winand::encode_text(path.wstring(), winand::Encoding::Utf8) +
             "' failed validation: " + failure.what());
     }
-    executable = prepared ? prepared->bytes() : source.bytes;
+    // The translated sidecar is retained as an admission artifact and is
+    // validated above, but it is not mapped as guest source. Static WUGE
+    // translation consumes the original SYSCALL bytes and emits UD2 only in
+    // the generation-owned shadow.
+    executable = source.bytes;
     sites = std::move(parsed.sites);
     fused = std::move(parsed.fused_sites);
     winand::runtime::ValidatePreparedSyscallRecords(source.bytes, sites, fused);
-    return parsed.encoding;
+    return winand::elf::Image::SyscallEncoding::original;
 }
 
 std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
     const OriginalElf& source_elf, std::span<const char> executable,
-    const TranslationSites& sites, const std::vector<winand::elf::Image::PreparedTlsPatch>& tls,
-    std::span<const winand::elf::Image::FusedSyscallSite> fused,
-    winand::elf::Image::SyscallEncoding encoding, bool& syscall_direct) {
+    const TranslationSites& sites,
+    const std::vector<winand::elf::Image::PreparedTlsPatch>& tls,
+    winand::elf::Image::SyscallEncoding encoding,
+    std::optional<std::span<const char>> translated_syscall_image) {
     auto manifest_path = path;
     manifest_path += L".winand-fips.bin";
     if (!std::filesystem::exists(manifest_path)) return {};
@@ -473,7 +457,12 @@ std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
     constexpr size_t legacy_plan_size = 8 + 4 + 4 + 32 + 8 * 5 + 32 * 2;
     constexpr size_t plan_size = legacy_plan_size + 32;
     const bool legacy = bytes.size() == legacy_plan_size && std::memcmp(bytes.data(), "WAFIPS01", 8) == 0;
-    const bool current = bytes.size() == plan_size && std::memcmp(bytes.data(), "WAFIPS02", 8) == 0;
+    const bool direct_call_plan = bytes.size() == plan_size &&
+        std::memcmp(bytes.data(), "WAFIPS02", 8) == 0;
+    const bool current = bytes.size() == plan_size && std::memcmp(bytes.data(), "WAFIPS03", 8) == 0;
+    if (direct_call_plan)
+        throw std::runtime_error(
+            "BoringCrypto integrity plan predates source-authoritative syscall dispatch; rerun native fips-plan");
     if (!legacy && !current)
         throw std::runtime_error("Invalid packed BoringCrypto integrity plan");
     uint32_t version{}, flags{};
@@ -491,9 +480,8 @@ std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
         }
         return result;
     };
-    if (version != (legacy ? 1u : 2u) || (flags & ~1u) || source_elf.Digest() != hash_at(source_hash_offset) ||
-        (encoding != winand::elf::Image::SyscallEncoding::prepared &&
-         !(encoding == winand::elf::Image::SyscallEncoding::original && sites.syscalls.empty())) ||
+    if (version != (legacy ? 1u : 3u) || (flags & ~1u) || source_elf.Digest() != hash_at(source_hash_offset) ||
+        encoding != winand::elf::Image::SyscallEncoding::original ||
         tls.size() != sites.gs.size() + sites.fs.size())
         throw std::runtime_error("Invalid prepared BoringCrypto integrity manifest");
     std::array<uint64_t, 5> symbols{};
@@ -507,17 +495,12 @@ std::vector<char> ReadPreparedFips(const std::filesystem::path& path,
     std::memcpy(original_digest.data(), bytes.data() + original_digest_offset, original_digest.size());
     std::memcpy(translated_digest.data(), bytes.data() + translated_digest_offset,
                 translated_digest.size());
-    if (legacy && !fused.empty()) syscall_direct = false;
-    std::vector<char> direct_executable;
-    if (syscall_direct) {
-        const auto end = MappedImageEnd(source_elf.bytes);
-        if (tls.size() > (UINT64_MAX - end) / winand::guest::kGuestTlsThunkStride)
-            throw std::runtime_error("Guest TLS thunk area overflows ELF");
-        const auto syscall_area = end + tls.size() * winand::guest::kGuestTlsThunkStride;
-        direct_executable = winand::elf::ProjectFusedSyscallCalls(
-            source_elf.bytes, executable, fused, syscall_area);
-    } else direct_executable.assign(executable.begin(), executable.end());
-    auto rebased = winand::elf::RebaseFipsImage(source_elf.bytes, direct_executable, layout, tls,
+    // FIPS rebasing describes the translated shadow instruction stream
+    // (including UD2 syscall gateways), never a CALL-patched ELF mapping.
+    const auto integrity_executable = translated_syscall_image
+        ? *translated_syscall_image : executable;
+    std::vector<char> shadow_executable(integrity_executable.begin(), integrity_executable.end());
+    auto rebased = winand::elf::RebaseFipsImage(source_elf.bytes, shadow_executable, layout, tls,
         original_digest, translated_digest, winand::elf::BoringCryptoHmac);
     const auto expected = winand::elf::FipsFileRange(source_elf.bytes, layout.expected, original_digest.size());
     std::vector<char> result(executable.begin(), executable.end());
@@ -1514,7 +1497,7 @@ public:
                 node.file_done = profile ? ::GetTickCount64() : 0;
                 if (snapshot_sink_) {
                     // Deterministic canonical slot: file size plus generous
-                    // slack for BSS, thunks, and the syscall bridge. The
+                    // slack for BSS and runtime-owned metadata. The
                     // arena is virtual-address space only; pages commit on
                     // use during loading.
                     constexpr std::uint64_t slot_align = 64 * 1024;
@@ -1748,9 +1731,8 @@ private:
             const auto syscall_encoding = ReadPreparedSyscalls(path, original, prepared,
                 executable, sites.syscalls, fused_syscalls, syscall_plan_bytes,
                 translated_syscall_image);
-            bool syscall_direct = true;
             const auto fips_image = ReadPreparedFips(path, original, executable, sites, tls,
-                fused_syscalls, syscall_encoding, syscall_direct);
+                syscall_encoding, translated_syscall_image);
             if (!fips_image.empty()) {
                 executable = fips_image;
                 RecordDiagnostic(L"guest.fips.expected.prepared", L"elf.loading", L"information",
@@ -1841,7 +1823,7 @@ private:
                     }
                     return std::nullopt;
                 }, sites.gs, sites.syscalls, sites.fs,
-                syscall_encoding, tls, fused_syscalls, syscall_direct,
+                syscall_encoding, tls, fused_syscalls, false,
                 preferred_base, capture_ptr);
             if (dependency_index != node.dependencies.size())
                 throw std::runtime_error("ELF dependency graph did not cover every DT_NEEDED entry");
@@ -3135,7 +3117,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                 }
             });
             RecordDiagnostic(L"runtime.fast_paths.selected", L"art.vm.startup", L"information",
-                L"fs_mode=guest_state_thunks; syscall_mode=fused_call+veh");
+                L"fs_mode=guest_state_thunks; syscall_mode=generation_bound_shadow_veh");
             libraries.LoadGuestUnwinder();
             SeedBuildProperties(system);
             std::wstring property_error;

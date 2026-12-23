@@ -460,7 +460,7 @@ void CheckPreparation(wchar_t **argv) {
         Require(Run(native_prep,{L"fips-plan",library.wstring()})==0,
                 "Native binary FIPS preparation failed");
         const auto fips=Read(library.wstring()+L".winand-fips.bin");
-        Require(fips.starts_with("WAFIPS02") && fips.size()==184 &&
+        Require(fips.starts_with("WAFIPS03") && fips.size()==184 &&
                 std::memcmp(fips.data()+88,fips.data()+120,32)!=0 &&
                 std::memcmp(fips.data()+88,fips.data()+152,32)!=0 &&
                 !fs::exists(library.wstring()+L".winand-fips.json"),
@@ -475,7 +475,7 @@ void CheckPreparation(wchar_t **argv) {
                 Run(native_prep,{L"fips-plan",stripped.wstring(),L"--symbols-elf",library.wstring()})==0,
                 "Native FIPS preparation failed to use matching symbols for a stripped ELF");
         const auto stripped_fips=Read(stripped.wstring()+L".winand-fips.bin");
-        Require(stripped_fips.starts_with("WAFIPS02") && stripped_fips.size()==184,
+        Require(stripped_fips.starts_with("WAFIPS03") && stripped_fips.size()==184,
                 "Native FIPS preparation did not publish a plan from matching external symbols");
 
         auto mismatched_symbols=original;

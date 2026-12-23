@@ -209,7 +209,7 @@ public:
                    SyscallEncoding syscall_encoding = SyscallEncoding::original,
                    std::span<const PreparedTlsPatch> prepared_tls = {},
                    std::span<const FusedSyscallSite> fused_syscalls = {},
-                   bool syscall_direct = true,
+                   bool syscall_direct = false,
                    std::optional<std::uint64_t> preferred_base = std::nullopt,
                    SnapshotCapture* capture = nullptr);
     // Restore an image from a SnapshotCapture taken by a prior load. The

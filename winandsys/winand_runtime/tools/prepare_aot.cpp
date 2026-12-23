@@ -3,7 +3,6 @@
 #include "package_file.h"
 #include "guest_fips.h"
 #include "guest_fs_patch.h"
-#include "winand/guest_syscall_fast_path.h"
 #include "winand/guest_instruction_decoder.h"
 #include "winand/guest_instruction_translation.h"
 #include "winand/guest_syscall_instruction.h"
@@ -943,14 +942,6 @@ static std::vector<FusedSite> ReadFusedSites(const fs::path& elf, std::span<cons
     return result;
 }
 
-static std::vector<char> DirectCallImage(std::span<const char> image, std::span<const char> translated,
-                                         std::span<const FusedSite> fused, size_t tls_count) {
-    const uint64_t end=MappedImageEnd(image);
-    Need(tls_count<=(UINT64_MAX-end)/64,"guest TLS thunk area overflow");
-    const uint64_t syscall_area=end+tls_count*64;
-    return winand::elf::ProjectFusedSyscallCalls(image, translated, fused, syscall_area);
-}
-
 static void PrepareFips(const fs::path& elf, const fs::path &layout_path = {},
                         const fs::path &symbols_elf_path = {}, std::wstring_view symbols_zip_url = {},
                         std::string_view symbols_library_path = {}) {
@@ -1045,8 +1036,11 @@ static void PrepareFips(const fs::path& elf, const fs::path &layout_path = {},
         syscall_image.assign(translated.bytes().begin(),translated.bytes().end());
     } else Need(std::memcmp(tls.data()+56,Sha256Bytes(image).data(),32)==0,
                 "unexpected translated syscall digest without syscall image");
-    const auto fused=ReadFusedSites(elf,image,syscall_image);
-    auto executable=DirectCallImage(image,syscall_image,fused,count);
+    // Validate fused-site records against the prepared sidecar. The FIPS
+    // reference describes the translated shadow (UD2 gateways), not a
+    // runtime CALL-patched source mapping.
+    (void)ReadFusedSites(elf,image,syscall_image);
+    auto executable=std::vector<char>(syscall_image.begin(),syscall_image.end());
     std::vector<char> hardware_fs_executable=executable;
     for (uint32_t i=0;i<count;++i) {
         TlsRecord record{};
@@ -1065,8 +1059,8 @@ static void PrepareFips(const fs::path& elf, const fs::path &layout_path = {},
     const auto after=winand::elf::BoringCryptoHmac(executable,protected_ranges);
     const auto after_hardware_fs=winand::elf::BoringCryptoHmac(hardware_fs_executable,protected_ranges);
     std::vector<char> output;
-    output.insert(output.end(),{'W','A','F','I','P','S','0','2'});
-    const uint32_t version=2,flags=symbols[3]?1:0;
+    output.insert(output.end(),{'W','A','F','I','P','S','0','3'});
+    const uint32_t version=3,flags=symbols[3]?1:0;
     output.insert(output.end(),reinterpret_cast<const char*>(&version),reinterpret_cast<const char*>(&version)+4);
     output.insert(output.end(),reinterpret_cast<const char*>(&flags),reinterpret_cast<const char*>(&flags)+4);
     const auto source_hash=Sha256Bytes(image);
