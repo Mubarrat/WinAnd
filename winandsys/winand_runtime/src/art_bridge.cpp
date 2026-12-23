@@ -1840,7 +1840,7 @@ private:
                         if (auto symbol = dependency->FindTlsSymbol(name)) return symbol;
                     }
                     return std::nullopt;
-                }, std::span<const winand::elf::Image::CodePatch>{}, sites.gs, sites.syscalls, sites.fs,
+                }, sites.gs, sites.syscalls, sites.fs,
                 syscall_encoding, tls, fused_syscalls, syscall_direct,
                 preferred_base, capture_ptr);
             if (dependency_index != node.dependencies.size())

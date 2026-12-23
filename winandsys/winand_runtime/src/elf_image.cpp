@@ -167,18 +167,33 @@ extern "C" int64_t DispatchDirectGuestSyscall(uint64_t* registers) noexcept {
 }
 
 struct InitializerFault {
-    DWORD code;
-    uintptr_t instruction;
-    uintptr_t accessed;
+    DWORD code = 0;
+    uintptr_t instruction = 0;
+    uintptr_t accessed = 0;
+    ULONG_PTR access_kind = 0;
+    CONTEXT context{};
+    std::array<uint8_t, 16> instruction_bytes{};
+    SIZE_T instruction_bytes_read = 0;
 };
 
-int capture_initializer_fault(InitializerFault* fault, const EXCEPTION_RECORD* record) {
+int capture_initializer_fault(InitializerFault* fault, EXCEPTION_POINTERS* exception) {
+    if (!fault || !exception || !exception->ExceptionRecord || !exception->ContextRecord)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const auto* const record = exception->ExceptionRecord;
     if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION &&
         record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION)
         return EXCEPTION_CONTINUE_SEARCH;
     fault->code = record->ExceptionCode;
     fault->instruction = reinterpret_cast<uintptr_t>(record->ExceptionAddress);
-    if (record->NumberParameters >= 2) fault->accessed = record->ExceptionInformation[1];
+    fault->context = *exception->ContextRecord;
+    if (record->NumberParameters >= 2) {
+        fault->access_kind = record->ExceptionInformation[0];
+        fault->accessed = record->ExceptionInformation[1];
+    }
+    ::ReadProcessMemory(::GetCurrentProcess(),
+        reinterpret_cast<const void*>(fault->instruction),
+        fault->instruction_bytes.data(), fault->instruction_bytes.size(),
+        &fault->instruction_bytes_read);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -200,7 +215,7 @@ bool run_initializer(const void* guest_initializer, InitializerFault* fault) {
         reinterpret_cast<Init>(shadow_entry)();
         winand_guest_jit_call_end();
         return true;
-    } __except(capture_initializer_fault(fault, GetExceptionInformation()->ExceptionRecord)) {
+    } __except(capture_initializer_fault(fault, GetExceptionInformation())) {
         // SEH bypasses normal C++ scope cleanup. Retire every nested guest-call
         // lease on this thread before the loader reports the initializer fault.
         winand_guest_jit_cleanup_to_depth(caller_depth);
@@ -851,7 +866,6 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
              ResolveFunction resolve, LoadDependency load_dependency,
              std::string_view guest_path, ReportMissingImport report_missing,
              Initialization initialization, ResolveTls resolve_tls,
-             std::span<const CodePatch> code_patches,
              std::span<const uint64_t> gs_sites, std::span<const uint64_t> syscall_sites,
              std::span<const uint64_t> fs_sites, SyscallEncoding syscall_encoding,
              std::span<const PreparedTlsPatch> prepared_tls,
@@ -1236,20 +1250,6 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
                 std::memcpy(&entry, base + address + offset, sizeof(entry));
                 collect_initializer(entry);
             }
-        }
-
-        // Patches must identify complete instructions in ascending address order.
-        std::uint64_t previous_patch_end = 0;
-        for (const auto& patch : code_patches) {
-            const auto length = patch.expected.size();
-            if (!length || length != patch.replacement.size() ||
-                patch.address < previous_patch_end || !segment_at(patch.address, length, 1))
-                throw std::runtime_error("Invalid ELF code patch range");
-            auto* destination = base + patch.address;
-            if (std::memcmp(destination, patch.expected.data(), length) != 0)
-                throw std::runtime_error("ELF code patch does not match relocated instructions");
-            std::memcpy(destination, patch.replacement.data(), length);
-            previous_patch_end = patch.address + length;
         }
 
         if (!prepared_tls.empty()) {
@@ -2146,16 +2146,28 @@ void Image::Initialize() {
         const bool has_guest_pc = winand_guest_shadow_location_for_pc(
             fault.instruction, &guest_pc, &source_object_id,
             &source_backing_offset, &source_generation, &translated_offset);
+        std::string instruction_bytes;
+        for (SIZE_T index = 0; index < fault.instruction_bytes_read; ++index) {
+            if (!instruction_bytes.empty()) instruction_bytes.push_back(' ');
+            instruction_bytes += std::format("{:02x}", fault.instruction_bytes[index]);
+        }
+        const auto& cpu = fault.context;
         throw std::runtime_error(std::format(
             "ELF initializer in {} at image+{:#x} faulted ({:#010x}, PC {}, "
             "guest PC {}, source object {}, backing offset {:#x}, generation {}, "
-            "translated offset {:#x}, accessed {:#x})",
+            "translated offset {:#x}, accessed {:#x}, access kind {}, bytes [{}], "
+            "RAX={:#x} RBX={:#x} RCX={:#x} RDX={:#x} RSI={:#x} RDI={:#x} "
+            "RBP={:#x} RSP={:#x} R8={:#x} R9={:#x} R10={:#x} R11={:#x} "
+            "R12={:#x} R13={:#x} R14={:#x} R15={:#x} EFLAGS={:#x})",
             path_, entry - base, fault.code, pc,
             has_guest_pc ? std::format("{:#x}", guest_pc) : std::string("unmapped"),
             has_guest_pc ? source_object_id : 0,
             has_guest_pc ? source_backing_offset : 0,
             has_guest_pc ? source_generation : 0,
-            has_guest_pc ? translated_offset : 0, fault.accessed));
+            has_guest_pc ? translated_offset : 0, fault.accessed, fault.access_kind,
+            instruction_bytes, cpu.Rax, cpu.Rbx, cpu.Rcx, cpu.Rdx, cpu.Rsi, cpu.Rdi,
+            cpu.Rbp, cpu.Rsp, cpu.R8, cpu.R9, cpu.R10, cpu.R11, cpu.R12, cpu.R13,
+            cpu.R14, cpu.R15, cpu.EFlags));
     }
     if (profile) {
         std::fprintf(stderr, "[WinAnd ELF] %s: initializers(total)=%llu ms\n", path_.c_str(),

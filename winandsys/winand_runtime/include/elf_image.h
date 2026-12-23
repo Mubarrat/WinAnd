@@ -103,11 +103,6 @@ public:
         std::uint64_t block_size;
     };
     using ResolveTls = std::function<std::optional<TlsSymbol>(std::string_view)>;
-    struct CodePatch {
-        std::uint64_t address;
-        std::span<const char> expected;
-        std::span<const char> replacement;
-    };
     enum class Initialization { immediate, deferred };
     enum class SyscallEncoding { original, prepared };
     struct PreparedTlsPatch {
@@ -207,7 +202,7 @@ public:
                    LoadDependency load_dependency = {}, std::string_view guest_path = {},
                    ReportMissingImport report_missing = {},
                    Initialization initialization = Initialization::immediate,
-                   ResolveTls resolve_tls = {}, std::span<const CodePatch> code_patches = {},
+                   ResolveTls resolve_tls = {},
                    std::span<const std::uint64_t> gs_sites = {},
                    std::span<const std::uint64_t> syscall_sites = {},
                    std::span<const std::uint64_t> fs_sites = {},

@@ -188,7 +188,7 @@ int RunGuestChild(const std::filesystem::path& executable,
             [](std::string_view name) {
                 if (name != "libc.so") throw std::runtime_error("Unexpected fixture dependency");
             }, "/system/bin/guest-process-fixture", {},
-            winand::elf::Image::Initialization::deferred, {}, {},
+            winand::elf::Image::Initialization::deferred, {},
             tls_plan.gs_sites, tls_plan.syscall_sites, tls_plan.fs_sites,
             winand::elf::Image::SyscallEncoding::original, tls_plan.patches);
         image.Initialize();

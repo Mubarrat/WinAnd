@@ -298,7 +298,7 @@ void rejects_stale_hashes_truncated_payload_and_malformed_lookup_records() {
     });
 
     auto invalid_helper_offset = fixture.plan;
-    invalid_helper_offset[112 + 307] = 250;
+    invalid_helper_offset[112 + 307] = static_cast<char>(0xfa);
     put_hash(invalid_helper_offset, 80, std::span<const char>(invalid_helper_offset).subspan(112));
     require_rejected([&] {
         (void)winand::runtime::ParsePackedTlsPlan(invalid_helper_offset, fixture.original,
