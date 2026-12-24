@@ -736,6 +736,70 @@ void lowers_supported_guest_gs_operations_to_shadow_thunks() {
         indexed_test_register.shadow_instructions[0].register_index == 1 &&
         indexed_test_register.shadow_instructions[0].compute_effective_address);
 
+    constexpr std::array<uint8_t, 7> fs_indexed_add_imm8{
+        0x64, 0x48, 0x83, 0x44, 0x48, 0x08, 0x7f};
+    const auto indexed_add_immediate = winand::guest::TranslatePublishedGuestCode(
+        fs_indexed_add_imm8, test_teb_tls_displacement);
+    require(indexed_add_immediate.shadow_instructions.size() == 1 &&
+        indexed_add_immediate.shadow_instructions[0].operation == 29 &&
+        indexed_add_immediate.shadow_instructions[0].immediate == 0x7f &&
+        indexed_add_immediate.shadow_instructions[0].access_width == 64 &&
+        indexed_add_immediate.shadow_instructions[0].compute_effective_address);
+
+    constexpr std::array<uint8_t, 10> gs_indexed_sub_imm32{
+        0x65, 0x48, 0x81, 0x6c, 0x48, 0x08,
+        0x78, 0x56, 0x34, 0x12};
+    const auto indexed_sub_immediate = winand::guest::TranslatePublishedGuestCode(
+        gs_indexed_sub_imm32, test_teb_tls_displacement);
+    require(indexed_sub_immediate.shadow_instructions.size() == 1 &&
+        indexed_sub_immediate.shadow_instructions[0].operation == 36 &&
+        indexed_sub_immediate.shadow_instructions[0].immediate == 0x12345678 &&
+        indexed_sub_immediate.shadow_instructions[0].access_width == 64);
+
+    constexpr std::array<uint8_t, 6> fs_indexed_xor_register{
+        0x64, 0x48, 0x31, 0x4c, 0x48, 0x08};
+    const auto indexed_xor_register = winand::guest::TranslatePublishedGuestCode(
+        fs_indexed_xor_register, test_teb_tls_displacement);
+    require(indexed_xor_register.shadow_instructions.size() == 1 &&
+        indexed_xor_register.shadow_instructions[0].operation == 43 &&
+        indexed_xor_register.shadow_instructions[0].register_index == 1 &&
+        indexed_xor_register.shadow_instructions[0].access_width == 64);
+
+    constexpr std::array<uint8_t, 6> gs_indexed_or_register{
+        0x65, 0x48, 0x09, 0x4c, 0x48, 0x08};
+    const auto indexed_or_register = winand::guest::TranslatePublishedGuestCode(
+        gs_indexed_or_register, test_teb_tls_displacement);
+    require(indexed_or_register.shadow_instructions.size() == 1 &&
+        indexed_or_register.shadow_instructions[0].operation == 40 &&
+        indexed_or_register.shadow_instructions[0].register_index == 1);
+
+    constexpr std::array<uint8_t, 5> fs_indexed_and_register{
+        0x64, 0x21, 0x4c, 0x48, 0x08};
+    const auto indexed_and_register = winand::guest::TranslatePublishedGuestCode(
+        fs_indexed_and_register, test_teb_tls_displacement);
+    require(indexed_and_register.shadow_instructions.size() == 1 &&
+        indexed_and_register.shadow_instructions[0].operation == 41 &&
+        indexed_and_register.shadow_instructions[0].register_index == 1 &&
+        indexed_and_register.shadow_instructions[0].access_width == 32);
+
+    constexpr std::array<uint8_t, 6> gs_indexed_add_r9{
+        0x65, 0x4d, 0x01, 0x4c, 0x48, 0x08};
+    const auto indexed_add_r9 = winand::guest::TranslatePublishedGuestCode(
+        gs_indexed_add_r9, test_teb_tls_displacement);
+    require(indexed_add_r9.shadow_instructions.size() == 1 &&
+        indexed_add_r9.shadow_instructions[0].operation == 39 &&
+        indexed_add_r9.shadow_instructions[0].register_index == 9);
+
+    constexpr std::array<uint8_t, 8> fs_addr32_indexed_add_imm8{
+        0x67, 0x64, 0x48, 0x83, 0x44, 0xb7, 0x10, 0x7f};
+    const auto addr32_add_immediate = winand::guest::TranslatePublishedGuestCode(
+        fs_addr32_indexed_add_imm8, test_teb_tls_displacement);
+    require(addr32_add_immediate.shadow_instructions.size() == 1 &&
+        addr32_add_immediate.shadow_instructions[0].operation == 29 &&
+        addr32_add_immediate.shadow_instructions[0].address_width_bits == 32 &&
+        addr32_add_immediate.shadow_instructions[0].access_width == 64 &&
+        addr32_add_immediate.shadow_instructions[0].compute_effective_address);
+
     constexpr std::array<uint8_t, 11> fs_addr32_indexed_store_imm32{
         0x67, 0x64, 0xc7, 0x44, 0xb7, 0x10,
         0x78, 0x56, 0x34, 0x12, 0x90};

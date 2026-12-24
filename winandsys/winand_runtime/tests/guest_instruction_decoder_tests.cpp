@@ -313,6 +313,11 @@ void translates_byte_and_sign_extending_guest_segment_moves() {
 
 void emits_based_indexed_fs_gs_immediate_and_register_operations() {
     using namespace winand::guest;
+    auto contains_bytes = [](const std::vector<uint8_t>& code,
+                             std::span<const uint8_t> expected) {
+        return std::search(code.begin(), code.end(), expected.begin(),
+                           expected.end()) != code.end();
+    };
     auto emit = [](std::span<const uint8_t> bytes, uint64_t guest_site,
                    GuestShadowInstruction& semantic) {
         const auto decoded = DecodeGuestInstruction(bytes, guest_site);
@@ -376,6 +381,140 @@ void emits_based_indexed_fs_gs_immediate_and_register_operations() {
     require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::test_register) &&
             semantic.register_index == 9 && semantic.compute_effective_address,
             "indexed GS TEST extended register mismatch");
+
+    constexpr std::array<uint8_t, 7> add_imm8{
+        0x64, 0x48, 0x83, 0x44, 0x48, 0x08, 0x7f};
+    emitted = emit(add_imm8, 0x10006100, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::add_imm8) &&
+            semantic.access_width == 64 && semantic.immediate == 0x7f &&
+            semantic.compute_effective_address,
+            "indexed FS ADD sign-extended imm8 mismatch");
+    constexpr std::array<uint8_t, 8> add_imm8_encoding{
+        0x49, 0x83, 0x82, 0, 0, 0, 0, 0x7f};
+    require(contains_bytes(emitted.thunk, add_imm8_encoding),
+            "ADD imm8 shadow operation encoding mismatch");
+
+    constexpr std::array<uint8_t, 10> sub_imm32{
+        0x65, 0x48, 0x81, 0x6c, 0x48, 0x08,
+        0x78, 0x56, 0x34, 0x12};
+    emitted = emit(sub_imm32, 0x10006200, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::sub_imm32) &&
+            semantic.access_width == 64 && semantic.immediate == 0x12345678 &&
+            semantic.compute_effective_address,
+            "indexed GS SUB imm32 mismatch");
+    constexpr std::array<uint8_t, 11> sub_imm32_encoding{
+        0x49, 0x81, 0xaa, 0, 0, 0, 0, 0x78, 0x56, 0x34, 0x12};
+    require(contains_bytes(emitted.thunk, sub_imm32_encoding),
+            "SUB imm32 shadow operation encoding mismatch");
+
+    constexpr std::array<uint8_t, 6> or_imm8{
+        0x64, 0x83, 0x4c, 0x48, 0x08, 0x7f};
+    emitted = emit(or_imm8, 0x10006300, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::or_imm8) &&
+            semantic.access_width == 32 && semantic.immediate == 0x7f,
+            "indexed FS OR imm8 mismatch");
+    constexpr std::array<uint8_t, 8> or_imm8_encoding{
+        0x41, 0x83, 0x8a, 0, 0, 0, 0, 0x7f};
+    require(contains_bytes(emitted.thunk, or_imm8_encoding),
+            "OR imm8 shadow operation encoding mismatch");
+
+    constexpr std::array<uint8_t, 9> and_imm32{
+        0x65, 0x81, 0x64, 0x48, 0x08,
+        0x78, 0x56, 0x34, 0x12};
+    emitted = emit(and_imm32, 0x10006400, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::and_imm32) &&
+            semantic.access_width == 32 && semantic.immediate == 0x12345678,
+            "indexed GS AND imm32 mismatch");
+    constexpr std::array<uint8_t, 11> and_imm32_encoding{
+        0x41, 0x81, 0xa2, 0, 0, 0, 0, 0x78, 0x56, 0x34, 0x12};
+    require(contains_bytes(emitted.thunk, and_imm32_encoding),
+            "AND imm32 shadow operation encoding mismatch");
+
+    constexpr std::array<uint8_t, 6> xor_register{
+        0x64, 0x48, 0x31, 0x4c, 0x48, 0x08};
+    emitted = emit(xor_register, 0x10006500, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::xor_register) &&
+            semantic.register_index == 1 && semantic.access_width == 64 &&
+            semantic.compute_effective_address,
+            "indexed FS XOR register mismatch");
+    constexpr std::array<uint8_t, 7> xor_register_encoding{
+        0x49, 0x31, 0x8a, 0, 0, 0, 0};
+    require(contains_bytes(emitted.thunk, xor_register_encoding),
+            "XOR register shadow operation encoding mismatch");
+
+    constexpr std::array<uint8_t, 6> or_register{
+        0x65, 0x48, 0x09, 0x4c, 0x48, 0x08};
+    emitted = emit(or_register, 0x10006580, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::or_register) &&
+            semantic.register_index == 1 && semantic.access_width == 64,
+            "indexed GS OR register mismatch");
+
+    constexpr std::array<uint8_t, 5> and_register{
+        0x64, 0x21, 0x4c, 0x48, 0x08};
+    emitted = emit(and_register, 0x100065c0, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::and_register) &&
+            semantic.register_index == 1 && semantic.access_width == 32,
+            "indexed FS AND register mismatch");
+
+    constexpr std::array<uint8_t, 6> add_extended_register{
+        0x65, 0x4d, 0x01, 0x4c, 0x48, 0x08};
+    emitted = emit(add_extended_register, 0x10006600, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::add_register) &&
+            semantic.register_index == 9 && semantic.access_width == 64,
+            "indexed GS ADD extended register mismatch");
+    constexpr std::array<uint8_t, 7> add_register_encoding{
+        0x4d, 0x01, 0x8a, 0, 0, 0, 0};
+    require(contains_bytes(emitted.thunk, add_register_encoding),
+            "ADD extended-register shadow operation encoding mismatch");
+
+    constexpr std::array<uint8_t, 6> sub_rsp_register{
+        0x65, 0x48, 0x29, 0x64, 0x48, 0x08};
+    emitted = emit(sub_rsp_register, 0x10006700, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::sub_register) &&
+            semantic.register_index == 4 && semantic.access_width == 64,
+            "indexed GS SUB guest RSP source mismatch");
+    constexpr std::array<uint8_t, 7> sub_rsp_encoding{
+        0x49, 0x29, 0xa2, 0, 0, 0, 0};
+    require(contains_bytes(emitted.thunk, sub_rsp_encoding),
+            "SUB guest-RSP shadow operation encoding mismatch");
+
+    constexpr std::array<uint8_t, 8> addr32_add_imm8{
+        0x67, 0x64, 0x48, 0x83, 0x44, 0xb7, 0x10, 0x7f};
+    emitted = emit(addr32_add_imm8, 0x10006780, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::add_imm8) &&
+            semantic.address_width_bits == 32 && semantic.access_width == 64 &&
+            semantic.base_register == 7 && semantic.index_register == 6 &&
+            semantic.scale == 4 && semantic.displacement == 0x10,
+            "32-bit address-size indexed FS ADD mismatch");
+
+    constexpr std::array<uint8_t, 7> locked_add{
+        0x64, 0xf0, 0x48, 0x01, 0x4c, 0x48, 0x08};
+    const auto locked_decoded = DecodeGuestInstruction(locked_add, 0x10006800);
+    std::string locked_error;
+    require(!TranslateGuestSegmentInstruction(locked_decoded, semantic, locked_error) &&
+            !locked_error.empty(),
+            "LOCK-prefixed FS arithmetic was admitted as a non-atomic thunk");
+
+    auto invalid_arithmetic = semantic;
+    invalid_arithmetic.operation = static_cast<uint8_t>(GuestShadowOperation::add_register);
+    invalid_arithmetic.instruction_length = 5;
+    invalid_arithmetic.replacement_length = 5;
+    invalid_arithmetic.uses_guest_fs_base = true;
+    invalid_arithmetic.access_width = 16;
+    invalid_arithmetic.register_index = 1;
+    GuestSegmentTranslation invalid_emission{};
+    std::string invalid_error;
+    require(!EmitGuestSegmentInstruction(invalid_arithmetic, 0x10006900,
+                0x10007900, 0, invalid_emission, invalid_error) &&
+            !invalid_error.empty(),
+            "arithmetic thunk emitter accepted an invalid operand width");
+    invalid_arithmetic.access_width = 64;
+    invalid_arithmetic.register_index = 16;
+    invalid_error.clear();
+    require(!EmitGuestSegmentInstruction(invalid_arithmetic, 0x10006900,
+                0x10007900, 0, invalid_emission, invalid_error) &&
+            !invalid_error.empty(),
+            "arithmetic thunk emitter accepted an invalid source register");
 
     constexpr std::array<uint8_t, 10> address32_store_imm32{
         0x67, 0x64, 0xc7, 0x44, 0xb7, 0x10,

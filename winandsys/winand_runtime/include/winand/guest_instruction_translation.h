@@ -41,6 +41,21 @@ enum class GuestShadowOperation : uint8_t {
     load_word = 26,
     compare_imm32 = 27,
     test_register = 28,
+    add_imm8 = 29,
+    add_imm32 = 30,
+    or_imm8 = 31,
+    or_imm32 = 32,
+    and_imm8 = 33,
+    and_imm32 = 34,
+    sub_imm8 = 35,
+    sub_imm32 = 36,
+    xor_imm8 = 37,
+    xor_imm32 = 38,
+    add_register = 39,
+    or_register = 40,
+    and_register = 41,
+    sub_register = 42,
+    xor_register = 43,
 };
 
 enum class GuestInstructionKind : uint8_t {

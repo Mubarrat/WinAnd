@@ -490,6 +490,73 @@ bool TranslateGuestSegmentInstruction(const DecodedInstruction& instruction,
             }
         }
 
+        // Read-modify-write integer operations use the same immutable shadow
+        // thunk as MOV/CMP/TEST. Keep LOCK-prefixed forms rejected here: the
+        // non-atomic thunk must never silently weaken guest atomicity.
+        SegmentMemoryEncoding arithmetic_encoding{};
+        if (decode_segment_memory_encoding(instruction, arithmetic_encoding) &&
+            !arithmetic_encoding.lock_prefix && access.operand_index == 0 &&
+            access.reads && access.writes &&
+            !access.instruction_pointer_relative &&
+            (access.address_width_bits == 32 || access.address_width_bits == 64) &&
+            (access.size_bits == 32 || access.size_bits == 64) && valid_index) {
+            const auto opcode = arithmetic_encoding.opcode;
+            const auto group = static_cast<uint8_t>(
+                (arithmetic_encoding.modrm >> 3) & 7);
+            const auto rex = arithmetic_encoding.rex;
+            const auto immediate_offset = instruction.length >= 4
+                ? static_cast<size_t>(instruction.length - 4) : instruction.length;
+            const bool has_trailing_imm32 = immediate_offset >=
+                arithmetic_encoding.modrm_offset + 1;
+
+            if ((opcode == 0x81 || opcode == 0x83) &&
+                (group == 0 || group == 1 || group == 4 ||
+                 group == 5 || group == 6)) {
+                const bool imm8 = opcode == 0x83;
+                if (!imm8 && !has_trailing_imm32) {
+                    error = "truncated guest FS/GS arithmetic immediate";
+                    return false;
+                }
+                const auto operation_kind = group == 0
+                    ? (imm8 ? GuestShadowOperation::add_imm8 : GuestShadowOperation::add_imm32)
+                    : group == 1
+                        ? (imm8 ? GuestShadowOperation::or_imm8 : GuestShadowOperation::or_imm32)
+                        : group == 4
+                            ? (imm8 ? GuestShadowOperation::and_imm8 : GuestShadowOperation::and_imm32)
+                            : group == 5
+                                ? (imm8 ? GuestShadowOperation::sub_imm8 : GuestShadowOperation::sub_imm32)
+                                : (imm8 ? GuestShadowOperation::xor_imm8 : GuestShadowOperation::xor_imm32);
+                result.operation = operation(operation_kind);
+                result.access_width = static_cast<uint8_t>(access.size_bits);
+                if (imm8)
+                    result.immediate = bytes[instruction.length - 1];
+                else
+                    std::memcpy(&result.immediate, bytes.data() + immediate_offset,
+                                sizeof(result.immediate));
+                copy_segment_effective_address(access, result);
+                return true;
+            }
+
+            if (opcode == 0x01 || opcode == 0x09 || opcode == 0x21 ||
+                opcode == 0x29 || opcode == 0x31) {
+                const auto source = static_cast<uint8_t>(
+                    ((arithmetic_encoding.modrm >> 3) & 7) | ((rex & 4) ? 8 : 0));
+                result.operation = operation(opcode == 0x01
+                    ? GuestShadowOperation::add_register
+                    : opcode == 0x09
+                        ? GuestShadowOperation::or_register
+                        : opcode == 0x21
+                            ? GuestShadowOperation::and_register
+                            : opcode == 0x29
+                                ? GuestShadowOperation::sub_register
+                                : GuestShadowOperation::xor_register);
+                result.register_index = source;
+                result.access_width = static_cast<uint8_t>(access.size_bits);
+                copy_segment_effective_address(access, result);
+                return true;
+            }
+        }
+
         if ((length == 12 || length == 13) && bytes[0] == segment_prefix &&
             ((length == 12 && bytes[1] == 0xf7 && bytes[2] == 0x04 && bytes[3] == 0x25) ||
              (length == 13 && (bytes[1] == 0x48 || bytes[1] == 0x4c) &&
@@ -1066,8 +1133,23 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
     }
 
     if (operation_kind == GuestShadowOperation::none ||
-        operation_kind > GuestShadowOperation::test_register) {
+        operation_kind > GuestShadowOperation::xor_register) {
         error = "invalid guest segment operation";
+        return false;
+    }
+    const bool arithmetic_immediate =
+        operation_kind >= GuestShadowOperation::add_imm8 &&
+        operation_kind <= GuestShadowOperation::xor_imm32;
+    const bool arithmetic_register =
+        operation_kind >= GuestShadowOperation::add_register &&
+        operation_kind <= GuestShadowOperation::xor_register;
+    if ((arithmetic_immediate || arithmetic_register) &&
+        instruction.access_width != 32 && instruction.access_width != 64) {
+        error = "guest FS/GS arithmetic operation has an invalid operand width";
+        return false;
+    }
+    if (arithmetic_register && instruction.register_index >= 16) {
+        error = "guest FS/GS arithmetic operation has an invalid source register";
         return false;
     }
 
@@ -1336,6 +1418,63 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
         if (source == 4) {
             code.insert(code.end(), {0x48, 0x8d, 0xa4, 0x24, 0x78, 0xff, 0xff, 0xff});
         }
+    } else if (operation_kind == GuestShadowOperation::add_imm8 ||
+               operation_kind == GuestShadowOperation::add_imm32 ||
+               operation_kind == GuestShadowOperation::or_imm8 ||
+               operation_kind == GuestShadowOperation::or_imm32 ||
+               operation_kind == GuestShadowOperation::and_imm8 ||
+               operation_kind == GuestShadowOperation::and_imm32 ||
+               operation_kind == GuestShadowOperation::sub_imm8 ||
+               operation_kind == GuestShadowOperation::sub_imm32 ||
+               operation_kind == GuestShadowOperation::xor_imm8 ||
+               operation_kind == GuestShadowOperation::xor_imm32) {
+        const bool imm8 = operation_kind == GuestShadowOperation::add_imm8 ||
+            operation_kind == GuestShadowOperation::or_imm8 ||
+            operation_kind == GuestShadowOperation::and_imm8 ||
+            operation_kind == GuestShadowOperation::sub_imm8 ||
+            operation_kind == GuestShadowOperation::xor_imm8;
+        const uint8_t group =
+            operation_kind == GuestShadowOperation::add_imm8 ||
+            operation_kind == GuestShadowOperation::add_imm32 ? 0 :
+            operation_kind == GuestShadowOperation::or_imm8 ||
+            operation_kind == GuestShadowOperation::or_imm32 ? 1 :
+            operation_kind == GuestShadowOperation::and_imm8 ||
+            operation_kind == GuestShadowOperation::and_imm32 ? 4 :
+            operation_kind == GuestShadowOperation::sub_imm8 ||
+            operation_kind == GuestShadowOperation::sub_imm32 ? 5 : 6;
+        const uint8_t rex = static_cast<uint8_t>(0x40 |
+            (instruction.access_width == 64 ? 0x08 : 0) | high);
+        code.insert(code.end(), {rex, static_cast<uint8_t>(imm8 ? 0x83 : 0x81),
+            static_cast<uint8_t>(0x80 | (group << 3) | low)});
+        emit32(code, static_cast<uint32_t>(memory_displacement));
+        if (imm8)
+            code.push_back(static_cast<uint8_t>(instruction.immediate));
+        else
+            emit32(code, instruction.immediate);
+    } else if (operation_kind == GuestShadowOperation::add_register ||
+               operation_kind == GuestShadowOperation::or_register ||
+               operation_kind == GuestShadowOperation::and_register ||
+               operation_kind == GuestShadowOperation::sub_register ||
+               operation_kind == GuestShadowOperation::xor_register) {
+        const unsigned source = instruction.register_index;
+        const unsigned source_low = source & 7;
+        const unsigned source_high = source >> 3;
+        const uint8_t opcode =
+            operation_kind == GuestShadowOperation::add_register ? 0x01 :
+            operation_kind == GuestShadowOperation::or_register ? 0x09 :
+            operation_kind == GuestShadowOperation::and_register ? 0x21 :
+            operation_kind == GuestShadowOperation::sub_register ? 0x29 : 0x31;
+        if (source == 4)
+            code.insert(code.end(), {0x48, 0x8d, 0xa4, 0x24, 0x88, 0, 0, 0});
+        code.insert(code.end(), {
+            static_cast<uint8_t>(0x40 |
+                (instruction.access_width == 64 ? 0x08 : 0) |
+                (source_high << 2) | high),
+            opcode,
+            static_cast<uint8_t>(0x80 | (source_low << 3) | low)});
+        emit32(code, static_cast<uint32_t>(memory_displacement));
+        if (source == 4)
+            code.insert(code.end(), {0x48, 0x8d, 0xa4, 0x24, 0x78, 0xff, 0xff, 0xff});
     } else if (operation_kind == GuestShadowOperation::compare_register) {
         const unsigned source = instruction.register_index;
         const unsigned source_low = source & 7;
