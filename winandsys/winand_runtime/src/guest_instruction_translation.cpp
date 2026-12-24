@@ -499,7 +499,8 @@ bool TranslateGuestSegmentInstruction(const DecodedInstruction& instruction,
             access.reads && access.writes &&
             !access.instruction_pointer_relative &&
             (access.address_width_bits == 32 || access.address_width_bits == 64) &&
-            (access.size_bits == 32 || access.size_bits == 64) && valid_index) {
+            (access.size_bits == 8 || access.size_bits == 16 ||
+             access.size_bits == 32 || access.size_bits == 64) && valid_index) {
             const auto opcode = arithmetic_encoding.opcode;
             const auto group = static_cast<uint8_t>(
                 (arithmetic_encoding.modrm >> 3) & 7);
@@ -554,6 +555,59 @@ bool TranslateGuestSegmentInstruction(const DecodedInstruction& instruction,
                 result.access_width = static_cast<uint8_t>(access.size_bits);
                 copy_segment_effective_address(access, result);
                 return true;
+            }
+
+            // Unary arithmetic and shifts are also memory read-modify-write
+            // operations. Keep their original group selector in register_index
+            // so the emitter can reproduce the exact architectural operation.
+            const bool scalar_width = access.size_bits == 8 ||
+                access.size_bits == 16 || access.size_bits == 32 ||
+                access.size_bits == 64;
+            if (scalar_width) {
+                GuestShadowOperation unary = GuestShadowOperation::none;
+                if ((opcode == 0xfe || opcode == 0xff) && group <= 1 &&
+                    (opcode == 0xfe ? access.size_bits == 8 : access.size_bits != 8)) {
+                    unary = group == 0 ? GuestShadowOperation::increment_memory
+                                       : GuestShadowOperation::decrement_memory;
+                } else if ((opcode == 0xf6 || opcode == 0xf7) &&
+                           (group == 2 || group == 3) &&
+                           (opcode == 0xf6 ? access.size_bits == 8 : access.size_bits != 8)) {
+                    unary = group == 2 ? GuestShadowOperation::bitwise_not_memory
+                                       : GuestShadowOperation::negate_memory;
+                }
+                if (unary != GuestShadowOperation::none) {
+                    result.operation = operation(unary);
+                    result.access_width = static_cast<uint8_t>(access.size_bits);
+                    copy_segment_effective_address(access, result);
+                    return true;
+                }
+
+                const bool shift_opcode = opcode == 0xc0 || opcode == 0xc1 ||
+                    opcode == 0xd0 || opcode == 0xd1 ||
+                    opcode == 0xd2 || opcode == 0xd3;
+                if (shift_opcode && group <= 7 &&
+                    ((opcode & 1) == 0) == (access.size_bits == 8)) {
+                    const bool immediate_count = opcode == 0xc0 || opcode == 0xc1;
+                    const bool implicit_one = opcode == 0xd0 || opcode == 0xd1;
+                    result.operation = operation(immediate_count
+                        ? GuestShadowOperation::shift_immediate
+                        : implicit_one ? GuestShadowOperation::shift_one
+                                       : GuestShadowOperation::shift_cl);
+                    result.register_index = group;
+                    result.access_width = static_cast<uint8_t>(access.size_bits);
+                    if (immediate_count) {
+                        if (instruction.length < 1 ||
+                            arithmetic_encoding.modrm_offset + 1 >= instruction.length) {
+                            error = "truncated guest FS/GS shift immediate";
+                            return false;
+                        }
+                        result.immediate = bytes[instruction.length - 1];
+                    } else if (implicit_one) {
+                        result.immediate = 1;
+                    }
+                    copy_segment_effective_address(access, result);
+                    return true;
+                }
             }
         }
 
@@ -1133,7 +1187,7 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
     }
 
     if (operation_kind == GuestShadowOperation::none ||
-        operation_kind > GuestShadowOperation::xor_register) {
+        operation_kind > GuestShadowOperation::shift_cl) {
         error = "invalid guest segment operation";
         return false;
     }
@@ -1150,6 +1204,22 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
     }
     if (arithmetic_register && instruction.register_index >= 16) {
         error = "guest FS/GS arithmetic operation has an invalid source register";
+        return false;
+    }
+    const bool unary_memory =
+        operation_kind >= GuestShadowOperation::increment_memory &&
+        operation_kind <= GuestShadowOperation::negate_memory;
+    const bool shift_memory =
+        operation_kind >= GuestShadowOperation::shift_immediate &&
+        operation_kind <= GuestShadowOperation::shift_cl;
+    if ((unary_memory || shift_memory) &&
+        instruction.access_width != 8 && instruction.access_width != 16 &&
+        instruction.access_width != 32 && instruction.access_width != 64) {
+        error = "guest FS/GS unary or shift operation has an invalid operand width";
+        return false;
+    }
+    if (shift_memory && instruction.register_index > 7) {
+        error = "guest FS/GS shift operation has an invalid group selector";
         return false;
     }
 
@@ -1198,7 +1268,8 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
     for (const auto candidate : scratch_candidates) {
         if (candidate == instruction.register_index ||
             candidate == instruction.base_register ||
-            candidate == instruction.index_register) continue;
+            candidate == instruction.index_register ||
+            (operation_kind == GuestShadowOperation::shift_cl && candidate == 1)) continue;
         scratch = candidate;
         break;
     }
@@ -1475,6 +1546,44 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
         emit32(code, static_cast<uint32_t>(memory_displacement));
         if (source == 4)
             code.insert(code.end(), {0x48, 0x8d, 0xa4, 0x24, 0x78, 0xff, 0xff, 0xff});
+    } else if (unary_memory) {
+        const bool byte_width = instruction.access_width == 8;
+        const bool word_width = instruction.access_width == 16;
+        const bool increment = operation_kind == GuestShadowOperation::increment_memory;
+        const bool decrement = operation_kind == GuestShadowOperation::decrement_memory;
+        const bool bitwise_not = operation_kind == GuestShadowOperation::bitwise_not_memory;
+        const uint8_t group = increment ? 0 : decrement ? 1 : bitwise_not ? 2 : 3;
+        if (word_width) code.push_back(0x66);
+        // The ModRM.reg field is an opcode extension, not a GPR. Only REX.B
+        // extends the scratch base register; setting REX.R would corrupt the
+        // group selector on encodings that honor it.
+        code.push_back(static_cast<uint8_t>(0x40 |
+            (instruction.access_width == 64 ? 0x08 : 0) | high));
+        code.push_back(byte_width
+            ? static_cast<uint8_t>((increment || decrement) ? 0xfe : 0xf6)
+            : static_cast<uint8_t>((increment || decrement) ? 0xff : 0xf7));
+        code.push_back(static_cast<uint8_t>(0x80 | (group << 3) | low));
+        if (low == 4) code.push_back(0x24);
+        emit32(code, static_cast<uint32_t>(memory_displacement));
+    } else if (shift_memory) {
+        const bool byte_width = instruction.access_width == 8;
+        const bool word_width = instruction.access_width == 16;
+        const bool immediate_count = operation_kind == GuestShadowOperation::shift_immediate;
+        const bool implicit_one = operation_kind == GuestShadowOperation::shift_one;
+        if (word_width) code.push_back(0x66);
+        // Shift groups also occupy ModRM.reg; extend only the memory base.
+        code.push_back(static_cast<uint8_t>(0x40 |
+            (instruction.access_width == 64 ? 0x08 : 0) | high));
+        code.push_back(immediate_count
+            ? static_cast<uint8_t>(byte_width ? 0xc0 : 0xc1)
+            : implicit_one
+                ? static_cast<uint8_t>(byte_width ? 0xd0 : 0xd1)
+                : static_cast<uint8_t>(byte_width ? 0xd2 : 0xd3));
+        code.push_back(static_cast<uint8_t>(0x80 |
+            (instruction.register_index << 3) | low));
+        if (low == 4) code.push_back(0x24);
+        emit32(code, static_cast<uint32_t>(memory_displacement));
+        if (immediate_count) code.push_back(static_cast<uint8_t>(instruction.immediate));
     } else if (operation_kind == GuestShadowOperation::compare_register) {
         const unsigned source = instruction.register_index;
         const unsigned source_low = source & 7;

@@ -56,6 +56,13 @@ enum class GuestShadowOperation : uint8_t {
     and_register = 41,
     sub_register = 42,
     xor_register = 43,
+    increment_memory = 44,
+    decrement_memory = 45,
+    bitwise_not_memory = 46,
+    negate_memory = 47,
+    shift_immediate = 48,
+    shift_one = 49,
+    shift_cl = 50,
 };
 
 enum class GuestInstructionKind : uint8_t {

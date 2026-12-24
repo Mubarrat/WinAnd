@@ -338,6 +338,7 @@ void emits_based_indexed_fs_gs_immediate_and_register_operations() {
         0x64, 0x48, 0xc7, 0x44, 0x48, 0x08,
         0x78, 0x56, 0x34, 0x12};
     GuestShadowInstruction semantic{};
+    std::string error;
     auto emitted = emit(store_imm64, 0x10000000, semantic);
     require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::store_imm64) &&
             semantic.compute_effective_address && semantic.base_register == 0 &&
@@ -486,6 +487,90 @@ void emits_based_indexed_fs_gs_immediate_and_register_operations() {
             semantic.base_register == 7 && semantic.index_register == 6 &&
             semantic.scale == 4 && semantic.displacement == 0x10,
             "32-bit address-size indexed FS ADD mismatch");
+
+    // Unary memory operations retain their ModRM group and operand width.
+    constexpr std::array<uint8_t, 6> inc_qword{
+        0x65, 0x48, 0xff, 0x44, 0x48, 0x08};
+    emitted = emit(inc_qword, 0x10006790, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::increment_memory) &&
+            semantic.access_width == 64 && semantic.compute_effective_address,
+            "indexed GS INC qword classification mismatch");
+    constexpr std::array<uint8_t, 7> inc_qword_encoding{
+        0x49, 0xff, 0x82, 0, 0, 0, 0};
+    require(contains_bytes(emitted.thunk, inc_qword_encoding),
+            "INC qword shadow encoding mismatch");
+
+    constexpr std::array<uint8_t, 5> dec_dword{
+        0x64, 0xff, 0x4c, 0x48, 0x08};
+    const auto dec_decoded = DecodeGuestInstruction(dec_dword, 0x100067a0);
+    require(TranslateGuestSegmentInstruction(dec_decoded, semantic, error) &&
+            semantic.operation == static_cast<uint8_t>(GuestShadowOperation::decrement_memory) &&
+            semantic.access_width == 32,
+            "indexed FS DEC dword classification mismatch");
+    require(EmitGuestSegmentInstruction(semantic, 0x100067a0, 0x100167a0,
+                0, emitted, error), "DEC dword shadow emission failed");
+
+    constexpr std::array<uint8_t, 5> not_byte{
+        0x64, 0xf6, 0x54, 0x48, 0x08};
+    const auto not_decoded = DecodeGuestInstruction(not_byte, 0x100067b0);
+    require(TranslateGuestSegmentInstruction(not_decoded, semantic, error) &&
+            semantic.operation == static_cast<uint8_t>(GuestShadowOperation::bitwise_not_memory) &&
+            semantic.access_width == 8,
+            "indexed FS NOT byte classification mismatch");
+    require(EmitGuestSegmentInstruction(semantic, 0x100067b0, 0x100167b0,
+                0, emitted, error), "NOT byte shadow emission failed");
+
+    constexpr std::array<uint8_t, 6> neg_word{
+        0x65, 0x66, 0xf7, 0x5c, 0x48, 0x08};
+    const auto neg_decoded = DecodeGuestInstruction(neg_word, 0x100067c0);
+    require(TranslateGuestSegmentInstruction(neg_decoded, semantic, error) &&
+            semantic.operation == static_cast<uint8_t>(GuestShadowOperation::negate_memory) &&
+            semantic.access_width == 16,
+            "indexed GS NEG word classification mismatch");
+    require(EmitGuestSegmentInstruction(semantic, 0x100067c0, 0x100167c0,
+                0, emitted, error), "NEG word shadow emission failed");
+
+    // All three x86 shift-count forms share one group-preserving operation.
+    constexpr std::array<uint8_t, 7> shl_imm_qword{
+        0x65, 0x48, 0xc1, 0x64, 0x48, 0x08, 0x03};
+    emitted = emit(shl_imm_qword, 0x100067d0, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::shift_immediate) &&
+            semantic.register_index == 4 && semantic.immediate == 3 &&
+            semantic.access_width == 64,
+            "indexed GS SHL immediate classification mismatch");
+    constexpr std::array<uint8_t, 8> shl_imm_encoding{
+        0x49, 0xc1, 0xa2, 0, 0, 0, 0, 0x03};
+    require(contains_bytes(emitted.thunk, shl_imm_encoding),
+            "SHL immediate shadow encoding mismatch");
+
+    constexpr std::array<uint8_t, 5> shr_one_dword{
+        0x64, 0xd1, 0x6c, 0x48, 0x08};
+    emitted = emit(shr_one_dword, 0x100067e0, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::shift_one) &&
+            semantic.register_index == 5 && semantic.access_width == 32,
+            "indexed FS SHR-one classification mismatch");
+
+    constexpr std::array<uint8_t, 6> sar_cl_qword{
+        0x65, 0x48, 0xd3, 0x7c, 0x48, 0x08};
+    emitted = emit(sar_cl_qword, 0x100067f0, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::shift_cl) &&
+            semantic.register_index == 7 && semantic.access_width == 64,
+            "indexed GS SAR-CL classification mismatch");
+    constexpr std::array<uint8_t, 7> sar_cl_encoding{
+        0x49, 0xd3, 0xba, 0, 0, 0, 0};
+    require(contains_bytes(emitted.thunk, sar_cl_encoding),
+            "SAR CL shadow encoding mismatch");
+
+    constexpr std::array<uint8_t, 6> rol_imm_byte{
+        0x64, 0xc0, 0x44, 0x48, 0x08, 0x02};
+    const auto rol_decoded = DecodeGuestInstruction(rol_imm_byte, 0x10006800);
+    require(TranslateGuestSegmentInstruction(rol_decoded, semantic, error) &&
+            semantic.operation == static_cast<uint8_t>(GuestShadowOperation::shift_immediate) &&
+            semantic.register_index == 0 && semantic.access_width == 8 &&
+            semantic.immediate == 2,
+            "indexed FS ROL byte immediate classification mismatch");
+    require(EmitGuestSegmentInstruction(semantic, 0x10006800, 0x10016800,
+                0, emitted, error), "ROL byte immediate shadow emission failed");
 
     constexpr std::array<uint8_t, 7> locked_add{
         0x64, 0xf0, 0x48, 0x01, 0x4c, 0x48, 0x08};

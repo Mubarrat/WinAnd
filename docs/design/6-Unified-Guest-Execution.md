@@ -170,9 +170,12 @@ address calculation, including SIB indexing, displacement, and address-size
 override. `CMP` immediate supports sign-extended imm8 and imm32 forms. Dynamic
 FS/GS memory `ADD`, `OR`, `AND`, `SUB`, and `XOR` now support register sources
 and immediate group forms (sign-extended imm8 or imm32) at 32-bit and 64-bit
-operand widths. Their arithmetic/logical flags are produced by the emitted
-native operation, while address calculation and thunk cleanup preserve the
-guest flags. LOCK-prefixed read-modify-write arithmetic remains rejected until
+operand widths. Unary `INC`, `DEC`, `NOT`, and `NEG` now support memory operands
+at byte/word/dword/qword widths. `ROL`, `ROR`, `RCL`, `RCR`, `SHL`/`SAL`,
+`SHR`, and `SAR` support immediate, implicit-one, and guest-CL counts at those
+same widths. Their arithmetic/logical flags are produced by the emitted native
+operation, while address calculation and thunk cleanup preserve the guest
+flags. LOCK-prefixed read-modify-write operations remain rejected until
 an atomic publication-safe implementation exists. Legacy
 high-byte register encodings are rejected rather than reinterpreted through a
 REX-prefixed thunk; loads into RSP remain unsupported, while stores from the
