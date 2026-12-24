@@ -206,10 +206,17 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
                             access.data_register = *data_register;
                             access.data_register_size_bits = data_operand.size;
                             access.plain_move = true;
+                            access.data_register_is_high_byte =
+                                data_operand.reg.value == ZYDIS_REGISTER_AH ||
+                                data_operand.reg.value == ZYDIS_REGISTER_CH ||
+                                data_operand.reg.value == ZYDIS_REGISTER_DH ||
+                                data_operand.reg.value == ZYDIS_REGISTER_BH;
                         }
                     }
                 }
-                if (instruction.mnemonic == ZYDIS_MNEMONIC_MOVZX &&
+                if ((instruction.mnemonic == ZYDIS_MNEMONIC_MOVZX ||
+                     instruction.mnemonic == ZYDIS_MNEMONIC_MOVSX ||
+                     instruction.mnemonic == ZYDIS_MNEMONIC_MOVSXD) &&
                     instruction.operand_count >= 2) {
                     const uint8_t data_index = index == 0 ? 1 : 0;
                     const auto& data_operand = operands[data_index];
@@ -217,7 +224,11 @@ DecodedInstruction decode_one(ZydisDecoder& decoder, std::span<const uint8_t> by
                         if (const auto data_register = guest_gpr_index(data_operand.reg.value)) {
                             access.data_register = *data_register;
                             access.data_register_size_bits = data_operand.size;
-                            access.zero_extend_load = true;
+                            access.zero_extend_load =
+                                instruction.mnemonic == ZYDIS_MNEMONIC_MOVZX;
+                            access.sign_extend_load =
+                                instruction.mnemonic == ZYDIS_MNEMONIC_MOVSX ||
+                                instruction.mnemonic == ZYDIS_MNEMONIC_MOVSXD;
                         }
                     }
                 }

@@ -160,12 +160,15 @@ WATLS005 and WATLS006 remain parseable for diagnostics and migration, but they
 do not establish execution admission; prepared artifacts using older
 Windows TLS-vector or inline-anchor encodings must be regenerated.
 This covers only these four instructions in the selected preparation and
-dynamic-publication paths. Dynamic guest GS supports selected absolute
-operations and 32-bit/64-bit register `MOV` loads/stores with base, index,
-scale, and displacement addressing. Dynamic guest FS register `MOV`
-loads/stores use `guest_fs_base` for both absolute and base/index/scale forms.
-Other dynamic FS/GS operations are rejected unless they have an explicit
-guest-base implementation; they are not redirected to Windows TEB TLS slots.
+dynamic-publication paths. Dynamic guest FS/GS register `MOV` loads and stores
+now include byte, word, dword, and qword operands with base, index, scale, and
+displacement addressing. The shared emitter also supports `MOVZX` from byte or word memory,
+`MOVSX` from byte or word memory, and `MOVSXD` from dword memory to a 64-bit
+register. Legacy high-byte register encodings are rejected rather than
+reinterpreted through a REX-prefixed thunk; loads into RSP remain unsupported,
+while stores from the guest RSP value preserve its original value. Other
+dynamic FS/GS operations are rejected unless they have an explicit guest-base
+implementation; they are not redirected to Windows TEB TLS slots.
 FS/GS override prefixes on `LEA` are ignored and preserved because `LEA`
 computes an effective offset without reading through the segment; regressions
 cover both prefixes, but remain unbuilt and unrun.
@@ -440,9 +443,10 @@ unsupported operations. The dynamic publisher has a generation-aware lease
 registry for explicit entries, but no universal dispatcher, general
 static/dynamic shared backend, or ART runtime-metadata adapter. The shared
 segment-base thunk handles the four supported base instructions in the
-prepared and dynamic paths. Dynamic guest GS supports selected absolute
-operations plus 32-bit and 64-bit MOV register loads/stores with base, index,
-scale, and displacement addressing; other unsupported forms remain rejected.
+prepared and dynamic paths. Dynamic FS/GS supports byte/word/dword/qword MOV
+loads and stores, MOVZX byte/word loads, MOVSX
+byte/word loads, and MOVSXD dword loads to 64-bit registers with base, index,
+scale, and displacement addressing. Other unsupported forms remain rejected.
 ART JIT
 is still blocked before VM creation and is not declared safe. The pinned Zydis frontend reports
 instruction boundaries, segment-memory operands, syscall instructions, and

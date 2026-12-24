@@ -253,18 +253,77 @@ bool TranslateGuestSegmentInstruction(const DecodedInstruction& instruction,
             result.compute_effective_address = true;
             return true;
         }
-        if (access.zero_extend_load && access.reads && !access.writes &&
-            access.size_bits == 16 &&
+        if ((access.zero_extend_load || access.sign_extend_load) &&
+            access.reads && !access.writes &&
             (access.data_register_size_bits == 32 ||
-             access.data_register_size_bits == 64) && valid_index) {
+             access.data_register_size_bits == 64) && valid_index &&
+            ((access.zero_extend_load &&
+                (access.size_bits == 8 || access.size_bits == 16)) ||
+             (access.sign_extend_load &&
+                (access.size_bits == 8 || access.size_bits == 16 ||
+                 (access.size_bits == 32 && access.data_register_size_bits == 64))))) {
             if (access.data_register == 4) {
-                error = "dynamic guest FS/GS MOVZX cannot target RSP";
+                error = "dynamic guest FS/GS extending load cannot target RSP";
                 return false;
             }
-            result.operation = operation(GuestShadowOperation::load_zero_extend_word);
+            if (access.zero_extend_load) {
+                result.operation = operation(access.size_bits == 8
+                    ? GuestShadowOperation::load_zero_extend_byte
+                    : GuestShadowOperation::load_zero_extend_word);
+            } else {
+                result.operation = operation(access.size_bits == 8
+                    ? GuestShadowOperation::load_sign_extend_byte
+                    : access.size_bits == 16
+                        ? GuestShadowOperation::load_sign_extend_word
+                        : GuestShadowOperation::load_sign_extend_dword);
+            }
             result.register_index = access.data_register;
             result.operand_width = static_cast<uint8_t>(
                 access.data_register_size_bits);
+            result.base_register = access.base_register;
+            result.index_register = access.index_register;
+            result.scale = access.index_register == 0xff ? 1 : access.scale;
+            result.displacement = static_cast<int32_t>(access.displacement);
+            result.compute_effective_address = true;
+            return true;
+        }
+        if (access.plain_move && access.reads && !access.writes &&
+            access.size_bits == 8 && access.data_register_size_bits == 8 &&
+            !access.data_register_is_high_byte && valid_index) {
+            if (access.data_register == 4) {
+                error = "dynamic guest FS/GS byte load cannot target RSP";
+                return false;
+            }
+            result.operation = operation(GuestShadowOperation::load_byte);
+            result.register_index = access.data_register;
+            result.base_register = access.base_register;
+            result.index_register = access.index_register;
+            result.scale = access.index_register == 0xff ? 1 : access.scale;
+            result.displacement = static_cast<int32_t>(access.displacement);
+            result.compute_effective_address = true;
+            return true;
+        }
+        if (access.plain_move && access.reads && !access.writes &&
+            access.size_bits == 16 && access.data_register_size_bits == 16 &&
+            valid_index) {
+            if (access.data_register == 4) {
+                error = "dynamic guest FS/GS word load cannot target RSP";
+                return false;
+            }
+            result.operation = operation(GuestShadowOperation::load_word);
+            result.register_index = access.data_register;
+            result.base_register = access.base_register;
+            result.index_register = access.index_register;
+            result.scale = access.index_register == 0xff ? 1 : access.scale;
+            result.displacement = static_cast<int32_t>(access.displacement);
+            result.compute_effective_address = true;
+            return true;
+        }
+        if (access.plain_move && access.writes && !access.reads &&
+            access.size_bits == 8 && access.data_register_size_bits == 8 &&
+            !access.data_register_is_high_byte && valid_index) {
+            result.operation = operation(GuestShadowOperation::store_byte);
+            result.register_index = access.data_register;
             result.base_register = access.base_register;
             result.index_register = access.index_register;
             result.scale = access.index_register == 0xff ? 1 : access.scale;
@@ -882,7 +941,7 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
     }
 
     if (operation_kind == GuestShadowOperation::none ||
-        operation_kind > GuestShadowOperation::gs_addr32_load_qword) {
+        operation_kind > GuestShadowOperation::load_word) {
         error = "invalid guest segment operation";
         return false;
     }
@@ -1064,16 +1123,60 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
         if (source == 4) {
             code.insert(code.end(), {0x48, 0x8d, 0xa4, 0x24, 0x78, 0xff, 0xff, 0xff});
         }
-    } else if (operation_kind == GuestShadowOperation::load_zero_extend_word) {
+    } else if (operation_kind == GuestShadowOperation::load_word) {
         const unsigned destination = instruction.register_index;
         const unsigned destination_low = destination & 7;
         const unsigned destination_high = destination >> 3;
+        code.insert(code.end(), {0x66,
+            static_cast<uint8_t>(0x40 | (destination_high << 2) | high),
+            0x8b, static_cast<uint8_t>(0x80 | (destination_low << 3) | low)});
+        if (low == 4) code.push_back(0x24);
+        emit32(code, static_cast<uint32_t>(memory_displacement));
+    } else if (operation_kind == GuestShadowOperation::load_byte ||
+               operation_kind == GuestShadowOperation::store_byte) {
+        const unsigned data = instruction.register_index;
+        const unsigned data_low = data & 7;
+        const unsigned data_high = data >> 3;
+        const bool load = operation_kind == GuestShadowOperation::load_byte;
+        if (!load && data == 4) {
+            // The thunk has moved RSP below the guest red zone. Present the
+            // original guest RSP value to a byte store, then restore the thunk
+            // frame before the common epilogue.
+            code.insert(code.end(), {0x48, 0x8d, 0xa4, 0x24, 0x88, 0, 0, 0});
+        }
+        code.push_back(static_cast<uint8_t>(0x40 | (data_high << 2) | high));
+        code.push_back(load ? 0x8a : 0x88);
+        code.push_back(static_cast<uint8_t>(0x80 | (data_low << 3) | low));
+        if (low == 4) code.push_back(0x24);
+        emit32(code, static_cast<uint32_t>(memory_displacement));
+        if (!load && data == 4)
+            code.insert(code.end(), {0x48, 0x8d, 0xa4, 0x24, 0x78, 0xff, 0xff, 0xff});
+    } else if (operation_kind == GuestShadowOperation::load_zero_extend_byte ||
+               operation_kind == GuestShadowOperation::load_zero_extend_word ||
+               operation_kind == GuestShadowOperation::load_sign_extend_byte ||
+               operation_kind == GuestShadowOperation::load_sign_extend_word ||
+               operation_kind == GuestShadowOperation::load_sign_extend_dword) {
+        const unsigned destination = instruction.register_index;
+        const unsigned destination_low = destination & 7;
+        const unsigned destination_high = destination >> 3;
+        const bool wide = instruction.operand_width == 64;
+        const uint8_t opcode =
+            operation_kind == GuestShadowOperation::load_zero_extend_byte ? 0xb6 :
+            operation_kind == GuestShadowOperation::load_zero_extend_word ? 0xb7 :
+            operation_kind == GuestShadowOperation::load_sign_extend_byte ? 0xbe :
+            operation_kind == GuestShadowOperation::load_sign_extend_word ? 0xbf : 0x63;
+        if (operation_kind == GuestShadowOperation::load_sign_extend_dword && !wide) {
+            error = "MOVSXD shadow destination must be 64-bit";
+            return false;
+        }
         code.insert(code.end(), {
             static_cast<uint8_t>(0x40 |
-                (instruction.operand_width == 64 ? 0x08 : 0) |
+                (wide ? 0x08 : 0) |
                 (destination_high << 2) | high),
-            0x0f, 0xb7,
-            static_cast<uint8_t>(0x80 | (destination_low << 3) | low)});
+            static_cast<uint8_t>(opcode == 0x63 ? opcode : 0x0f)});
+        if (opcode != 0x63) code.push_back(opcode);
+        code.push_back(static_cast<uint8_t>(
+            0x80 | (destination_low << 3) | low));
         if (low == 4) code.push_back(0x24);
         emit32(code, static_cast<uint32_t>(memory_displacement));
     } else if (operation_kind == GuestShadowOperation::store_word) {

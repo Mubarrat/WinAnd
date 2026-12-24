@@ -32,7 +32,7 @@ struct SegmentMemoryAccess {
     uint8_t displacement_size;
     uint8_t segment_prefix_offset;
     uint8_t address_width_bits = 64;
-    // Register operands for supported MOV/MOVZX segment-memory forms. 0xff
+    // Register operands for supported segment-memory forms. 0xff
     // means that the corresponding register is absent.
     uint8_t base_register = 0xff;
     uint8_t index_register = 0xff;
@@ -42,6 +42,8 @@ struct SegmentMemoryAccess {
     uint16_t data_register_size_bits = 0;
     bool plain_move = false;
     bool zero_extend_load = false;
+    bool sign_extend_load = false;
+    bool data_register_is_high_byte = false;
     bool locked_compare_exchange = false;
 };
 

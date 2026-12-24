@@ -1054,6 +1054,89 @@ void executes_dynamic_guest_gs_shadow_thunks() {
     winand_set_guest_gs_base(previous_gs);
 }
 
+void executes_guest_segment_byte_and_sign_extending_moves() {
+    auto* const thread = winand_guest_thread_state_current();
+    require(thread != nullptr);
+    const auto previous_gs = thread->guest_gs_base;
+    std::array<uint8_t, 16> bytes{
+        0x80, 0x7f, 0x81, 0xff, 0x00, 0x80, 0x00, 0x00,
+        0x80, 0x00, 0x00, 0x80, 0, 0, 0, 0};
+    winand_set_guest_gs_base(reinterpret_cast<uintptr_t>(bytes.data()));
+
+    const auto execute = [](const auto& source) {
+        auto* code = static_cast<uint8_t*>(::VirtualAlloc(nullptr,
+            source.size(), MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+        require(code != nullptr);
+        std::memcpy(code, source.data(), source.size());
+        return make_dynamic_executable_shadow(code, source.size());
+    };
+
+    constexpr std::array<uint8_t, 11> load_byte_code{
+        0x48, 0x89, 0xc8,             // mov rax, rcx
+        0x65, 0x8a, 0x00,             // mov al, gs:[rax]
+        0x0f, 0xb6, 0xc0,             // movzx eax, al
+        0xc3, 0x90};
+    auto* load_byte = execute(load_byte_code);
+    using ByteLoad = uint64_t (*)(uint64_t);
+    require(reinterpret_cast<ByteLoad>(load_byte)(1) == 0x7f);
+    ::VirtualFree(load_byte, 0, MEM_RELEASE);
+
+    constexpr std::array<uint8_t, 11> store_byte_code{
+        0x48, 0x89, 0xc8,             // mov rax, rcx
+        0x48, 0x89, 0xd1,             // mov rcx, rdx
+        0x65, 0x88, 0x08,             // mov gs:[rax], cl
+        0xc3, 0x90};
+    auto* store_byte = execute(store_byte_code);
+    using ByteStore = void (*)(uint64_t, uint64_t);
+    reinterpret_cast<ByteStore>(store_byte)(2, 0x5a);
+    require(bytes[2] == 0x5a);
+    ::VirtualFree(store_byte, 0, MEM_RELEASE);
+
+    constexpr std::array<uint8_t, 12> load_word_code{
+        0x48, 0x89, 0xc8,             // mov rax, rcx
+        0x65, 0x66, 0x8b, 0x00,       // mov ax, word ptr gs:[rax]
+        0x0f, 0xb7, 0xc0,             // movzx eax, ax
+        0xc3, 0x90};
+    auto* load_word = execute(load_word_code);
+    require(reinterpret_cast<ByteLoad>(load_word)(4) == 0x8000);
+    ::VirtualFree(load_word, 0, MEM_RELEASE);
+
+    constexpr std::array<uint8_t, 10> zero_extend_byte_code{
+        0x48, 0x89, 0xc8,             // mov rax, rcx
+        0x65, 0x0f, 0xb6, 0x00,       // movzx eax, byte ptr gs:[rax]
+        0xc3, 0x90, 0x90};
+    auto* zero_extend_byte = execute(zero_extend_byte_code);
+    require(reinterpret_cast<ByteLoad>(zero_extend_byte)(3) == 0xff);
+    ::VirtualFree(zero_extend_byte, 0, MEM_RELEASE);
+
+    constexpr std::array<uint8_t, 11> sign_extend_byte_code{
+        0x48, 0x89, 0xc8,             // mov rax, rcx
+        0x65, 0x48, 0x0f, 0xbe, 0x00, // movsx rax, byte ptr gs:[rax]
+        0xc3, 0x90, 0x90};
+    auto* sign_extend_byte = execute(sign_extend_byte_code);
+    using SignedLoad = int64_t (*)(uint64_t);
+    require(reinterpret_cast<SignedLoad>(sign_extend_byte)(3) == -1);
+    ::VirtualFree(sign_extend_byte, 0, MEM_RELEASE);
+
+    constexpr std::array<uint8_t, 11> sign_extend_word_code{
+        0x48, 0x89, 0xc8,             // mov rax, rcx
+        0x65, 0x48, 0x0f, 0xbf, 0x00, // movsx rax, word ptr gs:[rax]
+        0xc3, 0x90, 0x90};
+    auto* sign_extend_word = execute(sign_extend_word_code);
+    require(reinterpret_cast<SignedLoad>(sign_extend_word)(4) == -32768);
+    ::VirtualFree(sign_extend_word, 0, MEM_RELEASE);
+
+    constexpr std::array<uint8_t, 10> sign_extend_dword_code{
+        0x48, 0x89, 0xc8,             // mov rax, rcx
+        0x65, 0x48, 0x63, 0x00,       // movsxd rax, dword ptr gs:[rax]
+        0xc3, 0x90, 0x90};
+    auto* sign_extend_dword = execute(sign_extend_dword_code);
+    require(reinterpret_cast<SignedLoad>(sign_extend_dword)(8) == -2147483520ll);
+    ::VirtualFree(sign_extend_dword, 0, MEM_RELEASE);
+
+    winand_set_guest_gs_base(previous_gs);
+}
+
 void dynamic_syscalls_are_rewritten_and_reported_to_the_publication_layer() {
     constexpr std::array<uint8_t, 8> code{
         0xb8, 39, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3};
@@ -2891,6 +2974,7 @@ int main() {
         lowers_supported_guest_gs_operations_to_shadow_thunks();
         translates_guest_rsp_as_a_gs_store_source();
         executes_dynamic_guest_gs_shadow_thunks();
+        executes_guest_segment_byte_and_sign_extending_moves();
         dynamic_syscalls_are_rewritten_and_reported_to_the_publication_layer();
         short_fs_instruction_expands_and_maps_following_guest_pc();
         published_expanded_code_maps_syscall_and_executes_from_lease();

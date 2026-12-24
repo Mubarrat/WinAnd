@@ -49,8 +49,9 @@ struct DynamicTranslation final {
 };
 
 // Translate supported FS/GS memory operations through GuestThreadState:
-// absolute and based/indexed register MOV, absolute TEST, immediate store and
-// compare, and absolute locked dword compare-exchange. CALL/RET instructions
+// based/indexed register MOV (byte/word/dword/qword), MOVZX/MOVSX/MOVSXD,
+// absolute TEST, immediate store and compare, and absolute locked dword
+// compare-exchange. CALL/RET instructions
 // use generation-aware dispatch traps. Supported indirect JMP instructions
 // resolve a verified target and either remain in the active shadow generation
 // or transfer the active lease to a published target generation. Unsupported

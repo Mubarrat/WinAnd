@@ -32,6 +32,13 @@ enum class GuestShadowOperation : uint8_t {
     compare_register = 17,
     push_qword = 18,
     gs_addr32_load_qword = 19,
+    load_zero_extend_byte = 20,
+    load_sign_extend_byte = 21,
+    load_sign_extend_word = 22,
+    load_sign_extend_dword = 23,
+    store_byte = 24,
+    load_byte = 25,
+    load_word = 26,
 };
 
 enum class GuestInstructionKind : uint8_t {

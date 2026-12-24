@@ -1,4 +1,5 @@
 #include "winand/guest_instruction_decoder.h"
+#include "winand/guest_segment_base_thunk.h"
 #include "winand/guest_instruction_translation.h"
 
 #include <algorithm>
@@ -240,6 +241,74 @@ void decodes_segmented_register_indexed_mov_operands() {
             access.data_register == 0 && access.data_register_size_bits == 64 &&
             access.reads && !access.writes,
             "indexed GS MOV semantics were decoded incorrectly");
+}
+
+void translates_byte_and_sign_extending_guest_segment_moves() {
+    using namespace winand::guest;
+    struct Fixture final {
+        std::vector<uint8_t> bytes;
+        GuestShadowOperation expected;
+        uint16_t source_width;
+        uint16_t destination_width;
+    };
+    const std::array fixtures{
+        Fixture{{0x65, 0x8a, 0x00}, GuestShadowOperation::load_byte, 8, 0},
+        Fixture{{0x65, 0x88, 0x08}, GuestShadowOperation::store_byte, 8, 0},
+        Fixture{{0x65, 0x66, 0x8b, 0x00},
+            GuestShadowOperation::load_word, 16, 0},
+        Fixture{{0x65, 0x0f, 0xb6, 0x00},
+            GuestShadowOperation::load_zero_extend_byte, 8, 32},
+        Fixture{{0x65, 0x48, 0x0f, 0xbe, 0x00},
+            GuestShadowOperation::load_sign_extend_byte, 8, 64},
+        Fixture{{0x65, 0x48, 0x0f, 0xbf, 0x00},
+            GuestShadowOperation::load_sign_extend_word, 16, 64},
+        Fixture{{0x65, 0x48, 0x63, 0x00},
+            GuestShadowOperation::load_sign_extend_dword, 32, 64},
+    };
+
+    for (const auto& fixture : fixtures) {
+        const auto decoded = DecodeGuestCode(fixture.bytes, 0x30000000);
+        require(decoded.size() == 1 && decoded.front().segment_accesses.size() == 1,
+            "guest segment move fixture did not decode as one memory operation");
+        const auto& access = decoded.front().segment_accesses.front();
+        require(access.size_bits == fixture.source_width,
+            "guest segment move source width was decoded incorrectly");
+
+        GuestInstructionSemantics semantics{};
+        std::string error;
+        require(ClassifyGuestInstruction(decoded.front(), semantics, error) &&
+                semantics.kind == GuestInstructionKind::segment &&
+                static_cast<GuestShadowOperation>(semantics.segment.operation) ==
+                    fixture.expected,
+            error.empty() ? "guest segment move was classified incorrectly" : error.c_str());
+        if (fixture.destination_width)
+            require(semantics.segment.operand_width == fixture.destination_width,
+                "guest segment move destination width was lost");
+
+        GuestSegmentTranslation emitted{};
+        require(EmitGuestInstruction(decoded.front(), semantics,
+                0x30000000, 0x30001000, 0, emitted, error) &&
+                emitted.replacement.size() == decoded.front().length &&
+                !emitted.thunk.empty() && emitted.thunk.size() <= kGuestTlsThunkStride,
+            error.empty() ? "guest segment move thunk was not emitted" : error.c_str());
+    }
+
+    constexpr std::array<uint8_t, 3> high_byte_store{0x65, 0x88, 0x20};
+    const auto high_byte = DecodeGuestCode(high_byte_store, 0x30002000);
+    GuestInstructionSemantics rejected{};
+    std::string error;
+    require(high_byte.front().segment_accesses.front().data_register_is_high_byte &&
+            !ClassifyGuestInstruction(high_byte.front(), rejected, error) &&
+            !error.empty(),
+        "legacy high-byte register encoding was incorrectly admitted through a REX thunk");
+
+    constexpr std::array<uint8_t, 3> high_byte_load{0x65, 0x8a, 0x20};
+    const auto high_byte_read = DecodeGuestCode(high_byte_load, 0x30003000);
+    error.clear();
+    require(high_byte_read.front().segment_accesses.front().data_register_is_high_byte &&
+            !ClassifyGuestInstruction(high_byte_read.front(), rejected, error) &&
+            !error.empty(),
+        "legacy high-byte load was incorrectly admitted through a REX thunk");
 }
 
 void rejects_invalid_and_truncated_streams() {
@@ -516,6 +585,7 @@ int main() {
     resolves_indirect_targets_with_guest_register_and_segment_state();
     decodes_rip_relative_memory_targets();
     decodes_segmented_register_indexed_mov_operands();
+    translates_byte_and_sign_extending_guest_segment_moves();
     rejects_invalid_and_truncated_streams();
     rejects_invalid_or_truncated_tail_after_valid_code();
     reports_guest_address_when_stream_range_overflows();
