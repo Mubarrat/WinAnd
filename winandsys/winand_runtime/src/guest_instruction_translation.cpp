@@ -29,6 +29,55 @@ std::string instruction_bytes(const DecodedInstruction& instruction) {
     return output.str();
 }
 
+struct SegmentMemoryEncoding final {
+    size_t modrm_offset = 0;
+    uint8_t rex = 0x40;
+    uint8_t opcode = 0;
+    bool lock_prefix = false;
+    uint8_t modrm = 0;
+};
+
+bool decode_segment_memory_encoding(const DecodedInstruction& instruction,
+                                    SegmentMemoryEncoding& encoding) noexcept {
+    encoding = {};
+    size_t offset = 0;
+    while (offset < instruction.length) {
+        const uint8_t value = instruction.bytes[offset];
+        if (value == 0x26 || value == 0x2e || value == 0x36 ||
+            value == 0x3e || value == 0x64 || value == 0x65 ||
+            value == 0x66 || value == 0x67 || value == 0xf0 ||
+            value == 0xf2 || value == 0xf3) {
+            // A legacy prefix following a REX prefix makes that REX byte
+            // ineffective; only a REX immediately preceding the opcode counts.
+            encoding.rex = 0x40;
+            encoding.lock_prefix |= value == 0xf0;
+            ++offset;
+            continue;
+        }
+        if (value >= 0x40 && value <= 0x4f) {
+            encoding.rex = value;
+            ++offset;
+            continue;
+        }
+        break;
+    }
+    if (offset + 2 > instruction.length) return false;
+    encoding.opcode = instruction.bytes[offset];
+    encoding.modrm_offset = offset + 1;
+    encoding.modrm = instruction.bytes[offset + 1];
+    return (encoding.modrm >> 6) != 3;
+}
+
+void copy_segment_effective_address(const SegmentMemoryAccess& access,
+                                    GuestShadowInstruction& result) {
+    result.base_register = access.base_register;
+    result.index_register = access.index_register;
+    result.scale = access.index_register == 0xff ? 1 : access.scale;
+    result.address_width_bits = access.address_width_bits;
+    result.displacement = static_cast<int32_t>(access.displacement);
+    result.compute_effective_address = true;
+}
+
 bool same_indirect_operand(const IndirectControlFlowOperand& left,
                            const IndirectControlFlowOperand& right) noexcept {
     return left.operand_index == right.operand_index &&
@@ -365,6 +414,82 @@ bool TranslateGuestSegmentInstruction(const DecodedInstruction& instruction,
             result.compute_effective_address = true;
             return true;
         }
+        // Decode common immediate and register operations from their semantic
+        // ModRM form rather than requiring an absolute SIB address. The guest
+        // effective address is calculated by the shared thunk, so base/index,
+        // displacement, and address-size override forms share one path.
+        SegmentMemoryEncoding memory_encoding{};
+        if (decode_segment_memory_encoding(instruction, memory_encoding) &&
+            !memory_encoding.lock_prefix && access.operand_index == 0 &&
+            !access.instruction_pointer_relative &&
+            (access.address_width_bits == 32 || access.address_width_bits == 64) &&
+            valid_index) {
+            const auto opcode = memory_encoding.opcode;
+            const auto modrm = memory_encoding.modrm;
+            const auto group = static_cast<uint8_t>((modrm >> 3) & 7);
+            const auto rex = memory_encoding.rex;
+            const auto immediate_offset = instruction.length >= 4
+                ? static_cast<size_t>(instruction.length - 4) : instruction.length;
+            const auto has_trailing_imm32 = immediate_offset >=
+                memory_encoding.modrm_offset + 1;
+            const bool wide = access.size_bits == 64;
+            const bool supported_width = access.size_bits == 32 || wide;
+
+            if (opcode == 0xf7 && group == 0 && access.reads && !access.writes &&
+                supported_width && has_trailing_imm32) {
+                result.operation = operation(GuestShadowOperation::test_imm32);
+                result.access_width = static_cast<uint8_t>(access.size_bits);
+                std::memcpy(&result.immediate, bytes.data() + immediate_offset,
+                            sizeof(result.immediate));
+                copy_segment_effective_address(access, result);
+                return true;
+            }
+            if (opcode == 0xc7 && group == 0 && !access.reads && access.writes &&
+                supported_width && has_trailing_imm32) {
+                result.operation = operation(wide
+                    ? GuestShadowOperation::store_imm64
+                    : GuestShadowOperation::store_imm32);
+                std::memcpy(&result.immediate, bytes.data() + immediate_offset,
+                            sizeof(result.immediate));
+                copy_segment_effective_address(access, result);
+                return true;
+            }
+            if ((opcode == 0x83 || opcode == 0x81) && group == 7 &&
+                access.reads && !access.writes && supported_width) {
+                if (opcode == 0x83) {
+                    result.operation = operation(GuestShadowOperation::compare_imm8);
+                    result.immediate = bytes[instruction.length - 1];
+                } else if (has_trailing_imm32) {
+                    result.operation = operation(GuestShadowOperation::compare_imm32);
+                    std::memcpy(&result.immediate, bytes.data() + immediate_offset,
+                                sizeof(result.immediate));
+                } else {
+                    result.operation = operation(GuestShadowOperation::none);
+                    error = "truncated guest FS/GS CMP immediate";
+                    return false;
+                }
+                result.access_width = static_cast<uint8_t>(access.size_bits);
+                copy_segment_effective_address(access, result);
+                return true;
+            }
+            if ((opcode == 0x39 || opcode == 0x85) &&
+                access.reads && !access.writes && supported_width) {
+                const auto source = static_cast<uint8_t>(
+                    ((modrm >> 3) & 7) | ((rex & 4) ? 8 : 0));
+                if (source == 4) {
+                    error = "dynamic guest FS/GS register operation cannot source RSP";
+                    return false;
+                }
+                result.operation = operation(opcode == 0x39
+                    ? GuestShadowOperation::compare_register
+                    : GuestShadowOperation::test_register);
+                result.register_index = source;
+                result.access_width = static_cast<uint8_t>(access.size_bits);
+                copy_segment_effective_address(access, result);
+                return true;
+            }
+        }
+
         if ((length == 12 || length == 13) && bytes[0] == segment_prefix &&
             ((length == 12 && bytes[1] == 0xf7 && bytes[2] == 0x04 && bytes[3] == 0x25) ||
              (length == 13 && (bytes[1] == 0x48 || bytes[1] == 0x4c) &&
@@ -941,7 +1066,7 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
     }
 
     if (operation_kind == GuestShadowOperation::none ||
-        operation_kind > GuestShadowOperation::load_word) {
+        operation_kind > GuestShadowOperation::test_register) {
         error = "invalid guest segment operation";
         return false;
     }
@@ -1068,8 +1193,23 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
         code.insert(code.end(), {
             static_cast<uint8_t>(instruction.access_width == 64 ? 0x49 : 0x41),
             0x83, static_cast<uint8_t>(0xb8 | low)});
-        emit32(code, static_cast<uint32_t>(instruction.displacement));
+        emit32(code, static_cast<uint32_t>(memory_displacement));
         code.push_back(static_cast<uint8_t>(instruction.immediate));
+    } else if (operation_kind == GuestShadowOperation::compare_imm32) {
+        code.insert(code.end(), {
+            static_cast<uint8_t>(instruction.access_width == 64 ? 0x49 : 0x41),
+            0x81, static_cast<uint8_t>(0xb8 | low)});
+        emit32(code, static_cast<uint32_t>(memory_displacement));
+        emit32(code, instruction.immediate);
+    } else if (operation_kind == GuestShadowOperation::test_register) {
+        const unsigned source = instruction.register_index;
+        const uint8_t rex = static_cast<uint8_t>(0x40 |
+            (instruction.access_width == 64 ? 0x08 : 0) |
+            ((source >> 3) << 2) | high);
+        code.insert(code.end(), {rex, 0x85,
+            static_cast<uint8_t>(0x80 | ((source & 7) << 3) | low)});
+        if (low == 4) code.push_back(0x24);
+        emit32(code, static_cast<uint32_t>(memory_displacement));
     } else if (operation_kind == GuestShadowOperation::store_imm32 ||
                operation_kind == GuestShadowOperation::store_imm64) {
         const uint8_t rex = operation_kind == GuestShadowOperation::store_imm64

@@ -311,6 +311,83 @@ void translates_byte_and_sign_extending_guest_segment_moves() {
         "legacy high-byte load was incorrectly admitted through a REX thunk");
 }
 
+void emits_based_indexed_fs_gs_immediate_and_register_operations() {
+    using namespace winand::guest;
+    auto emit = [](std::span<const uint8_t> bytes, uint64_t guest_site,
+                   GuestShadowInstruction& semantic) {
+        const auto decoded = DecodeGuestInstruction(bytes, guest_site);
+        std::string error;
+        require(TranslateGuestSegmentInstruction(decoded, semantic, error),
+                "based/indexed FS/GS operation was not classified");
+        GuestSegmentTranslation emitted{};
+        require(EmitGuestSegmentInstruction(semantic, guest_site,
+                    guest_site + 0x10000, 0, emitted, error),
+                "based/indexed FS/GS operation did not emit a thunk");
+        require(emitted.replacement.size() >= 5 && !emitted.thunk.empty() &&
+                emitted.thunk.size() <= kGuestTlsThunkStride,
+                "based/indexed FS/GS thunk has an invalid extent");
+        return emitted;
+    };
+
+    constexpr std::array<uint8_t, 10> store_imm64{
+        0x64, 0x48, 0xc7, 0x44, 0x48, 0x08,
+        0x78, 0x56, 0x34, 0x12};
+    GuestShadowInstruction semantic{};
+    auto emitted = emit(store_imm64, 0x10000000, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::store_imm64) &&
+            semantic.compute_effective_address && semantic.base_register == 0 &&
+            semantic.index_register == 1 && semantic.scale == 2 &&
+            semantic.displacement == 8 && emitted.replacement[0] == 0xe9,
+            "indexed FS immediate qword store mismatch");
+
+    constexpr std::array<uint8_t, 10> test_imm32{
+        0x65, 0x48, 0xf7, 0x44, 0x48, 0x08,
+        0x78, 0x56, 0x34, 0x12};
+    emitted = emit(test_imm32, 0x10001000, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::test_imm32) &&
+            semantic.access_width == 64 && semantic.compute_effective_address,
+            "indexed GS immediate TEST mismatch");
+
+    constexpr std::array<uint8_t, 7> compare_imm8{
+        0x65, 0x48, 0x83, 0x7c, 0x48, 0x08, 0x08};
+    emitted = emit(compare_imm8, 0x10002000, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::compare_imm8) &&
+            semantic.immediate == 8 && semantic.compute_effective_address,
+            "indexed GS sign-extended CMP imm8 mismatch");
+
+    constexpr std::array<uint8_t, 10> compare_imm32{
+        0x64, 0x48, 0x81, 0x7c, 0x48, 0x08,
+        0x78, 0x56, 0x34, 0x12};
+    emitted = emit(compare_imm32, 0x10003000, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::compare_imm32) &&
+            semantic.immediate == 0x12345678 && semantic.compute_effective_address,
+            "indexed FS CMP imm32 mismatch");
+
+    constexpr std::array<uint8_t, 6> compare_register{
+        0x64, 0x48, 0x39, 0x4c, 0x48, 0x08};
+    emitted = emit(compare_register, 0x10004000, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::compare_register) &&
+            semantic.register_index == 1 && semantic.compute_effective_address,
+            "indexed FS CMP register mismatch");
+
+    constexpr std::array<uint8_t, 6> test_register{
+        0x65, 0x4c, 0x85, 0x4c, 0x48, 0x08};
+    emitted = emit(test_register, 0x10005000, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::test_register) &&
+            semantic.register_index == 9 && semantic.compute_effective_address,
+            "indexed GS TEST extended register mismatch");
+
+    constexpr std::array<uint8_t, 10> address32_store_imm32{
+        0x67, 0x64, 0xc7, 0x44, 0xb7, 0x10,
+        0x78, 0x56, 0x34, 0x12};
+    emitted = emit(address32_store_imm32, 0x10006000, semantic);
+    require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::store_imm32) &&
+            semantic.address_width_bits == 32 && semantic.base_register == 7 &&
+            semantic.index_register == 6 && semantic.scale == 4 &&
+            semantic.displacement == 0x10 && semantic.compute_effective_address,
+            "32-bit address-size indexed FS immediate store mismatch");
+}
+
 void rejects_invalid_and_truncated_streams() {
     constexpr std::array<uint8_t, 2> truncated{0x48, 0x8b};
     bool failed = false;
@@ -586,6 +663,7 @@ int main() {
     decodes_rip_relative_memory_targets();
     decodes_segmented_register_indexed_mov_operands();
     translates_byte_and_sign_extending_guest_segment_moves();
+    emits_based_indexed_fs_gs_immediate_and_register_operations();
     rejects_invalid_and_truncated_streams();
     rejects_invalid_or_truncated_tail_after_valid_code();
     reports_guest_address_when_stream_range_overflows();

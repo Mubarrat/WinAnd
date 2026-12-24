@@ -670,6 +670,85 @@ void lowers_supported_guest_gs_operations_to_shadow_thunks() {
         compared_register.shadow_instructions[0].operation == 17 &&
         compared_register.shadow_instructions[0].register_index == 1);
 
+    // Immediate and register compare/test/store operations use the same
+    // guest effective-address calculation as MOV, including SIB and disp8.
+    constexpr std::array<uint8_t, 10> fs_indexed_store_imm64{
+        0x64, 0x48, 0xc7, 0x44, 0x48, 0x08,
+        0x78, 0x56, 0x34, 0x12};
+    const auto indexed_store_immediate = winand::guest::TranslatePublishedGuestCode(
+        fs_indexed_store_imm64, test_teb_tls_displacement);
+    require(indexed_store_immediate.shadow_instructions.size() == 1 &&
+        indexed_store_immediate.shadow_instructions[0].operation == 10 &&
+        indexed_store_immediate.shadow_instructions[0].immediate == 0x12345678 &&
+        indexed_store_immediate.shadow_instructions[0].base_register == 0 &&
+        indexed_store_immediate.shadow_instructions[0].index_register == 1 &&
+        indexed_store_immediate.shadow_instructions[0].scale == 2 &&
+        indexed_store_immediate.shadow_instructions[0].displacement == 8 &&
+        indexed_store_immediate.shadow_instructions[0].compute_effective_address);
+
+    constexpr std::array<uint8_t, 10> gs_indexed_test_imm32{
+        0x65, 0x48, 0xf7, 0x44, 0x48, 0x08,
+        0x78, 0x56, 0x34, 0x12};
+    const auto indexed_test_immediate = winand::guest::TranslatePublishedGuestCode(
+        gs_indexed_test_imm32, test_teb_tls_displacement);
+    require(indexed_test_immediate.shadow_instructions.size() == 1 &&
+        indexed_test_immediate.shadow_instructions[0].operation == 1 &&
+        indexed_test_immediate.shadow_instructions[0].immediate == 0x12345678 &&
+        indexed_test_immediate.shadow_instructions[0].access_width == 64 &&
+        indexed_test_immediate.shadow_instructions[0].compute_effective_address);
+
+    constexpr std::array<uint8_t, 7> gs_indexed_compare_imm8{
+        0x65, 0x48, 0x83, 0x7c, 0x48, 0x08, 0x08};
+    const auto indexed_compare_imm8 = winand::guest::TranslatePublishedGuestCode(
+        gs_indexed_compare_imm8, test_teb_tls_displacement);
+    require(indexed_compare_imm8.shadow_instructions.size() == 1 &&
+        indexed_compare_imm8.shadow_instructions[0].operation == 4 &&
+        indexed_compare_imm8.shadow_instructions[0].immediate == 8 &&
+        indexed_compare_imm8.shadow_instructions[0].displacement == 8 &&
+        indexed_compare_imm8.shadow_instructions[0].compute_effective_address);
+
+    constexpr std::array<uint8_t, 10> fs_indexed_compare_imm32{
+        0x64, 0x48, 0x81, 0x7c, 0x48, 0x08,
+        0x78, 0x56, 0x34, 0x12};
+    const auto indexed_compare_imm32 = winand::guest::TranslatePublishedGuestCode(
+        fs_indexed_compare_imm32, test_teb_tls_displacement);
+    require(indexed_compare_imm32.shadow_instructions.size() == 1 &&
+        indexed_compare_imm32.shadow_instructions[0].operation == 27 &&
+        indexed_compare_imm32.shadow_instructions[0].immediate == 0x12345678 &&
+        indexed_compare_imm32.shadow_instructions[0].access_width == 64 &&
+        indexed_compare_imm32.shadow_instructions[0].compute_effective_address);
+
+    constexpr std::array<uint8_t, 6> fs_indexed_compare_register{
+        0x64, 0x48, 0x39, 0x4c, 0x48, 0x08};
+    const auto indexed_compare_register = winand::guest::TranslatePublishedGuestCode(
+        fs_indexed_compare_register, test_teb_tls_displacement);
+    require(indexed_compare_register.shadow_instructions.size() == 1 &&
+        indexed_compare_register.shadow_instructions[0].operation == 17 &&
+        indexed_compare_register.shadow_instructions[0].register_index == 1 &&
+        indexed_compare_register.shadow_instructions[0].compute_effective_address);
+
+    constexpr std::array<uint8_t, 6> gs_indexed_test_register{
+        0x65, 0x48, 0x85, 0x4c, 0x48, 0x08};
+    const auto indexed_test_register = winand::guest::TranslatePublishedGuestCode(
+        gs_indexed_test_register, test_teb_tls_displacement);
+    require(indexed_test_register.shadow_instructions.size() == 1 &&
+        indexed_test_register.shadow_instructions[0].operation == 28 &&
+        indexed_test_register.shadow_instructions[0].register_index == 1 &&
+        indexed_test_register.shadow_instructions[0].compute_effective_address);
+
+    constexpr std::array<uint8_t, 11> fs_addr32_indexed_store_imm32{
+        0x67, 0x64, 0xc7, 0x44, 0xb7, 0x10,
+        0x78, 0x56, 0x34, 0x12, 0x90};
+    const auto addr32_store_immediate = winand::guest::TranslatePublishedGuestCode(
+        fs_addr32_indexed_store_imm32, test_teb_tls_displacement);
+    require(addr32_store_immediate.shadow_instructions.size() == 1 &&
+        addr32_store_immediate.shadow_instructions[0].operation == 8 &&
+        addr32_store_immediate.shadow_instructions[0].address_width_bits == 32 &&
+        addr32_store_immediate.shadow_instructions[0].base_register == 7 &&
+        addr32_store_immediate.shadow_instructions[0].index_register == 6 &&
+        addr32_store_immediate.shadow_instructions[0].scale == 4 &&
+        addr32_store_immediate.shadow_instructions[0].compute_effective_address);
+
     constexpr std::array<uint8_t, 10> gs_load_word{
         0x65, 0x0f, 0xb7, 0x04, 0x25, 0, 0, 0, 0, 0xc3};
     const auto loaded_word = winand::guest::TranslatePublishedGuestCode(

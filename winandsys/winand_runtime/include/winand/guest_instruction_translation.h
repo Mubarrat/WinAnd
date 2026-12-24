@@ -39,6 +39,8 @@ enum class GuestShadowOperation : uint8_t {
     store_byte = 24,
     load_byte = 25,
     load_word = 26,
+    compare_imm32 = 27,
+    test_register = 28,
 };
 
 enum class GuestInstructionKind : uint8_t {
