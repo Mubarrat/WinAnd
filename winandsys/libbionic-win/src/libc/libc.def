@@ -108,6 +108,7 @@ EXPORTS
     winand_register_guest_thunk_range
     winand_register_guest_shadow_thunk_range
     winand_is_guest_shadow_thunk_for_owner
+    winand_guest_shadow_thunk_registered_for_owner
     winand_unregister_guest_thunk_range
     winand_guest_pc_for_shadow
     winand_register_guest_shadow_range

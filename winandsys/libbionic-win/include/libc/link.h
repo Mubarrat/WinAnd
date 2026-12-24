@@ -72,6 +72,11 @@ BIONIC_API void winand_unregister_guest_thunk_range(const void* begin, size_t si
 // helper thunks without treating them as independent guest code generations.
 BIONIC_API bool winand_is_guest_shadow_thunk_for_owner(uintptr_t pc,
     const void* owner_shadow_begin);
+// True for both pending and published owner-bound thunks. Translation uses
+// this to retain helper slots across the publication window and to reclaim
+// slots only after the owning shadow has been unregistered.
+BIONIC_API bool winand_guest_shadow_thunk_registered_for_owner(uintptr_t pc,
+    const void* owner_shadow_begin);
 // Register an immutable translated-code range while its owning shadow is
 // alive. Registration is pending until activate succeeds, so metadata appears
 // atomically with the published generation. Guest PCs are reconstructed

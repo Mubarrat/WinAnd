@@ -601,6 +601,18 @@ extern "C" BIONIC_API bool winand_is_guest_shadow_thunk_for_owner(
         pc >= candidate.begin && pc - candidate.begin < candidate.size;
 }
 
+extern "C" BIONIC_API bool winand_guest_shadow_thunk_registered_for_owner(
+        uintptr_t pc, const void* owner_shadow_begin) {
+    const auto owner = reinterpret_cast<uintptr_t>(owner_shadow_begin);
+    if (!pc || !owner) return false;
+    std::lock_guard lock(images_mutex);
+    auto thunk = guest_thunk_ranges.upper_bound(pc);
+    if (thunk == guest_thunk_ranges.begin()) return false;
+    const auto& candidate = std::prev(thunk)->second;
+    return candidate.owner_shadow_begin == owner &&
+        pc >= candidate.begin && pc - candidate.begin < candidate.size;
+}
+
 extern "C" BIONIC_API void winand_unregister_guest_thunk_range(const void* begin, size_t size) {
     const auto address = reinterpret_cast<uintptr_t>(begin);
     std::lock_guard lock(images_mutex);

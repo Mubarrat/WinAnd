@@ -3489,6 +3489,11 @@ void wuge_shadow_pc_maps_thunk_to_guest_site() {
         reinterpret_cast<uintptr_t>(pending_thunk) + 7, &guest_pc, &thunk_offset));
     require(!winand_is_guest_shadow_thunk_for_owner(
         reinterpret_cast<uintptr_t>(pending_thunk) + 7, owner_shadow));
+    require(winand_guest_shadow_thunk_registered_for_owner(
+        reinterpret_cast<uintptr_t>(pending_thunk) + 7, owner_shadow));
+    require(!winand_guest_shadow_thunk_registered_for_owner(
+        reinterpret_cast<uintptr_t>(pending_thunk) + 7,
+        static_cast<unsigned char*>(owner_shadow) + 0x100));
     require(winand_register_guest_shadow_range(owner_shadow, 64,
         pending_guest_pc, 0, 0, 0) == 0);
     require(!winand_guest_shadow_location_for_pc(
@@ -3504,11 +3509,15 @@ void wuge_shadow_pc_maps_thunk_to_guest_site() {
     require(guest_pc == pending_guest_pc && thunk_offset == 7);
     require(winand_is_guest_shadow_thunk_for_owner(
         reinterpret_cast<uintptr_t>(pending_thunk) + 7, owner_shadow));
+    require(winand_guest_shadow_thunk_registered_for_owner(
+        reinterpret_cast<uintptr_t>(pending_thunk) + 7, owner_shadow));
     require(!winand_is_guest_shadow_thunk_for_owner(
         reinterpret_cast<uintptr_t>(pending_thunk) + 7,
         static_cast<unsigned char*>(owner_shadow) + 0x100));
     winand_unregister_guest_shadow_range(owner_shadow, 64);
     require(!winand_is_guest_shadow_thunk_for_owner(
+        reinterpret_cast<uintptr_t>(pending_thunk) + 7, owner_shadow));
+    require(!winand_guest_shadow_thunk_registered_for_owner(
         reinterpret_cast<uintptr_t>(pending_thunk) + 7, owner_shadow));
     require(!winand_guest_pc_for_shadow(
         reinterpret_cast<uintptr_t>(pending_thunk) + 7, &guest_pc, &thunk_offset));

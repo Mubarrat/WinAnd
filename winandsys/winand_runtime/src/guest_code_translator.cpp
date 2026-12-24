@@ -131,11 +131,15 @@ struct ThunkSlot {
     ThunkBlock* block = nullptr;
     uint8_t* writable = nullptr;
     uint8_t* executable = nullptr;
+    uintptr_t owner_shadow = 0;
+    size_t reservations = 0;
+    std::shared_ptr<std::mutex> writer_mutex;
 };
 
 std::mutex thunk_mutex;
 std::vector<std::unique_ptr<ThunkBlock>> thunk_blocks;
 std::unordered_map<uintptr_t, ThunkSlot> thunk_slots;
+std::vector<ThunkSlot> reusable_thunk_slots;
 constexpr size_t kThunkBlockSize = 64 * 1024;
 constexpr size_t kThunkSlotSize = 256;
 constexpr size_t kThunkCapacityBytes = 16 * 1024 * 1024;
@@ -195,10 +199,55 @@ std::unique_ptr<ThunkBlock> allocate_thunk_block_near(uintptr_t site) {
     return block;
 }
 
-bool acquire_thunk_slot(uintptr_t site, ThunkSlot*& result) {
+bool acquire_thunk_slot(uintptr_t site, uintptr_t owner_shadow,
+                        ThunkSlot*& result) {
+    if (!site || !owner_shadow) return false;
     std::lock_guard lock(thunk_mutex);
     if (const auto found = thunk_slots.find(site); found != thunk_slots.end()) {
+        if (found->second.owner_shadow != owner_shadow) {
+            if (found->second.reservations ||
+                winand_guest_shadow_thunk_registered_for_owner(
+                    reinterpret_cast<uintptr_t>(found->second.executable),
+                    reinterpret_cast<const void*>(found->second.owner_shadow)))
+                return false;
+            found->second.owner_shadow = owner_shadow;
+        }
+        ++found->second.reservations;
         result = &found->second;
+        return true;
+    }
+
+    // A shadow generation owns its helper slots. Once its metadata is
+    // unregistered, the slot can be reused by a later generation. Reclaim
+    // lazily at capacity so ordinary publication remains O(1) on the hot path.
+    if (reusable_thunk_slots.empty() &&
+        thunk_blocks.size() * kThunkBlockSize >= kThunkCapacityBytes) {
+        for (auto iterator = thunk_slots.begin(); iterator != thunk_slots.end();) {
+            const auto& slot = iterator->second;
+            if (!slot.reservations &&
+                !winand_guest_shadow_thunk_registered_for_owner(
+                    reinterpret_cast<uintptr_t>(slot.executable),
+                    reinterpret_cast<const void*>(slot.owner_shadow))) {
+                reusable_thunk_slots.push_back(slot);
+                iterator = thunk_slots.erase(iterator);
+            } else {
+                ++iterator;
+            }
+        }
+    }
+
+    ThunkSlot selected_slot{};
+    if (!reusable_thunk_slots.empty()) {
+        selected_slot = reusable_thunk_slots.back();
+        reusable_thunk_slots.pop_back();
+        selected_slot.owner_shadow = owner_shadow;
+        selected_slot.reservations = 1;
+        const auto [entry, inserted] = thunk_slots.emplace(site, selected_slot);
+        if (!inserted) {
+            reusable_thunk_slots.push_back(selected_slot);
+            return false;
+        }
+        result = &entry->second;
         return true;
     }
     if (thunk_blocks.size() * kThunkBlockSize >= kThunkCapacityBytes) return false;
@@ -223,10 +272,18 @@ bool acquire_thunk_slot(uintptr_t site, ThunkSlot*& result) {
     const size_t offset = selected->used;
     selected->used += kThunkSlotSize;
     const auto [entry, inserted] = thunk_slots.emplace(site, ThunkSlot{
-        selected, selected->writable + offset, selected->executable + offset});
+        selected, selected->writable + offset, selected->executable + offset,
+        owner_shadow, 1, std::make_shared<std::mutex>()});
     if (!inserted) return false;
     result = &entry->second;
     return true;
+}
+
+void release_thunk_slot_reservation(uintptr_t site) noexcept {
+    std::lock_guard lock(thunk_mutex);
+    const auto found = thunk_slots.find(site);
+    if (found != thunk_slots.end() && found->second.reservations)
+        --found->second.reservations;
 }
 
 bool publish_shadow_thunk(const DynamicShadowInstruction& shadow,
@@ -237,7 +294,13 @@ bool publish_shadow_thunk(const DynamicShadowInstruction& shadow,
         return false;
     const uintptr_t site = shadow_base + shadow.shadow_offset;
     ThunkSlot* slot = nullptr;
-    if (!acquire_thunk_slot(site, slot)) return false;
+    if (!acquire_thunk_slot(site, shadow_base, slot)) return false;
+    struct SlotReservation final {
+        uintptr_t site;
+        ~SlotReservation() { release_thunk_slot_reservation(site); }
+    } reservation{site};
+    if (!slot->writer_mutex) return false;
+    std::lock_guard writer_lock(*slot->writer_mutex);
     // The helper resolves GuestThreadState on the executing host thread. A
     // translation worker does not need (and must not be required) to own one.
     const auto helper_address = reinterpret_cast<uintptr_t>(
