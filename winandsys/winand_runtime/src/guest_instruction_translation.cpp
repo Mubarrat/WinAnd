@@ -294,10 +294,13 @@ bool TranslateGuestSegmentInstruction(const DecodedInstruction& instruction,
         // shadow image and retain their original source span in the PC map.
         result.replacement_length = (std::max)(length, uint8_t{5});
         if (access.locked_compare_exchange && access.reads && access.writes &&
-            access.size_bits == 32 && access.data_register_size_bits == 32 &&
-            valid_index) {
-            result.operation = operation(GuestShadowOperation::lock_cmpxchg_dword);
+            (access.size_bits == 8 || access.size_bits == 16 ||
+             access.size_bits == 32 || access.size_bits == 64) &&
+            access.data_register_size_bits == access.size_bits &&
+            !access.data_register_is_high_byte && valid_index) {
+            result.operation = operation(GuestShadowOperation::lock_cmpxchg_memory);
             result.register_index = access.data_register;
+            result.access_width = static_cast<uint8_t>(access.size_bits);
             result.base_register = access.base_register;
             result.index_register = access.index_register;
             result.scale = access.index_register == 0xff ? 1 : access.scale;
@@ -1233,7 +1236,7 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
     }
 
     if (operation_kind == GuestShadowOperation::none ||
-        operation_kind > GuestShadowOperation::test_imm8) {
+        operation_kind > GuestShadowOperation::lock_cmpxchg_memory) {
         error = "invalid guest segment operation";
         return false;
     }
@@ -1278,6 +1281,13 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
          operation_kind == GuestShadowOperation::compare_register) &&
         instruction.register_index >= 16) {
         error = "guest FS/GS compare/test operation has an invalid source register";
+        return false;
+    }
+    if (operation_kind == GuestShadowOperation::lock_cmpxchg_memory &&
+        ((instruction.access_width != 8 && instruction.access_width != 16 &&
+          instruction.access_width != 32 && instruction.access_width != 64) ||
+         instruction.register_index >= 16)) {
+        error = "guest FS/GS locked CMPXCHG has invalid operand metadata";
         return false;
     }
     const bool unary_memory =
@@ -1463,6 +1473,24 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
         if (source == 4) {
             code.insert(code.end(), {0x48, 0x8d, 0xa4, 0x24, 0x78, 0xff, 0xff, 0xff});
         }
+    } else if (operation_kind == GuestShadowOperation::lock_cmpxchg_memory) {
+        const unsigned source = instruction.register_index;
+        const unsigned source_low = source & 7;
+        const unsigned source_high = source >> 3;
+        const bool byte_width = instruction.access_width == 8;
+        const bool word_width = instruction.access_width == 16;
+        if (word_width) code.push_back(0x66);
+        if (source == 4)
+            code.insert(code.end(), {0x48, 0x8d, 0xa4, 0x24, 0x88, 0, 0, 0});
+        code.push_back(0xf0);
+        code.push_back(static_cast<uint8_t>(0x40 |
+            (instruction.access_width == 64 ? 0x08 : 0) |
+            (source_high << 2) | high));
+        code.insert(code.end(), {0x0f, static_cast<uint8_t>(byte_width ? 0xb0 : 0xb1),
+            static_cast<uint8_t>(0x80 | (source_low << 3) | low)});
+        emit32(code, static_cast<uint32_t>(memory_displacement));
+        if (source == 4)
+            code.insert(code.end(), {0x48, 0x8d, 0xa4, 0x24, 0x78, 0xff, 0xff, 0xff});
     } else if (operation_kind == GuestShadowOperation::load_qword ||
                operation_kind == GuestShadowOperation::load_dword) {
         const unsigned destination = instruction.register_index;

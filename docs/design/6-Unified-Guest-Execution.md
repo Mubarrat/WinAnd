@@ -893,3 +893,16 @@ Images taking at least 100 ms also emit an individual record containing the
 allocation span, segment payload, segment/fixup/function/FDE counts, and number
 of protection runs. These measurements identify expensive restore phases;
 they do not themselves establish that a restore regression is fixed.
+
+## Locked FS/GS compare-exchange width coverage
+
+The shared segment translator handles locked memory `CMPXCHG` at 8-, 16-,
+32-, and 64-bit operand widths. The decoded source register and operand width
+are retained in the semantic record; emission selects the byte or non-byte
+opcode, operand-size prefix, and REX.W/REX.R/REX.B fields independently. The
+host instruction retains the LOCK prefix, so the memory update remains one
+hardware atomic operation. Legacy high-byte source-register encodings are
+rejected rather than silently reinterpreted under a required REX prefix. This
+extends the previously supported locked dword form; it does not claim general
+atomic-instruction coverage (for example, XADD and bit-test-and-modify remain
+separate work).

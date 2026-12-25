@@ -682,6 +682,46 @@ void translates_byte_and_word_fs_gs_integer_operations() {
         "legacy high-byte CMP register was incorrectly admitted");
 }
 
+void translates_locked_fs_gs_cmpxchg_for_all_integer_widths() {
+    using namespace winand::guest;
+    struct Fixture {
+        std::vector<uint8_t> bytes;
+        uint8_t width;
+        std::vector<uint8_t> expected;
+    };
+    const std::array<Fixture, 4> fixtures{{
+        {{0x64, 0xf0, 0x0f, 0xb0, 0x54, 0x48, 0x08}, 8,
+            {0xf0, 0x41, 0x0f, 0xb0, 0x92, 0, 0, 0, 0}},
+        {{0x65, 0x66, 0xf0, 0x0f, 0xb1, 0x54, 0x48, 0x08}, 16,
+            {0x66, 0xf0, 0x41, 0x0f, 0xb1, 0x92, 0, 0, 0, 0}},
+        {{0x65, 0xf0, 0x0f, 0xb1, 0x54, 0x48, 0x08}, 32,
+            {0xf0, 0x41, 0x0f, 0xb1, 0x92, 0, 0, 0, 0}},
+        {{0x65, 0xf0, 0x48, 0x0f, 0xb1, 0x54, 0x48, 0x08}, 64,
+            {0xf0, 0x49, 0x0f, 0xb1, 0x92, 0, 0, 0, 0}},
+    }};
+    for (const auto& fixture : fixtures) {
+        const auto decoded = DecodeGuestInstruction(fixture.bytes, 0x51000000);
+        GuestShadowInstruction semantic{};
+        std::string error;
+        require(TranslateGuestSegmentInstruction(decoded, semantic, error),
+            error.empty() ? "locked FS/GS CMPXCHG was not classified" : error.c_str());
+        require(static_cast<GuestShadowOperation>(semantic.operation) ==
+                    GuestShadowOperation::lock_cmpxchg_memory &&
+                semantic.access_width == fixture.width && semantic.register_index == 2 &&
+                semantic.compute_effective_address,
+            "locked FS/GS CMPXCHG semantics were not preserved");
+        GuestSegmentTranslation emitted{};
+        require(EmitGuestSegmentInstruction(semantic, 0x51000000,
+                    0x51010000, 0, emitted, error),
+            error.empty() ? "locked FS/GS CMPXCHG did not emit" : error.c_str());
+        require(std::search(emitted.thunk.begin(), emitted.thunk.end(),
+                    fixture.expected.begin(), fixture.expected.end()) != emitted.thunk.end(),
+            "locked FS/GS CMPXCHG emitted an incorrect machine encoding");
+        require(emitted.thunk.size() <= kGuestTlsThunkStride,
+            "locked FS/GS CMPXCHG exceeded its thunk slot");
+    }
+}
+
 void rejects_invalid_and_truncated_streams() {
     constexpr std::array<uint8_t, 2> truncated{0x48, 0x8b};
     bool failed = false;
@@ -959,6 +999,7 @@ int main() {
     translates_byte_and_sign_extending_guest_segment_moves();
     emits_based_indexed_fs_gs_immediate_and_register_operations();
     translates_byte_and_word_fs_gs_integer_operations();
+    translates_locked_fs_gs_cmpxchg_for_all_integer_widths();
     rejects_invalid_and_truncated_streams();
     rejects_invalid_or_truncated_tail_after_valid_code();
     reports_guest_address_when_stream_range_overflows();
