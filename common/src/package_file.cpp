@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <limits>
@@ -247,6 +248,11 @@ std::vector<ExpandedPackageView> expanded_packages(std::span<const char> executa
         expanded_footer_offset - static_cast<size_t>(start));
     std::vector<ExpandedPackageView> result;
     while (!entries.empty()) {
+        // V2 app bundles align their payload for direct file mapping. The
+        // resulting zero padding is placed after the expanded records and
+        // before WINANDEX, so it is not an expanded-package entry.
+        if (std::ranges::all_of(entries, [](char value) { return value == 0; }))
+            break;
         const auto index = read_integer(entries, 4);
         const auto container_size = read_integer(entries, 4);
         const auto name_size = read_integer(entries, 4);

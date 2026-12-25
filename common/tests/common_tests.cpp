@@ -231,6 +231,12 @@ void IndexedPackageOverlayLocatesExpandedDataAndAppBundle() {
     append_integer(3, 8); // member size
     append("libfoo.so");
     append("elf");
+    constexpr std::uint64_t allocation_granularity = 64 * 1024;
+    const auto align_up = [=](std::uint64_t value) {
+        return (value + allocation_granularity - 1) / allocation_granularity * allocation_granularity;
+    };
+    const auto footer_start = align_up(image.size() + 20 + 16) - 20 - 16;
+    image.resize(static_cast<size_t>(footer_start), 0);
     append("WINANDEX");
     append_integer(1, 4);
     append_integer(expanded_start, 8);
@@ -258,7 +264,8 @@ void IndexedPackageOverlayLocatesExpandedDataAndAppBundle() {
     Require(expanded.size() == 1 && expanded.front().name == "libfoo.so" &&
         std::string_view(expanded.front().bytes.data(), expanded.front().bytes.size()) == "elf",
         "Indexed expanded package records were not located correctly");
-    Require(bundle && bundle->offset == app_bundle_offset + 16 && bundle->size == 3 &&
+    Require(bundle && bundle->offset == app_bundle_offset + 16 &&
+        bundle->offset % allocation_granularity == 0 && bundle->size == 3 &&
         std::string_view(image.data() + bundle->offset, bundle->size) == "wfb",
         "Indexed app bundle did not resolve to its exact payload");
     Require(packages.size() == 1 && packages.front().name == L"base.apk",

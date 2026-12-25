@@ -685,7 +685,23 @@ public:
         OpenBundleIfPresent();
     }
 
-    ~ArtLibraries() { winand_set_dl_backend(previous_backend_); }
+    ~ArtLibraries() {
+        images_.clear(); // mapped image views restore their placeholder ranges.
+        bundle_.Close();
+        app_bundle_.Close();
+        constexpr ULONG coalesce_placeholders = 0x00000001;
+        if (bundle_arena_) {
+            VirtualFree(bundle_arena_, static_cast<SIZE_T>(bundle_arena_size_),
+                MEM_RELEASE | coalesce_placeholders);
+            VirtualFree(bundle_arena_, 0, MEM_RELEASE);
+        }
+        if (app_bundle_arena_) {
+            VirtualFree(app_bundle_arena_, static_cast<SIZE_T>(app_bundle_arena_size_),
+                MEM_RELEASE | coalesce_placeholders);
+            VirtualFree(app_bundle_arena_, 0, MEM_RELEASE);
+        }
+        winand_set_dl_backend(previous_backend_);
+    }
 
     void LoadGuestUnwinder() {
         const auto path = Find("libwinand-unwind.so");
@@ -743,17 +759,15 @@ public:
             bundle_.Close();
             return;
         }
-        bundle_arena_ = VirtualAlloc(
-            reinterpret_cast<void*>(static_cast<std::uintptr_t>(data.canonical_base)),
-            static_cast<size_t>(data.arena_size), MEM_RESERVE, PAGE_NOACCESS);
-        if (!bundle_arena_ ||
-            bundle_arena_ != reinterpret_cast<void*>(
-                static_cast<std::uintptr_t>(data.canonical_base))) {
-            std::fprintf(stderr, "[WinAnd bundle] Canonical arena unavailable; using pristine ELF loading\n");
+        bundle_arena_ = winand::elf::ReserveBundleArena(
+            data.canonical_base, data.arena_size, error);
+        if (!bundle_arena_) {
+            std::fprintf(stderr, "[WinAnd bundle] %s; using pristine ELF loading\n",
+                winand::encode_text(error, winand::Encoding::Utf8).c_str());
             bundle_.Close();
-            bundle_arena_ = nullptr;
             return;
         }
+        bundle_arena_size_ = data.arena_size;
         bundle_usable_ = true;
         std::fprintf(stderr, "[WinAnd bundle] framework-bundle.bin opened: %zu images, arena %llu bytes\n",
             data.images.size(),
@@ -777,28 +791,18 @@ public:
         // packaged executable merely to locate its app-native bundle.
         const auto indexed_bundle = winand::app_bundle(bytes);
         bool opened = false;
+        std::wstring error;
         if (indexed_bundle) {
-            std::wstring error;
             opened = app_bundle_.OpenRange(host_exe_, indexed_bundle->offset,
                 indexed_bundle->size, error);
             if (!opened) app_bundle_.Close();
         } else if (winand::package_overlay_version(bytes) == 1) {
-            // Compatibility for old WPK v1 packages, which have no bundle
-            // offset in their footer. Keep this legacy path isolated. A v2
-            // footer with offset zero means there is no app bundle; do not scan.
-            constexpr std::string_view magic = "WINANDAB";
-            for (size_t pos = 0; pos + 16 <= bytes.size(); ++pos) {
-                if (std::memcmp(bytes.data() + pos, magic.data(), magic.size()) != 0)
-                    continue;
-                std::uint64_t payload_size = 0;
-                std::memcpy(&payload_size, bytes.data() + pos + 8, sizeof(payload_size));
-                if (!payload_size || payload_size > bytes.size() - pos - 16)
-                    continue;
-                std::wstring error;
-                opened = app_bundle_.OpenRange(host_exe_, pos + 16, payload_size, error);
-                if (opened) break;
-                app_bundle_.Close();
-            }
+            // WPK v1 has no indexed app-bundle offset. Do not scan the entire
+            // executable at launch: new packages must use the indexed WPK v2
+            // footer so opening an app bundle touches only its small footer
+            // and the bundle's mapped metadata.
+            RecordDiagnostic(L"bundle.app.legacy_unindexed", L"elf.loading", L"warning",
+                L"This package uses an unindexed app-bundle format; rebuild it with the current packager.");
         }
         if (!opened) return;
         const auto& data = app_bundle_.data();
@@ -807,135 +811,39 @@ public:
             app_bundle_.Close();
             return;
         }
-        app_bundle_arena_ = VirtualAlloc(
-            reinterpret_cast<void*>(static_cast<std::uintptr_t>(data.canonical_base)),
-            static_cast<size_t>(data.arena_size), MEM_RESERVE, PAGE_NOACCESS);
-        if (!app_bundle_arena_ ||
-            app_bundle_arena_ != reinterpret_cast<void*>(
-                static_cast<std::uintptr_t>(data.canonical_base))) {
-            std::fprintf(stderr, "[WinAnd bundle] App arena unavailable; using pristine ELF loading\n");
+        app_bundle_arena_ = winand::elf::ReserveBundleArena(
+            data.canonical_base, data.arena_size, error);
+        if (!app_bundle_arena_) {
+            std::fprintf(stderr, "[WinAnd bundle] App %s; using pristine ELF loading\n",
+                winand::encode_text(error, winand::Encoding::Utf8).c_str());
             app_bundle_.Close();
-            app_bundle_arena_ = nullptr;
             return;
         }
+        app_bundle_arena_size_ = data.arena_size;
         app_bundle_usable_ = true;
         std::fprintf(stderr, "[WinAnd bundle] app bundle opened: %zu images\n",
             data.images.size());
         std::fflush(stderr);
     }
 
-    // Registers alias keys for a restored bundle image: other search-dir
-    // paths with the same filename and identical content (hash-equal staged
-    // copies) resolve to the same Image instead of a second pristine load.
-    // File hashes are cached process-wide (validated by size+mtime):
-    // prepare already hashed each staged original, and alias candidates
-    // repeat those same physical files under different directory
-    // spellings -- rehashing ~140MB of duplicates cost ~1s of startup.
-    struct FileHashKey {
-        std::filesystem::path canonical;
-        std::uint64_t size = 0;
-        std::uint64_t mtime = 0;
-        bool operator==(const FileHashKey&) const = default;
-    };
-    struct FileHashKeyHash {
-        std::size_t operator()(const FileHashKey& key) const noexcept {
-            return std::hash<std::filesystem::path>{}(key.canonical) ^
-                   std::hash<std::uint64_t>{}(key.size * 1099511628211ull ^ key.mtime);
-        }
-    };
-    std::unordered_map<FileHashKey, std::array<unsigned char, 32>, FileHashKeyHash>
-        file_hash_cache_;
-    std::mutex file_hash_cache_mutex_;
-
-    std::optional<std::array<unsigned char, 32>> CachedFileHash(
-            const std::filesystem::path& path) {
-        std::error_code ec;
-        const auto canonical = std::filesystem::weakly_canonical(path, ec);
-        if (ec) return std::nullopt;
-        const auto size = std::filesystem::file_size(canonical, ec);
-        if (ec) return std::nullopt;
-        const auto mtime = std::filesystem::last_write_time(canonical, ec)
-            .time_since_epoch().count();
-        if (ec) return std::nullopt;
-        const FileHashKey key{canonical, size, static_cast<std::uint64_t>(mtime)};
-        {
-            const std::lock_guard lock(file_hash_cache_mutex_);
-            if (const auto it = file_hash_cache_.find(key); it != file_hash_cache_.end())
-                return it->second;
-        }
-        winand::PackageFile copy(canonical);
-        auto digest = winand::elf::BundleSha256(copy.bytes());
-        {
-            const std::lock_guard lock(file_hash_cache_mutex_);
-            const auto [entry, inserted] = file_hash_cache_.emplace(key, digest);
-            if (!inserted) digest = entry->second;
-        }
-        return digest;
-    }
-
-    void RegisterBundleAliases(const winand::elf::BundleImage& entry_image,
-                               const std::filesystem::path& canonical_path) {
-        const auto canonical = images_.find(canonical_path);
-        if (canonical == images_.end()) return;
-        for (const auto& dir : dirs_) {
-            const auto candidate = dir / entry_image.name;
-            if (candidate == canonical_path || images_.contains(candidate)) continue;
-            std::error_code ec;
-            if (!std::filesystem::is_regular_file(candidate, ec)) continue;
-            try {
-                if (const auto digest = CachedFileHash(candidate);
-                    digest && *digest == entry_image.original_sha256)
-                    images_.emplace(candidate, canonical->second);
-            } catch (...) {}
-        }
-    }
-
-    // Verifies one bundle image against its staged file (original hash) and
-    // materializes its payload. Used serially by RestoreFromBundle and in
-    // parallel by the eager restore's prepare phase.
-    bool VerifyAndMaterialize(winand::elf::FrameworkBundle& bundle,
-                              winand::elf::BundleImage& entry_image,
-                              const std::filesystem::path& path) {
-        std::wstring bundle_error;
-        if (!bundle.Materialize(entry_image, bundle_error)) {
-            std::fprintf(stderr, "[WinAnd bundle] %s for %s; using pristine ELF loading\n",
-                winand::encode_text(bundle_error, winand::Encoding::Utf8).c_str(),
-                path.filename().string().c_str());
-            std::fflush(stderr);
-            return false;
-        }
-        winand::PackageFile original(path);
-        const auto digest = winand::elf::BundleSha256(original.bytes());
-        {
-            // Seed the alias hash cache with the just-computed digest.
-            std::error_code ec;
-            const auto canonical = std::filesystem::weakly_canonical(path, ec);
-            const auto size = std::filesystem::file_size(canonical, ec);
-            const auto mtime = std::filesystem::last_write_time(canonical, ec)
-                .time_since_epoch().count();
-            if (!ec) {
-                const std::lock_guard lock(file_hash_cache_mutex_);
-                file_hash_cache_.insert_or_assign(
-                    FileHashKey{canonical, size, static_cast<std::uint64_t>(mtime)}, digest);
-            }
-        }
-        if (digest != entry_image.original_sha256) {
-            RecordDiagnostic(L"bundle.original_hash.mismatch", L"elf.loading", L"warning",
-                L"Staged ELF does not match bundle; using pristine ELF loading",
-                path.filename().wstring());
-            return false;
-        }
+    // Validates only immutable bundle metadata. The WFB payload is an AOT
+    // artifact: runtime does not reopen/hash the staged ELF or materialize it.
+    bool ValidatePreparedBundleEntry(const winand::elf::BundleImage& entry_image,
+                                     const std::filesystem::path& path) {
         if (!entry_image.capture.admission.IsValid() ||
-            !entry_image.capture.admission.MatchesSourceDigest(digest)) {
+            !entry_image.capture.admission.MatchesSourceDigest(entry_image.original_sha256) ||
+            entry_image.payload_size < entry_image.capture.allocation_size ||
+            entry_image.payload_size % (64 * 1024) != 0 ||
+            !entry_image.payload_size) {
             RecordDiagnostic(L"bundle.admission.invalid", L"elf.loading", L"warning",
-                L"Bundle execution admission does not match the staged source; using pristine ELF loading",
+                L"Prepared bundle metadata is invalid; using pristine ELF loading",
                 path.filename().wstring());
             return false;
         }
         return true;
     }
 
-    // Constructs one restored image from a prepared (verified+materialized)
+    // Constructs one restored image from a prepared, directly mapped
     // bundle entry. Dependencies must already be constructed. Thread-safe
     // for concurrent calls with disjoint entries: shared state read here
     // (unwinder_, bionic_, graphics bridge) is immutable during a level.
@@ -945,7 +853,8 @@ public:
             const std::filesystem::path& path,
             const std::vector<const winand::elf::Image*>& dependencies,
             bool uses_bionic, std::int64_t& tls_delta,
-            std::uint64_t preassigned_tls_module, bool flush_immediate = true) {
+            std::uint64_t preassigned_tls_module, bool flush_immediate = true,
+            void* mapped_image = nullptr) {
         const std::string filename = path.filename().string();
         if (!entry_image.capture.admission.IsValid() ||
             !entry_image.capture.admission.MatchesSourceDigest(entry_image.original_sha256))
@@ -982,7 +891,7 @@ public:
             entry_image.guest_path, entry_image.capture, entry_image.original_sha256, canonical, resolve, resolve_tls,
             winand::elf::Image::Initialization::deferred, true,
             entry_image.capture.tls_module_id, tls_delta, {},
-            preassigned_tls_module, flush_immediate)};
+            preassigned_tls_module, flush_immediate, mapped_image)};
         if (!missing_ && ::IsDebuggerPresent()) {
             try {
                 const auto host = std::filesystem::absolute(path).u8string();
@@ -1006,7 +915,7 @@ public:
         if (!entry_image) return false;
         try {
             if (!already_verified &&
-                !VerifyAndMaterialize(bundle, *entry_image, path)) {
+                !ValidatePreparedBundleEntry(*entry_image, path)) {
                 usable = false;
                 return false;
             }
@@ -1032,12 +941,24 @@ public:
                 if (loaded == images_.end() || !loaded->second) return false;
                 dependencies.push_back(loaded->second.get());
             }
-            auto image = ConstructRestoredImage(data, *entry_image, path,
-                dependencies, uses_bionic, tls_delta, 0);
+            const auto canonical = data.canonical_base + entry_image->canonical_offset;
+            std::wstring map_error;
+            void* mapped_image = bundle.MapImage(*entry_image,
+                reinterpret_cast<void*>(static_cast<std::uintptr_t>(canonical)), map_error);
+            if (!mapped_image) throw std::runtime_error(
+                winand::encode_text(map_error, winand::Encoding::Utf8));
+            std::unique_ptr<winand::elf::Image> image;
+            try {
+                image = ConstructRestoredImage(data, *entry_image, path,
+                    dependencies, uses_bionic, tls_delta, 0, true, mapped_image);
+                mapped_image = nullptr; // Image owns the view.
+            } catch (...) {
+                winand::elf::UnmapBundleImageView(mapped_image);
+                throw;
+            }
             if (!image) return false;
             const auto* raw_image = image.get();
             images_.emplace(path, std::move(image));
-            RegisterBundleAliases(*entry_image, path);
             // The unwinder must be visible to import resolution as soon as it
             // is restored (it is first in manifest order); LoadGuestUnwinder
             // would otherwise set unwinder_ only after the eager loop.
@@ -1062,10 +983,14 @@ public:
         in_progress = true;
         bundle_init_deferred_ = true;
         bool ok = true;
-        // Phase 1 (parallel): resolve paths and verify/materialize every
-        // image. Hashing dominates restore cost; TLS registration order is
-        // unaffected because construction stays serial in manifest order.
-        struct Prepared { std::filesystem::path path; bool ready = false; };
+        // Phase 1 (parallel): resolve paths and map complete image payloads
+        // directly into canonical placeholders. No ELF payload copy or
+        // staged-library hashing occurs on this path.
+        struct Prepared {
+            std::filesystem::path path;
+            void* mapped_image = nullptr;
+            bool ready = false;
+        };
         std::vector<Prepared> prepared(bundle.data().images.size());
         size_t prepare_workers = 1;
         {
@@ -1079,11 +1004,18 @@ public:
                     ActiveLogicalProcessorCount()});
             const auto prepare_one = [&](size_t index) {
                 auto& slot = prepared[index];
-                auto& entry = const_cast<winand::elf::BundleImage&>(entries[index]);
+                const auto& entry = entries[index];
                 slot.path = Find(entry.name);
                 if (slot.path.empty() || images_.contains(slot.path)) return;
                 try {
-                    slot.ready = VerifyAndMaterialize(bundle, entry, slot.path);
+                    slot.ready = ValidatePreparedBundleEntry(entry, slot.path);
+                    if (slot.ready) {
+                        const auto canonical = bundle.data().canonical_base + entry.canonical_offset;
+                        std::wstring map_error;
+                        slot.mapped_image = bundle.MapImage(entry,
+                            reinterpret_cast<void*>(static_cast<std::uintptr_t>(canonical)), map_error);
+                        slot.ready = slot.mapped_image != nullptr;
+                    }
                 } catch (...) {
                     slot.ready = false;
                 }
@@ -1120,13 +1052,12 @@ public:
         };
         auto segment_start = std::chrono::steady_clock::now();
         RecordDiagnostic(L"bundle.prepare.completed", L"elf.loading", L"information",
-            L"Prepared " + std::to_wstring(prepared.size()) + L" bundle images with " +
+            L"Mapped " + std::to_wstring(prepared.size()) + L" prepared bundle images with " +
             std::to_wstring(prepare_workers) + L" workers in " +
             std::to_wstring(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - restore_started).count()) + L" ms");
-        // Phase 2a (serial, manifest order): pre-register TLS modules so
-        // their IDs match capture exactly. Templates come from the
-        // materialized payloads, so no guest memory is needed yet.
+        // Phase 2a (serial, manifest order): bind process-local TLS modules
+        // to templates already present in the mapped image views.
         const auto& entries = bundle.data().images;
         std::vector<std::uint64_t> preassigned(entries.size(), 0);
         for (size_t index = 0; ok && index < entries.size(); ++index) {
@@ -1137,18 +1068,12 @@ public:
             if (!capture.tls_size) continue;
             const char* template_data = nullptr;
             if (capture.tls_initialized_size) {
-                std::uint64_t cursor = 0;
-                for (const auto& segment : capture.segments) {
-                    if (capture.tls_segment_address >= segment.address &&
-                        capture.tls_segment_address - segment.address <
-                            segment.memory_size) {
-                        template_data = capture.segment_bytes.data() + cursor +
-                            (capture.tls_segment_address - segment.address);
-                        break;
-                    }
-                    cursor += segment.memory_size;
+                if (!slot.mapped_image ||
+                    capture.tls_segment_address >= capture.allocation_size ||
+                    capture.tls_initialized_size > capture.allocation_size - capture.tls_segment_address) {
+                    usable = false; ok = false; break;
                 }
-                if (!template_data) { usable = false; ok = false; break; }
+                template_data = static_cast<const char*>(slot.mapped_image) + capture.tls_segment_address;
             }
             const auto id = winand_tls_register(template_data,
                 capture.tls_initialized_size, capture.tls_size,
@@ -1232,7 +1157,8 @@ public:
                 }
                 constructed[index] = ConstructRestoredImage(bundle.data(), entry,
                     prepared[index].path, dependencies, uses_bionic, tls_delta,
-                    preassigned[index], false);
+                    preassigned[index], false, prepared[index].mapped_image);
+                prepared[index].mapped_image = nullptr; // Image owns the mapped view.
                 if (!constructed[index])
                     throw std::runtime_error("Bundle image construction failed");
                 if (profile_phases) {
@@ -1241,12 +1167,12 @@ public:
                             image_started).count();
                     if (elapsed >= 100) {
                         std::fprintf(stderr,
-                            "[WinAnd bundle image] %s: construct=%lld ms, allocation=%llu, "
-                            "segment_bytes=%zu, functions=%zu, static_ranges=%zu, "
+                            "[WinAnd bundle image] %s: bind=%lld ms, allocation=%llu, "
+                            "mapped_payload=%llu, functions=%zu, static_ranges=%zu, "
                             "fixups=%zu, dependencies=%zu\n",
                             entry.name.c_str(), static_cast<long long>(elapsed),
                             static_cast<unsigned long long>(entry.capture.allocation_size),
-                            entry.capture.segment_bytes.size(),
+                            static_cast<unsigned long long>(entry.payload_size),
                             entry.capture.functions.size(),
                             entry.capture.guest_code_ranges.size(),
                             entry.capture.fixups.size(), entry.dependencies.size());
@@ -1262,6 +1188,9 @@ public:
                     try {
                         construct_one(indices[slot_index]);
                     } catch (...) {
+                        winand::elf::UnmapBundleImageView(
+                            prepared[indices[slot_index]].mapped_image);
+                        prepared[indices[slot_index]].mapped_image = nullptr;
                         failures[slot_index] = std::current_exception();
                     }
                 };
@@ -1297,11 +1226,6 @@ public:
                 for (const size_t index : indices) {
                     const auto* raw = constructed[index].get();
                     images_.emplace(prepared[index].path, std::move(constructed[index]));
-                    const auto alias_t0 = std::chrono::steady_clock::now();
-                    RegisterBundleAliases(entries[index], prepared[index].path);
-                    if (profile_phases)
-                        alias_us_ += std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - alias_t0).count();
                     restored.push_back(prepared[index].path);
                     committed_end = (std::max)(committed_end,
                         entries[index].canonical_offset +
@@ -1310,13 +1234,8 @@ public:
                 }
             }
         }
-        segment_start = segment_ms("construct+aliases", segment_start);
+        segment_start = segment_ms("construct+metadata", segment_start);
         winand::elf::PrintPhaseTotalsIfRequested();
-        if (profile_phases) {
-            std::fprintf(stderr, "[WinAnd bundle segment] aliases: %llu ms\n",
-                static_cast<unsigned long long>(alias_us_ / 1000));
-            std::fflush(stderr);
-        }
         bundle_init_deferred_ = false;
         // Flush only the committed extent, not the whole reservation:
         // the framework arena reserves ~20GB but images occupy the
@@ -1366,6 +1285,12 @@ public:
                     ok = false;
                     break;
                 }
+            }
+        }
+        for (auto& slot : prepared) {
+            if (slot.mapped_image) {
+                winand::elf::UnmapBundleImageView(slot.mapped_image);
+                slot.mapped_image = nullptr;
             }
         }
         RecordDiagnostic(L"bundle.restore.completed", L"elf.loading", L"information",
@@ -2228,10 +2153,12 @@ private:
     SnapshotSink* snapshot_sink_ = nullptr;
     winand::elf::FrameworkBundle bundle_;
     void* bundle_arena_ = nullptr;
+    std::uint64_t bundle_arena_size_ = 0;
     bool bundle_usable_ = false;
     std::int64_t bundle_tls_delta_ = INT64_MIN;
     winand::elf::FrameworkBundle app_bundle_;
     void* app_bundle_arena_ = nullptr;
+    std::uint64_t app_bundle_arena_size_ = 0;
     bool app_bundle_usable_ = false;
     bool app_bundle_tried_ = false;
     bool bundle_restored_ = false;
@@ -2239,7 +2166,6 @@ private:
     bool bundle_restoring_ = false;
     bool app_bundle_restoring_ = false;
     bool bundle_init_deferred_ = false;
-    std::uint64_t alias_us_ = 0;
     bool suppress_bundle_initializers_ = false;
     std::int64_t app_bundle_tls_delta_ = INT64_MIN;
     std::filesystem::path host_exe_;
@@ -2386,25 +2312,14 @@ struct PreparedAppOat {
     bool cache_hit = false;
 };
 
-struct PendingAppOat {
-    std::filesystem::path system;
-    std::filesystem::path runtime_folder;
-    std::filesystem::path cache_root;
-    std::filesystem::path data_root;
-    std::vector<std::filesystem::path> apk_paths;
-};
-
-std::optional<PreparedAppOat> PrepareAppOat(
+std::optional<PreparedAppOat> FindPreparedAppOat(
     const std::filesystem::path& system,
-    const std::filesystem::path& runtime_folder,
     const std::filesystem::path& cache_root,
     const std::filesystem::path& data_root,
     const std::vector<std::filesystem::path>& apk_paths,
-    bool compile_on_cache_miss,
-    bool publish_to_apk,
-    const std::atomic_bool* cancelled = nullptr) {
+    bool publish_to_apk) {
     if (apk_paths.empty() || apk_paths.size() > 64)
-        throw std::runtime_error("AOT preparation requires one to 64 ordered APK files");
+        throw std::runtime_error("App OAT lookup requires one to 64 ordered APK files");
     const auto art = system / L"apex/com.android.art/lib64/libart.so";
     const auto compiler = system / L"apex/com.android.art/bin/dex2oat64";
     const auto boot_image = system / L"framework/x86_64/boot.art";
@@ -2421,9 +2336,11 @@ std::optional<PreparedAppOat> PrepareAppOat(
                (system_identity.back() == '\n' || system_identity.back() == '\r'))
             system_identity.pop_back();
     }
-    if (system_identity.size() != 64) system_identity = winand::runtime::Sha256FileHex(marker);
+    if (system_identity.size() != 64)
+        system_identity = winand::runtime::Sha256FileHex(marker);
     winand::runtime::AppOatCacheIdentity identity;
-    for (const auto& apk : apk_paths) identity.apk_sha256.push_back(winand::runtime::Sha256FileHex(apk));
+    for (const auto& apk : apk_paths)
+        identity.apk_sha256.push_back(winand::runtime::Sha256FileHex(apk));
     std::vector<winand::runtime::AppOatDexInput> dex_inputs;
     dex_inputs.reserve(apk_paths.size());
     for (const auto& apk : apk_paths) {
@@ -2441,113 +2358,12 @@ std::optional<PreparedAppOat> PrepareAppOat(
         L";boot-image=x86_64/boot.art;winand-fs-tls=1;translator=5";
     identity.translator_version = 5;
     const auto key = winand::runtime::ComputeAppOatCacheKey(identity);
-    const auto expected_oat = [&] {
-        return apk_paths.front().parent_path() / L"oat" / L"x86_64" /
-            (apk_paths.front().stem().wstring() + L".odex");
-    };
-    if (auto cached = winand::runtime::ValidateAppOatCacheGeneration(cache_root, key, identity)) {
-        auto oat = publish_to_apk ? PublishAppOatForApk(*cached, apk_paths.front()) : expected_oat();
-        return PreparedAppOat{*cached, std::move(oat), true};
-    }
-    if (!compile_on_cache_miss) return std::nullopt;
-
-    std::filesystem::create_directories(cache_root);
-    std::uint64_t nonce = 0;
-    if (::BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&nonce), sizeof(nonce),
-                          BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
-        throw std::runtime_error("Cannot create app OAT work directory name");
-    const auto temporary = cache_root / (L".compile-" + std::to_wstring(nonce));
-    std::filesystem::create_directory(temporary);
-    struct Cleanup {
-        std::filesystem::path path;
-        ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
-    } cleanup{temporary};
-
-    const auto guest_output = winand::runtime::HostPathToGuestPath(temporary / L"app.odex", data_root);
-    const auto oat_path = apk_paths.front().parent_path() / L"oat" / L"x86_64" /
-        (apk_paths.front().stem().wstring() + L".odex");
-    const auto guest_oat = winand::runtime::HostPathToGuestPath(oat_path, data_root);
-    if (!guest_output || !guest_oat)
-        throw std::runtime_error("Cannot map app OAT compiler input and output paths into Android");
-    std::wstring boot_error;
-    auto boot_class_path = winand::runtime::BuildArtBootClassPath(system, true, boot_error);
-    if (!boot_class_path)
-        throw std::runtime_error(winand::encode_text(boot_error, winand::Encoding::Utf8));
-
-    std::vector<std::wstring> compiler_arguments{
-        L"--run-elf", system.wstring(), compiler.wstring(),
-        std::to_wstring(14 + compiler_inputs.arguments.size()),
-        L"/apex/com.android.art/bin/dex2oat64"};
-    compiler_arguments.insert(compiler_arguments.end(),
-        compiler_inputs.arguments.begin(), compiler_inputs.arguments.end());
-    const std::vector<std::wstring> compiler_tail{
-        L"--oat-file=" + *guest_output,
-        L"--oat-location=" + *guest_oat,
-        L"--boot-image=/system/framework/boot.art",
-        L"--android-root=/system", L"--instruction-set=x86_64",
-        L"--compiler-filter=speed", L"--class-loader-context=" + compiler_inputs.class_loader_context,
-        L"--runtime-arg", L"-Xms64m", L"--runtime-arg", L"-Xmx512m",
-        L"--runtime-arg", winand::decode_text(*boot_class_path),
-        L"7", L"ANDROID_ROOT=/system", L"ANDROID_DATA=/data",
-        L"ANDROID_ART_ROOT=/apex/com.android.art",
-        L"WINAND_SYSTEM=" + system.wstring(), L"WINAND_DATA=" + data_root.wstring(),
-        L"TMPDIR=/data/local/tmp"
-        };
-    compiler_arguments.insert(compiler_arguments.end(), compiler_tail.begin(), compiler_tail.end());
-    if (::RunWindowsTool(runtime_folder / L"winand_aot_worker.exe", compiler_arguments,
-                         30 * 60 * 1000, temporary / L"dex2oat.log", cancelled) != 0) {
-        std::ifstream log(temporary / L"dex2oat.log", std::ios::binary);
-        std::string details((std::istreambuf_iterator<char>(log)), {});
-        if (details.size() > 16 * 1024) details.erase(0, details.size() - 16 * 1024);
-        throw std::runtime_error("Android dex2oat64 failed to compile the application OAT; " +
-            (details.empty() ? "guest compiler produced no diagnostics" : details));
-    }
-
-    const auto odex = temporary / L"app.odex";
-    const auto vdex = temporary / L"app.vdex";
-    if (!std::filesystem::is_regular_file(odex) || !std::filesystem::is_regular_file(vdex) ||
-        std::filesystem::file_size(odex) == 0 || std::filesystem::file_size(vdex) == 0)
-        throw std::runtime_error("dex2oat64 did not produce a complete ODEX/VDEX pair");
-    const auto oatdump = system / L"apex/com.android.art/bin/oatdump";
-    if (!std::filesystem::is_regular_file(oatdump))
-        throw std::runtime_error("The staged Android runtime is missing oatdump");
-    const auto oatdump_path = temporary / L"oatdump.txt";
-    const auto guest_oatdump_path = winand::runtime::HostPathToGuestPath(oatdump_path, data_root);
-    if (!guest_oatdump_path)
-        throw std::runtime_error("Cannot map temporary oatdump output into Android");
-    const auto oatdump_log = temporary / L"oatdump.log";
-    if (::RunWindowsTool(runtime_folder / L"winand_aot_worker.exe",
-            {L"--run-elf", system.wstring(), oatdump.wstring(), L"4",
-             L"/apex/com.android.art/bin/oatdump",
-             L"--oat-file=" + *guest_output,
-             L"--output=" + *guest_oatdump_path, L"--dump-method-and-offset-as-json",
-             L"6", L"ANDROID_ROOT=/system", L"ANDROID_DATA=/data",
-             L"ANDROID_ART_ROOT=/apex/com.android.art",
-             L"WINAND_SYSTEM=" + system.wstring(), L"WINAND_DATA=" + data_root.wstring(),
-             L"TMPDIR=/data/local/tmp"}, 30 * 60 * 1000, oatdump_log, cancelled) != 0) {
-        std::ifstream log(oatdump_log, std::ios::binary);
-        std::string details((std::istreambuf_iterator<char>(log)), {});
-        if (details.size() > 16 * 1024) details.erase(0, details.size() - 16 * 1024);
-        throw std::runtime_error("Android oatdump failed to decode generated app ODEX" +
-            (details.empty() ? std::string{} : "; " + details));
-    }
-    if (!std::filesystem::is_regular_file(oatdump_path) || std::filesystem::file_size(oatdump_path) == 0)
-        throw std::runtime_error("Android oatdump did not produce method-range output");
-    const auto preparation_log = temporary / L"native-prep.log";
-    if (::RunWindowsTool(runtime_folder / L"winand_native_prep.exe",
-            {L"aot-plan", odex.wstring(), L"--objdump",
-             (runtime_folder / L"llvm-objdump.exe").wstring(), L"--oatdump", oatdump_path.wstring()},
-            30 * 60 * 1000, preparation_log, cancelled) != 0) {
-        std::ifstream log(preparation_log, std::ios::binary);
-        std::string details((std::istreambuf_iterator<char>(log)), {});
-        if (details.size() > 16 * 1024) details.erase(0, details.size() - 16 * 1024);
-        throw std::runtime_error("Native translation planning failed for generated app ODEX" +
-            (details.empty() ? std::string{} : "; " + details));
-    }
-    auto files = winand::runtime::PublishAppOatCacheGeneration(
-        cache_root, key, identity, temporary);
-    auto oat = publish_to_apk ? PublishAppOatForApk(files, apk_paths.front()) : expected_oat();
-    return PreparedAppOat{files, std::move(oat), false};
+    auto cached = winand::runtime::ValidateAppOatCacheGeneration(cache_root, key, identity);
+    if (!cached) return std::nullopt;
+    auto oat = publish_to_apk ? PublishAppOatForApk(*cached, apk_paths.front())
+                              : apk_paths.front().parent_path() / L"oat" / L"x86_64" /
+                                    (apk_paths.front().stem().wstring() + L".odex");
+    return PreparedAppOat{*cached, std::move(oat), true};
 }
 
 int Fail(wchar_t* error, std::uint32_t capacity, std::wstring_view message, int code) {
@@ -2847,13 +2663,9 @@ struct ArtSession {
     unsigned handled_hover_actions = 0;
     std::unique_ptr<winand::runtime::ArtSoftwareRenderer> software_renderer;
     std::unique_ptr<winand::runtime::ArtInputDispatcher> input_dispatcher;
-    std::optional<PendingAppOat> pending_app_oat;
     // Kept alive for the process lifetime so the broker keeps this
     // instance registered as the running app (single-instance query).
     std::optional<winand::ipc::BrokerLease> single_instance_lease;
-    std::shared_ptr<std::atomic_bool> app_oat_cancel;
-    std::thread app_oat_worker;
-    bool app_oat_worker_started = false;
     std::atomic<bool> host_wake_pending{false};
     std::atomic<bool> render_invalidated{false};
     bool frame_error_logged = false;
@@ -3104,10 +2916,9 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                         const auto apk_paths = runtime->app_libraries.apk_paths;
                         const auto data_root = WinAndDataRoot();
                         app_oat_preflight.emplace(std::async(std::launch::async,
-                            [system, runtime_folder = std::filesystem::path(guest->runtime_folder),
-                             cache_root, data_root, apk_paths] {
-                                return PrepareAppOat(system, runtime_folder, cache_root, data_root,
-                                    apk_paths, false, true);
+                            [system, cache_root, data_root, apk_paths] {
+                                return FindPreparedAppOat(system, cache_root, data_root,
+                                    apk_paths, true);
                             }));
                         RecordDiagnostic(L"app.oat.cache.preflight.started", L"app.oat.generation",
                             L"information", L"Checking for a verified app OAT cache entry alongside ART startup.");
@@ -3206,8 +3017,8 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                         *app_config, data_root);
                     startup_app_oat = app_oat_preflight
                         ? app_oat_preflight->get()
-                        : PrepareAppOat(system, guest->runtime_folder, cache_root, data_root,
-                            runtime->app_libraries.apk_paths, false, true);
+                        : FindPreparedAppOat(system, cache_root, data_root,
+                            runtime->app_libraries.apk_paths, true);
                     if (startup_app_oat) {
                         if (kStockArtSupportsCompiledAppOat)
                             libraries.AllowVerifiedAppOat(startup_app_oat->selected_oat);
@@ -3220,24 +3031,20 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
                         std::fprintf(stderr, "[WinAnd ART] App OAT cache hit; compiled app methods %s.\n",
                             kStockArtSupportsCompiledAppOat ? "are enabled" : "remain disabled");
                     } else {
-                        runtime->pending_app_oat = PendingAppOat{system, guest->runtime_folder,
-                            cache_root, data_root, runtime->app_libraries.apk_paths};
-                        RecordDiagnostic(L"app.oat.cache.miss", L"app.oat.generation", L"information",
-                            L"No valid app OAT cache entry was found; generation will run after the first "
-                            L"Activity frame.");
-                        std::fprintf(stderr, "[WinAnd ART] App OAT cache miss; generation is deferred until "
-                            "after the first Activity frame.\n");
+                        RecordDiagnostic(L"app.oat.cache.miss", L"app.oat.generation", L"warning",
+                            L"No prebuilt app OAT cache entry exists. Runtime dex2oat is disabled; "
+                            L"the app will execute using the interpreter until an AOT artifact is prepared offline.");
+                        std::fprintf(stderr, "[WinAnd ART] No prebuilt app OAT; runtime dex2oat is disabled.\n");
                     }
                 } catch (const std::exception& failure) {
                     RecordDiagnostic(L"app.oat.generation.fallback", L"app.oat.generation", L"warning",
-                        L"First-launch AOT preparation failed; the interpreter path remains active: " +
+                        L"Prebuilt app OAT lookup failed; the interpreter path remains active: " +
                         winand::decode_text(failure.what()));
                 }
             }
             // JIT compilation storms make debugger-attached launches
             // unusably slow (framework init compiles at first use under
-            // LLDB), and background AOT generation interferes with debug
-            // sessions. Downgrade both defaults when a debugger is
+            // LLDB). Downgrade both defaults when a debugger is
             // attached, unless the config explicitly requested them.
             if (!app_identity.package_id.empty() && !app_identity.launcher_activity.empty() &&
                 !runtime->app_libraries.apk_paths.empty()) {
@@ -3592,53 +3399,6 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
             L", pixels differing from corner color=" +
             std::to_wstring(pixels_different_from_corner) + L".");
         runtime.first_frame_logged = true;
-        if (runtime.pending_app_oat && !runtime.app_oat_worker_started) {
-            runtime.app_oat_worker_started = true;
-            auto pending = std::move(*runtime.pending_app_oat);
-            runtime.pending_app_oat.reset();
-            runtime.app_oat_cancel = std::make_shared<std::atomic_bool>(false);
-            const auto cancelled = runtime.app_oat_cancel;
-            try {
-                runtime.app_oat_worker = std::thread([pending = std::move(pending), cancelled] {
-                    try {
-                        const auto preparation_started = std::chrono::steady_clock::now();
-                        const auto prepared = PrepareAppOat(pending.system, pending.runtime_folder,
-                            pending.cache_root, pending.data_root, pending.apk_paths, true, false,
-                            cancelled.get());
-                        if (!prepared)
-                            throw std::runtime_error("App OAT preparation returned no cache generation");
-                        const auto preparation_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - preparation_started).count();
-                        RecordDiagnostic(prepared->cache_hit ? L"app.oat.cache.hit" : L"app.oat.cache.generated",
-                            L"app.oat.generation", L"information",
-                            L"Verified app OAT cache in " + std::to_wstring(preparation_elapsed) +
-                            L" ms; cache=" + (prepared->cache_hit ? L"hit; " : L"generated; ") +
-                            prepared->selected_oat.wstring());
-                        std::fprintf(stderr, "[WinAnd ART] Deferred app OAT verification completed in %lld ms; cache=%s\n",
-                            static_cast<long long>(preparation_elapsed),
-                            prepared->cache_hit ? "hit" : "generated");
-                    } catch (const std::exception& failure) {
-                        if (cancelled->load(std::memory_order_acquire)) return;
-                        RecordDiagnostic(L"app.oat.generation.fallback", L"app.oat.generation", L"warning",
-                            L"Background first-launch AOT preparation failed; the running interpreter session "
-                            L"continues: " + winand::decode_text(failure.what()));
-                        std::fprintf(stderr, "[WinAnd ART] Deferred app OAT preparation failed: %s\n",
-                            failure.what());
-                    } catch (...) {
-                        if (cancelled->load(std::memory_order_acquire)) return;
-                        RecordDiagnostic(L"app.oat.generation.fallback", L"app.oat.generation", L"warning",
-                            L"Background first-launch AOT preparation failed with an unknown error.");
-                        std::fprintf(stderr, "[WinAnd ART] Deferred app OAT preparation failed unexpectedly.\n");
-                    }
-                    std::fflush(stderr);
-                });
-            } catch (const std::exception& failure) {
-                runtime.app_oat_cancel.reset();
-                RecordDiagnostic(L"app.oat.generation.fallback", L"app.oat.generation", L"warning",
-                    L"Could not start background first-launch AOT preparation; the running interpreter "
-                    L"session continues: " + winand::decode_text(failure.what()));
-            }
-        }
     }
     runtime.frame_error_logged = false;
     return 0;
@@ -3647,9 +3407,6 @@ int WINAPI Frame(void* opaque, WinAndFrameV1* frame) {
 void WINAPI Stop(void* opaque) {
     if (!opaque) return;
     std::unique_ptr<ArtSession> runtime(static_cast<ArtSession*>(opaque));
-    if (runtime->app_oat_cancel)
-        runtime->app_oat_cancel->store(true, std::memory_order_release);
-    if (runtime->app_oat_worker.joinable()) runtime->app_oat_worker.join();
     const winand::GuestFsScope fs;
     const winand::GuestGsTranslationScope gs;
     if (runtime->vm) {
@@ -3812,8 +3569,6 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
                 image.uses_bionic = sink.uses_bionic.at(path);
                 image.capture = sink.captures.at(path);
                 image.tls_module_id = image.capture.tls_module_id;
-                image.snapshot_sha256 = winand::elf::BundleSha256(
-                    std::span<const char>(image.capture.segment_bytes));
                 data.images.push_back(std::move(image));
             }
             return data;

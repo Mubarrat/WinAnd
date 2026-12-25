@@ -264,17 +264,13 @@ std::uint64_t AppendExpandedPackages(const std::filesystem::path& executable,
                 artifacts.plan, artifacts.executable});
         });
     }
-    // V1 readers begin at the original package offset and ignore the preceding
-    // expansion records. The expanded section ends with its own version and offset.
-    output.write("WINANDEX", 8);
-    write_integer(1, 4);
-    write_integer(start, 8);
-    // Conditional app bundle: only when the package has native libraries.
-    // Written between the WINANDEX footer and the WINANDPK records appended
-    // by the caller; the runtime maps it directly from the overlay.
-    std::uint64_t app_bundle_offset = 0;
+    // The app-bundle payload must begin at a Windows allocation-granularity
+    // boundary so its immutable image payloads can be mapped directly from
+    // the package file with MapViewOfFile3. Keep WINANDEX immediately before
+    // WINANDAB (the indexed footer contract), and put alignment padding
+    // before WINANDEX rather than between the two records.
+    std::vector<char> app_bundle;
     if (!bundle_libraries.empty()) {
-        std::vector<char> app_bundle;
         try {
             app_bundle = CaptureAppBundle(bundle_libraries);
         } catch (const std::exception& failure) {
@@ -282,14 +278,31 @@ std::uint64_t AppendExpandedPackages(const std::filesystem::path& executable,
                 "the package will use pristine native loading\n", failure.what());
             std::fflush(stderr);
         }
-        if (!app_bundle.empty()) {
-            budget.RequireDisk(16 + app_bundle.size());
-            app_bundle_offset = static_cast<std::uint64_t>(
-                static_cast<std::streamoff>(output.tellp()));
-            output.write("WINANDAB", 8);
-            write_integer(app_bundle.size(), 8);
-            output.write(app_bundle.data(), static_cast<std::streamsize>(app_bundle.size()));
-        }
+    }
+    std::uint64_t app_bundle_offset = 0;
+    if (!app_bundle.empty()) {
+        constexpr std::uint64_t allocation_granularity = 64 * 1024;
+        const auto align_up = [=](std::uint64_t value) {
+            return (value + allocation_granularity - 1) / allocation_granularity * allocation_granularity;
+        };
+        const auto position = static_cast<std::uint64_t>(
+            static_cast<std::streamoff>(output.tellp()));
+        const auto footer_start = align_up(position + 20 + 16) - 20 - 16;
+        budget.RequireDisk((footer_start - position) + 20 + 16 + app_bundle.size());
+        while (static_cast<std::uint64_t>(static_cast<std::streamoff>(output.tellp())) < footer_start)
+            output.put('\0');
+    }
+    // V1 readers begin at the original package offset and ignore the preceding
+    // expansion records. The expanded section ends with its own version and offset.
+    output.write("WINANDEX", 8);
+    write_integer(1, 4);
+    write_integer(start, 8);
+    if (!app_bundle.empty()) {
+        app_bundle_offset = static_cast<std::uint64_t>(
+            static_cast<std::streamoff>(output.tellp()));
+        output.write("WINANDAB", 8);
+        write_integer(app_bundle.size(), 8);
+        output.write(app_bundle.data(), static_cast<std::streamsize>(app_bundle.size()));
     }
     output.close();
     return app_bundle_offset;

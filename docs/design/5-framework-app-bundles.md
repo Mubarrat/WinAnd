@@ -135,7 +135,7 @@ ELF loading; a partially restored image is never published.
 
 The build captures the framework graph after AOSP staging and native
 preparation complete. `winand_aot_worker --capture-bundle` writes a temporary
-WFB1 v8 file, and CMake validates its header and size before publishing it to
+WFB1 v9 file, and CMake validates its header and size before publishing it to
 `build/winand/winandsys/bin/android/framework-bundle.bin`. That generated file
 is the build cache: Ninja reruns capture when the staged-image stamp, worker,
 or capture script changes. CMake copies the cached file into
@@ -147,7 +147,7 @@ staged image SHA-256, staged build metadata, AOSP preparation generation,
 WFB1 format version and hashes of the worker and runtime capture dependencies.
 The CMake capture script remains a build dependency but is deliberately absent
 from the distributable manifest. A cache hit requires both a matching identity and a
-valid bundle digest/header. WFB1 v8 extends the manifest with source-bound
+valid bundle digest/header. WFB1 v9 extends the manifest with source-bound
 execution admission and requires pristine mapped TLS instruction bytes, so
 v7 snapshots containing loader-installed TLS branches are rejected and must
 be recaptured before execution. If the image or preparation generation changes,
@@ -233,8 +233,12 @@ to cold loads.
   staged framework images have this shape today.
 - Framework capture is a Windows build step and requires the staged image,
   prepared libraries, and a successfully built `winand_aot_worker`. Capture or
-  WFB1 v8 validation failure stops the prepared build; there is no source-tree
+  WFB1 v9 validation failure stops the prepared build; there is no source-tree
   bundle fallback.
 - The bundle is an integrity mechanism (SHA-256 of manifest, payloads, and
   original ELFs), not a signature: it detects corruption and staleness, it
   does not authenticate provenance.
+
+## Direct-mapped WFB1 v9 images
+
+WFB1 v9 stores complete guest-address-layout payloads and maps them into replaceable Windows placeholders with copy-on-write protection. Immutable pages remain file-backed and shareable across processes. Runtime payload materialization, PT_LOAD copying, and staged-ELF hashing are removed; process-specific TLS/import binding, metadata registration, and ELF initializers remain.

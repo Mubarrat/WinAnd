@@ -954,15 +954,15 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
         if (written.bytes().size() < 8)
             throw std::runtime_error("Written framework bundle header is truncated");
         std::memcpy(&version, written.bytes().data() + 4, sizeof(version));
-        if (version != 8)
-            throw std::runtime_error("Framework bundle writer did not emit WFB1 version 8");
+        if (version != 9)
+            throw std::runtime_error("Framework bundle writer did not emit WFB1 version 9");
     }
 
-    // The v8 bundle contract stores pristine guest code bytes; v7 snapshots
-    // may contain loader-patched TLS instructions and must be rebuilt.
+    // The v9 bundle contract stores complete canonical image layouts; older
+    // snapshots do not have directly mappable full-image payloads.
     {
         const winand::PackageFile source(bundle_path);
-        for (const std::uint32_t legacy_version : {3u, 4u, 5u, 6u, 7u}) {
+        for (const std::uint32_t legacy_version : {3u, 4u, 5u, 6u, 7u, 8u}) {
             std::vector<char> legacy(source.bytes().begin(), source.bytes().end());
             std::memcpy(legacy.data() + 4, &legacy_version, sizeof(legacy_version));
             const auto legacy_path = bundle_path.wstring() +
@@ -988,22 +988,60 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
                                  winand::encode_text(error, winand::Encoding::Utf8));
     if (bundle.data().images.size() != 2)
         throw std::runtime_error("Test bundle image count mismatch");
+    for (const auto& [name, expected] : std::array{
+            std::pair{"elf_dependency.so", &dependency_capture},
+            std::pair{"elf_fixture.so", &main_capture}}) {
+        auto* entry = bundle.Find(name);
+        if (!entry || entry->payload_size < entry->capture.allocation_size ||
+            entry->payload_size % (64 * 1024) != 0 ||
+            !bundle.Materialize(*entry, error) ||
+            entry->capture.segment_bytes != expected->segment_bytes)
+            throw std::runtime_error("WFB1 v9 full-image payload did not round-trip");
+    }
     const auto* bundled_main = bundle.Find("elf_fixture.so");
     if (!bundled_main || bundled_main->capture.guest_code_ranges.size() !=
             main_capture.guest_code_ranges.size())
-        throw std::runtime_error("WFB1 v8 did not round-trip local WUGE code ranges");
+        throw std::runtime_error("WFB1 v9 did not round-trip local WUGE code ranges");
     if (!bundled_main->capture.admission.IsValid() ||
         !bundled_main->capture.admission.MatchesSourceDigest(bundled_main->original_sha256) ||
         bundled_main->capture.admission.TlsPlanSha256() ==
             std::array<unsigned char, 32>{} ||
         bundled_main->capture.admission.SyscallPlanSha256() ==
             std::array<unsigned char, 32>{})
-        throw std::runtime_error("WFB1 v8 did not preserve WUGE admission provenance");
+        throw std::runtime_error("WFB1 v9 did not preserve WUGE admission provenance");
     for (size_t index = 0; index < main_capture.guest_code_ranges.size(); ++index) {
         const auto& expected = main_capture.guest_code_ranges[index];
         const auto& actual = bundled_main->capture.guest_code_ranges[index];
         if (actual.offset != expected.offset || actual.size != expected.size)
-            throw std::runtime_error("WFB1 v8 changed a local WUGE code range");
+            throw std::runtime_error("WFB1 v9 changed a local WUGE code range");
+    }
+
+    std::wstring arena_error;
+    void* restore_arena = winand::elf::ReserveBundleArena(restore_base, slot * 2, arena_error);
+    if (!restore_arena)
+        throw std::runtime_error("Cannot reserve direct-map test arena: " +
+            winand::encode_text(arena_error, winand::Encoding::Utf8));
+    struct ArenaCleanup {
+        void* base;
+        std::uint64_t size;
+        ~ArenaCleanup() {
+            if (!base) return;
+            ::VirtualFree(base, static_cast<SIZE_T>(size), MEM_RELEASE | 0x00000001);
+            ::VirtualFree(base, 0, MEM_RELEASE);
+        }
+    } arena_cleanup{restore_arena, slot * 2};
+
+    // A prepared payload is bound to its canonical guest address. Reject a
+    // caller-selected alternate base before splitting or replacing a
+    // placeholder, so a failed request cannot damage the reserved arena.
+    if (const auto* entry = bundle.Find("elf_dependency.so")) {
+        std::wstring wrong_base_error;
+        if (bundle.MapImage(*entry,
+                reinterpret_cast<void*>(static_cast<std::uintptr_t>(restore_base + 64 * 1024)),
+                wrong_base_error) || wrong_base_error.empty())
+            throw std::runtime_error("Framework bundle accepted a noncanonical image mapping base");
+    } else {
+        throw std::runtime_error("Cannot find direct-map validation fixture image");
     }
 
     std::int64_t tls_delta = INT64_MIN;
@@ -1013,15 +1051,21 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
                                  Image::ResolveFunction resolve,
                                  Image::ResolveTls resolve_tls) {
         auto* entry = bundle.Find(name);
-        if (!entry || !bundle.Materialize(*entry, error))
-            throw std::runtime_error("Cannot materialize test bundle image");
+        if (!entry)
+            throw std::runtime_error("Cannot find test bundle image");
         if (winand::elf::BundleSha256(source) != entry->original_sha256)
             throw std::runtime_error("Test bundle original hash mismatch");
+        void* mapped = bundle.MapImage(*entry,
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(base)), error);
+        if (!mapped)
+            throw std::runtime_error("Cannot directly map test bundle image: " +
+                winand::encode_text(error, winand::Encoding::Utf8));
         return std::make_unique<Image>(entry->guest_path, entry->capture,
             entry->original_sha256, base,
             std::move(resolve), std::move(resolve_tls),
             Image::Initialization::deferred, true,
-            entry->capture.tls_module_id, tls_delta);
+            entry->capture.tls_module_id, tls_delta,
+            Image::ReportMissingImport{}, 0, true, mapped);
     };
     restored_dependency = restore_one("elf_dependency.so", restore_base,
         dependency_file.bytes(),
@@ -1076,6 +1120,8 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
         throw std::runtime_error("Restored bundle behavior or symbol layout diverged");
     check_dynamic_tls(*restored_main);
     check_imported_dynamic_tls(*restored_main);
+    restored_main.reset();
+    restored_dependency.reset();
 
     // Corruption: a flipped payload byte must fail materialization; a
     // flipped manifest byte must fail Open.

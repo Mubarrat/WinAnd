@@ -1,4 +1,5 @@
 #include "elf_image.h"
+#include "elf_bundle.h"
 #include "elf_debug_mapping.h"
 #include "elf_unwind_ranges.h"
 #include "elf_unwind_cfi.h"
@@ -1634,7 +1635,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
              bool syscall_direct,
              std::uint64_t recorded_tls_module, std::int64_t& tls_delta,
              ReportMissingImport report_missing, std::uint64_t preassigned_tls_module,
-             bool flush_immediate) :
+             bool flush_immediate, void* mapped_image) :
     admission_(snapshot.admission), path_(guest_path) {
     if (!admission_.MatchesSourceDigest(original_sha256))
         throw std::runtime_error("Framework snapshot WUGE admission does not match its original ELF digest");
@@ -1659,17 +1660,24 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
     std::size_t unwind_fde_count = 0;
     // The arena is normally pre-reserved by the caller (commit only); when
     // restoring without a reservation, reserve+commit the exact range.
-    memory_ = VirtualAlloc(
-        reinterpret_cast<void*>(static_cast<std::uintptr_t>(restore_base)),
-        static_cast<size_t>(snapshot.allocation_size), MEM_COMMIT, PAGE_READWRITE);
-    if (!memory_)
+    if (mapped_image) {
+        if (mapped_image != reinterpret_cast<void*>(static_cast<std::uintptr_t>(restore_base)))
+            throw std::runtime_error("Mapped prepared image is not at its canonical guest base");
+        memory_ = mapped_image;
+        memory_mapped_ = true;
+    } else {
         memory_ = VirtualAlloc(
             reinterpret_cast<void*>(static_cast<std::uintptr_t>(restore_base)),
-            static_cast<size_t>(snapshot.allocation_size),
-            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!memory_ ||
-        memory_ != reinterpret_cast<void*>(static_cast<std::uintptr_t>(restore_base)))
-        throw std::runtime_error("Canonical guest arena base is unavailable");
+            static_cast<size_t>(snapshot.allocation_size), MEM_COMMIT, PAGE_READWRITE);
+        if (!memory_)
+            memory_ = VirtualAlloc(
+                reinterpret_cast<void*>(static_cast<std::uintptr_t>(restore_base)),
+                static_cast<size_t>(snapshot.allocation_size),
+                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!memory_ ||
+            memory_ != reinterpret_cast<void*>(static_cast<std::uintptr_t>(restore_base)))
+            throw std::runtime_error("Canonical guest arena base is unavailable");
+    }
     memory_size_ = snapshot.allocation_size;
     auto phase_mark = phase_t0;
     if (phases) image_totals.alloc_us += phase_us(phase_mark);
@@ -1678,11 +1686,16 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
         size_t cursor = 0;
         std::vector<winand_image_segment> regions;
         for (const auto& segment : snapshot.segments) {
-            if (segment.memory_size > snapshot.segment_bytes.size() - cursor)
-                throw std::runtime_error("Snapshot segment exceeds payload");
-            std::memcpy(base + segment.address,
-                        snapshot.segment_bytes.data() + cursor,
-                        static_cast<size_t>(segment.memory_size));
+            if (segment.address > snapshot.allocation_size ||
+                segment.memory_size > snapshot.allocation_size - segment.address)
+                throw std::runtime_error("Snapshot segment exceeds prepared image mapping");
+            if (!memory_mapped_) {
+                if (segment.memory_size > snapshot.segment_bytes.size() - cursor)
+                    throw std::runtime_error("Snapshot segment exceeds payload");
+                std::memcpy(base + segment.address,
+                            snapshot.segment_bytes.data() + cursor,
+                            static_cast<size_t>(segment.memory_size));
+            }
             cursor += static_cast<size_t>(segment.memory_size);
             const auto start = segment.address / page * page;
             const auto length = RoundUp(segment.address + segment.memory_size, page) - start;
@@ -1696,7 +1709,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                     segment.file_offset / page * page});
             }
         }
-        if (cursor != snapshot.segment_bytes.size())
+        if (!memory_mapped_ && cursor != snapshot.segment_bytes.size())
             throw std::runtime_error("Snapshot payload size mismatch");
         if (phases) { image_totals.copy_us += phase_us(phase_mark); phase_mark = phase_stamp(); }
 
@@ -1830,9 +1843,11 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
             ranges.reserve(snapshot.segments.size());
             for (const auto& segment : snapshot.segments) {
                 if (!segment.memory_size) continue;
+                auto protection = static_cast<std::uint32_t>(segment.protection);
+                if (memory_mapped_ && protection == PAGE_READWRITE)
+                    protection = PAGE_WRITECOPY;
                 ranges.push_back({segment.address / page * page,
-                    RoundUp(segment.address + segment.memory_size, page),
-                    static_cast<std::uint32_t>(segment.protection)});
+                    RoundUp(segment.address + segment.memory_size, page), protection});
             }
             // Resolve final protections by segment boundaries rather than
             // allocating and scanning one DWORD for every page in the ELF
@@ -1965,7 +1980,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                 std::fprintf(stderr,
                     "[WinAnd ELF phases] slow-image path=%s total=%lluus alloc=%lluus "
                     "copy=%lluus fixups=%lluus symbols=%lluus protect=%lluus "
-                    "register=%lluus allocation=%llu segment-bytes=%zu segments=%zu "
+                    "register=%lluus allocation=%llu payload-bytes=%zu segments=%zu "
                     "fixups-count=%zu functions=%zu guest-ranges=%zu FDEs=%zu "
                     "protection-runs=%zu\n",
                     path_.c_str(), static_cast<unsigned long long>(total_us),
@@ -1976,7 +1991,8 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                     static_cast<unsigned long long>(image_totals.protect_us),
                     static_cast<unsigned long long>(image_totals.register_us),
                     static_cast<unsigned long long>(snapshot.allocation_size),
-                    snapshot.segment_bytes.size(), snapshot.segments.size(),
+                    memory_mapped_ ? static_cast<size_t>(memory_size_)
+                                    : snapshot.segment_bytes.size(), snapshot.segments.size(),
                     snapshot.fixups.size(), snapshot.functions.size(),
                     snapshot.guest_code_ranges.size(), unwind_fde_count,
                     protection_run_count);
@@ -2108,9 +2124,11 @@ void Image::Release() noexcept {
         registered_ = false;
     }
     if (tls_module_) winand_tls_unregister(tls_module_);
-    VirtualFree(memory_, 0, MEM_RELEASE);
+    if (memory_mapped_) winand::elf::UnmapBundleImageView(memory_);
+    else VirtualFree(memory_, 0, MEM_RELEASE);
     memory_ = nullptr;
     memory_size_ = 0;
+    memory_mapped_ = false;
 }
 
 void* Image::FindFunction(std::string_view name) const {

@@ -227,7 +227,8 @@ public:
           ResolveTls resolve_tls, Initialization initialization,
           bool syscall_direct, std::uint64_t recorded_tls_module,
           std::int64_t& tls_delta, ReportMissingImport report_missing = {},
-          std::uint64_t preassigned_tls_module = 0, bool flush_immediate = true);
+          std::uint64_t preassigned_tls_module = 0, bool flush_immediate = true,
+          void* mapped_image = nullptr);
     ~Image();
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;
@@ -270,6 +271,7 @@ private:
     };
     void* memory_ = nullptr;
     std::uint64_t memory_size_ = 0;
+    bool memory_mapped_ = false;
     GuestExecutionAdmission admission_{};
     void* entry_point_ = nullptr;
     void* program_headers_ = nullptr;

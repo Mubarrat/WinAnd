@@ -55,6 +55,12 @@ bool WriteFrameworkBundle(const BundleData& bundle,
                           const std::filesystem::path& output_path,
                           std::wstring& error);
 
+// Reserves a replaceable Windows virtual-memory placeholder for a prepared
+// bundle arena. Individual image ranges are replaced by file-backed views.
+void* ReserveBundleArena(std::uint64_t base, std::uint64_t size,
+                         std::wstring& error) noexcept;
+void UnmapBundleImageView(void* view) noexcept;
+
 // Memory-mapped read-only bundle. Verification (manifest hash, per-image
 // snapshot hash) happens on Open; payload spans point into the mapping and
 // stay valid until Close.
@@ -70,10 +76,15 @@ public:
     // the host executable overlay) and verifies it as a bundle.
     bool OpenRange(const std::filesystem::path& path, std::uint64_t offset,
                    std::uint64_t size, std::wstring& error);
-    // Verifies one image's payload hash and copies it into the image's
-    // capture. Called lazily by the restore path so Open stays fast on
-    // large bundles; the manifest hash is still verified at Open.
+    // Diagnostic/test helper that verifies a payload and extracts its
+    // segments. Production restore uses MapImage and never materializes it.
     bool Materialize(BundleImage& image, std::wstring& error);
+    // Maps the complete, pre-laid-out image as a copy-on-write file view at
+    // its canonical guest address. Immutable pages remain file-backed and
+    // shareable across processes; only pages changed by process binding or
+    // guest writes become private. The returned view is owned by the caller.
+    void* MapImage(const BundleImage& image, void* desired_base,
+                   std::wstring& error) const noexcept;
     void Close() noexcept;
     bool IsOpen() const noexcept { return view_ != nullptr; }
     const BundleData& data() const noexcept { return data_; }
@@ -83,10 +94,12 @@ public:
 private:
     bool ParseView(std::wstring& error);
     void* file_ = nullptr;
-    void* mapping_ = nullptr;
+    void* mapping_ = nullptr;       // read-only metadata view
+    void* copy_mapping_ = nullptr;  // copy-on-write executable image views
     const unsigned char* map_base_ = nullptr;  // exact pointer to pass UnmapViewOfFile
     const unsigned char* view_ = nullptr;
     std::size_t view_size_ = 0;
+    std::uint64_t view_file_offset_ = 0;
     BundleData data_;
 };
 
