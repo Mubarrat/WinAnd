@@ -63,6 +63,7 @@ enum class GuestShadowOperation : uint8_t {
     shift_immediate = 48,
     shift_one = 49,
     shift_cl = 50,
+    test_imm8 = 51,
 };
 
 enum class GuestInstructionKind : uint8_t {

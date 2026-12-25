@@ -612,6 +612,76 @@ void emits_based_indexed_fs_gs_immediate_and_register_operations() {
             "32-bit address-size indexed FS immediate store mismatch");
 }
 
+void translates_byte_and_word_fs_gs_integer_operations() {
+    using namespace winand::guest;
+    struct Fixture final {
+        std::vector<uint8_t> bytes;
+        GuestShadowOperation operation;
+        uint8_t width;
+        std::vector<uint8_t> expected;
+    };
+    const std::array<Fixture, 10> fixtures{{
+        {{0x64, 0x00, 0x44, 0x48, 0x08},
+            GuestShadowOperation::add_register, 8,
+            {0x41, 0x00, 0x82, 0, 0, 0, 0}},
+        {{0x65, 0x66, 0x29, 0x54, 0x48, 0x08},
+            GuestShadowOperation::sub_register, 16,
+            {0x66, 0x41, 0x29, 0x92, 0, 0, 0, 0}},
+        {{0x64, 0x80, 0x44, 0x48, 0x08, 0x7f},
+            GuestShadowOperation::add_imm8, 8,
+            {0x41, 0x80, 0x82, 0, 0, 0, 0, 0x7f}},
+        {{0x65, 0x66, 0x81, 0x74, 0x48, 0x08, 0x34, 0x12},
+            GuestShadowOperation::xor_imm32, 16,
+            {0x66, 0x41, 0x81, 0xb2, 0, 0, 0, 0, 0x34, 0x12}},
+        {{0x64, 0xf6, 0x44, 0x48, 0x08, 0xaa},
+            GuestShadowOperation::test_imm8, 8,
+            {0x41, 0xf6, 0x82, 0, 0, 0, 0, 0xaa}},
+        {{0x65, 0x66, 0xf7, 0x44, 0x48, 0x08, 0x34, 0x12},
+            GuestShadowOperation::test_imm32, 16,
+            {0x66, 0x41, 0xf7, 0x82, 0, 0, 0, 0, 0x34, 0x12}},
+        {{0x64, 0x80, 0x7c, 0x48, 0x08, 0x7f},
+            GuestShadowOperation::compare_imm8, 8,
+            {0x41, 0x80, 0xba, 0, 0, 0, 0, 0x7f}},
+        {{0x65, 0x66, 0x81, 0x7c, 0x48, 0x08, 0x34, 0x12},
+            GuestShadowOperation::compare_imm32, 16,
+            {0x66, 0x41, 0x81, 0xba, 0, 0, 0, 0, 0x34, 0x12}},
+        {{0x64, 0x38, 0x4c, 0x48, 0x08},
+            GuestShadowOperation::compare_register, 8,
+            {0x41, 0x38, 0x8a, 0, 0, 0, 0}},
+        {{0x65, 0x66, 0x85, 0x54, 0x48, 0x08},
+            GuestShadowOperation::test_register, 16,
+            {0x66, 0x41, 0x85, 0x92, 0, 0, 0, 0}},
+    }};
+
+    for (const auto& fixture : fixtures) {
+        const auto decoded = DecodeGuestInstruction(fixture.bytes, 0x40000000);
+        GuestShadowInstruction semantic{};
+        std::string error;
+        require(TranslateGuestSegmentInstruction(decoded, semantic, error),
+            error.empty() ? "byte/word FS/GS operation was not classified" : error.c_str());
+        require(static_cast<GuestShadowOperation>(semantic.operation) == fixture.operation &&
+                semantic.access_width == fixture.width && semantic.compute_effective_address,
+            "byte/word FS/GS operation semantics were not preserved");
+        GuestSegmentTranslation emitted{};
+        require(EmitGuestSegmentInstruction(semantic, 0x40000000,
+                    0x40010000, 0, emitted, error),
+            error.empty() ? "byte/word FS/GS operation did not emit" : error.c_str());
+        require(std::search(emitted.thunk.begin(), emitted.thunk.end(),
+                    fixture.expected.begin(), fixture.expected.end()) != emitted.thunk.end(),
+            "byte/word FS/GS operation emitted an incorrect machine encoding");
+        require(emitted.thunk.size() <= kGuestTlsThunkStride,
+            "byte/word FS/GS operation exceeded its thunk slot");
+    }
+
+    constexpr std::array<uint8_t, 3> high_byte_cmp{0x64, 0x38, 0x20};
+    const auto high_byte = DecodeGuestInstruction(high_byte_cmp, 0x40001000);
+    GuestShadowInstruction rejected{};
+    std::string error;
+    require(!TranslateGuestSegmentInstruction(high_byte, rejected, error) &&
+            error.find("high-byte") != std::string::npos,
+        "legacy high-byte CMP register was incorrectly admitted");
+}
+
 void rejects_invalid_and_truncated_streams() {
     constexpr std::array<uint8_t, 2> truncated{0x48, 0x8b};
     bool failed = false;
@@ -888,6 +958,7 @@ int main() {
     decodes_segmented_register_indexed_mov_operands();
     translates_byte_and_sign_extending_guest_segment_moves();
     emits_based_indexed_fs_gs_immediate_and_register_operations();
+    translates_byte_and_word_fs_gs_integer_operations();
     rejects_invalid_and_truncated_streams();
     rejects_invalid_or_truncated_tail_after_valid_code();
     reports_guest_address_when_stream_range_overflows();

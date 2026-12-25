@@ -170,8 +170,12 @@ address calculation, including SIB indexing, displacement, and address-size
 override. `CMP` immediate supports sign-extended imm8 and imm32 forms. Dynamic
 FS/GS memory `ADD`, `OR`, `AND`, `SUB`, and `XOR` now support register sources
 and immediate group forms (sign-extended imm8 or imm32) at 32-bit and 64-bit
-operand widths. Unary `INC`, `DEC`, `NOT`, and `NEG` now support memory operands
-at byte/word/dword/qword widths. `ROL`, `ROR`, `RCL`, `RCR`, `SHL`/`SAL`,
+operand widths, now including byte and word operands. Byte/word `CMP` and
+`TEST` immediate/register forms are translated with their width-specific opcode
+and immediate encodings; byte/word `ADD`, `OR`, `AND`, `SUB`, and `XOR` register
+and immediate forms use the same based/indexed address path. Legacy high-byte
+register encodings remain rejected. Unary `INC`, `DEC`, `NOT`, and `NEG` now
+support memory operands at byte/word/dword/qword widths. `ROL`, `ROR`, `RCL`, `RCR`, `SHL`/`SAL`,
 `SHR`, and `SAR` support immediate, implicit-one, and guest-CL counts at those
 same widths. Their arithmetic/logical flags are produced by the emitted native
 operation, while address calculation and thunk cleanup preserve the guest
@@ -462,7 +466,9 @@ dword loads to 64-bit registers with base, index, scale, and displacement
 addressing. TEST immediate/register, CMP immediate/register, and MOV immediate
 stores also use generalized based/indexed addressing. Based/indexed FS/GS
 read-modify-write `ADD`, `OR`, `AND`, `SUB`, and `XOR` support register and
-immediate forms at dword/qword widths; LOCK-prefixed forms remain rejected.
+immediate forms at byte/word/dword/qword widths. `CMP` and `TEST` support
+byte/word/dword/qword register and immediate forms with width-correct
+encodings; LOCK-prefixed read-modify-write forms remain rejected.
 Unsupported forms remain rejected.
 ART JIT
 is still blocked before VM creation and is not declared safe. The pinned Zydis frontend reports
