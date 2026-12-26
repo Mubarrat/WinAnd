@@ -46,6 +46,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cwchar>
 #include <cstring>
 #include <fstream>
 #include <filesystem>
@@ -3510,6 +3511,7 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
     const wchar_t* app_output,
     std::uint32_t app_lib_count, const wchar_t* const* app_lib_paths,
     wchar_t* error, std::uint32_t error_capacity) {
+    std::wstring capture_stage = L"validating request";
     try {
         const bool restore_existing_framework =
             app_lib_count > 0 && framework_output == nullptr;
@@ -3520,6 +3522,7 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
             app_lib_count > 4096)
             return Fail(error, error_capacity, L"Invalid bundle capture request.",
                         ERROR_INVALID_PARAMETER);
+        capture_stage = L"resolving staged Android libraries";
         const std::filesystem::path system(system_root);
         const auto android = BridgeDirectory() / L"android";
         const auto staged_art = system / L"apex/com.android.art/lib64/libart.so";
@@ -3575,17 +3578,23 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
         };
 
         if (restore_existing_framework) {
+            capture_stage = L"restoring framework bundle and ART dependency graph";
             // Restore the staging-time framework bundle (construct only, no
             // initializers) so app captures continue its TLS sequence. The
             // framework graph is never recaptured per app.
             libraries.SetSuppressBundleInitializers(true);
             libraries.LoadGuestUnwinder();
             libraries.Load(art, false); // ensures eager restore has run
-            if (!libraries.FrameworkBundleRestored())
-                return Fail(error, error_capacity,
-                    L"The generated framework bundle is unavailable or stale; "
-                    L"build WinAndSys framework capture before app capture.",
-                    ERROR_FILE_NOT_FOUND);
+            if (!libraries.FrameworkBundleRestored()) {
+                const std::wstring message =
+                    L"Framework bundle restoration did not complete while restoring "
+                    L"the staged framework dependency graph; app capture cannot "
+                    L"continue with an incomplete TLS/module state. Check the preceding "
+                    L"[WinAnd bundle] restore diagnostics.";
+                std::fwprintf(stderr, L"[WinAnd bundle] %ls\n", message.c_str());
+                std::fflush(stderr);
+                return Fail(error, error_capacity, message, ERROR_INVALID_DATA);
+            }
             sink.canonical_base = winand::elf::kAppBundleCanonicalBase;
             sink.cursor = 0;
             libraries.SetSnapshotSink(&sink);
@@ -3593,8 +3602,11 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
                 if (!app_lib_paths[i] || !*app_lib_paths[i])
                     return Fail(error, error_capacity, L"Invalid app library path.",
                                 ERROR_INVALID_PARAMETER);
+                capture_stage = L"loading app native library: ";
+                capture_stage += app_lib_paths[i];
                 libraries.Load(std::filesystem::path(app_lib_paths[i]));
             }
+            capture_stage = L"serializing app native bundle";
             std::wstring bundle_error;
             const auto data = build_bundle(winand::elf::kAppBundleCanonicalBase,
                                            align_up(sink.cursor),
@@ -3604,6 +3616,7 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
             return ERROR_SUCCESS;
         }
 
+        capture_stage = L"loading guest unwinder and ART dependency graph";
         libraries.LoadGuestUnwinder();
         libraries.Load(art, false);
         const auto framework_runtime = system / L"lib64/libandroid_runtime.so";
@@ -3611,6 +3624,7 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
             return Fail(error, error_capacity,
                 L"libandroid_runtime.so is missing for bundle capture.",
                 ERROR_FILE_NOT_FOUND);
+        capture_stage = L"loading libandroid_runtime.so";
         libraries.Load(framework_runtime);
         // Libraries ART/framework dlopen during VM init (observed order).
         // Capturing them in first-load order keeps frozen TLS IDs valid at
@@ -3639,6 +3653,8 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
             const auto path = libraries.Find(name);
             if (path.empty() || sink.captures.contains(path)) continue;
             try {
+                capture_stage = L"loading framework dependency: ";
+                capture_stage += winand::decode_text(name);
                 libraries.Load(path);
             } catch (const std::exception& failure) {
                 std::fprintf(stderr, "[WinAnd bundle] capture extra %s failed: %s\n",
@@ -3646,6 +3662,7 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
                 std::fflush(stderr);
             } catch (...) {}
         }
+        capture_stage = L"serializing framework bundle";
         const std::vector<std::filesystem::path> framework_order =
             sink.construction_order;
         const std::uint64_t framework_arena = align_up(sink.cursor);
@@ -3666,8 +3683,11 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
             if (!app_lib_paths[i] || !*app_lib_paths[i])
                 return Fail(error, error_capacity, L"Invalid app library path.",
                             ERROR_INVALID_PARAMETER);
+            capture_stage = L"loading app native library: ";
+            capture_stage += app_lib_paths[i];
             libraries.Load(std::filesystem::path(app_lib_paths[i]));
         }
+        capture_stage = L"serializing app native bundle";
         const std::vector<std::filesystem::path> app_order(
             sink.construction_order.begin() +
                 static_cast<std::ptrdiff_t>(framework_count),
@@ -3679,7 +3699,19 @@ extern "C" __declspec(dllexport) int WINAPI WinAndCaptureBundleV1(
             return Fail(error, error_capacity, bundle_error, ERROR_WRITE_FAULT);
         return ERROR_SUCCESS;
     } catch (const std::exception& exception) {
-        return Fail(error, error_capacity,
-            winand::decode_text(exception.what()), ERROR_INVALID_DATA);
+        std::wstring message = L"Bundle capture failed while ";
+        message += capture_stage;
+        message += L": ";
+        message += winand::decode_text(exception.what());
+        std::fwprintf(stderr, L"[WinAnd bundle] %ls\n", message.c_str());
+        std::fflush(stderr);
+        return Fail(error, error_capacity, message, ERROR_INVALID_DATA);
+    } catch (...) {
+        std::wstring message = L"Bundle capture failed while ";
+        message += capture_stage;
+        message += L" with an unknown native exception.";
+        std::fwprintf(stderr, L"[WinAnd bundle] %ls\n", message.c_str());
+        std::fflush(stderr);
+        return Fail(error, error_capacity, message, ERROR_UNHANDLED_EXCEPTION);
     }
 }

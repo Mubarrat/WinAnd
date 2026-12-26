@@ -1686,9 +1686,10 @@ int wmain(int argc, wchar_t **argv) {
                     const int needed = ::WideCharToMultiByte(CP_UTF8, 0, error, -1,
                         nullptr, 0, nullptr, nullptr);
                     if (needed > 1) {
-                        message.resize(static_cast<size_t>(needed - 1));
+                        message.resize(static_cast<size_t>(needed));
                         ::WideCharToMultiByte(CP_UTF8, 0, error, -1,
                             message.data(), needed, nullptr, nullptr);
+                        message.pop_back(); // remove the converted terminator
                     }
                 }
                 throw std::runtime_error(message);

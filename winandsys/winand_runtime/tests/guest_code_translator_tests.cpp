@@ -2390,6 +2390,46 @@ void published_indirect_jump_stays_in_its_leased_generation() {
         munmap(executable, page_size) == 0 && close(fd) == 0);
 }
 
+void published_rip_relative_indirect_jump_resolves_guest_got_slot() {
+    constexpr size_t page_size = 4096;
+    constexpr size_t function_size = 22;
+    constexpr size_t got_offset = 64;
+    const int fd = memfd_create("wuge-rip-relative-indirect-jump", MFD_CLOEXEC);
+    require(fd >= 0 && ftruncate(fd, page_size) == 0);
+    auto* writable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    auto* executable = static_cast<uint8_t*>(mmap(nullptr, page_size,
+        PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0));
+    require(writable != MAP_FAILED && executable != MAP_FAILED);
+
+    // The branch is an ELF-style RIP-relative GOT jump. The target slot is
+    // deliberately outside the translated function range but in mapped guest
+    // memory, as it is for a normal .got/.got.plt entry.
+    std::array<uint8_t, function_size> code{
+        0xff, 0x25, 0x3a, 0, 0, 0,       // jmp qword ptr [rip+0x3a] -> +0x40
+        0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90,
+        0xb8, 73, 0, 0, 0,               // target: mov eax, 73
+        0xc3};                           // ret
+    const uint64_t target = reinterpret_cast<uintptr_t>(executable) + 16;
+    std::copy(code.begin(), code.end(), writable);
+    std::memcpy(writable + got_offset, &target, sizeof(target));
+
+    winand_guest_jit_set_translator(
+        winand::guest::TranslatePublishedGuestCodeToShadow);
+    require(winand_guest_jit_publish(executable, code.size()) != 0);
+    winand_guest_jit_set_translator(nullptr);
+
+    auto* const entry = winand_guest_jit_call_begin(executable);
+    require(entry != nullptr);
+    using GuestFunction = int (__attribute__((sysv_abi)) *)();
+    const int result = reinterpret_cast<GuestFunction>(entry)();
+    winand_guest_jit_call_end();
+    require(result == 73);
+    require(munmap(writable, page_size) == 0 &&
+        munmap(executable, page_size) == 0 && close(fd) == 0);
+}
+
 void published_indirect_jump_transfers_lease_across_generations() {
     constexpr size_t page_size = 4096;
     constexpr size_t caller_size = 12;
@@ -3132,6 +3172,7 @@ int main() {
         active_generation_call_completes_during_invalidation();
         published_gs_call_dispatches_across_generations_and_returns();
         published_indirect_jump_stays_in_its_leased_generation();
+        published_rip_relative_indirect_jump_resolves_guest_got_slot();
         published_indirect_jump_transfers_lease_across_generations();
         static_guest_callback_uses_scoped_generation_dispatch();
 		imported_native_functions_dispatch_without_guest_image_lookup();

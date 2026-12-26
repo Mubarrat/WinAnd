@@ -414,10 +414,13 @@ file(READ "${art}/lib64/libart.so" elf_machine OFFSET 18 LIMIT 2 HEX)
 if(NOT elf_identity STREQUAL "7f454c460201" OR NOT elf_machine STREQUAL "3e00")
     message(FATAL_ERROR "The AOSP image must contain x86-64 ELF libart.so")
 endif()
-file(GLOB_RECURSE boot_images "${art}/boot.art" "${work}/staged/framework/boot.art"
+file(GLOB_RECURSE boot_images LIST_DIRECTORIES FALSE
+    "${art}/boot.art" "${work}/staged/framework/boot.art"
     "${work}/staged/framework/x86_64/boot.art")
 if(NOT boot_images)
-    message(STATUS "No precompiled boot.art was found. An engine will need to generate a compatible boot image.")
+    message(FATAL_ERROR
+        "The Android image has no precompiled ART boot.art. Runtime boot-image generation is disabled; "
+        "stage an AOSP image containing its compatible boot image.")
 endif()
 
 # Android ASan requires guest TLS instructions outside the supported baseline.

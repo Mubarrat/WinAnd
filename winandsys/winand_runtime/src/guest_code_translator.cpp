@@ -33,83 +33,123 @@ namespace {
 struct ShadowAllocation final {
 	void* address = nullptr;
 	bool decommit_on_release = false;
+	bool preserve_placeholder_on_release = false;
+	DWORD error = ERROR_SUCCESS;
 };
+
+constexpr DWORD kMemPreservePlaceholder = 0x00000002;
+constexpr DWORD kMemReplacePlaceholder = 0x00004000;
+
+using VirtualAlloc2Fn = PVOID (WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG,
+	void*, ULONG);
+
+VirtualAlloc2Fn GetVirtualAlloc2() noexcept {
+	auto* const kernel_base = ::GetModuleHandleW(L"KernelBase.dll");
+	return kernel_base ? reinterpret_cast<VirtualAlloc2Fn>(
+		::GetProcAddress(kernel_base, "VirtualAlloc2")) : nullptr;
+}
 
 ShadowAllocation AllocateShadowNear(uintptr_t guest_address, size_t size,
 									 size_t allocation_granularity) noexcept {
-    SYSTEM_INFO info{};
-    ::GetSystemInfo(&info);
-    const auto minimum = reinterpret_cast<uintptr_t>(info.lpMinimumApplicationAddress);
-    const auto maximum = reinterpret_cast<uintptr_t>(info.lpMaximumApplicationAddress);
+	SYSTEM_INFO info{};
+	::GetSystemInfo(&info);
+	const auto minimum = reinterpret_cast<uintptr_t>(info.lpMinimumApplicationAddress);
+	const auto maximum = reinterpret_cast<uintptr_t>(info.lpMaximumApplicationAddress);
 	MEMORY_BASIC_INFORMATION source_region{};
 	if (::VirtualQuery(reinterpret_cast<const void*>(guest_address), &source_region,
 			sizeof(source_region)) != sizeof(source_region))
-		return {};
+		return {nullptr, false, false, ::GetLastError()};
 	const auto source_allocation = source_region.AllocationBase;
-    const uintptr_t lower = guest_address > static_cast<uintptr_t>(INT32_MAX)
-        ? (std::max)(minimum, guest_address - static_cast<uintptr_t>(INT32_MAX))
-        : minimum;
-    const uintptr_t upper = guest_address <= maximum - static_cast<uintptr_t>(INT32_MAX)
-        ? (std::min)(maximum, guest_address + static_cast<uintptr_t>(INT32_MAX))
-        : maximum;
+	const uintptr_t rel32_reach = static_cast<uintptr_t>(INT32_MAX);
+	if (size >= rel32_reach) return {nullptr, false, false, ERROR_INVALID_PARAMETER};
+	const uintptr_t usable_reach = rel32_reach - size;
+	const uintptr_t lower = guest_address > usable_reach
+		? (std::max)(minimum, guest_address - usable_reach) : minimum;
+	const uintptr_t upper = guest_address <= maximum - usable_reach
+		? (std::min)(maximum, guest_address + usable_reach) : maximum;
+	const auto virtual_alloc2 = GetVirtualAlloc2();
 
-    auto scan = [&](bool upward) -> ShadowAllocation {
-        uintptr_t cursor = guest_address & ~(static_cast<uintptr_t>(allocation_granularity) - 1);
-        for (;;) {
-            MEMORY_BASIC_INFORMATION region{};
-            if (::VirtualQuery(reinterpret_cast<const void*>(cursor), &region,
-                               sizeof(region)) != sizeof(region))
-                return {};
-            const uintptr_t region_begin = reinterpret_cast<uintptr_t>(region.BaseAddress);
-            if (region.RegionSize > UINTPTR_MAX - region_begin) return {};
-            const uintptr_t region_end = region_begin + region.RegionSize;
-			const bool free_region = region.State == MEM_FREE;
-			const bool reusable_arena_region = region.State == MEM_RESERVE &&
-				region.AllocationBase == source_allocation;
-			if ((free_region || reusable_arena_region) && region_end >= size) {
-                uintptr_t candidate = 0;
-                if (upward) {
-                    const uintptr_t start = (std::max)(region_begin, lower);
-                    if (start <= UINTPTR_MAX - (allocation_granularity - 1)) {
-                        candidate = (start + allocation_granularity - 1) &
-                            ~(static_cast<uintptr_t>(allocation_granularity) - 1);
-                    }
-					if (candidate && candidate <= upper && candidate <= region_end &&
-                        size <= region_end - candidate) {
-						const DWORD allocation_type = free_region
-							? MEM_RESERVE | MEM_COMMIT : MEM_COMMIT;
-						if (void* result = ::VirtualAlloc(reinterpret_cast<void*>(candidate),
-								size, allocation_type, PAGE_READWRITE))
-							return {result, reusable_arena_region};
-                    }
-                } else {
-                    const uintptr_t end = (std::min)(region_end, upper);
-                    if (end >= size) {
-                        candidate = (end - size) &
-                            ~(static_cast<uintptr_t>(allocation_granularity) - 1);
-						if (candidate >= lower && candidate >= region_begin) {
-							const DWORD allocation_type = free_region
-								? MEM_RESERVE | MEM_COMMIT : MEM_COMMIT;
-							if (void* result = ::VirtualAlloc(
-									reinterpret_cast<void*>(candidate), size,
-									allocation_type, PAGE_READWRITE))
-								return {result, reusable_arena_region};
-                        }
-                    }
-                }
-            }
-            if (upward) {
-                if (region_end <= cursor || region_end > upper) return {};
-                cursor = region_end;
-            } else {
-                if (region_begin >= cursor || region_begin <= lower) return {};
-                cursor = region_begin - 1;
-            }
-        }
-    };
+	auto try_candidate = [&](uintptr_t candidate,
+			const MEMORY_BASIC_INFORMATION& region) noexcept -> ShadowAllocation {
+		if (region.State == MEM_FREE) {
+			if (void* result = ::VirtualAlloc(reinterpret_cast<void*>(candidate), size,
+					MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+				return {result, false, false, ERROR_SUCCESS};
+			return {nullptr, false, false, ::GetLastError()};
+		}
+		if (region.State != MEM_RESERVE) return {};
+		if (region.AllocationBase == source_allocation) {
+			if (void* result = ::VirtualAlloc(reinterpret_cast<void*>(candidate), size,
+					MEM_COMMIT, PAGE_READWRITE))
+				return {result, true, false, ERROR_SUCCESS};
+			return {nullptr, false, false, ::GetLastError()};
+		}
+
+		// Prepared bundles reserve a multi-gigabyte placeholder arena and then
+		// replace individual image ranges with mapped views. Those views have
+		// their own AllocationBase, so comparing a neighbouring placeholder's
+		// AllocationBase with the image view incorrectly rejects the free arena
+		// space. Split the candidate range from its placeholder and replace that
+		// exact range with a private executable-shadow allocation instead.
+		if (region.Type != MEM_PRIVATE || !virtual_alloc2) return {};
+		if (!::VirtualFree(reinterpret_cast<void*>(candidate), size,
+				MEM_RELEASE | kMemPreservePlaceholder))
+			return {nullptr, false, false, ::GetLastError()};
+		if (void* result = virtual_alloc2(::GetCurrentProcess(),
+				reinterpret_cast<void*>(candidate), size,
+				MEM_RESERVE | MEM_COMMIT | kMemReplacePlaceholder,
+				PAGE_READWRITE, nullptr, 0))
+			return {result, false, true, ERROR_SUCCESS};
+		return {nullptr, false, false, ::GetLastError()};
+	};
+
+	auto scan = [&](bool upward) -> ShadowAllocation {
+		uintptr_t cursor = guest_address &
+			~(static_cast<uintptr_t>(allocation_granularity) - 1);
+		DWORD last_error = ERROR_NOT_ENOUGH_MEMORY;
+		for (;;) {
+			MEMORY_BASIC_INFORMATION region{};
+			if (::VirtualQuery(reinterpret_cast<const void*>(cursor), &region,
+					sizeof(region)) != sizeof(region))
+				return {nullptr, false, false, ::GetLastError()};
+			const uintptr_t region_begin = reinterpret_cast<uintptr_t>(region.BaseAddress);
+			if (region.RegionSize > UINTPTR_MAX - region_begin) return {};
+			const uintptr_t region_end = region_begin + region.RegionSize;
+			if ((region.State == MEM_FREE || region.State == MEM_RESERVE) &&
+				region_end > region_begin && region_end - region_begin >= size) {
+				uintptr_t candidate = 0;
+				if (upward) {
+					const uintptr_t start = (std::max)(region_begin, lower);
+					if (start <= UINTPTR_MAX - (allocation_granularity - 1))
+						candidate = (start + allocation_granularity - 1) &
+							~(static_cast<uintptr_t>(allocation_granularity) - 1);
+				} else {
+					const uintptr_t end = (std::min)(region_end, upper);
+					if (end >= size)
+						candidate = (end - size) &
+							~(static_cast<uintptr_t>(allocation_granularity) - 1);
+				}
+				if (candidate && candidate >= lower && candidate <= upper &&
+					candidate >= region_begin && candidate <= region_end &&
+					size <= region_end - candidate) {
+					auto result = try_candidate(candidate, region);
+					if (result.address) return result;
+					if (result.error != ERROR_SUCCESS) last_error = result.error;
+				}
+			}
+			if (upward) {
+				if (region_end <= cursor || region_end > upper) break;
+				cursor = region_end;
+			} else {
+				if (region_begin >= cursor || region_begin <= lower) break;
+				cursor = region_begin - 1;
+			}
+		}
+		return {nullptr, false, false, last_error};
+	};
 
 	if (auto result = scan(true); result.address) return result;
-    return scan(false);
+	return scan(false);
 }
 
 using ShadowOperation = GuestShadowOperation;
@@ -883,13 +923,116 @@ GuestIndirectCallScope::~GuestIndirectCallScope() {
 
 namespace {
 
+thread_local DWORD last_guest_indirect_read_error = ERROR_SUCCESS;
+thread_local SIZE_T last_guest_indirect_read_bytes = 0;
+
 bool read_guest_call_target(uint64_t address, uint64_t& target,
                             void*) noexcept {
-    SIZE_T bytes_read = 0;
-    return ::ReadProcessMemory(::GetCurrentProcess(),
+    last_guest_indirect_read_error = ERROR_SUCCESS;
+    last_guest_indirect_read_bytes = 0;
+    const BOOL read = ::ReadProcessMemory(::GetCurrentProcess(),
         reinterpret_cast<const void*>(static_cast<uintptr_t>(address)),
-        &target, sizeof(target), &bytes_read) != FALSE &&
-        bytes_read == sizeof(target);
+        &target, sizeof(target), &last_guest_indirect_read_bytes);
+    if (read == FALSE || last_guest_indirect_read_bytes != sizeof(target)) {
+        last_guest_indirect_read_error = ::GetLastError();
+        if (read != FALSE && last_guest_indirect_read_error == ERROR_SUCCESS)
+            last_guest_indirect_read_error = ERROR_PARTIAL_COPY;
+        return false;
+    }
+    return true;
+}
+
+bool trace_guest_indirect_control_flow() noexcept {
+    static const bool enabled = [] {
+        char value[2]{};
+        return ::GetEnvironmentVariableA(
+            "WINAND_WUGE_TRACE_CONTROL_FLOW", value, 2) == 1 && value[0] == '1';
+    }();
+    return enabled;
+}
+
+void report_guest_indirect_control_flow_failure(const char* reason,
+        uintptr_t guest_pc, const uint8_t* instruction, size_t instruction_length,
+        const DecodedInstruction* decoded, const GuestRegisterContext* registers,
+        uint64_t effective_address, uint64_t target, const char* detail) noexcept {
+    if (!trace_guest_indirect_control_flow()) return;
+    static std::atomic<uint64_t> reports{0};
+    const auto sequence = reports.fetch_add(1, std::memory_order_relaxed);
+    if (sequence >= 64) return;
+
+    char bytes[DecodedInstruction::kMaximumLength * 3 + 1]{};
+    size_t cursor = 0;
+    for (size_t i = 0; i < instruction_length && i < DecodedInstruction::kMaximumLength; ++i) {
+        const int written = std::snprintf(bytes + cursor, sizeof(bytes) - cursor,
+            "%s%02x", i ? " " : "", instruction[i]);
+        if (written <= 0 || static_cast<size_t>(written) >= sizeof(bytes) - cursor)
+            break;
+        cursor += static_cast<size_t>(written);
+    }
+
+    const auto* operand = decoded && decoded->indirect_control_flow_operand
+        ? &*decoded->indirect_control_flow_operand : nullptr;
+    std::fprintf(stderr,
+        "[WinAnd WUGE indirect] failure seq=%llu reason=%s guest=%p bytes=[%s] "
+        "length=%zu operand=%s reg=%u base=%u index=%u scale=%u addr-width=%u "
+        "rip-relative=%u segment=%u displacement=%llx effective=%llx target=%llx "
+        "rax=%llx rcx=%llx rdx=%llx rbx=%llx rsp=%llx rbp=%llx rsi=%llx rdi=%llx "
+        "r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx "
+        "read-error=%lu read-bytes=%zu detail=%s\n",
+        static_cast<unsigned long long>(sequence), reason,
+        reinterpret_cast<void*>(guest_pc), bytes, instruction_length,
+        operand ? (operand->is_memory ? "memory" : "register") : "unknown",
+        operand ? operand->register_index : 0xff,
+        operand ? operand->base_register : 0xff,
+        operand ? operand->index_register : 0xff,
+        operand ? operand->scale : 0,
+        operand ? operand->address_width_bits : 0,
+        operand && operand->instruction_pointer_relative ? 1u : 0u,
+        operand && operand->segment_override
+            ? static_cast<unsigned>(*operand->segment_override) + 1u : 0u,
+        static_cast<unsigned long long>(operand ? operand->displacement : 0),
+        static_cast<unsigned long long>(effective_address),
+        static_cast<unsigned long long>(target),
+        static_cast<unsigned long long>(registers ? registers->general[0] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[1] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[2] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[3] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[4] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[5] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[6] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[7] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[8] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[9] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[10] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[11] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[12] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[13] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[14] : 0),
+        static_cast<unsigned long long>(registers ? registers->general[15] : 0),
+        static_cast<unsigned long>(last_guest_indirect_read_error),
+        static_cast<size_t>(last_guest_indirect_read_bytes),
+        detail ? detail : "");
+    std::fflush(stderr);
+}
+
+uint64_t guest_indirect_effective_address(const DecodedInstruction& decoded,
+        const GuestRegisterContext& registers, uint64_t guest_fs_base,
+        uint64_t guest_gs_base) noexcept {
+    if (!decoded.indirect_control_flow_operand) return 0;
+    const auto& operand = *decoded.indirect_control_flow_operand;
+    if (!operand.is_memory) return 0;
+    uint64_t offset = static_cast<uint64_t>(operand.displacement);
+    if (operand.instruction_pointer_relative) {
+        offset += decoded.guest_address + decoded.length;
+    } else if (operand.base_register < registers.general.size()) {
+        offset += registers.general[operand.base_register];
+    }
+    if (operand.index_register < registers.general.size())
+        offset += registers.general[operand.index_register] * operand.scale;
+    if (operand.address_width_bits == 32) offset = static_cast<uint32_t>(offset);
+    if (operand.segment_override == SegmentRegister::fs) offset += guest_fs_base;
+    else if (operand.segment_override == SegmentRegister::gs) offset += guest_gs_base;
+    return offset;
 }
 
 bool read_guest_stack_word(uintptr_t address, uintptr_t& value) noexcept {
@@ -1075,31 +1218,36 @@ int DispatchGuestControlFlow(uintptr_t guest_pc,
             decoded.is_indirect_branch && decoded.is_unconditional_branch &&
             !decoded.is_call) {
             const auto* const thread = winand_guest_thread_state_peek();
-            if (!thread) return 0;
+            if (!thread) {
+                report_guest_indirect_control_flow_failure("missing-guest-thread-state",
+                    guest_pc, original_instruction, instruction_length, &decoded,
+                    nullptr, 0, 0, nullptr);
+                return 0;
+            }
             const auto registers = guest_registers_from_context(cpu);
+            const auto effective_address = guest_indirect_effective_address(decoded,
+                registers, thread->guest_fs_base, thread->guest_gs_base);
             uint64_t target = 0;
             std::string error;
             if (!ResolveGuestIndirectBranchTarget(decoded, registers,
                     thread->guest_fs_base, thread->guest_gs_base,
-                    read_guest_call_target, nullptr, target, error))
+                    read_guest_call_target, nullptr, target, error)) {
+                report_guest_indirect_control_flow_failure("target-resolution-failed",
+                    guest_pc, original_instruction, instruction_length, &decoded,
+                    &registers, effective_address, 0, error.c_str());
                 return 0;
-            if (target <= UINTPTR_MAX &&
-                winand_is_guest_host_function(static_cast<uintptr_t>(target))) {
-                auto* const shadow_return = winand_guest_jit_guest_host_tail_transfer(
-                    reinterpret_cast<void*>(static_cast<uintptr_t>(cpu.Rsp)));
-                if (!shadow_return) return 0;
-                cpu.Rip = static_cast<uintptr_t>(target);
-                return 1;
             }
-            const auto* const guest_target = reinterpret_cast<const void*>(
-                static_cast<uintptr_t>(target));
-            auto* entry = winand_guest_jit_current_shadow_entry(guest_target);
-            if (!entry) entry = winand_guest_jit_current_shadow_thunk_entry(guest_target);
-            auto* const dispatch_entry = entry ? entry :
-                winand_guest_jit_guest_tail_transfer(guest_target);
-            if (!dispatch_entry) return 0;
-            cpu.Rip = reinterpret_cast<uintptr_t>(dispatch_entry);
-            return 1;
+            if (!target || target > UINTPTR_MAX) {
+                report_guest_indirect_control_flow_failure("target-out-of-range",
+                    guest_pc, original_instruction, instruction_length, &decoded,
+                    &registers, effective_address, target, nullptr);
+                return 0;
+            }
+            if (transfer_to_target(target)) return 1;
+            report_guest_indirect_control_flow_failure("target-transfer-failed",
+                guest_pc, original_instruction, instruction_length, &decoded,
+                &registers, effective_address, target, nullptr);
+            return 0;
         }
 
         if (kind == GuestControlFlowKind::return_from_call && decoded.is_return) {
@@ -1218,14 +1366,24 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
     if (!page_size || code_size > (SIZE_MAX - (page_size - 1)) / 3)
         return reject("invalid page size or shadow-size overflow");
     const size_t shadow_capacity = code_size * 3;
-    size_t allocation_size =
-        (shadow_capacity + page_size - 1) / page_size * page_size;
     SYSTEM_INFO allocation_info{};
     ::GetSystemInfo(&allocation_info);
-	auto allocation = AllocateShadowNear(reinterpret_cast<uintptr_t>(guest_entry),
-        allocation_size, allocation_info.dwAllocationGranularity);
-	void* shadow = allocation.address;
-	if (!shadow) return reject("could not allocate a nearby shadow mapping");
+    const size_t allocation_granularity = allocation_info.dwAllocationGranularity;
+    if (!allocation_granularity ||
+        shadow_capacity > SIZE_MAX - (allocation_granularity - 1))
+        return reject("invalid allocation granularity or shadow-size overflow");
+    size_t allocation_size =
+        (shadow_capacity + allocation_granularity - 1) /
+            allocation_granularity * allocation_granularity;
+    auto allocation = AllocateShadowNear(reinterpret_cast<uintptr_t>(guest_entry),
+        allocation_size, allocation_granularity);
+    void* shadow = allocation.address;
+    if (!shadow) {
+        std::fprintf(stderr,
+            "[WinAnd WUGE] nearby shadow allocation exhausted: entry=%p size=%zu win32=%lu\n",
+            guest_entry, allocation_size, static_cast<unsigned long>(allocation.error));
+        return reject("could not allocate a nearby shadow mapping");
+    }
     size_t shadow_metadata_size = 0;
     auto release_shadow = [&] {
         if (shadow) {
@@ -1233,7 +1391,10 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
             // any later step fails, remove their pending owner metadata too.
             if (shadow_metadata_size)
                 winand_unregister_guest_shadow_range(shadow, shadow_metadata_size);
-			if (allocation.decommit_on_release)
+			if (allocation.preserve_placeholder_on_release)
+				::VirtualFree(shadow, allocation_size,
+					MEM_RELEASE | kMemPreservePlaceholder);
+			else if (allocation.decommit_on_release)
 				::VirtualFree(shadow, allocation_size, MEM_DECOMMIT);
 			else
 				::VirtualFree(shadow, 0, MEM_RELEASE);
@@ -1261,15 +1422,20 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
             throw std::runtime_error("static shadow capacity overflows");
         const size_t required_size = translated.bytes.size() + required_tail;
         if (required_size > allocation_size) {
-            if (required_size > SIZE_MAX - (page_size - 1))
-                throw std::runtime_error("static shadow page alignment overflows");
+            if (required_size > SIZE_MAX - (allocation_granularity - 1))
+                throw std::runtime_error("static shadow allocation alignment overflows");
             release_shadow();
-            allocation_size = (required_size + page_size - 1) / page_size * page_size;
+            allocation_size = (required_size + allocation_granularity - 1) /
+                allocation_granularity * allocation_granularity;
             allocation = AllocateShadowNear(reinterpret_cast<uintptr_t>(guest_entry),
                 allocation_size, allocation_info.dwAllocationGranularity);
             shadow = allocation.address;
-            if (!shadow)
+            if (!shadow) {
+                std::fprintf(stderr,
+                    "[WinAnd WUGE] nearby shadow growth exhausted: entry=%p size=%zu win32=%lu\n",
+                    guest_entry, allocation_size, static_cast<unsigned long>(allocation.error));
                 return reject("could not grow the shadow allocation for segment thunks");
+            }
             translated = TranslatePublishedGuestCode(bytes, nullptr,
                 reinterpret_cast<uintptr_t>(guest_entry),
                 reinterpret_cast<uintptr_t>(shadow));

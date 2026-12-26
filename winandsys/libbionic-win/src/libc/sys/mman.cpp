@@ -13,6 +13,7 @@
 #include <new>
 #include <span>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 #include "libc/fcntl.h"
@@ -324,7 +325,7 @@ struct StaticUnwindProgram {
     uint64_t code_alignment = 0;
     int64_t data_alignment = 0;
     uint64_t return_register = 0;
-    std::vector<char> cie_instructions;
+    std::shared_ptr<const std::vector<char>> cie_instructions;
     std::vector<char> fde_instructions;
     bool has_personality_augmentation = false;
     bool has_lsda_encoding = false;
@@ -339,7 +340,7 @@ struct StaticGuestImage {
     uint64_t generation;
     std::vector<bionic::vfs::MappingRegion> regions;
     std::map<uintptr_t, StaticImageCodeRange> code_ranges;
-    std::map<uintptr_t, StaticUnwindProgram> unwind_programs;
+    std::vector<StaticUnwindProgram> unwind_programs;
 };
 
 struct StaticGuestCodeRangeRef {
@@ -570,27 +571,84 @@ bool dynamic_control_flow_trap_is_current(
     return true;
 }
 
+bool trace_unclaimed_control_flow_traps() noexcept {
+    static const bool enabled = [] {
+        char value[2]{};
+        return ::GetEnvironmentVariableA(
+            "WINAND_WUGE_TRACE_CONTROL_FLOW", value, 2) == 1 && value[0] == '1';
+    }();
+    return enabled;
+}
+
+void report_unclaimed_control_flow_trap(const char* reason, uintptr_t site,
+        const ActiveCodeExecution* active, const DynamicControlFlowTrap* trap,
+        uintptr_t guest_pc) noexcept {
+    if (!trace_unclaimed_control_flow_traps()) return;
+    static std::atomic<uint64_t> reports{0};
+    const auto sequence = reports.fetch_add(1, std::memory_order_relaxed);
+    if (sequence >= 64) return;
+    std::fprintf(stderr,
+        "[WinAnd WUGE control-flow] unclaimed seq=%llu reason=%s shadow=%p "
+        "guest=%p kind=%u instruction-length=%zu active=%p entered=%u "
+        "owner-thread=%lu current-thread=%lu object=%llu generation=%llu "
+        "backing-offset=%llx source-offset=%zu\n",
+        static_cast<unsigned long long>(sequence), reason,
+        reinterpret_cast<void*>(site), reinterpret_cast<void*>(guest_pc),
+        trap ? static_cast<unsigned>(trap->kind) : 0u,
+        trap ? trap->instruction_length : 0u, static_cast<const void*>(active),
+        active && active->entered ? 1u : 0u,
+        active ? static_cast<unsigned long>(active->owner_thread) : 0ul,
+        static_cast<unsigned long>(::GetCurrentThreadId()),
+        static_cast<unsigned long long>(active ? active->source_object_id : 0),
+        static_cast<unsigned long long>(active ? active->source_generation : 0),
+        static_cast<unsigned long long>(active ? active->source_backing_offset : 0),
+        trap ? trap->source_offset : 0);
+    std::fflush(stderr);
+}
+
 LONG CALLBACK HandleDynamicGuestControlFlow(EXCEPTION_POINTERS* exception) {
     if (!exception || !exception->ExceptionRecord || !exception->ContextRecord ||
         exception->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION)
         return EXCEPTION_CONTINUE_SEARCH;
     auto& cpu = *exception->ContextRecord;
+    const auto site = static_cast<uintptr_t>(cpu.Rip);
     DynamicControlFlowTrap trap{};
     uintptr_t guest_pc = 0;
-    if (!dynamic_control_flow_trap_is_current(
-            static_cast<uintptr_t>(cpu.Rip), trap, guest_pc))
+    if (!dynamic_control_flow_trap_is_current(site, trap, guest_pc)) {
+        if (trace_unclaimed_control_flow_traps()) {
+            const auto* active = active_guest_code_execution;
+            bool registered = false;
+            {
+                const std::lock_guard lock(dynamic_control_flow_traps_mutex);
+                registered = dynamic_control_flow_traps.contains(site);
+            }
+            report_unclaimed_control_flow_trap(
+                registered ? "registered-site-not-current" : "site-not-registered",
+                site, active, nullptr, 0);
+        }
         return EXCEPTION_CONTINUE_SEARCH;
+    }
     const auto* active = active_guest_code_execution;
-    if (!active) return EXCEPTION_CONTINUE_SEARCH;
+    if (!active) {
+        report_unclaimed_control_flow_trap("missing-active-execution", site,
+            nullptr, &trap, guest_pc);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     const auto dispatcher = active->shadow->image_dispatcher
         ? active->shadow->image_dispatcher
         : guest_control_flow_dispatcher.load(std::memory_order_acquire);
-    if (!dispatcher)
+    if (!dispatcher) {
+        report_unclaimed_control_flow_trap("missing-dispatcher", site,
+            active, &trap, guest_pc);
         return EXCEPTION_CONTINUE_SEARCH;
+    }
     if (dispatcher(guest_pc,
             active->shadow->source_bytes.data() + trap.source_offset,
-            trap.instruction_length, trap.kind, &cpu) == 0)
+            trap.instruction_length, trap.kind, &cpu) == 0) {
+        report_unclaimed_control_flow_trap("dispatcher-rejected-instruction",
+            site, active, &trap, guest_pc);
         return EXCEPTION_CONTINUE_SEARCH;
+    }
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
@@ -1798,13 +1856,22 @@ void winand_unregister_image(const void* base) {
 }
 
 extern "C" BIONIC_API int winand_register_image_unwind_programs(
-    const void* image_base, const winand_guest_unwind_program* programs,
-    size_t count) {
+        const void* image_base, const winand_guest_unwind_program* programs,
+        size_t count) {
     if (!image_base || (count && !programs) || count > 65536)
         return -1;
     try {
         size_t total_instruction_bytes = 0;
-        std::map<uintptr_t, StaticUnwindProgram> staged;
+        std::vector<StaticUnwindProgram> staged;
+        staged.reserve(count);
+        // A large majority of FDEs in one ELF share a small number of CIE
+        // instruction programs. Intern those immutable byte sequences once
+        // per image instead of allocating and copying the same CIE for every
+        // function record.
+        std::unordered_map<std::uint64_t,
+            std::vector<std::shared_ptr<const std::vector<char>>>> cie_cache;
+        cie_cache.reserve((std::min)(count, size_t{64}));
+
         for (size_t index = 0; index < count; ++index) {
             const auto& source = programs[index];
             if (!source.function_begin || source.function_begin >= source.function_end ||
@@ -1821,21 +1888,43 @@ extern "C" BIONIC_API int winand_register_image_unwind_programs(
                 source.has_lsda_encoding > 1 || source.has_fde_augmentation > 1 ||
                 source.has_signal_frame > 1 || source.has_legacy_eh_augmentation > 1)
                 return -1;
+
             StaticUnwindProgram program{};
             program.begin = static_cast<uintptr_t>(source.function_begin);
             program.end = static_cast<uintptr_t>(source.function_end);
             program.code_alignment = source.code_alignment;
             program.data_alignment = source.data_alignment;
             program.return_register = source.return_register;
-                if (source.cie_instruction_size)
-                program.cie_instructions.assign(
-                    static_cast<const char*>(source.cie_instructions),
-                    static_cast<const char*>(source.cie_instructions) +
-                        source.cie_instruction_size);
-            program.fde_instructions.assign(
-                static_cast<const char*>(source.fde_instructions),
-                static_cast<const char*>(source.fde_instructions) +
-                    source.fde_instruction_size);
+            if (source.cie_instruction_size) {
+                const auto* const cie_bytes = static_cast<const char*>(source.cie_instructions);
+                std::uint64_t hash = 1469598103934665603ull;
+                for (size_t byte = 0; byte < source.cie_instruction_size; ++byte) {
+                    hash ^= static_cast<unsigned char>(cie_bytes[byte]);
+                    hash *= 1099511628211ull;
+                }
+                hash ^= source.cie_instruction_size;
+                hash *= 1099511628211ull;
+                auto& candidates = cie_cache[hash];
+                for (const auto& candidate : candidates) {
+                    if (candidate->size() == source.cie_instruction_size &&
+                        std::memcmp(candidate->data(), cie_bytes,
+                            source.cie_instruction_size) == 0) {
+                        program.cie_instructions = candidate;
+                        break;
+                    }
+                }
+                if (!program.cie_instructions) {
+                    auto cie = std::make_shared<std::vector<char>>(
+                        cie_bytes, cie_bytes + source.cie_instruction_size);
+                    program.cie_instructions = cie;
+                    candidates.push_back(std::move(cie));
+                }
+            }
+            if (source.fde_instruction_size)
+                program.fde_instructions.assign(
+                    static_cast<const char*>(source.fde_instructions),
+                    static_cast<const char*>(source.fde_instructions) +
+                        source.fde_instruction_size);
             total_instruction_bytes += source.cie_instruction_size +
                 source.fde_instruction_size;
             program.has_personality_augmentation = source.has_personality_augmentation != 0;
@@ -1843,20 +1932,23 @@ extern "C" BIONIC_API int winand_register_image_unwind_programs(
             program.has_fde_augmentation = source.has_fde_augmentation != 0;
             program.has_signal_frame = source.has_signal_frame != 0;
             program.has_legacy_eh_augmentation = source.has_legacy_eh_augmentation != 0;
-            if (!staged.emplace(program.begin, std::move(program)).second)
-                return -1;
+            staged.push_back(std::move(program));
         }
+
+        if (!std::ranges::is_sorted(staged, {}, &StaticUnwindProgram::begin))
+            std::ranges::sort(staged, {}, &StaticUnwindProgram::begin);
         uintptr_t previous_end = 0;
         bool first_program = true;
-        for (const auto& [begin, program] : staged) {
-            if (!first_program && begin < previous_end) return -1;
+        for (const auto& program : staged) {
+            if (!first_program && program.begin < previous_end) return -1;
             previous_end = program.end;
             first_program = false;
         }
+
         std::lock_guard lock(mapping_mutex);
         const auto image = loaded_images.find(image_base);
         if (image == loaded_images.end()) return -1;
-        for (const auto& [_, program] : staged) {
+        for (const auto& program : staged) {
             if (program.end <= program.begin ||
                 !std::ranges::any_of(image->second.regions,
                     [&](const auto& region) {
@@ -1881,17 +1973,22 @@ extern "C" BIONIC_API int winand_guest_jit_copy_static_unwind_program(
     const auto address = reinterpret_cast<uintptr_t>(guest_entry);
     std::lock_guard lock(mapping_mutex);
     for (const auto& [_, image] : loaded_images) {
-        auto found = image.unwind_programs.upper_bound(address);
+        auto found = std::upper_bound(image.unwind_programs.begin(),
+            image.unwind_programs.end(), address,
+            [](uintptr_t value, const StaticUnwindProgram& program) {
+                return value < program.begin;
+            });
         if (found == image.unwind_programs.begin()) continue;
         --found;
-        const auto& program = found->second;
+        const auto& program = *found;
         if (address < program.begin || address >= program.end) continue;
         info->function_begin = program.begin;
         info->function_end = program.end;
         info->code_alignment = program.code_alignment;
         info->data_alignment = program.data_alignment;
         info->return_register = program.return_register;
-        info->cie_instruction_size = program.cie_instructions.size();
+        info->cie_instruction_size = program.cie_instructions
+            ? program.cie_instructions->size() : 0;
         info->fde_instruction_size = program.fde_instructions.size();
         info->has_personality_augmentation = program.has_personality_augmentation;
         info->has_lsda_encoding = program.has_lsda_encoding;
@@ -1899,11 +1996,12 @@ extern "C" BIONIC_API int winand_guest_jit_copy_static_unwind_program(
         info->has_signal_frame = program.has_signal_frame;
         info->has_legacy_eh_augmentation = program.has_legacy_eh_augmentation;
         if (!cie_buffer && !fde_buffer && !cie_capacity && !fde_capacity) return 1;
-        if (cie_capacity < program.cie_instructions.size() ||
+        const size_t cie_size = program.cie_instructions
+            ? program.cie_instructions->size() : 0;
+        if (cie_capacity < cie_size ||
             fde_capacity < program.fde_instructions.size()) return -1;
-        if (!program.cie_instructions.empty())
-            std::memcpy(cie_buffer, program.cie_instructions.data(),
-                program.cie_instructions.size());
+        if (cie_size)
+            std::memcpy(cie_buffer, program.cie_instructions->data(), cie_size);
         if (!program.fde_instructions.empty())
             std::memcpy(fde_buffer, program.fde_instructions.data(),
                 program.fde_instructions.size());

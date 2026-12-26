@@ -210,6 +210,31 @@ void resolves_indirect_targets_with_guest_register_and_segment_state() {
                 0, 0x100000, read_indirect_target, &gs_fixture, target, error) &&
             target == 0 && !error.empty(),
             "unreadable indirect-call target was not rejected");
+
+    constexpr uint64_t rip_jump_pc = 0x14000000;
+    constexpr std::array<uint8_t, 6> rip_jump{
+        0xff, 0x25, 0x3a, 0, 0, 0}; // jmp qword ptr [rip+0x3a]
+    const auto decoded_rip_jump = DecodeGuestInstruction(rip_jump, rip_jump_pc);
+    TargetReadFixture rip_jump_fixture{rip_jump_pc + rip_jump.size() + 0x3a,
+                                        0x7fff1234abcd};
+    require(decoded_rip_jump.is_unconditional_branch &&
+            decoded_rip_jump.is_indirect_branch &&
+            ResolveGuestIndirectBranchTarget(decoded_rip_jump, registers,
+                0, 0, read_indirect_target, &rip_jump_fixture, target, error) &&
+            target == rip_jump_fixture.target,
+            "RIP-relative indirect JMP did not resolve its guest GOT slot");
+
+    constexpr uint64_t sib_jump_pc = 0x15000000;
+    constexpr std::array<uint8_t, 5> sib_jump{
+        0xff, 0x64, 0xc8, 0x20, 0x00}; // jmp [rax+rcx*8+0x20]
+    const auto decoded_sib_jump = DecodeGuestInstruction(sib_jump, sib_jump_pc);
+    registers.general[0] = 0x200000;
+    registers.general[1] = 3;
+    TargetReadFixture sib_jump_fixture{0x200038, 0x7fff5678abcd};
+    require(ResolveGuestIndirectBranchTarget(decoded_sib_jump, registers,
+                0, 0, read_indirect_target, &sib_jump_fixture, target, error) &&
+            target == sib_jump_fixture.target,
+            "SIB indirect JMP did not resolve its base/index/scale address");
 }
 
 void decodes_rip_relative_memory_targets() {
