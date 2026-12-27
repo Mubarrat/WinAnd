@@ -4670,8 +4670,7 @@ extern "C" BIONIC_API void* winand_guest_jit_guest_host_tail_transfer(
         void* guest_stack_return_slot) {
     auto* const execution = active_guest_call_execution;
     auto* const active = active_guest_code_execution;
-    if (!execution || !execution->lease.opaque || !guest_stack_return_slot ||
-        execution->lease.opaque != active || !active || !active->entered ||
+    if (!guest_stack_return_slot || !active || !active->entered ||
         !active->shadow || active->owner_thread != ::GetCurrentThreadId()) {
         errno = EINVAL;
         return nullptr;
@@ -4707,7 +4706,50 @@ extern "C" BIONIC_API void* winand_guest_jit_guest_host_tail_transfer(
         return reinterpret_cast<void*>(stack_return);
     }
 
-    if (!execution->guest_call || !execution->previous) {
+    // Root entries and other embedding paths can enter a published shadow
+    // directly through a lease without creating a GuestCallExecution frame.
+    // A PLT stub reached by an ordinary CALL in that same shadow needs no
+    // cross-generation transfer: its hardware return address already points
+    // into the active immutable shadow, which was validated above. Only the
+    // cross-shadow case below requires the nested call-frame bookkeeping.
+    if (!execution || !execution->lease.opaque || execution->lease.opaque != active) {
+        errno = EINVAL;
+        return nullptr;
+    }
+
+    // A root ELF initializer can tail-jump directly from its translated
+    // shadow into a resolved native import. Its CALL/RET boundary belongs to
+    // the host adapter, not to another guest generation, so there is no
+    // guest return PC to translate or call frame to retire here. Preserve the
+    // host continuation and let the adapter release this root lease after the
+    // native function returns. Require a committed executable image address;
+    // an arbitrary guest PC or private data pointer must not pass as a host
+    // continuation.
+    if (!execution->guest_call) {
+        MEMORY_BASIC_INFORMATION return_memory{};
+        if (!stack_return || !::VirtualQuery(
+                reinterpret_cast<const void*>(stack_return), &return_memory,
+                sizeof(return_memory)) || return_memory.State != MEM_COMMIT ||
+            return_memory.Type != MEM_IMAGE) {
+            errno = EACCES;
+            return nullptr;
+        }
+        const DWORD return_protection = return_memory.Protect & 0xff;
+        if (return_protection != PAGE_EXECUTE &&
+            return_protection != PAGE_EXECUTE_READ &&
+            return_protection != PAGE_EXECUTE_READWRITE &&
+            return_protection != PAGE_EXECUTE_WRITECOPY) {
+            errno = EACCES;
+            return nullptr;
+        }
+        if (winand_is_guest_code_range(stack_return, 1)) {
+            errno = EACCES;
+            return nullptr;
+        }
+        return reinterpret_cast<void*>(stack_return);
+    }
+
+    if (!execution->previous) {
         errno = EINVAL;
         return nullptr;
     }

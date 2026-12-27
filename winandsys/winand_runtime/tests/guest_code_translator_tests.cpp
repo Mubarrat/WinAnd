@@ -3104,6 +3104,32 @@ void imported_native_functions_dispatch_without_guest_image_lookup() {
         guest + plt_offset, plt_size, &result) == 0);
     require(result == 42);
 
+    // Framework initializers and other root-entry paths can own an entered
+    // shadow lease without a GuestCallExecution frame. A PLT CALL within that
+    // same shadow already has a valid native return PC on the guest stack;
+    // the host-import tail transfer must preserve it rather than requiring a
+    // nested guest-call frame.
+    winand_guest_code_identity root_identity{};
+    winand_guest_code_lease root_lease{};
+    require(winand_guest_jit_acquire_guest_entry(
+        guest + plt_offset, &root_identity, &root_lease) == 0);
+    auto* const root_shadow = winand_guest_jit_lease_entry(
+        &root_lease, guest + plt_offset);
+    require(root_shadow != nullptr);
+    uintptr_t root_return = reinterpret_cast<uintptr_t>(root_shadow);
+    require(winand_guest_jit_guest_host_tail_transfer(&root_return) == root_shadow);
+    winand_guest_jit_release(&root_lease);
+
+    // A root initializer can also tail-jump directly to a native import. Its
+    // return address belongs to the host adapter, not a guest caller shadow.
+    auto* const root_call_entry = winand_guest_jit_call_begin(guest + plt_offset);
+    require(root_call_entry != nullptr);
+    uintptr_t host_return = reinterpret_cast<uintptr_t>(
+        &native_import_for_wuge_test);
+    require(winand_guest_jit_guest_host_tail_transfer(&host_return) ==
+        reinterpret_cast<void*>(host_return));
+    winand_guest_jit_call_end();
+
     // Host-side callback adapters may receive a function pointer that was
     // resolved from this image's native import table. It is not guest code:
     // call_begin must return the exact native address without trying to find
