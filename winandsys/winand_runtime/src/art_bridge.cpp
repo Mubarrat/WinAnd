@@ -984,6 +984,8 @@ public:
         in_progress = true;
         bundle_init_deferred_ = true;
         bool ok = true;
+        std::wstring restore_failure;
+        std::wstring restore_failure_module;
         // Phase 1 (parallel): resolve paths and map complete image payloads
         // directly into canonical placeholders. No ELF payload copy or
         // staged-library hashing occurs on this path.
@@ -991,6 +993,7 @@ public:
             std::filesystem::path path;
             void* mapped_image = nullptr;
             bool ready = false;
+            std::wstring failure;
         };
         std::vector<Prepared> prepared(bundle.data().images.size());
         size_t prepare_workers = 1;
@@ -1010,15 +1013,26 @@ public:
                 if (slot.path.empty() || images_.contains(slot.path)) return;
                 try {
                     slot.ready = ValidatePreparedBundleEntry(entry, slot.path);
-                    if (slot.ready) {
+                    if (!slot.ready) {
+                        slot.failure = L"prepared bundle entry validation failed";
+                    } else {
                         const auto canonical = bundle.data().canonical_base + entry.canonical_offset;
                         std::wstring map_error;
                         slot.mapped_image = bundle.MapImage(entry,
                             reinterpret_cast<void*>(static_cast<std::uintptr_t>(canonical)), map_error);
                         slot.ready = slot.mapped_image != nullptr;
+                        if (!slot.ready) {
+                            slot.failure = map_error.empty()
+                                ? L"bundle payload mapping returned null without an error"
+                                : std::move(map_error);
+                        }
                     }
+                } catch (const std::exception& failure) {
+                    slot.ready = false;
+                    slot.failure = winand::decode_text(failure.what());
                 } catch (...) {
                     slot.ready = false;
+                    slot.failure = L"unknown exception while mapping prepared bundle image";
                 }
             };
             if (prepare_workers < 2) {
@@ -1052,9 +1066,23 @@ public:
             return now;
         };
         auto segment_start = std::chrono::steady_clock::now();
+        const auto mapped_count = static_cast<size_t>(std::count_if(
+            prepared.begin(), prepared.end(),
+            [](const Prepared& slot) { return slot.mapped_image != nullptr; }));
+        const auto missing_path_count = static_cast<size_t>(std::count_if(
+            prepared.begin(), prepared.end(),
+            [](const Prepared& slot) { return slot.path.empty(); }));
+        const auto failed_count = static_cast<size_t>(std::count_if(
+            prepared.begin(), prepared.end(),
+            [&](const Prepared& slot) {
+                return !slot.path.empty() && !images_.contains(slot.path) && !slot.ready;
+            }));
         RecordDiagnostic(L"bundle.prepare.completed", L"elf.loading", L"information",
-            L"Mapped " + std::to_wstring(prepared.size()) + L" prepared bundle images with " +
-            std::to_wstring(prepare_workers) + L" workers in " +
+            L"Prepared " + std::to_wstring(prepared.size()) + L" bundle entries; mapped " +
+            std::to_wstring(mapped_count) + L" payloads; " +
+            std::to_wstring(missing_path_count) + L" staged paths missing; " +
+            std::to_wstring(failed_count) + L" mappings or validations failed; workers " +
+            std::to_wstring(prepare_workers) + L"; elapsed " +
             std::to_wstring(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - restore_started).count()) + L" ms");
         // Phase 2a (serial, manifest order): bind process-local TLS modules
@@ -1064,7 +1092,15 @@ public:
         for (size_t index = 0; ok && index < entries.size(); ++index) {
             const auto& slot = prepared[index];
             if (slot.path.empty() || images_.contains(slot.path)) continue;
-            if (!slot.ready) { usable = false; ok = false; break; }
+            if (!slot.ready) {
+                restore_failure = slot.failure.empty()
+                    ? L"prepared bundle image is not ready"
+                    : slot.failure;
+                restore_failure_module = winand::decode_text(entries[index].name);
+                usable = false;
+                ok = false;
+                break;
+            }
             const auto& capture = entries[index].capture;
             if (!capture.tls_size) continue;
             const char* template_data = nullptr;
@@ -1072,6 +1108,8 @@ public:
                 if (!slot.mapped_image ||
                     capture.tls_segment_address >= capture.allocation_size ||
                     capture.tls_initialized_size > capture.allocation_size - capture.tls_segment_address) {
+                    restore_failure = L"TLS template range is outside the mapped image payload";
+                    restore_failure_module = winand::decode_text(entries[index].name);
                     usable = false; ok = false; break;
                 }
                 template_data = static_cast<const char*>(slot.mapped_image) + capture.tls_segment_address;
@@ -1079,15 +1117,25 @@ public:
             const auto id = winand_tls_register(template_data,
                 capture.tls_initialized_size, capture.tls_size,
                 capture.tls_alignment);
-            if (!id) { usable = false; ok = false; break; }
+            if (!id) {
+                restore_failure = L"winand_tls_register returned module ID zero";
+                restore_failure_module = winand::decode_text(entries[index].name);
+                usable = false; ok = false; break;
+            }
             preassigned[index] = id;
             const auto recorded = entries[index].capture.tls_module_id;
-            if (!recorded) { usable = false; ok = false; break; }
+            if (!recorded) {
+                restore_failure = L"bundle records TLS data but has no captured TLS module ID";
+                restore_failure_module = winand::decode_text(entries[index].name);
+                usable = false; ok = false; break;
+            }
             if (tls_delta == INT64_MIN)
                 tls_delta = static_cast<std::int64_t>(id) -
                     static_cast<std::int64_t>(recorded);
             if (static_cast<std::int64_t>(id) !=
                 static_cast<std::int64_t>(recorded) + tls_delta) {
+                restore_failure = L"process TLS module ID sequence diverges from the captured bundle sequence";
+                restore_failure_module = winand::decode_text(entries[index].name);
                 usable = false;
                 ok = false;
                 break;
@@ -1210,13 +1258,21 @@ public:
                     }
                     workers.clear(); // join before publishing this level
                 }
-                for (const auto& failure : failures) {
+                for (size_t failure_index = 0; failure_index < failures.size(); ++failure_index) {
+                    const auto& failure = failures[failure_index];
                     if (!failure) continue;
+                    restore_failure_module = winand::decode_text(entries[indices[failure_index]].name);
                     try {
                         std::rethrow_exception(failure);
                     } catch (const std::exception& e) {
-                        std::fprintf(stderr, "[WinAnd bundle] Restore failed (%s); "
-                            "using pristine ELF loading\n", e.what());
+                        restore_failure = winand::decode_text(e.what());
+                        const auto module_utf8 = winand::encode_text(
+                            restore_failure_module, winand::Encoding::Utf8);
+                        std::fprintf(stderr, "[WinAnd bundle] Restore of %s failed (%s); "
+                            "using pristine ELF loading\n",
+                            module_utf8.c_str(), e.what());
+                    } catch (...) {
+                        restore_failure = L"unknown exception while constructing restored image";
                     }
                     std::fflush(stderr);
                     usable = false;
@@ -1246,8 +1302,11 @@ public:
                 reinterpret_cast<void*>(static_cast<std::uintptr_t>(
                     bundle.data().canonical_base)),
                 static_cast<size_t>(committed_end))) {
-            std::fprintf(stderr, "[WinAnd bundle] Arena instruction cache flush failed; "
-                "using pristine ELF loading\n");
+            const auto flush_error = ::GetLastError();
+            restore_failure = L"FlushInstructionCache failed for the restored framework arena; Win32 error " +
+                std::to_wstring(flush_error);
+            std::fprintf(stderr, "[WinAnd bundle] %ls; using pristine ELF loading\n",
+                restore_failure.c_str());
             std::fflush(stderr);
             usable = false;
             ok = false;
@@ -1281,7 +1340,16 @@ public:
             for (const auto& dep_path : init_order) {
                 try {
                     images_.at(dep_path)->Initialize();
+                } catch (const std::exception& failure) {
+                    restore_failure = L"framework initializer failed: ";
+                    restore_failure += winand::decode_text(failure.what());
+                    restore_failure_module = dep_path.filename().wstring();
+                    usable = false;
+                    ok = false;
+                    break;
                 } catch (...) {
+                    restore_failure = L"framework initializer raised an unknown exception";
+                    restore_failure_module = dep_path.filename().wstring();
                     usable = false;
                     ok = false;
                     break;
@@ -1294,10 +1362,17 @@ public:
                 slot.mapped_image = nullptr;
             }
         }
-        RecordDiagnostic(L"bundle.restore.completed", L"elf.loading", L"information",
-            L"Restored bundle in " +
-            std::to_wstring(std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - restore_started).count()) + L" ms");
+        if (ok) {
+            RecordDiagnostic(L"bundle.restore.completed", L"elf.loading", L"information",
+                L"Restored bundle in " +
+                std::to_wstring(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - restore_started).count()) + L" ms");
+        } else {
+            if (restore_failure.empty())
+                restore_failure = L"bundle restore aborted without a recorded failure reason";
+            RecordDiagnostic(L"bundle.restore.failed", L"elf.loading", L"error",
+                restore_failure, restore_failure_module);
+        }
         in_progress = false;
         return ok;
     }
