@@ -739,34 +739,31 @@ public:
             uses_bionic, bionic_, graphics_bridge_, angle_graphics_importer);
     }
 
-    // Opens framework-bundle.bin next to the staged system libraries when
-    // present and reserves the canonical guest arena. Any failure leaves
-    // bundle_usable_ false and pristine loading proceeds unchanged.
+    // Opens the required prebuilt framework artifact. Runtime ELF preparation
+    // is deliberately not a recovery path: a missing, stale, or unmappable
+    // bundle is a launch error rather than an invitation to re-run the loader.
     void OpenBundleIfPresent() {
         if (snapshot_sink_ || missing_) return;
         const auto candidate = system_ / L"framework-bundle.bin";
         std::error_code ec;
-        if (!std::filesystem::is_regular_file(candidate, ec)) return;
+        if (!std::filesystem::is_regular_file(candidate, ec))
+            throw std::runtime_error("Required framework-bundle.bin is missing; runtime ELF preparation is disabled");
         std::wstring error;
-        if (!bundle_.Open(candidate, error)) {
-            std::fprintf(stderr, "[WinAnd bundle] %s; using pristine ELF loading\n",
-                winand::encode_text(error, winand::Encoding::Utf8).c_str());
-            return;
-        }
+        if (!bundle_.Open(candidate, error))
+            throw std::runtime_error("Cannot open required framework-bundle.bin: " +
+                winand::encode_text(error, winand::Encoding::Utf8));
         const auto& data = bundle_.data();
         if (!data.arena_size ||
             data.canonical_base + data.arena_size < data.canonical_base) {
-            std::fprintf(stderr, "[WinAnd bundle] Invalid arena size; using pristine ELF loading\n");
             bundle_.Close();
-            return;
+            throw std::runtime_error("Required framework bundle has an invalid canonical arena");
         }
         bundle_arena_ = winand::elf::ReserveBundleArena(
             data.canonical_base, data.arena_size, error);
         if (!bundle_arena_) {
-            std::fprintf(stderr, "[WinAnd bundle] %s; using pristine ELF loading\n",
-                winand::encode_text(error, winand::Encoding::Utf8).c_str());
             bundle_.Close();
-            return;
+            throw std::runtime_error("Cannot reserve required framework bundle arena: " +
+                winand::encode_text(error, winand::Encoding::Utf8));
         }
         bundle_arena_size_ = data.arena_size;
         bundle_usable_ = true;
@@ -796,29 +793,32 @@ public:
         if (indexed_bundle) {
             opened = app_bundle_.OpenRange(host_exe_, indexed_bundle->offset,
                 indexed_bundle->size, error);
-            if (!opened) app_bundle_.Close();
+            if (!opened) {
+                app_bundle_.Close();
+                throw std::runtime_error("Cannot open packaged app bundle: " +
+                    winand::encode_text(error, winand::Encoding::Utf8));
+            }
         } else if (winand::package_overlay_version(bytes) == 1) {
             // WPK v1 has no indexed app-bundle offset. Do not scan the entire
             // executable at launch: new packages must use the indexed WPK v2
             // footer so opening an app bundle touches only its small footer
             // and the bundle's mapped metadata.
             RecordDiagnostic(L"bundle.app.legacy_unindexed", L"elf.loading", L"warning",
-                L"This package uses an unindexed app-bundle format; rebuild it with the current packager.");
+                L"This package has no indexed app bundle; rebuild it with the current packager before adding native app libraries.");
         }
         if (!opened) return;
         const auto& data = app_bundle_.data();
         if (!data.arena_size ||
             data.canonical_base + data.arena_size < data.canonical_base) {
             app_bundle_.Close();
-            return;
+            throw std::runtime_error("Packaged app bundle has an invalid canonical arena");
         }
         app_bundle_arena_ = winand::elf::ReserveBundleArena(
             data.canonical_base, data.arena_size, error);
         if (!app_bundle_arena_) {
-            std::fprintf(stderr, "[WinAnd bundle] App %s; using pristine ELF loading\n",
-                winand::encode_text(error, winand::Encoding::Utf8).c_str());
             app_bundle_.Close();
-            return;
+            throw std::runtime_error("Cannot reserve packaged app bundle arena: " +
+                winand::encode_text(error, winand::Encoding::Utf8));
         }
         app_bundle_arena_size_ = data.arena_size;
         app_bundle_usable_ = true;
@@ -837,7 +837,7 @@ public:
             entry_image.payload_size % (64 * 1024) != 0 ||
             !entry_image.payload_size) {
             RecordDiagnostic(L"bundle.admission.invalid", L"elf.loading", L"warning",
-                L"Prepared bundle metadata is invalid; using pristine ELF loading",
+                L"Prepared bundle metadata is invalid; runtime ELF preparation is disabled",
                 path.filename().wstring());
             return false;
         }
@@ -918,15 +918,17 @@ public:
             if (!already_verified &&
                 !ValidatePreparedBundleEntry(*entry_image, path)) {
                 usable = false;
-                return false;
+                throw std::runtime_error("Prepared bundle entry failed admission validation");
             }
             for (const auto& dep_name : entry_image->dependencies) {
                 if (ProvidedByBionic(dep_name)) {
-                    if (!bionic_) return false;
+                    if (!bionic_)
+                        throw std::runtime_error("Bundle dependency requires unavailable libbionic");
                     continue;
                 }
                 const auto dep_path = Find(dep_name);
-                if (dep_path.empty()) return false;
+                if (dep_path.empty())
+                    throw std::runtime_error("Bundle dependency is missing: " + dep_name);
                 if (!images_.contains(dep_path)) {
                     const auto& dep = Load(dep_path, false);
                     static_cast<void>(dep);
@@ -939,7 +941,8 @@ public:
                 if (ProvidedByBionic(dep_name)) { uses_bionic = true; continue; }
                 const auto dep_path = Find(dep_name);
                 const auto loaded = images_.find(dep_path);
-                if (loaded == images_.end() || !loaded->second) return false;
+                if (loaded == images_.end() || !loaded->second)
+                    throw std::runtime_error("Bundle dependency was not restored: " + dep_name);
                 dependencies.push_back(loaded->second.get());
             }
             const auto canonical = data.canonical_base + entry_image->canonical_offset;
@@ -957,7 +960,8 @@ public:
                 winand::elf::UnmapBundleImageView(mapped_image);
                 throw;
             }
-            if (!image) return false;
+            if (!image)
+                throw std::runtime_error("Bundle image construction returned null");
             const auto* raw_image = image.get();
             images_.emplace(path, std::move(image));
             // The unwinder must be visible to import resolution as soon as it
@@ -966,10 +970,10 @@ public:
             if (filename == "libwinand-unwind.so") unwinder_ = raw_image;
             return true;
         } catch (const std::exception& failure) {
-            std::fprintf(stderr, "[WinAnd bundle] Restore of %s failed (%s); using pristine ELF loading\n",
+            std::fprintf(stderr, "[WinAnd bundle] Restore of %s failed (%s); refusing pristine ELF fallback\n",
                 filename.c_str(), failure.what());
             std::fflush(stderr);
-            return false;
+            throw;
         }
     }
 
@@ -1269,7 +1273,7 @@ public:
                         const auto module_utf8 = winand::encode_text(
                             restore_failure_module, winand::Encoding::Utf8);
                         std::fprintf(stderr, "[WinAnd bundle] Restore of %s failed (%s); "
-                            "using pristine ELF loading\n",
+                            "refusing runtime ELF preparation\n",
                             module_utf8.c_str(), e.what());
                     } catch (...) {
                         restore_failure = L"unknown exception while constructing restored image";
@@ -1305,7 +1309,7 @@ public:
             const auto flush_error = ::GetLastError();
             restore_failure = L"FlushInstructionCache failed for the restored framework arena; Win32 error " +
                 std::to_wstring(flush_error);
-            std::fprintf(stderr, "[WinAnd bundle] %ls; using pristine ELF loading\n",
+            std::fprintf(stderr, "[WinAnd bundle] %ls; refusing runtime ELF preparation\n",
                 restore_failure.c_str());
             std::fflush(stderr);
             usable = false;
@@ -1382,7 +1386,8 @@ public:
             if (!bundle_restored_) {
                 if (!RestoreBundleInOrder(bundle_, bundle_usable_, bundle_tls_delta_,
                                           bundle_restoring_))
-                    return false;
+                    throw std::runtime_error(
+                        "Framework bundle restoration failed; refusing pristine ELF fallback");
                 bundle_restored_ = bundle_usable_;
             }
             if (images_.contains(path)) return true;
@@ -1396,13 +1401,39 @@ public:
             if (!app_bundle_restored_) {
                 if (!RestoreBundleInOrder(app_bundle_, app_bundle_usable_,
                                           app_bundle_tls_delta_, app_bundle_restoring_))
-                    return false;
+                    throw std::runtime_error(
+                        "App bundle restoration failed; refusing pristine ELF fallback");
                 app_bundle_restored_ = app_bundle_usable_;
             }
             if (images_.contains(path)) return true;
         }
-        return RestoreFromBundle(app_bundle_, app_bundle_usable_,
-                                 app_bundle_tls_delta_, path, uses_bionic);
+        if (RestoreFromBundle(app_bundle_, app_bundle_usable_,
+                              app_bundle_tls_delta_, path, uses_bionic))
+            return true;
+
+        // Runtime launches must never prepare an omitted staged image on
+        // demand. Bundle capture is different: SnapshotSink deliberately
+        // disables bundle restoration and rebuilds the framework artifact
+        // from the staged ELF files, including WinAnd-owned support images
+        // such as libwinand-unwind.so. Applying the runtime admission rule
+        // during that capture would make it impossible to create the bundle
+        // that is required by the rule itself.
+        if (!snapshot_sink_ &&
+            std::ranges::find(dirs_, path.parent_path()) != dirs_.end())
+            throw std::runtime_error("Staged Android ELF is absent from framework-bundle.bin; runtime ELF preparation is disabled: " +
+                path.filename().string());
+        const auto is_within = [](const std::filesystem::path& file,
+                                  const std::filesystem::path& root) {
+            const auto relative = file.lexically_relative(root);
+            return !relative.empty() && relative.begin() != relative.end() &&
+                *relative.begin() != std::filesystem::path("..");
+        };
+        if (!snapshot_sink_ && std::ranges::any_of(app_roots_, [&](const auto& root) {
+                return is_within(path, root);
+            }))
+            throw std::runtime_error("App ELF is absent from the packaged app bundle; runtime ELF preparation is disabled: " +
+                path.filename().string());
+        return false;
     }
 
     void RequireVerifiedAppOat() { restrict_unverified_data_oat_ = true; }

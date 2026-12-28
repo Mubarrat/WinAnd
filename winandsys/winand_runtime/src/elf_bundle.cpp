@@ -19,9 +19,10 @@ constexpr char kMagic[4] = {'W', 'F', 'B', '1'};
 // v6 carries private local ELF code ranges for lazy WUGE dispatch; v7 binds
 // snapshots to source-validated admission; v8 preserves pristine TLS code for
 // translation into generation-owned executable shadows; v9 stores complete,
-// canonical-address-layout payloads for direct copy-on-write file mapping.
-constexpr std::uint32_t kFormatVersion = 9;
-constexpr std::uint32_t kMinReadableVersion = 9;
+// canonical-address-layout payloads for direct copy-on-write file mapping;
+// v10 stores precompiled CIE/FDE programs so restore never reparses .eh_frame.
+constexpr std::uint32_t kFormatVersion = 10;
+constexpr std::uint32_t kMinReadableVersion = 10;
 constexpr std::uint32_t kHeaderSize = 128;
 constexpr std::uint64_t kAlignment = 64 * 1024;
 constexpr ULONG kMemReservePlaceholder = 0x00040000;
@@ -236,6 +237,42 @@ bool WriteFrameworkBundle(const BundleData& bundle,
                     manifest.U64(segment.address); manifest.U64(segment.memory_size);
                     manifest.U64(segment.file_size); manifest.U64(segment.file_offset);
                     manifest.U32(segment.protection); manifest.U32(0);
+                }
+                if (image.capture.unwind_programs.size() > 65536)
+                    throw std::runtime_error("Too many precompiled unwind programs");
+                manifest.U32(static_cast<std::uint32_t>(image.capture.unwind_programs.size()));
+                std::uint64_t unwind_bytes = 0;
+                for (const auto& program : image.capture.unwind_programs) {
+                    if (!program.code_alignment ||
+                        program.function_begin >= program.function_end ||
+                        program.function_end > image.capture.allocation_size ||
+                        program.cie_instructions.size() > 1024 * 1024 ||
+                        program.fde_instructions.size() > 1024 * 1024 ||
+                        unwind_bytes > 64 * 1024 * 1024 -
+                            program.cie_instructions.size() ||
+                        unwind_bytes + program.cie_instructions.size() >
+                            64 * 1024 * 1024 - program.fde_instructions.size())
+                        throw std::runtime_error("Invalid precompiled unwind program");
+                    unwind_bytes += program.cie_instructions.size() +
+                        program.fde_instructions.size();
+                    manifest.U64(program.function_begin);
+                    manifest.U64(program.function_end);
+                    manifest.U64(program.code_alignment);
+                    manifest.I64(program.data_alignment);
+                    manifest.U64(program.return_register);
+                    const std::uint32_t flags =
+                        (program.has_personality_augmentation ? 1u : 0u) |
+                        (program.has_lsda_encoding ? 2u : 0u) |
+                        (program.has_fde_augmentation ? 4u : 0u) |
+                        (program.has_signal_frame ? 8u : 0u) |
+                        (program.has_legacy_eh_augmentation ? 16u : 0u);
+                    manifest.U32(flags);
+                    manifest.U32(static_cast<std::uint32_t>(program.cie_instructions.size()));
+                    if (!program.cie_instructions.empty())
+                        manifest.Raw(program.cie_instructions.data(), program.cie_instructions.size());
+                    manifest.U32(static_cast<std::uint32_t>(program.fde_instructions.size()));
+                    if (!program.fde_instructions.empty())
+                        manifest.Raw(program.fde_instructions.data(), program.fde_instructions.size());
                 }
                 manifest.U32(static_cast<std::uint32_t>(image.capture.fixups.size()));
                 for (const auto& fixup : image.capture.fixups) {
@@ -616,6 +653,50 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
                 segment.protection = m.U32();
                 m.U32();
                 image.capture.segments.push_back(segment);
+            }
+            const auto unwind_count = m.U32();
+            if (unwind_count > 65536 || unwind_count > m.size / 44)
+                throw std::runtime_error("Invalid precompiled unwind program count");
+            std::uint64_t total_unwind_bytes = 0;
+            image.capture.unwind_programs.reserve(unwind_count);
+            for (std::uint32_t unwind_index = 0; unwind_index < unwind_count; ++unwind_index) {
+                detail::EhFrameCfiProgram program;
+                program.function_begin = m.U64();
+                program.function_end = m.U64();
+                program.code_alignment = m.U64();
+                program.data_alignment = m.I64();
+                program.return_register = m.U64();
+                const auto flags = m.U32();
+                if ((flags & ~31u) || !program.code_alignment ||
+                    program.function_begin >= program.function_end ||
+                    program.function_end > image.capture.allocation_size)
+                    throw std::runtime_error("Invalid precompiled unwind program metadata");
+                program.has_personality_augmentation = (flags & 1u) != 0;
+                program.has_lsda_encoding = (flags & 2u) != 0;
+                program.has_fde_augmentation = (flags & 4u) != 0;
+                program.has_signal_frame = (flags & 8u) != 0;
+                program.has_legacy_eh_augmentation = (flags & 16u) != 0;
+                const auto cie_size = m.U32();
+                if (cie_size > 1024 * 1024 ||
+                    total_unwind_bytes > 64 * 1024 * 1024 - cie_size)
+                    throw std::runtime_error("Invalid precompiled CIE instruction size");
+                m.Need(cie_size);
+                program.cie_instructions.assign(
+                    reinterpret_cast<const char*>(m.base + m.pos),
+                    reinterpret_cast<const char*>(m.base + m.pos + cie_size));
+                m.pos += cie_size;
+                total_unwind_bytes += cie_size;
+                const auto fde_size = m.U32();
+                if (fde_size > 1024 * 1024 ||
+                    total_unwind_bytes > 64 * 1024 * 1024 - fde_size)
+                    throw std::runtime_error("Invalid precompiled FDE instruction size");
+                m.Need(fde_size);
+                program.fde_instructions.assign(
+                    reinterpret_cast<const char*>(m.base + m.pos),
+                    reinterpret_cast<const char*>(m.base + m.pos + fde_size));
+                m.pos += fde_size;
+                total_unwind_bytes += fde_size;
+                image.capture.unwind_programs.push_back(std::move(program));
             }
             const auto fixup_count = m.U32();
             for (std::uint32_t f = 0; f < fixup_count; ++f) {

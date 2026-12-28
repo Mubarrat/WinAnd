@@ -538,125 +538,6 @@ void AppendAndroidRela(Bytes bytes, std::vector<Relocation>& entries) {
     if (!bytes.empty()) throw std::runtime_error("Trailing bytes in Android packed relocations");
 }
 
-std::vector<detail::EhFrameCfiProgram> ReadMappedUnwindPrograms(
-        const void* image_base, std::uint64_t allocation_size,
-        const void* program_headers, std::uint16_t count) {
-    if (!image_base || !allocation_size || !program_headers || !count || count > 4096)
-        return {};
-    try {
-    constexpr std::size_t header_size = 64;
-    constexpr std::size_t entry_size = 56;
-    const auto* headers = static_cast<const char*>(program_headers);
-    std::vector<char> table(count * entry_size);
-    std::memcpy(table.data(), headers, table.size());
-    const auto read = [&](std::size_t offset, std::size_t width) {
-        return Number(table, offset, width);
-    };
-    std::uint64_t file_size = header_size;
-    bool has_unwind_header = false;
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto offset = index * entry_size;
-        const auto type = read(offset, 4);
-        const auto file_offset = read(offset + 8, 8);
-        const auto file_bytes = read(offset + 32, 8);
-        const auto memory_bytes = read(offset + 40, 8);
-        if (file_bytes > memory_bytes || file_offset > UINT64_MAX - file_bytes)
-            return {};
-        if (type == 1 || type == 0x6474e550)
-            file_size = (std::max)(file_size, file_offset + file_bytes);
-        has_unwind_header = has_unwind_header || type == 0x6474e550;
-    }
-    if (!has_unwind_header) return {};
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto offset = index * entry_size;
-        if (read(offset, 4) != 0x6474e550) continue;
-        const auto unwind_file_offset = read(offset + 8, 8);
-        const auto unwind_address = read(offset + 16, 8);
-        const auto unwind_size = read(offset + 32, 8);
-        const bool file_backed = [&] {
-            for (std::size_t load_index = 0; load_index < count; ++load_index) {
-                const auto load_offset = load_index * entry_size;
-                if (read(load_offset, 4) != 1) continue;
-                const auto load_file_offset = read(load_offset + 8, 8);
-                const auto load_address = read(load_offset + 16, 8);
-                const auto load_size = read(load_offset + 32, 8);
-                if (unwind_address >= load_address &&
-                    unwind_address - load_address <= load_size &&
-                    unwind_size <= load_size - (unwind_address - load_address) &&
-                    unwind_file_offset == load_file_offset +
-                        (unwind_address - load_address))
-                    return true;
-            }
-            return false;
-        }();
-        if (!file_backed) return {};
-    }
-    constexpr std::uint64_t kMaximumReconstruction = 256ull * 1024 * 1024;
-    if (file_size > kMaximumReconstruction || file_size > SIZE_MAX) return {};
-    std::vector<char> file(static_cast<std::size_t>(file_size));
-    const auto base = reinterpret_cast<std::uintptr_t>(image_base);
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto offset = index * entry_size;
-        const auto type = read(offset, 4);
-        if (type != 1) continue;
-        const auto file_offset = read(offset + 8, 8);
-        const auto virtual_address = read(offset + 16, 8);
-        const auto file_bytes = read(offset + 32, 8);
-        if (!file_bytes) continue;
-        if (virtual_address > UINTPTR_MAX - base ||
-            file_bytes > UINTPTR_MAX - (base + static_cast<std::uintptr_t>(virtual_address)) ||
-            file_offset > file.size() || file_bytes > file.size() - file_offset)
-            return {};
-        std::memcpy(file.data() + static_cast<std::size_t>(file_offset),
-            reinterpret_cast<const void*>(base + static_cast<std::uintptr_t>(virtual_address)),
-            static_cast<std::size_t>(file_bytes));
-    }
-    const auto phdr_offset = file.size();
-    if (table.size() > kMaximumReconstruction - phdr_offset) return {};
-    file.resize(phdr_offset + table.size());
-    const auto write = [&](std::size_t offset, std::uint64_t value,
-                           std::size_t width) {
-        for (std::size_t index = 0; index < width; ++index)
-            file[offset + index] = static_cast<char>(value >> (index * 8));
-    };
-    file[0] = '\x7f'; file[1] = 'E'; file[2] = 'L'; file[3] = 'F';
-    file[4] = 2; file[5] = 1; file[6] = 1;
-    write(16, 3, 2); // ET_DYN
-    write(18, 62, 2); // EM_X86_64
-    write(20, 1, 4);
-    write(32, phdr_offset, 8);
-    write(54, entry_size, 2);
-    write(56, count, 2);
-    std::memcpy(file.data() + phdr_offset, table.data(), table.size());
-    auto programs = detail::ReadEhFrameCfiProgramsFromProgramHeaders(file);
-    for (auto& program : programs) {
-        const bool relative_to_executable_load = [&] {
-            for (std::size_t index = 0; index < count; ++index) {
-                const auto offset = index * entry_size;
-                if (read(offset, 4) != 1 || !(read(offset + 4, 4) & 1)) continue;
-                const auto address = read(offset + 16, 8);
-                const auto size = read(offset + 40, 8);
-                if (program.function_begin >= address &&
-                    program.function_begin - address <= size &&
-                    program.function_end >= program.function_begin &&
-                    program.function_end - address <= size) return true;
-            }
-            return false;
-        }();
-        if (relative_to_executable_load) continue;
-        if (program.function_begin < base ||
-            program.function_begin - base >= allocation_size ||
-            program.function_end < base ||
-            program.function_end - base > allocation_size) return {};
-        program.function_begin -= base;
-        program.function_end -= base;
-    }
-    return programs;
-    } catch (...) {
-        return {};
-    }
-}
-
 int RegisterUnwindPrograms(const void* image_base,
         std::span<const detail::EhFrameCfiProgram> source_programs) {
     try {
@@ -1550,6 +1431,7 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
             capture->admission = admission_;
             capture->capture_base = reinterpret_cast<std::uintptr_t>(base);
             capture->allocation_size = allocation_size;
+            capture->unwind_programs = file.unwind_programs;
             for (const auto& segment : file.segments) {
                 if (!segment.memory_size) continue;
                 const DWORD protection = (segment.flags & 1) ? PAGE_EXECUTE_READ :
@@ -1883,21 +1765,11 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                 snapshot.program_header_count >
                     (snapshot.allocation_size - snapshot.program_headers_offset) / 56)
                 throw std::runtime_error("Restored ELF program-header table is outside the image");
-            const auto unwind_read_started = std::chrono::steady_clock::now();
-            const auto unwind_programs = ReadMappedUnwindPrograms(memory_,
-                snapshot.allocation_size, base + snapshot.program_headers_offset,
-                snapshot.program_header_count);
+            // The bundle carries parsed FDE/CIE programs captured from the
+            // exact admitted source ELF. Re-parsing .eh_frame here made every
+            // cold process repeat seconds of work for large Android images.
+            const auto& unwind_programs = snapshot.unwind_programs;
             unwind_fde_count = unwind_programs.size();
-            const auto unwind_read_elapsed = std::chrono::duration_cast<
-                std::chrono::milliseconds>(std::chrono::steady_clock::now() -
-                    unwind_read_started).count();
-            if (ProfileElfPhases()) {
-                std::fprintf(stderr,
-                    "[WinAnd ELF phases] %s: unwind-parse=%lld ms, FDEs=%zu\n",
-                    path_.c_str(), static_cast<long long>(unwind_read_elapsed),
-                    unwind_programs.size());
-                std::fflush(stderr);
-            }
             const auto unwind_register_started = std::chrono::steady_clock::now();
             if (RegisterUnwindPrograms(memory_, unwind_programs) != 0) {
                 std::fprintf(stderr,
@@ -1910,7 +1782,7 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                     std::chrono::milliseconds>(std::chrono::steady_clock::now() -
                         unwind_register_started).count();
                 std::fprintf(stderr,
-                    "[WinAnd ELF phases] %s: unwind-register=%lld ms, FDEs=%zu\n",
+                    "[WinAnd ELF phases] %s: unwind-bind=%lld ms, precompiled-FDEs=%zu\n",
                     path_.c_str(), static_cast<long long>(elapsed),
                     unwind_programs.size());
                 std::fflush(stderr);

@@ -954,15 +954,15 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
         if (written.bytes().size() < 8)
             throw std::runtime_error("Written framework bundle header is truncated");
         std::memcpy(&version, written.bytes().data() + 4, sizeof(version));
-        if (version != 9)
-            throw std::runtime_error("Framework bundle writer did not emit WFB1 version 9");
+        if (version != 10)
+            throw std::runtime_error("Framework bundle writer did not emit WFB1 version 10");
     }
 
-    // The v9 bundle contract stores complete canonical image layouts; older
-    // snapshots do not have directly mappable full-image payloads.
+    // The v10 bundle contract stores canonical image layouts and precompiled
+    // unwind programs; older snapshots cannot provide runtime-prepared metadata.
     {
         const winand::PackageFile source(bundle_path);
-        for (const std::uint32_t legacy_version : {3u, 4u, 5u, 6u, 7u, 8u}) {
+        for (const std::uint32_t legacy_version : {3u, 4u, 5u, 6u, 7u, 8u, 9u}) {
             std::vector<char> legacy(source.bytes().begin(), source.bytes().end());
             std::memcpy(legacy.data() + 4, &legacy_version, sizeof(legacy_version));
             const auto legacy_path = bundle_path.wstring() +
@@ -996,24 +996,44 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
             entry->payload_size % (64 * 1024) != 0 ||
             !bundle.Materialize(*entry, error) ||
             entry->capture.segment_bytes != expected->segment_bytes)
-            throw std::runtime_error("WFB1 v9 full-image payload did not round-trip");
+            throw std::runtime_error("WFB1 v10 full-image payload did not round-trip");
     }
     const auto* bundled_main = bundle.Find("elf_fixture.so");
+    if (!bundled_main || bundled_main->capture.unwind_programs.size() !=
+            main_capture.unwind_programs.size())
+        throw std::runtime_error("WFB1 v10 did not round-trip precompiled unwind programs");
+    for (size_t index = 0; index < main_capture.unwind_programs.size(); ++index) {
+        const auto& expected = main_capture.unwind_programs[index];
+        const auto& actual = bundled_main->capture.unwind_programs[index];
+        if (actual.function_begin != expected.function_begin ||
+            actual.function_end != expected.function_end ||
+            actual.code_alignment != expected.code_alignment ||
+            actual.data_alignment != expected.data_alignment ||
+            actual.return_register != expected.return_register ||
+            actual.cie_instructions != expected.cie_instructions ||
+            actual.fde_instructions != expected.fde_instructions ||
+            actual.has_personality_augmentation != expected.has_personality_augmentation ||
+            actual.has_lsda_encoding != expected.has_lsda_encoding ||
+            actual.has_fde_augmentation != expected.has_fde_augmentation ||
+            actual.has_signal_frame != expected.has_signal_frame ||
+            actual.has_legacy_eh_augmentation != expected.has_legacy_eh_augmentation)
+            throw std::runtime_error("WFB1 v10 changed a precompiled unwind program");
+    }
     if (!bundled_main || bundled_main->capture.guest_code_ranges.size() !=
             main_capture.guest_code_ranges.size())
-        throw std::runtime_error("WFB1 v9 did not round-trip local WUGE code ranges");
+        throw std::runtime_error("WFB1 v10 did not round-trip local WUGE code ranges");
     if (!bundled_main->capture.admission.IsValid() ||
         !bundled_main->capture.admission.MatchesSourceDigest(bundled_main->original_sha256) ||
         bundled_main->capture.admission.TlsPlanSha256() ==
             std::array<unsigned char, 32>{} ||
         bundled_main->capture.admission.SyscallPlanSha256() ==
             std::array<unsigned char, 32>{})
-        throw std::runtime_error("WFB1 v9 did not preserve WUGE admission provenance");
+        throw std::runtime_error("WFB1 v10 did not preserve WUGE admission provenance");
     for (size_t index = 0; index < main_capture.guest_code_ranges.size(); ++index) {
         const auto& expected = main_capture.guest_code_ranges[index];
         const auto& actual = bundled_main->capture.guest_code_ranges[index];
         if (actual.offset != expected.offset || actual.size != expected.size)
-            throw std::runtime_error("WFB1 v9 changed a local WUGE code range");
+            throw std::runtime_error("WFB1 v10 changed a local WUGE code range");
     }
 
     std::wstring arena_error;

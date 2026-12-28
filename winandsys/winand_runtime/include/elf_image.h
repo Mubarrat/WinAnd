@@ -1,6 +1,7 @@
 #pragma once
 
 #include "elf_export_index.h"
+#include "elf_unwind_cfi.h"
 
 #include <array>
 #include <span>
@@ -155,6 +156,9 @@ public:
         std::uint64_t allocation_size = 0;
         std::vector<SnapshotSegment> segments;
         std::vector<char> segment_bytes;  // concatenated mem_size bytes per segment
+        // Parsed .eh_frame programs are part of the offline-prepared artifact.
+        // Runtime restore must not walk and decode every FDE again.
+        std::vector<detail::EhFrameCfiProgram> unwind_programs;
         std::vector<SnapshotFixup> fixups;
         std::vector<std::uint64_t> trap_sites;  // guest offsets to register as VEH traps
         // Shadow-PC map: (guest site offset, thunk guest offset, thunk size)
