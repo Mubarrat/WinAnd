@@ -233,7 +233,7 @@ add_library(winand_elf STATIC
 winand_apply_defaults(winand_elf)
 target_include_directories(winand_elf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
-target_link_libraries(winand_elf PRIVATE libbionic-win bcrypt
+target_link_libraries(winand_elf PRIVATE libbionic-win winand_common bcrypt
     winand_guest_code_translator winand_guest_instruction_translation)
 target_include_directories(winand_elf PRIVATE "${PROJECT_SOURCE_DIR}/common/include")
 

@@ -740,6 +740,9 @@ range is idempotent only when it names the exact already-published shadow and
 generation; a different shadow for the same range is rejected. Every declared
 instruction entry must map into the translated PC map. Direct branch targets
 are validated against decoded instruction boundaries before translation.
+Repeated static preparation reuses the admitted shadow when the source
+extent, immutable bytes, dispatcher, and image generation still match.
+Execution continues to acquire a generation lease.
 Publication failures remain fail-closed, and a shadow is activated only after
 its registry and control-flow metadata are staged.
 

@@ -1,5 +1,4 @@
 #include "guest_elf_process_api.h"
-#include "package_file.h"
 #include "wfb11.h"
 
 #include <Windows.h>
@@ -79,15 +78,12 @@ int wmain(int argc, wchar_t** argv) {
             return ERROR_INVALID_PARAMETER;
         }
         try {
-            const winand::PackageFile file(argv[2]);
-            const auto bytes = file.bytes();
-            winand::wfb::WfbHeaderV11 header{};
             std::wstring error;
-            if (!winand::wfb::ValidateWfb11Envelope(bytes, header, error)) {
+            if (!winand::wfb::CheckWfb11DataMappings(argv[2], error)) {
                 std::wcerr << error << L'\n';
                 return ERROR_INVALID_DATA;
             }
-            std::wcout << L"Validated WFB1 v11 envelope and file digest.\n";
+            std::wcout << L"Validated WFB1 v11 envelope, file digest, and fixed data mappings.\n";
             return 0;
         } catch (const std::exception& failure) {
             std::cerr << failure.what() << '\n';

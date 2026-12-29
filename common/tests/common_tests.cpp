@@ -6,6 +6,9 @@
 #include "package_file.h"
 #include "wfb11.h"
 
+#include <windows.h>
+
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -13,6 +16,7 @@
 #include <iterator>
 #include <chrono>
 #include <filesystem>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -87,6 +91,31 @@ void Wfb11EnvelopeValidation() {
     rejected(L"zero-filled");
     file[kSlabAlignment - 1] = 0;
     seal(header);
+    const auto path = std::filesystem::temp_directory_path() /
+        (L"winand-wfb11-" + std::to_wstring(::GetCurrentProcessId()) + L".bin");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    } cleanup{path};
+    constexpr std::array<char, 8> payload{};
+    const std::array<std::span<const char>, 5> slabs{
+        payload, payload, payload, payload, payload};
+    Require(WriteWfb11Slabs(path, header, slabs, error), "write WFB1 v11 mapping fixture");
+    if (!CheckWfb11DataMappings(path, error)) {
+        std::wcerr << error << L'\n';
+        Require(false, "map valid WFB1 v11 slabs");
+    }
+    void* collision = ::VirtualAlloc(reinterpret_cast<void*>(kInitializedBase),
+        kSlabAlignment, MEM_RESERVE, PAGE_NOACCESS);
+    Require(collision != nullptr, "reserve fixed address for collision test");
+    const bool collision_rejected = !CheckWfb11DataMappings(path, error);
+    ::VirtualFree(collision, 0, MEM_RELEASE);
+    Require(collision_rejected && error.find(L"slab 3") != std::wstring::npos,
+            "WFB1 v11 mapping detects address collision");
+    Require(CheckWfb11DataMappings(path, error), "failed mapping releases prior views");
     file.pop_back();
     rejected(L"slab");
 }

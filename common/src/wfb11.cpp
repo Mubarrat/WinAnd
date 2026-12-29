@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <limits>
@@ -18,6 +19,20 @@ constexpr auto Flag(WfbFlags flag) { return static_cast<std::uint64_t>(flag); }
 constexpr auto kKnownFlags = Flag(WfbFlags::HasPreInitDataBss) |
     Flag(WfbFlags::HasPreRelocatedBoot) | Flag(WfbFlags::HasPreZygoteVmHeap) |
     Flag(WfbFlags::HasBakedWugeShadows) | Flag(WfbFlags::AcgCompatible);
+
+struct SlabRule {
+    WfbSectionSpan WfbHeaderV11::* field;
+    std::uint64_t base;
+    std::uint64_t limit;
+    DWORD protection;
+};
+constexpr std::array kSlabRules{
+    SlabRule{&WfbHeaderV11::metadata_ro, kMetadataBase, kSourceBase, PAGE_READONLY},
+    SlabRule{&WfbHeaderV11::guest_source_ro, kSourceBase, kShadowBase, PAGE_READONLY},
+    SlabRule{&WfbHeaderV11::wuge_shadow_rx, kShadowBase, kInitializedBase, PAGE_EXECUTE_READ},
+    SlabRule{&WfbHeaderV11::initialized_cow, kInitializedBase, kHostTableBase, PAGE_WRITECOPY},
+    SlabRule{&WfbHeaderV11::host_got_cow, kHostTableBase, kHostTableBase + kSlabAlignment, PAGE_WRITECOPY},
+};
 
 bool Contains(const WfbSectionSpan& section, std::uint64_t address,
               std::uint64_t size) {
@@ -46,26 +61,13 @@ void ValidateEnvelope(std::span<const char> file, const WfbHeaderV11& header) {
         IsZero(header.aosp_build_sha256) || IsZero(header.bionic_abi_sha256))
         throw std::runtime_error("Missing WFB1 v11 build or admission identity");
 
-    struct Rule {
-        const WfbSectionSpan& section;
-        std::uint64_t base;
-        std::uint64_t limit;
-        std::uint32_t protection;
-    };
-    const Rule sections[] = {
-        {header.metadata_ro, kMetadataBase, kSourceBase, PAGE_READONLY},
-        {header.guest_source_ro, kSourceBase, kShadowBase, PAGE_READONLY},
-        {header.wuge_shadow_rx, kShadowBase, kInitializedBase, PAGE_EXECUTE_READ},
-        {header.initialized_cow, kInitializedBase, kHostTableBase, PAGE_WRITECOPY},
-        {header.host_got_cow, kHostTableBase, kHostTableBase + kSlabAlignment, PAGE_WRITECOPY},
-    };
     // Store the header at the beginning of the metadata view. This lets a
     // future mapper borrow it without mapping the same bytes a second time.
     if (header.metadata_ro.file_offset || header.metadata_ro.file_size < sizeof(header))
         throw std::runtime_error("WFB1 v11 metadata must contain the file header");
     std::uint64_t file_end = 0;
-    for (const auto& rule : sections) {
-        const auto& slab = rule.section;
+    for (const auto& rule : kSlabRules) {
+        const auto& slab = header.*rule.field;
         if (slab.target_va != rule.base || slab.win32_protect != rule.protection ||
             slab.reserved || !slab.file_size || slab.file_size > slab.virtual_size ||
             slab.virtual_size > rule.limit - rule.base ||
@@ -196,6 +198,155 @@ bool ValidateWfb11Envelope(std::span<const char> file, WfbHeaderV11& header,
         error.assign(message.begin(), message.end());
         return false;
     }
+}
+
+bool WriteWfb11Slabs(const std::filesystem::path& path, WfbHeaderV11 header,
+                    const std::array<std::span<const char>, 5>& payloads,
+                    std::wstring& error) {
+    error.clear();
+    try {
+        header.magic = kMagic;
+        header.version = kVersion;
+        header.header_size = sizeof(header);
+        header.bundle_content_sha256 = {};
+        std::uint64_t file_size = 0;
+        for (size_t index = 0; index < payloads.size(); ++index) {
+            const auto& slab = kSlabRules[index];
+            const auto prefix = index == 0 ? sizeof(header) : 0;
+            if (payloads[index].size() > slab.limit - slab.base - prefix)
+                throw std::runtime_error("WFB1 v11 payload exceeds its fixed address range");
+            const auto size = prefix + payloads[index].size();
+            if (!size)
+                throw std::runtime_error("WFB1 v11 payload is empty");
+            const auto extent = (size + kSlabAlignment - 1) & ~(kSlabAlignment - 1);
+            header.*slab.field = {file_size, size, slab.base, extent, slab.protection, 0};
+            file_size += extent;
+        }
+
+        static std::atomic_uint64_t sequence{0};
+        auto temporary = path;
+        temporary += L".tmp." + std::to_wstring(::GetCurrentProcessId()) + L"." +
+            std::to_wstring(::GetTickCount64()) + L"." +
+            std::to_wstring(sequence.fetch_add(1, std::memory_order_relaxed));
+        struct TemporaryFile {
+            const std::filesystem::path& path;
+            bool owned = false;
+            ~TemporaryFile() {
+                if (owned) ::DeleteFileW(path.c_str());
+            }
+        } cleanup{temporary};
+        {
+            struct Handle {
+                HANDLE value;
+                ~Handle() {
+                    if (value && value != INVALID_HANDLE_VALUE) ::CloseHandle(value);
+                }
+            };
+            const Handle file{::CreateFileW(temporary.c_str(), GENERIC_READ | GENERIC_WRITE,
+                0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
+            if (file.value == INVALID_HANDLE_VALUE)
+                throw std::runtime_error("Cannot create temporary WFB1 v11 file");
+            cleanup.owned = true;
+            const Handle mapping{::CreateFileMappingW(file.value, nullptr, PAGE_READWRITE,
+                static_cast<DWORD>(file_size >> 32), static_cast<DWORD>(file_size), nullptr)};
+            if (!mapping.value)
+                throw std::runtime_error("Cannot create writable WFB1 v11 file mapping");
+            struct View {
+                char* address;
+                ~View() {
+                    if (address) ::UnmapViewOfFile(address);
+                }
+            } view{static_cast<char*>(::MapViewOfFile(mapping.value, FILE_MAP_WRITE, 0, 0, 0))};
+            if (!view.address)
+                throw std::runtime_error("Cannot map temporary WFB1 v11 file");
+            std::memcpy(view.address, &header, sizeof(header));
+            for (size_t index = 0; index < payloads.size(); ++index) {
+                const auto& slab = header.*kSlabRules[index].field;
+                auto* const base = view.address + slab.file_offset;
+                if (!payloads[index].empty())
+                    std::memcpy(base + (index == 0 ? sizeof(header) : 0),
+                        payloads[index].data(), payloads[index].size());
+                std::memset(base + slab.file_size, 0, slab.virtual_size - slab.file_size);
+            }
+            const std::span bytes(view.address, static_cast<size_t>(file_size));
+            ValidateEnvelope(bytes, header);
+            header.bundle_content_sha256 = ComputeWfb11ContentDigest(bytes);
+            std::memcpy(view.address, &header, sizeof(header));
+            if (!::FlushViewOfFile(view.address, 0) || !::FlushFileBuffers(file.value))
+                throw std::runtime_error("Cannot flush temporary WFB1 v11 file");
+        }
+        if (!::MoveFileExW(temporary.c_str(), path.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            throw std::runtime_error("Cannot publish WFB1 v11 file");
+        cleanup.owned = false;
+        return true;
+    } catch (const std::runtime_error& failure) {
+        const std::string_view message(failure.what());
+        error.assign(message.begin(), message.end());
+        return false;
+    }
+}
+
+bool CheckWfb11DataMappings(const std::filesystem::path& path, std::wstring& error) {
+    struct Handle {
+        HANDLE value;
+        ~Handle() {
+            if (value && value != INVALID_HANDLE_VALUE) ::CloseHandle(value);
+        }
+    };
+    struct View {
+        const void* address = nullptr;
+        ~View() {
+            if (address) ::UnmapViewOfFile(address);
+        }
+    };
+    const auto fail = [&](const wchar_t* message, DWORD code) {
+        error = std::wstring(message) + L" (Win32 " + std::to_wstring(code) + L")";
+        return false;
+    };
+    // Keep the file open without write or delete sharing for both validation
+    // and fixed-address mapping. All views are created from the same section.
+    const Handle file{::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    if (file.value == INVALID_HANDLE_VALUE)
+        return fail(L"Cannot open WFB1 v11 file", ::GetLastError());
+    LARGE_INTEGER size{};
+    if (!::GetFileSizeEx(file.value, &size))
+        return fail(L"Cannot get WFB1 v11 file size", ::GetLastError());
+    if (size.QuadPart <= 0 || static_cast<std::uint64_t>(size.QuadPart) > SIZE_MAX) {
+        error = L"Invalid WFB1 v11 file size";
+        return false;
+    }
+    const Handle mapping{::CreateFileMappingW(file.value, nullptr, PAGE_WRITECOPY,
+        0, 0, nullptr)};
+    if (!mapping.value)
+        return fail(L"Cannot create WFB1 v11 file mapping", ::GetLastError());
+
+    WfbHeaderV11 header{};
+    {
+        const View input{::MapViewOfFile(mapping.value, FILE_MAP_READ, 0, 0, 0)};
+        if (!input.address)
+            return fail(L"Cannot map WFB1 v11 file for validation", ::GetLastError());
+        if (!ValidateWfb11Envelope({static_cast<const char*>(input.address),
+                                   static_cast<size_t>(size.QuadPart)}, header, error))
+            return false;
+    }
+
+    std::array<View, kSlabRules.size()> views{};
+    for (size_t index = 0; index < views.size(); ++index) {
+        const auto& slab = header.*kSlabRules[index].field;
+        const auto access = slab.win32_protect == PAGE_WRITECOPY ? FILE_MAP_COPY : FILE_MAP_READ;
+        views[index].address = ::MapViewOfFileEx(mapping.value, access,
+            static_cast<DWORD>(slab.file_offset >> 32), static_cast<DWORD>(slab.file_offset),
+            static_cast<SIZE_T>(slab.virtual_size), reinterpret_cast<void*>(slab.target_va));
+        if (!views[index].address) {
+            const DWORD code = ::GetLastError();
+            error = L"Cannot map WFB1 v11 slab " + std::to_wstring(index) +
+                L" at its fixed address (Win32 " + std::to_wstring(code) + L")";
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace winand::wfb

@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <span>
 #include <string>
 
@@ -97,6 +98,18 @@ static_assert(offsetof(WfbHeaderV11, reserved_tail) == 488);
 // provenance, inspect variable record contents, or grant executable admission.
 bool ValidateWfb11Envelope(std::span<const char> file, WfbHeaderV11& header,
                           std::wstring& error);
+
+// Serializes prepared slabs in header order. The metadata input starts just
+// after the header. The caller supplies the metadata pointers, counts, flags,
+// and identities. This function fills the format fields and slab directory,
+// then validates and seals the resulting file before publishing it.
+bool WriteWfb11Slabs(const std::filesystem::path& path, WfbHeaderV11 header,
+                    const std::array<std::span<const char>, 5>& payloads,
+                    std::wstring& error);
+
+// Offline Windows check. Validate and map all slabs at their declared VAs.
+// The shadow slab is read-only until a runtime can admit its WUGE records.
+bool CheckWfb11DataMappings(const std::filesystem::path& path, std::wstring& error);
 
 Digest ComputeWfb11ContentDigest(std::span<const char> file);
 

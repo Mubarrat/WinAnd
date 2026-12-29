@@ -5,6 +5,7 @@
 #include "elf_unwind_cfi.h"
 #include "encoding.h"
 #include "package_file.h"
+#include "wfb11.h"
 #include "libc/fcntl.h"
 #include "libc/unistd.h"
 #include "libdl/dlfcn.h"
@@ -23,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <span>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -1012,6 +1014,45 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
     }
 
     winand::elf::FrameworkBundle bundle;
+    {
+        using namespace winand::wfb;
+        WfbHeaderV11 header{};
+        header.wuge_policy_version = 1;
+        header.translator_version = 1;
+        header.aosp_build_sha256[0] = 1;
+        header.bionic_abi_sha256[0] = 1;
+        header.image_count = 1;
+        header.image_table_va = kMetadataBase + sizeof(header);
+        constexpr std::array<char, 8> payload{};
+        const std::array<std::span<const char>, 5> slabs{
+            payload, payload, payload, payload, payload};
+        const auto path = bundle_path.wstring() + L".v11";
+        struct Cleanup {
+            std::filesystem::path path;
+            ~Cleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+        } cleanup{path};
+        const auto check = [&](std::wstring_view reason) {
+            if (bundle.Open(path, error) || error.find(reason) == std::wstring::npos ||
+                !bundle.data().images.empty())
+                throw std::runtime_error("Unexpected WFB1 v11 launch reader result: " +
+                    winand::encode_text(error, winand::Encoding::Utf8));
+        };
+        if (!WriteWfb11Slabs(path, header, slabs, error))
+            throw std::runtime_error("Cannot write WFB1 v11 fixture: " +
+                winand::encode_text(error, winand::Encoding::Utf8));
+        check(L"no WFB1 v11 ELF, WUGE, or ART restore");
+        header.image_count = 2;
+        if (WriteWfb11Slabs(path, header, slabs, error))
+            throw std::runtime_error("WFB1 v11 writer accepted an out-of-range image table");
+        check(L"no WFB1 v11 ELF, WUGE, or ART restore");
+        std::fstream output(path, std::ios::in | std::ios::out | std::ios::binary);
+        output.seekp(kSlabAlignment);
+        output.put(1);
+        output.close();
+        if (!output)
+            throw std::runtime_error("Cannot corrupt WFB1 v11 fixture");
+        check(L"file digest mismatch");
+    }
     if (!bundle.Open(bundle_path, error))
         throw std::runtime_error("Cannot open the test bundle: " +
                                  winand::encode_text(error, winand::Encoding::Utf8));

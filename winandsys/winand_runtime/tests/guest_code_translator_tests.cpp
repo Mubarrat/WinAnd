@@ -2748,6 +2748,7 @@ void conditional_branches_dispatch_across_generations_and_fallthrough() {
     // Function at source+0: XOR sets ZF, so JZ transfers to another mapping
     // generation. Function at source+32: TEST clears ZF, so JZ resumes at its
     // same-generation fallthrough instruction.
+    std::fill_n(source, page_size, 0x90);
     uint8_t taken[]{
         0x31, 0xc0,                         // xor eax, eax
         0x0f, 0x84, 0, 0, 0, 0,           // jz target
@@ -3088,6 +3089,10 @@ void imported_native_functions_dispatch_without_guest_image_lookup() {
         reinterpret_cast<uintptr_t>(guest) + 4096, 0};
     require(winand_register_image(guest, "wuge-host-import-dispatch-test",
         &segment, 1) == 0);
+    const Elf64_Phdr header{
+        1, 5, 0, 0, 0, 4096, 4096, 4096};
+    require(winand_register_phdrs(guest, "wuge-host-import-dispatch-test",
+        &header, 1, 0, nullptr) == 0);
     require(winand_register_guest_image_function(guest,
         guest + direct_offset, direct_size,
         winand::guest::PrepareStaticGuestFunction,
@@ -3096,10 +3101,6 @@ void imported_native_functions_dispatch_without_guest_image_lookup() {
         guest + plt_offset, plt_size,
         winand::guest::PrepareStaticGuestFunction,
         winand::guest::DispatchStaticGuestCallback) == 0);
-    const Elf64_Phdr header{
-        1, 5, 0, 0, 0, 4096, 4096, 4096};
-    require(winand_register_phdrs(guest, "wuge-host-import-dispatch-test",
-        &header, 1, 0, nullptr) == 0);
     require(winand_register_guest_host_function(guest,
         reinterpret_cast<const void*>(native_target)) == 1);
     require(winand_is_guest_host_function(native_target));

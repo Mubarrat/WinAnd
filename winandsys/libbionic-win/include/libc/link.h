@@ -111,6 +111,10 @@ BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher(
 // Static-image publication variant that atomically registers translated Linux
 // SYSCALL gateway sites alongside control-flow traps. Offsets refer to the
 // immutable guest source and must map to UD2 instructions in the shadow.
+// Checks for an admitted shadow of this exact source range and dispatcher.
+// Execution still requires acquisition of a generation lease.
+BIONIC_API bool winand_guest_jit_has_image_shadow(const void* guest_entry,
+    size_t source_size, winand_guest_control_flow_dispatcher dispatcher);
 BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_and_syscalls(
     const void* guest_entry, size_t source_size, void* shadow_address,
     size_t shadow_allocation_size, size_t translated_size,

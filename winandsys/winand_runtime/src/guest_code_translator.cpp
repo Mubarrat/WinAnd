@@ -1357,6 +1357,8 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
     };
     if (!guest_entry || !code_size || code_size > 1024 * 1024)
         return reject("invalid source range or size limit exceeded");
+    if (winand_guest_jit_has_image_shadow(guest_entry, code_size, DispatchGuestControlFlow))
+        return 0;
     const auto page_size = [] {
         SYSTEM_INFO info{};
         ::GetSystemInfo(&info);
@@ -1526,7 +1528,9 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
             return 0;
         }
         release_shadow();
-        if (publication == 1) return 0;
+        if (publication == 1 ||
+            winand_guest_jit_has_image_shadow(guest_entry, code_size, DispatchGuestControlFlow))
+            return 0;
         return reject("WUGE publication transaction rejected the translated range");
     } catch (const std::exception& failure) {
         release_shadow();

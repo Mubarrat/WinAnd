@@ -165,9 +165,19 @@ slabs, backing extents, protection declarations, top-level table descriptors,
 feature dependencies, and file digest. The digest covers the full file,
 including the header with the digest field treated as zero. All mapped bytes,
 including zero-filled slab tails, must be explicitly backed by the file.
+The worker also maps all five slabs at their declared addresses and releases
+the views on success or failure. It uses copy-on-write mappings for the two
+mutable slabs and read-only mappings for the other three, including the
+unadmitted shadow slab. An address collision fails validation.
 This check does not validate individual records or establish source
-provenance, runtime compatibility, or executable admission. Launch and
-staging still use v10. The v11 capture worker, runtime reader, registry,
+provenance, runtime compatibility, or executable admission. The launch
+reader recognizes v11 and checks the envelope before creating an executable
+section. It rejects invalid files with the validation error and valid
+envelopes with an explicit restore support error. `WriteWfb11Slabs` can
+serialize five already prepared slabs, assign their aligned backing ranges,
+seal the file digest, and publish the validated envelope. It relies on
+its caller to prepare the payloads and metadata. Staging and successful
+launches still use v10. The v11 capture worker, record consumer, registry,
 ART heap restoration, and performance results are pending.
 
 | Section | Staged content | Use at launch |

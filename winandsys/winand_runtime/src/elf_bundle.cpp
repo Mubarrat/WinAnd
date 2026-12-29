@@ -1,6 +1,7 @@
 #include "elf_bundle.h"
 
 #include "encoding.h"
+#include "wfb11.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -560,8 +561,7 @@ bool FrameworkBundle::OpenRange(const std::filesystem::path& path,
     const std::uint64_t delta = offset - aligned;
     view_size_ = static_cast<size_t>(size);
     mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    copy_mapping_ = CreateFileMappingW(file_, nullptr, PAGE_EXECUTE_WRITECOPY, 0, 0, nullptr);
-    if (!mapping_ || !copy_mapping_) {
+    if (!mapping_) {
         error = L"Cannot create framework bundle mappings (Windows error " +
             std::to_wstring(GetLastError()) + L").";
         Close();
@@ -580,11 +580,36 @@ bool FrameworkBundle::OpenRange(const std::filesystem::path& path,
     }
     view_ = map_base_ + delta;
     view_file_offset_ = offset;
-    return ParseView(error);
+    if (!ParseView(error)) return false;
+
+    copy_mapping_ = CreateFileMappingW(file_, nullptr, PAGE_EXECUTE_WRITECOPY, 0, 0, nullptr);
+    if (!copy_mapping_) {
+        error = L"Cannot create framework bundle copy-on-write mapping (Windows error " +
+            std::to_wstring(GetLastError()) + L").";
+        Close();
+        return false;
+    }
+    return true;
 }
 
 bool FrameworkBundle::ParseView(std::wstring& error) {
     try {
+        // v11 uses a 16-bit version followed by a 16-bit header size.
+        // Detect it before interpreting any fields using the v10 layout.
+        if (view_size_ >= 6 && std::memcmp(view_, kMagic, sizeof(kMagic)) == 0) {
+            std::uint16_t version = 0;
+            std::memcpy(&version, view_ + sizeof(kMagic), sizeof(version));
+            if (version == wfb::kVersion) {
+                wfb::WfbHeaderV11 header{};
+                if (wfb::ValidateWfb11Envelope(
+                        {reinterpret_cast<const char*>(view_), view_size_}, header, error)) {
+                    error = L"WFB1 v11 envelope is valid, but this runtime has no "
+                        L"WFB1 v11 ELF, WUGE, or ART restore implementation.";
+                }
+                Close();
+                return false;
+            }
+        }
         Reader r{view_, view_size_};
         if (r.size < kHeaderSize || std::memcmp(r.base, kMagic, 4) != 0)
             throw std::runtime_error("Bad framework bundle magic");
