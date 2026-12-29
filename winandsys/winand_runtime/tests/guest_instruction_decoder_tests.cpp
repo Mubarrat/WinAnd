@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -225,8 +226,8 @@ void resolves_indirect_targets_with_guest_register_and_segment_state() {
             "RIP-relative indirect JMP did not resolve its guest GOT slot");
 
     constexpr uint64_t sib_jump_pc = 0x15000000;
-    constexpr std::array<uint8_t, 5> sib_jump{
-        0xff, 0x64, 0xc8, 0x20, 0x00}; // jmp [rax+rcx*8+0x20]
+    constexpr std::array<uint8_t, 4> sib_jump{
+        0xff, 0x64, 0xc8, 0x20}; // jmp [rax+rcx*8+0x20]
     const auto decoded_sib_jump = DecodeGuestInstruction(sib_jump, sib_jump_pc);
     registers.general[0] = 0x200000;
     registers.general[1] = 3;
@@ -313,7 +314,7 @@ void translates_byte_and_sign_extending_guest_segment_moves() {
         GuestSegmentTranslation emitted{};
         require(EmitGuestInstruction(decoded.front(), semantics,
                 0x30000000, 0x30001000, 0, emitted, error) &&
-                emitted.replacement.size() == decoded.front().length &&
+                emitted.replacement.size() == semantics.segment.replacement_length &&
                 !emitted.thunk.empty() && emitted.thunk.size() <= kGuestTlsThunkStride,
             error.empty() ? "guest segment move thunk was not emitted" : error.c_str());
     }
@@ -347,8 +348,10 @@ void emits_based_indexed_fs_gs_immediate_and_register_operations() {
                    GuestShadowInstruction& semantic) {
         const auto decoded = DecodeGuestInstruction(bytes, guest_site);
         std::string error;
-        require(TranslateGuestSegmentInstruction(decoded, semantic, error),
-                "based/indexed FS/GS operation was not classified");
+        if (!TranslateGuestSegmentInstruction(decoded, semantic, error)) {
+            std::cerr << std::hex << guest_site << ": " << error << '\n';
+            std::exit(1);
+        }
         GuestSegmentTranslation emitted{};
         require(EmitGuestSegmentInstruction(semantic, guest_site,
                     guest_site + 0x10000, 0, emitted, error),
@@ -400,6 +403,16 @@ void emits_based_indexed_fs_gs_immediate_and_register_operations() {
     require(semantic.operation == static_cast<uint8_t>(GuestShadowOperation::compare_register) &&
             semantic.register_index == 1 && semantic.compute_effective_address,
             "indexed FS CMP register mismatch");
+
+    constexpr std::array<uint8_t, 6> compare_register_memory{
+        0x64, 0x48, 0x3b, 0x4c, 0x48, 0x08};
+    emitted = emit(compare_register_memory, 0x10004100, semantic);
+    constexpr std::array<uint8_t, 3> cmp_rcx_memory{0x49, 0x3b, 0x8a};
+    require(semantic.operation == static_cast<uint8_t>(
+                GuestShadowOperation::compare_register_memory) &&
+            semantic.register_index == 1 && semantic.compute_effective_address &&
+            contains_bytes(emitted.thunk, cmp_rcx_memory),
+            "indexed FS CMP reversed the register and memory operands");
 
     constexpr std::array<uint8_t, 6> test_register{
         0x65, 0x4c, 0x85, 0x4c, 0x48, 0x08};
@@ -610,7 +623,7 @@ void emits_based_indexed_fs_gs_immediate_and_register_operations() {
     invalid_arithmetic.instruction_length = 5;
     invalid_arithmetic.replacement_length = 5;
     invalid_arithmetic.uses_guest_fs_base = true;
-    invalid_arithmetic.access_width = 16;
+    invalid_arithmetic.access_width = 24;
     invalid_arithmetic.register_index = 1;
     GuestSegmentTranslation invalid_emission{};
     std::string invalid_error;
@@ -1013,7 +1026,7 @@ void shared_instruction_backend_emits_syscall_traps_and_preserves_plain_code() {
 
 } // namespace
 
-int main() {
+int main() try {
     decodes_instruction_boundaries_and_guest_sensitive_operations();
     preserves_ignored_segment_override_prefixes();
     identifies_indirect_calls_and_jumps_without_targets();
@@ -1034,4 +1047,7 @@ int main() {
     rejects_guest_fs_gs_selector_accesses();
     shared_instruction_backend_emits_syscall_traps_and_preserves_plain_code();
     return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
 }

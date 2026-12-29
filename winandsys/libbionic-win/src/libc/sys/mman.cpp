@@ -164,34 +164,28 @@ struct GuestCallExecution {
 
 bool map_guest_offset_to_shadow(const std::vector<winand_guest_pc_map_entry>& pc_map,
                                 size_t guest_offset, size_t& shadow_offset) noexcept {
-    for (const auto& entry : pc_map) {
-        if (entry.continuation) continue;
-        if (guest_offset < entry.guest_offset ||
-            guest_offset - entry.guest_offset >= entry.guest_length)
-            continue;
-        const size_t within = guest_offset - entry.guest_offset;
-        if (within && !entry.linear) return false;
-        shadow_offset = entry.shadow_offset + (entry.linear ? within : 0);
-        return true;
-    }
-    return false;
+    // Publication validates contiguous offsets. A zero-length continuation
+    // shares the next instruction's guest offset, so select the last match.
+    const auto after = std::ranges::upper_bound(pc_map, guest_offset, {},
+        &winand_guest_pc_map_entry::guest_offset);
+    if (after == pc_map.begin()) return false;
+    const auto& entry = *std::prev(after);
+    const size_t within = guest_offset - entry.guest_offset;
+    if (within >= entry.guest_length || (within && !entry.linear)) return false;
+    shadow_offset = entry.shadow_offset + within;
+    return true;
 }
 
 bool map_shadow_offset_to_guest(const std::vector<winand_guest_pc_map_entry>& pc_map,
                                 size_t shadow_offset, size_t& guest_offset) noexcept {
-    for (const auto& entry : pc_map) {
-        if (shadow_offset < entry.shadow_offset ||
-            shadow_offset - entry.shadow_offset >= entry.shadow_length)
-            continue;
-        if (entry.continuation) {
-            guest_offset = entry.guest_offset;
-            return true;
-        }
-        const size_t within = shadow_offset - entry.shadow_offset;
-        guest_offset = entry.guest_offset + (entry.linear ? within : 0);
-        return true;
-    }
-    return false;
+    const auto after = std::ranges::upper_bound(pc_map, shadow_offset, {},
+        &winand_guest_pc_map_entry::shadow_offset);
+    if (after == pc_map.begin()) return false;
+    const auto& entry = *std::prev(after);
+    const size_t within = shadow_offset - entry.shadow_offset;
+    if (within >= entry.shadow_length) return false;
+    guest_offset = entry.guest_offset + (entry.linear ? within : 0);
+    return true;
 }
 
 bool map_backing_offset_to_shadow(const ShadowCode& shadow, uint64_t backing_offset,
@@ -2138,7 +2132,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
         !pc_map || !pc_map_count || !instruction_entries || !instruction_entry_count ||
         (syscall_site_count && !syscall_offsets) ||
         (control_flow_site_count && !control_flow_sites))
-        return -1;
+        return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
 
     MEMORY_BASIC_INFORMATION shadow_region{};
     if (::VirtualQuery(shadow_address, &shadow_region, sizeof(shadow_region)) !=
@@ -2146,11 +2140,11 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
 		(shadow_region.AllocationBase != shadow_address &&
 			shadow_region.Type != MEM_PRIVATE) ||
         !currently_immutable_readable(guest_begin, source_size))
-        return -1;
+        return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
 	const auto shadow_allocation_base = shadow_region.AllocationBase;
 	const bool shadow_is_suballocation = shadow_allocation_base != shadow_address;
 	uintptr_t verified_shadow_end = shadow_begin;
-	if (shadow_allocation_size > UINTPTR_MAX - shadow_begin) return -1;
+	if (shadow_allocation_size > UINTPTR_MAX - shadow_begin) return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
 	const uintptr_t shadow_end = shadow_begin + shadow_allocation_size;
 	while (verified_shadow_end < shadow_end) {
 		MEMORY_BASIC_INFORMATION region{};
@@ -2162,10 +2156,10 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
 			!region.RegionSize ||
 			region.RegionSize > UINTPTR_MAX -
 				reinterpret_cast<uintptr_t>(region.BaseAddress))
-			return -1;
+			return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
 		const uintptr_t region_end = reinterpret_cast<uintptr_t>(region.BaseAddress) +
 			region.RegionSize;
-		if (region_end <= verified_shadow_end) return -1;
+		if (region_end <= verified_shadow_end) return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
 		verified_shadow_end = (std::min)(region_end, shadow_end);
 	}
 
@@ -2185,13 +2179,13 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
                 entry.guest_length > source_size - guest_covered ||
                 entry.linear > 1 ||
                 (entry.linear && entry.shadow_length != entry.guest_length))
-                return -1;
+                return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
             shadow_covered += entry.shadow_length;
             if (!entry.continuation) guest_covered += entry.guest_length;
         }
         if (shadow_covered != translated_size || guest_covered != source_size ||
             instruction_entries[0] != 0)
-            return -1;
+            return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
         for (size_t index = 0; index < instruction_entry_count; ++index) {
             size_t mapped_offset = 0;
             if (instruction_entries[index] >= source_size ||
@@ -2199,7 +2193,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
                 !map_guest_offset_to_shadow(copied_pc_map,
                     instruction_entries[index], mapped_offset) ||
                 mapped_offset >= translated_size)
-                return -1;
+                return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
         }
 
         std::vector<uintptr_t> syscall_shadow_sites;
@@ -2214,19 +2208,19 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
                 !map_guest_offset_to_shadow(copied_pc_map, source_offset, mapped_offset) ||
                 mapped_offset > translated_size || translated_size - mapped_offset < 2 ||
                 shadow_begin > UINTPTR_MAX - mapped_offset)
-                return -1;
+                return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
             const auto* source = reinterpret_cast<const uint8_t*>(guest_entry) + source_offset;
             const auto* shadow = reinterpret_cast<const uint8_t*>(shadow_address) + mapped_offset;
             if (source[0] != 0x0f || source[1] != 0x05 ||
                 shadow[0] != 0x0f || shadow[1] != 0x0b)
-                return -1;
+                return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
             const auto address = shadow_begin + mapped_offset;
             if (std::ranges::find(syscall_shadow_sites, address) !=
                     syscall_shadow_sites.end())
-                return -1;
+                return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
             syscall_shadow_sites.push_back(address);
         }
-        if (syscall_site_count && !ensure_dynamic_syscall_handler()) return -1;
+        if (syscall_site_count && !ensure_dynamic_syscall_handler()) return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
 
         std::vector<uintptr_t> control_flow_shadow_sites;
         control_flow_shadow_sites.reserve(control_flow_site_count);
@@ -2251,17 +2245,17 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
                         reinterpret_cast<const uint8_t*>(shadow_address) +
                             site.shadow_offset, 2),
                     std::array<uint8_t, 2>{0x0f, 0x0b}))
-                return -1;
+                return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
             const auto address = shadow_begin + site.shadow_offset;
             if (std::ranges::find(control_flow_shadow_sites, address) !=
                     control_flow_shadow_sites.end() ||
                 std::ranges::find(syscall_shadow_sites, address) !=
                     syscall_shadow_sites.end())
-                return -1;
+                return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
             control_flow_shadow_sites.push_back(address);
         }
         if (control_flow_site_count && (!dispatcher || !ensure_dynamic_control_flow_handler()))
-            return -1;
+            return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
 
         auto shadow = std::make_shared<ShadowCode>();
         shadow->image_dispatcher = dispatcher;
@@ -2276,11 +2270,11 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
         shadow->source_bytes.resize(source_size);
         std::memcpy(shadow->source_bytes.data(), guest_entry, source_size);
         if (pending_shadow_unwind_info.active) {
-            if (pending_shadow_unwind_info.guest_begin != guest_begin) return -1;
+            if (pending_shadow_unwind_info.guest_begin != guest_begin) return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
             size_t unwind_length = 0;
             if (!validate_shadow_unwind_frame(pending_shadow_unwind_info.frame,
                     pending_shadow_unwind_info.fde_offset, shadow_begin, translated_size,
-                    unwind_length)) return -1;
+                    unwind_length)) return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
             shadow->unwind_frame = std::move(pending_shadow_unwind_info.frame);
             shadow->unwind_fde_offset = pending_shadow_unwind_info.fde_offset;
             shadow->unwind_length = unwind_length;
@@ -2289,15 +2283,15 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
 
         std::lock_guard lock(mapping_mutex);
         const auto indexed_range = static_guest_code_ranges.find(guest_begin);
-        if (indexed_range == static_guest_code_ranges.end()) return -1;
+        if (indexed_range == static_guest_code_ranges.end()) return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
         const auto image = loaded_images.find(indexed_range->second.image_base);
-        if (image == loaded_images.end()) return -1;
+        if (image == loaded_images.end()) return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
         const auto& code_range = *indexed_range->second.range;
         if (code_range.end - code_range.begin != source_size ||
             code_range.source_bytes.size() != source_size ||
             shadow->source_bytes != code_range.source_bytes ||
             std::memcmp(code_range.source_bytes.data(), guest_entry, source_size) != 0)
-            return -1;
+            return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
 
         auto& ranges = published_code_ranges[image->second.object_id];
         const auto existing = ranges.find(code_range.backing_begin);
@@ -2313,7 +2307,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
         }
         if (published_ranges_overlap(ranges, code_range.backing_begin,
                 code_range.backing_begin + source_size))
-            return -1;
+            return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
 
         shadow->source_backing_begin = code_range.backing_begin;
         // Allocate all rollback bookkeeping before the first registry
@@ -2364,13 +2358,13 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
                 translated_size, guest_begin, source_size,
                 image->second.object_id, code_range.backing_begin,
                 image->second.generation, copied_pc_map.data(), copied_pc_map.size()) != 0)
-            return -1;
+            return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
         shadow_range_registered = true;
         if (!insert_published_code_range(ranges,
                 {code_range.backing_begin, code_range.backing_begin + source_size,
                  image->second.generation, code_range.backing_begin,
                  code_range.backing_begin + source_size, shadow}))
-            return -1;
+            return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
         code_range_inserted = true;
         bool syscall_sites_registered = true;
         try {
@@ -2402,7 +2396,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
         } catch (...) {
             syscall_sites_registered = false;
         }
-        if (!syscall_sites_registered) return -1;
+        if (!syscall_sites_registered) return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
         bool sites_registered = true;
         try {
             const std::lock_guard trap_lock(dynamic_control_flow_traps_mutex);
@@ -2425,13 +2419,13 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
         } catch (...) {
             sites_registered = false;
         }
-        if (!sites_registered) return -1;
+        if (!sites_registered) return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
         if (!winand_activate_guest_shadow_range(shadow_address, translated_size))
-            return -1;
+            return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
         if (!shadow->unwind_frame.empty()) {
             std::lock_guard unwind_lock(published_unwind_ranges_mutex);
             if (!published_unwind_ranges.emplace(shadow_begin, shadow).second)
-                return -1;
+                return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
             unwind_range_registered = true;
         }
         shadow->syscall_sites = std::move(syscall_shadow_sites);
@@ -2441,7 +2435,7 @@ extern "C" BIONIC_API int winand_guest_jit_publish_image_code_with_dispatcher_an
         publication_committed = true;
         return 0;
     } catch (const std::bad_alloc&) {
-        return -1;
+        return (fprintf(stderr, "publication failed %d\n", __LINE__), -1);
     }
 }
 

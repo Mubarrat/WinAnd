@@ -167,7 +167,10 @@ displacement addressing. The shared emitter also supports `MOVZX` from byte or w
 register. Dynamic FS/GS `TEST` immediate/register, `CMP` immediate/register,
 and `MOV` immediate-to-memory forms now share the same 32-bit/64-bit effective-
 address calculation, including SIB indexing, displacement, and address-size
-override. `CMP` immediate supports sign-extended imm8 and imm32 forms. Dynamic
+override. The shared translator preserves operand order for register-first
+and memory-first `CMP` forms, including the direction of subtraction for
+condition flags. Register-source arithmetic restores the guest stack pointer
+around operations that read RSP. `CMP` immediate supports sign-extended imm8 and imm32 forms. Dynamic
 FS/GS memory `ADD`, `OR`, `AND`, `SUB`, and `XOR` now support register sources
 and immediate group forms (sign-extended imm8 or imm32) at 32-bit and 64-bit
 operand widths, now including byte and word operands. Byte/word `CMP` and
@@ -336,6 +339,13 @@ generation. The mapping is removed when the owning immutable shadow is reclaimed
 shadow remains diagnosable while a lease still retains it. PC lookup during a
 leased entry uses that lease's guest alias, which avoids reporting the alias
 used at publication when execution entered through another shared mapping.
+Shadow relocation walks instruction locations in guest order and uses
+binary search for local branch targets. Bionic uses the validated ordering
+of guest and shadow offsets for binary search in both directions. At a
+shared guest offset, lookup selects the instruction after any zero-length
+continuations. Interior offsets in expanded instructions remain invalid
+guest entry points.
+
 The PC-map format also accepts explicit shadow-only continuation spans. They
 map generated return/dispatch bytes to a guest PC boundary without claiming
 source bytes, and source-entry lookup skips them. The dynamic translator emits

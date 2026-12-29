@@ -817,7 +817,8 @@ static void check_plt_sections_are_wuge_code(
             throw std::runtime_error("ELF PLT section was not registered for WUGE dispatch");
         const auto entry_offset = name == ".plt" ? std::uint64_t{16} : std::uint64_t{0};
         if ((name == ".plt" || name == ".plt.sec") && size >= entry_offset + 16) {
-            const auto* const entry = reinterpret_cast<const void*>(address + entry_offset);
+            const auto* const entry = reinterpret_cast<const void*>(
+                capture.capture_base + address + entry_offset);
             auto* const shadow = winand_guest_jit_call_begin(entry);
             if (!shadow)
                 throw std::runtime_error("ELF PLT entry did not receive a WUGE shadow");
@@ -899,7 +900,7 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
     }
 
     winand::elf::BundleData data;
-    data.canonical_base = capture_base;
+    data.canonical_base = restore_base;
     data.arena_size = slot * 2;
     const auto add_image = [&](const char* name, const char* guest_path,
                                const winand::PackageFile& source,
@@ -932,6 +933,34 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
         ~BundleCleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); }
     } cleanup{bundle_path};
     std::wstring error;
+    {
+        auto canonical = data;
+        canonical.canonical_base = capture_base;
+        if (!winand::elf::WriteFrameworkBundle(canonical, bundle_path, error))
+            throw std::runtime_error("Cannot write canonical test bundle");
+        winand::elf::FrameworkBundle mapped;
+        if (!mapped.Open(bundle_path, error))
+            throw std::runtime_error("Cannot open canonical test bundle");
+        size_t omitted = 0;
+        for (const auto& source : canonical.images) {
+            const auto* image = mapped.Find(source.name);
+            if (!image) throw std::runtime_error("Missing canonical image");
+            size_t retained = 0;
+            for (const auto& fixup : source.capture.fixups) {
+                if (fixup.kind == Image::SnapshotFixupKind::kGuestPointer) {
+                    ++omitted;
+                    continue;
+                }
+                const auto& actual = image->capture.fixups.at(retained++);
+                if (actual.offset != fixup.offset || actual.kind != fixup.kind ||
+                    actual.aux != fixup.aux || actual.extra != fixup.extra)
+                    throw std::runtime_error("Canonical capture changed a process binding");
+            }
+            if (retained != image->capture.fixups.size())
+                throw std::runtime_error("Canonical capture retained redundant guest fixups");
+        }
+        if (!omitted) throw std::runtime_error("Fixture has no internal guest relocations");
+    }
     if (!winand::elf::WriteFrameworkBundle(data, bundle_path, error))
         throw std::runtime_error("Cannot write the test bundle: " +
                                  winand::encode_text(error, winand::Encoding::Utf8));

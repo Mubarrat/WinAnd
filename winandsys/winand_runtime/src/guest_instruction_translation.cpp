@@ -426,7 +426,10 @@ bool TranslateGuestSegmentInstruction(const DecodedInstruction& instruction,
         // displacement, and address-size override forms share one path.
         SegmentMemoryEncoding memory_encoding{};
         if (decode_segment_memory_encoding(instruction, memory_encoding) &&
-            !memory_encoding.lock_prefix && access.operand_index == 0 &&
+            !memory_encoding.lock_prefix &&
+            (access.operand_index == 0 ||
+             (access.operand_index == 1 &&
+              (memory_encoding.opcode == 0x3a || memory_encoding.opcode == 0x3b))) &&
             !access.instruction_pointer_relative &&
             (access.address_width_bits == 32 || access.address_width_bits == 64) &&
             valid_index) {
@@ -499,9 +502,9 @@ bool TranslateGuestSegmentInstruction(const DecodedInstruction& instruction,
                 return true;
             }
             if ((opcode == 0x38 || opcode == 0x39 ||
-                 opcode == 0x84 || opcode == 0x85) &&
+                 opcode == 0x3a || opcode == 0x3b || opcode == 0x84 || opcode == 0x85) &&
                 access.reads && !access.writes && supported_width) {
-                const bool byte_operation = opcode == 0x38 || opcode == 0x84;
+                const bool byte_operation = opcode == 0x38 || opcode == 0x3a || opcode == 0x84;
                 if (byte_operation != byte_width) {
                     error = "guest FS/GS byte compare/test width does not match its opcode";
                     return false;
@@ -515,7 +518,9 @@ bool TranslateGuestSegmentInstruction(const DecodedInstruction& instruction,
                 }
                 result.operation = operation(opcode == 0x38 || opcode == 0x39
                     ? GuestShadowOperation::compare_register
-                    : GuestShadowOperation::test_register);
+                    : opcode == 0x3a || opcode == 0x3b
+                        ? GuestShadowOperation::compare_register_memory
+                        : GuestShadowOperation::test_register);
                 result.register_index = source;
                 result.access_width = static_cast<uint8_t>(access.size_bits);
                 copy_segment_effective_address(access, result);
@@ -586,9 +591,9 @@ bool TranslateGuestSegmentInstruction(const DecodedInstruction& instruction,
                 }
                 const auto source = static_cast<uint8_t>(
                     ((arithmetic_encoding.modrm >> 3) & 7) | ((rex & 4) ? 8 : 0));
-                if (source == 4 || (access.size_bits == 8 &&
-                    !arithmetic_encoding.has_rex && source >= 4 && source <= 7)) {
-                    error = "dynamic guest FS/GS arithmetic uses unsupported RSP or high-byte register";
+                if (access.size_bits == 8 && !arithmetic_encoding.has_rex &&
+                    source >= 4 && source <= 7) {
+                    error = "dynamic guest FS/GS arithmetic uses unsupported high-byte register";
                     return false;
                 }
                 result.operation = operation(opcode == 0x00 || opcode == 0x01
@@ -1236,7 +1241,7 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
     }
 
     if (operation_kind == GuestShadowOperation::none ||
-        operation_kind > GuestShadowOperation::lock_cmpxchg_memory) {
+        operation_kind > GuestShadowOperation::compare_register_memory) {
         error = "invalid guest segment operation";
         return false;
     }
@@ -1256,13 +1261,16 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
         error = "guest FS/GS arithmetic operation has an invalid source register";
         return false;
     }
+    const bool register_compare =
+        operation_kind == GuestShadowOperation::compare_register ||
+        operation_kind == GuestShadowOperation::compare_register_memory;
     const bool compare_test_operation =
         operation_kind == GuestShadowOperation::test_imm8 ||
         operation_kind == GuestShadowOperation::test_imm32 ||
         operation_kind == GuestShadowOperation::compare_imm8 ||
         operation_kind == GuestShadowOperation::compare_imm32 ||
         operation_kind == GuestShadowOperation::test_register ||
-        operation_kind == GuestShadowOperation::compare_register;
+        register_compare;
     if (compare_test_operation &&
         instruction.access_width != 8 && instruction.access_width != 16 &&
         instruction.access_width != 32 && instruction.access_width != 64) {
@@ -1278,7 +1286,7 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
         return false;
     }
     if ((operation_kind == GuestShadowOperation::test_register ||
-         operation_kind == GuestShadowOperation::compare_register) &&
+         register_compare) &&
         instruction.register_index >= 16) {
         error = "guest FS/GS compare/test operation has an invalid source register";
         return false;
@@ -1479,9 +1487,9 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
         const unsigned source_high = source >> 3;
         const bool byte_width = instruction.access_width == 8;
         const bool word_width = instruction.access_width == 16;
-        if (word_width) code.push_back(0x66);
         if (source == 4)
             code.insert(code.end(), {0x48, 0x8d, 0xa4, 0x24, 0x88, 0, 0, 0});
+        if (word_width) code.push_back(0x66);
         code.push_back(0xf0);
         code.push_back(static_cast<uint8_t>(0x40 |
             (instruction.access_width == 64 ? 0x08 : 0) |
@@ -1650,9 +1658,9 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
             operation_kind == GuestShadowOperation::and_register ? (byte_width ? 0x20 : 0x21) :
             operation_kind == GuestShadowOperation::sub_register ? (byte_width ? 0x28 : 0x29) :
                 (byte_width ? 0x30 : 0x31);
-        if (word_width) code.push_back(0x66);
         if (source == 4)
             code.insert(code.end(), {0x48, 0x8d, 0xa4, 0x24, 0x88, 0, 0, 0});
+        if (word_width) code.push_back(0x66);
         code.insert(code.end(), {
             static_cast<uint8_t>(0x40 |
                 (instruction.access_width == 64 ? 0x08 : 0) |
@@ -1700,7 +1708,7 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
         if (low == 4) code.push_back(0x24);
         emit32(code, static_cast<uint32_t>(memory_displacement));
         if (immediate_count) code.push_back(static_cast<uint8_t>(instruction.immediate));
-    } else if (operation_kind == GuestShadowOperation::compare_register ||
+    } else if (register_compare ||
                operation_kind == GuestShadowOperation::test_register) {
         const unsigned source = instruction.register_index;
         const unsigned source_low = source & 7;
@@ -1713,7 +1721,9 @@ bool EmitGuestSegmentInstruction(const GuestShadowInstruction& instruction,
             (source_high << 2) | high));
         code.push_back(operation_kind == GuestShadowOperation::compare_register
             ? static_cast<uint8_t>(byte_width ? 0x38 : 0x39)
-            : static_cast<uint8_t>(byte_width ? 0x84 : 0x85));
+            : operation_kind == GuestShadowOperation::compare_register_memory
+                ? static_cast<uint8_t>(byte_width ? 0x3a : 0x3b)
+                : static_cast<uint8_t>(byte_width ? 0x84 : 0x85));
         code.push_back(static_cast<uint8_t>(0x80 | (source_low << 3) | low));
         if (low == 4) code.push_back(0x24);
         emit32(code, static_cast<uint32_t>(memory_displacement));

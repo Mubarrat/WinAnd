@@ -11,6 +11,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <iterator>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -486,20 +487,18 @@ bool RelocatePcRelativeReferences(std::vector<uint8_t>& output,
             return true;
         }
         const auto source_offset = static_cast<size_t>(target - guest_base);
-        for (const auto& entry : pc_map) {
-            if (source_offset < entry.guest_offset ||
-                source_offset - entry.guest_offset >= entry.guest_length)
-                continue;
-            const auto within = source_offset - entry.guest_offset;
-            if (!entry.linear && within != 0) return false;
-            const auto mapped_offset = entry.shadow_offset +
-                (entry.linear ? within : 0);
-            if (mapped_offset > UINT64_MAX - shadow_base) return false;
-            mapped = shadow_base + mapped_offset;
-            return true;
-        }
-        return false;
+        const auto after = std::ranges::upper_bound(pc_map, source_offset, {},
+            &GuestPcMapEntry::guest_offset);
+        if (after == pc_map.begin()) return false;
+        const auto& entry = *std::prev(after);
+        const auto within = source_offset - entry.guest_offset;
+        if (within >= entry.guest_length || (!entry.linear && within)) return false;
+        const auto mapped_offset = entry.shadow_offset + within;
+        if (mapped_offset > UINT64_MAX - shadow_base) return false;
+        mapped = shadow_base + mapped_offset;
+        return true;
     };
+    size_t map_index = 0;
     for (const auto& instruction : instructions) {
         // CALL instructions are replaced by dispatcher traps, which consume
         // their original relative target from the authoritative source bytes.
@@ -525,15 +524,15 @@ bool RelocatePcRelativeReferences(std::vector<uint8_t>& output,
             !instruction.is_indirect_branch && !instruction.is_call &&
             instruction.length == 2 && instruction.bytes[0] == 0xeb;
         const bool local_short_branch = short_jcc || short_jmp;
-        const GuestPcMapEntry* location = nullptr;
-        for (const auto& entry : pc_map) {
-            if (instruction_offset >= entry.guest_offset &&
-                instruction_offset - entry.guest_offset < entry.guest_length) {
-                location = &entry;
-                break;
-            }
-        }
-        if (!location) return false;
+        // The decoder emits instructions and map spans in guest order.
+        while (map_index < pc_map.size() &&
+               instruction_offset >= pc_map[map_index].guest_offset &&
+               instruction_offset - pc_map[map_index].guest_offset >=
+                   pc_map[map_index].guest_length)
+            ++map_index;
+        if (map_index == pc_map.size() ||
+            instruction_offset < pc_map[map_index].guest_offset) return false;
+        const auto* location = &pc_map[map_index];
         const auto output_instruction_offset = location->shadow_offset +
             (location->linear ? instruction_offset - location->guest_offset : 0);
         if (local_short_branch) {

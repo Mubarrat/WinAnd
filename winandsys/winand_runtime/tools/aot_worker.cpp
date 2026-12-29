@@ -1,4 +1,6 @@
 #include "guest_elf_process_api.h"
+#include "package_file.h"
+#include "wfb11.h"
 
 #include <Windows.h>
 
@@ -6,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
+#include <exception>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -70,6 +73,27 @@ LONG CALLBACK ReportFirstChanceAccessViolation(EXCEPTION_POINTERS* exception) {
 
 int wmain(int argc, wchar_t** argv) {
     ::SetUnhandledExceptionFilter(ReportUnhandledException);
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--validate-wfb11") {
+        if (argc != 3) {
+            std::wcerr << L"Usage: winand_aot_worker.exe --validate-wfb11 <bundle>\n";
+            return ERROR_INVALID_PARAMETER;
+        }
+        try {
+            const winand::PackageFile file(argv[2]);
+            const auto bytes = file.bytes();
+            winand::wfb::WfbHeaderV11 header{};
+            std::wstring error;
+            if (!winand::wfb::ValidateWfb11Envelope(bytes, header, error)) {
+                std::wcerr << error << L'\n';
+                return ERROR_INVALID_DATA;
+            }
+            std::wcout << L"Validated WFB1 v11 envelope and file digest.\n";
+            return 0;
+        } catch (const std::exception& failure) {
+            std::cerr << failure.what() << '\n';
+            return ERROR_OPEN_FAILED;
+        }
+    }
     if (argc >= 2 && std::wstring_view(argv[1]) == L"--capture-bundle") {
         // --capture-bundle <system-root> <framework-out> [app-out <lib-count> <libs...>]
         if (argc < 4) {

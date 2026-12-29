@@ -274,8 +274,20 @@ bool WriteFrameworkBundle(const BundleData& bundle,
                     if (!program.fde_instructions.empty())
                         manifest.Raw(program.fde_instructions.data(), program.fde_instructions.size());
                 }
-                manifest.U32(static_cast<std::uint32_t>(image.capture.fixups.size()));
+                const bool canonical = image.canonical_offset <= UINT64_MAX - bundle.canonical_base &&
+                    image.capture.capture_base == bundle.canonical_base + image.canonical_offset;
+                const auto needs_binding = [canonical](const SnapshotFixup& fixup) {
+                    return !canonical || fixup.kind != SnapshotFixupKind::kGuestPointer;
+                };
+                const auto binding_count = std::ranges::count_if(image.capture.fixups, needs_binding);
+                if (binding_count > UINT32_MAX)
+                    throw std::runtime_error("Too many bundle fixups");
+                manifest.U32(static_cast<std::uint32_t>(binding_count));
                 for (const auto& fixup : image.capture.fixups) {
+                    if (fixup.offset > image.capture.allocation_size ||
+                        sizeof(std::uint64_t) > image.capture.allocation_size - fixup.offset)
+                        throw std::runtime_error("Prepared image contains an invalid fixup range");
+                    if (!needs_binding(fixup)) continue;
                     manifest.U64(fixup.offset); manifest.U32(static_cast<std::uint32_t>(fixup.kind));
                     manifest.U32(fixup.aux); manifest.U64(fixup.extra);
                 }

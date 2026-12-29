@@ -181,7 +181,10 @@ ReadPltFunctionRangesFromProgramHeaders(std::span<const char> elf) {
 	}
 	if (!terminated) return result;
 	const bool has_plt_relocations = seen_jmprel || seen_pltrelsz || seen_pltrel;
-	const bool has_regular_relocations = seen_rela || seen_relasz || seen_relaent;
+	// Android packed RELA can retain DT_RELAENT without a plain DT_RELA
+	// table. The independent DT_JMPREL table still contains Elf64_Rela slots.
+	if (seen_relaent && relaent != 24) return {};
+	const bool has_regular_relocations = seen_rela || seen_relasz;
 	const bool valid_plt_metadata = !has_plt_relocations ||
 		(seen_jmprel && seen_pltrelsz && seen_pltrel && pltrel == 7 &&
 		pltrelsz % 24 == 0 && (!pltrelsz || jmprel));

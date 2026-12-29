@@ -283,9 +283,22 @@ extern "C" BIONIC_API int winand_prepare_guest_image_code(const void* guest_entr
         }
     }
     if (!owner) {
-        std::fprintf(stderr,
-            "[WinAnd WUGE] no registered static ELF code range contains guest entry %p\n",
-            guest_entry);
+        HMODULE module = nullptr;
+        char module_path[MAX_PATH]{};
+        if (::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCSTR>(guest_entry), &module) &&
+            ::GetModuleFileNameA(module, module_path, MAX_PATH) < MAX_PATH &&
+            module_path[0]) {
+            const auto offset = entry - reinterpret_cast<uintptr_t>(module);
+            std::fprintf(stderr,
+                "[WinAnd WUGE] unregistered guest entry %p is in native module %s+0x%llx\n",
+                guest_entry, module_path, static_cast<unsigned long long>(offset));
+        } else {
+            std::fprintf(stderr,
+                "[WinAnd WUGE] no registered static ELF code range contains guest entry %p\n",
+                guest_entry);
+        }
         std::fflush(stderr);
         return -1;
     }

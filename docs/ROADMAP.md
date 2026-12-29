@@ -246,6 +246,11 @@ for that GC mode.
 
 ### Universal dynamic-code execution (WUGE)
 
+WFB1 v11 has a fixed five-slab header and an offline envelope and digest
+validator in `winand_aot_worker --validate-wfb11`. A v11 writer, executable
+admission, and ART heap restoration remain open. The launch format is WFB1
+v10. See the [framework bundle design](design/5-framework-app-bundles.md#proposed-wfb1-v11-framework-layout).
+
 The ART bridge prefetches read-only views of the staged x86-64 boot ART,
 OAT, and VDEX files after framework image construction and before ELF
 constructors run.

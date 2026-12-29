@@ -1660,6 +1660,9 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
                 break;
             }
             case SnapshotFixupKind::kGuestPointer: {
+                // Canonical maps already contain the correct guest address.
+                // Avoid dirtying its copy-on-write page for a zero delta.
+                if (!base_delta) break;
                 std::uintptr_t value = 0;
                 std::memcpy(&value, base + fixup.offset, sizeof(value));
                 value = static_cast<std::uintptr_t>(

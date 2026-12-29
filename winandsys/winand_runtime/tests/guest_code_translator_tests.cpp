@@ -66,7 +66,8 @@ int BIONIC_CALL native_import_for_wuge_test() noexcept {
     return 42;
 }
 
-uint8_t* make_dynamic_executable_shadow(uint8_t* source, size_t length);
+uint8_t* make_dynamic_executable_shadow(uint8_t* source, size_t length,
+    std::source_location location = std::source_location::current());
 
 void guest_segment_base_operations_use_guest_thread_state() {
     auto* state = winand_guest_thread_state_current();
@@ -193,7 +194,8 @@ void guest_segment_base_operations_use_guest_thread_state() {
     ::VirtualFree(write_gs_shadow, 0, MEM_RELEASE);
 }
 
-uint8_t* make_dynamic_executable_shadow(uint8_t* source, size_t length) {
+uint8_t* make_dynamic_executable_shadow(uint8_t* source, size_t length,
+                                         std::source_location location) {
     // These helper snippets exercise FS/GS thunk semantics in isolation. Keep
     // their final host return outside the guest translator: production guest
     // CALL/RET instructions are tested through published generation dispatch.
@@ -219,9 +221,12 @@ uint8_t* make_dynamic_executable_shadow(uint8_t* source, size_t length) {
     size_t translated_length = 0;
     require(winand::guest::TranslatePublishedGuestCodeToShadow(
         source, shadow, shadow_capacity, translated_source_length,
-        &translated_length) == 0);
+        &translated_length) == 0, location);
     require(translated_length >= translated_source_length &&
             translated_length <= shadow_capacity);
+    // Standalone snippets never publish a guest range. Discard the staged
+    // thunk metadata before the test can recycle this allocation's address.
+    winand_unregister_guest_shadow_range(shadow, translated_length);
     if (return_offset != length) shadow[translated_length++] = 0xc3;
     require(std::equal(original.begin(), original.end(), source));
     DWORD previous = 0;
@@ -409,20 +414,23 @@ void relocates_pc_relative_data_references_for_shadow_code() {
     require(branch_displacement == 1);
 }
 
-void rejects_untranslated_absolute_fs_operations() {
-    // Non-MOV operations are rejected until they use GuestThreadState too.
+void routes_absolute_fs_byte_load_and_compare() {
     constexpr std::array<uint8_t, 10> byte_load{
         0x64, 0x0f, 0xb6, 0x04, 0x25, 0x59, 0x00, 0x00, 0x00, 0xc3};
-    require_rejected([&] {
-        (void)winand::guest::TranslatePublishedGuestCode(byte_load, test_teb_tls_displacement);
-    });
+    const auto translated_byte_load = winand::guest::TranslatePublishedGuestCode(
+        byte_load, test_teb_tls_displacement);
+    require(translated_byte_load.shadow_instructions.size() == 1 &&
+            translated_byte_load.shadow_instructions[0].uses_guest_fs_base &&
+            translated_byte_load.shadow_instructions[0].displacement == 0x59);
 
     // cmp rax, qword ptr fs:[0x58] reads the same slot and only writes flags.
     constexpr std::array<uint8_t, 9> compare{
         0x64, 0x48, 0x3b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00};
-    require_rejected([&] {
-        (void)winand::guest::TranslatePublishedGuestCode(compare, test_teb_tls_displacement);
-    });
+    const auto translated_compare = winand::guest::TranslatePublishedGuestCode(
+        compare, test_teb_tls_displacement);
+    require(translated_compare.shadow_instructions.size() == 1 &&
+            translated_compare.shadow_instructions[0].uses_guest_fs_base &&
+            translated_compare.shadow_instructions[0].displacement == 0x58);
 }
 
 void rejects_unsupported_guest_operations_before_publishing_bytes() {
@@ -435,10 +443,11 @@ void rejects_unsupported_guest_operations_before_publishing_bytes() {
 
     constexpr std::array<uint8_t, 5> cross_range_branch{
         0xe9, 0x10, 0x00, 0x00, 0x00};
-    require_rejected([&] {
-        (void)winand::guest::TranslatePublishedGuestCode(
-            cross_range_branch, test_teb_tls_displacement);
-    });
+    const auto external = winand::guest::TranslatePublishedGuestCode(
+        cross_range_branch, test_teb_tls_displacement);
+    require(external.bytes.size() >= 2 && external.bytes[0] == 0x0f &&
+            external.bytes[1] == 0x0b && external.pc_map.size() == 1 &&
+            !external.pc_map.front().linear);
 
     constexpr std::array<uint8_t, 9> unaligned_fs_slot{
         0x64, 0x48, 0x8b, 0x04, 0x25, 0x51, 0x00, 0x00, 0x00};
@@ -641,7 +650,9 @@ void lowers_supported_guest_gs_operations_to_shadow_thunks() {
     const auto exchanged = winand::guest::TranslatePublishedGuestCode(
         gs_lock_cmpxchg, test_teb_tls_displacement);
     require(exchanged.shadow_instructions.size() == 1 &&
-        exchanged.shadow_instructions[0].operation == 9 &&
+        exchanged.shadow_instructions[0].operation == static_cast<uint8_t>(
+            winand::guest::GuestShadowOperation::lock_cmpxchg_memory) &&
+        exchanged.shadow_instructions[0].access_width == 32 &&
         exchanged.shadow_instructions[0].register_index == 11);
 
     constexpr std::array<uint8_t, 11> gs_lock_cmpxchg_edi{
@@ -649,7 +660,9 @@ void lowers_supported_guest_gs_operations_to_shadow_thunks() {
     const auto exchanged_edi = winand::guest::TranslatePublishedGuestCode(
         gs_lock_cmpxchg_edi, test_teb_tls_displacement);
     require(exchanged_edi.shadow_instructions.size() == 1 &&
-        exchanged_edi.shadow_instructions[0].operation == 9 &&
+        exchanged_edi.shadow_instructions[0].operation == static_cast<uint8_t>(
+            winand::guest::GuestShadowOperation::lock_cmpxchg_memory) &&
+        exchanged_edi.shadow_instructions[0].access_width == 32 &&
         exchanged_edi.shadow_instructions[0].register_index == 7);
 
     constexpr std::array<uint8_t, 13> gs_compare{
@@ -3178,7 +3191,7 @@ int main() {
         guest_segment_base_operations_use_guest_thread_state();
         routes_absolute_fs_moves_through_guest_state();
         relocates_pc_relative_data_references_for_shadow_code();
-        rejects_untranslated_absolute_fs_operations();
+        routes_absolute_fs_byte_load_and_compare();
         rejects_unsupported_guest_operations_before_publishing_bytes();
         lowers_supported_guest_gs_operations_to_shadow_thunks();
         translates_guest_rsp_as_a_gs_store_source();

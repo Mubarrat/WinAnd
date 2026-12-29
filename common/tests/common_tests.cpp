@@ -4,20 +4,91 @@
 #include "json.h"
 #include "jsonc_edit.h"
 #include "package_file.h"
+#include "wfb11.h"
 
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <chrono>
 #include <filesystem>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
 void Require(bool condition, const char* message) {
     if (!condition)
         throw std::runtime_error(message);
+}
+
+void Wfb11EnvelopeValidation() {
+    using namespace winand::wfb;
+    WfbHeaderV11 header{};
+    header.magic = kMagic;
+    header.version = kVersion;
+    header.header_size = sizeof(header);
+    header.wuge_policy_version = 1;
+    header.translator_version = 1;
+    header.aosp_build_sha256[0] = 1;
+    header.bionic_abi_sha256[0] = 2;
+    header.metadata_ro = {0, 4096, kMetadataBase, kSlabAlignment, 0x02, 0};
+    header.guest_source_ro = {kSlabAlignment, 4096, kSourceBase, kSlabAlignment, 0x02, 0};
+    header.wuge_shadow_rx = {2 * kSlabAlignment, 4096, kShadowBase, kSlabAlignment, 0x20, 0};
+    header.initialized_cow = {3 * kSlabAlignment, 4096, kInitializedBase, kSlabAlignment, 0x08, 0};
+    header.host_got_cow = {4 * kSlabAlignment, 4096, kHostTableBase, kSlabAlignment, 0x08, 0};
+    header.image_table_va = kMetadataBase + sizeof(header);
+    header.image_count = 1;
+    std::vector<char> file(5 * kSlabAlignment);
+    const auto seal = [&](WfbHeaderV11 candidate) {
+        std::memcpy(file.data(), &candidate, sizeof(candidate));
+        candidate.bundle_content_sha256 = ComputeWfb11ContentDigest(file);
+        std::memcpy(file.data(), &candidate, sizeof(candidate));
+    };
+    WfbHeaderV11 validated{};
+    std::wstring error;
+    seal(header);
+    Require(ValidateWfb11Envelope(file, validated, error), "valid WFB1 v11 envelope");
+    Require(validated.image_count == 1 && error.empty(), "validated header is returned");
+
+    const auto rejected = [&](std::wstring_view reason) {
+        Require(!ValidateWfb11Envelope(file, validated, error), "invalid WFB1 v11 envelope");
+        Require(validated.magic == 0 && error.find(reason) != std::wstring::npos,
+                "rejected header is cleared and the validation error is specific");
+    };
+    file[kSlabAlignment] ^= 1;
+    rejected(L"digest mismatch");
+    file[kSlabAlignment] ^= 1;
+    auto malformed = header;
+    malformed.guest_source_ro.file_offset = 0;
+    seal(malformed);
+    rejected(L"overlapping");
+    malformed = header;
+    malformed.wuge_shadow_rx.win32_protect = 0x40;
+    seal(malformed);
+    rejected(L"slab");
+    malformed = header;
+    malformed.image_table_va = kMetadataBase + header.metadata_ro.file_size - 8;
+    malformed.image_count = 2;
+    seal(malformed);
+    rejected(L"table descriptor");
+    malformed = header;
+    malformed.phdr_table_va = header.image_table_va;
+    malformed.phdr_count = 1;
+    seal(malformed);
+    rejected(L"Overlapping");
+    malformed = header;
+    malformed.flags = static_cast<std::uint64_t>(WfbFlags::HasPreZygoteVmHeap);
+    seal(malformed);
+    rejected(L"VM or shadow");
+    file[kSlabAlignment - 1] = 1;
+    seal(header);
+    rejected(L"zero-filled");
+    file[kSlabAlignment - 1] = 0;
+    seal(header);
+    file.pop_back();
+    rejected(L"slab");
 }
 
 void JsonAndEncodingRoundTrip() {
@@ -393,6 +464,7 @@ void BionicConfigParsesExposureControls() {
 
 int main() {
     try {
+        Wfb11EnvelopeValidation();
         JsonAndEncodingRoundTrip();
         RejectTruncatedOverlay();
         JsonIndentationControlsWhitespace();

@@ -86,7 +86,11 @@ the bundle is rejected.
 
 ## Fixup kinds
 
-Recorded per image at capture and applied at restore:
+The v10 writer omits same-image guest pointer records when the capture
+address equals the canonical restore address. The payload already contains
+the final values. Existing v10 files with these records remain readable.
+Captures at other addresses retain the adjustment records. Host imports,
+TLS module IDs and dispatcher bindings still require launch-time processing.
 
 | Kind | Meaning |
 | --- | --- |
@@ -153,15 +157,22 @@ construction and process-local initialization are separate costs.
 
 ## Proposed WFB1 v11 framework layout
 
-The v11 target is a staged, directly mapped ELF registry. This is a format
-proposal. The reader, writer, compatible ART image adapter, and performance
-results are pending. Keep the v10 framework reader and the current packaged
-app bundle format during migration. Require v11 staging to produce all
-mandatory sections before publishing a v11 framework file.
+The v11 target is a staged, directly mapped ELF registry. A fixed-layout
+header and offline envelope validator are implemented in
+`common/include/wfb11.h` and `common/src/wfb11.cpp`. Run
+`winand_aot_worker.exe --validate-wfb11 <bundle>` to check the five fixed
+slabs, backing extents, protection declarations, top-level table descriptors,
+feature dependencies, and file digest. The digest covers the full file,
+including the header with the digest field treated as zero. All mapped bytes,
+including zero-filled slab tails, must be explicitly backed by the file.
+This check does not validate individual records or establish source
+provenance, runtime compatibility, or executable admission. Launch and
+staging still use v10. The v11 capture worker, runtime reader, registry,
+ART heap restoration, and performance results are pending.
 
 | Section | Staged content | Use at launch |
 | --- | --- | --- |
-| Header and section directory | WFB1/version, header length, feature bits, arena base and size, stage identity, digest of directory and metadata. Each fixed-width entry has a kind, flags, file offset, byte size, record count, and stride. File and arena offsets are little-endian u64; counts, strides, kinds, and table indexes are u32. | Validate version, required sections, ranges, alignment, limits, and digests before admitting views. |
+| Header and section directory | A 512-byte little-endian WFB1 v11 header at the start of the metadata view. It contains five fixed-address slab descriptors, feature flags, build and ABI digests, a content digest, and pointers and counts for metadata tables. | Validate the envelope, then validate record contents and process compatibility before admitting views. |
 | Mapping runs | File offset, arena offset, length, protection class, and prepared digest for each contiguous run. Distinguish read-only source, copy-on-write data, and immutable executable WUGE shadows. Keep holes reserved and inaccessible. | Reserve the canonical arena and map once per contiguous run with its final protection. |
 | Image and dependency tables | Stable image IDs, guest path offsets, canonical ranges, original ELF digests, dependency/lookup scopes, and constructor order. Use offset/count slices into shared tables. | Use a bundle-owned registry view and small mutable state for references and lifecycle. |
 | Exports and address lookup | Contiguous symbol records, NUL-terminated string table, and per-image name indexes. Record value as guest-relative address or TLS offset, with symbol kind and size. Build a second interval index for address queries. | Resolve exports from mapped metadata, compare full names on hash matches, and preserve the current first-export and function-before-object rules. |
@@ -203,7 +214,10 @@ mandatory sections before publishing a v11 framework file.
   metadata, and entrypoint registration must be established in the process.
   Native ELF constructors can also depend on that process's environment,
   TLS, and resources. A preinitialized snapshot would need a separate,
-  verified rebinding contract for each captured effect.
+  verified rebinding contract for each captured effect. WinAnd's Bionic
+  `fork` and `clone` currently return `ENOSYS`. A fixed-address data view
+  cannot restore process-local kernel objects, native thread state, or
+  ART's live runtime registrations into a fresh Windows process.
 
 ### Rollout and measurement
 

@@ -65,6 +65,7 @@ enum class GuestShadowOperation : uint8_t {
     shift_cl = 50,
     test_imm8 = 51,
     lock_cmpxchg_memory = 52,
+    compare_register_memory = 53,
 };
 
 enum class GuestInstructionKind : uint8_t {
