@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace winand::runtime {
@@ -31,6 +32,36 @@ bool detail::IsOptionalProcessLifecycleFailure(std::wstring_view initializer_nam
     return !initializer_name.empty() &&
            error.find(L"ProcessLifecycleInitializer cannot be initialized lazily") !=
                std::wstring_view::npos;
+}
+
+std::vector<std::unique_ptr<winand::PackageFile>> MapArtBootFiles(
+    const std::filesystem::path& system) {
+    const auto directory = system / L"framework/x86_64";
+    std::vector<std::unique_ptr<winand::PackageFile>> files;
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+    const auto map = [&](const std::filesystem::path& path) {
+        auto file = std::make_unique<winand::PackageFile>(path);
+        const auto bytes = file->bytes();
+        if (bytes.empty())
+            throw std::runtime_error("Empty ART boot artifact: " +
+                winand::encode_text(path.wstring(), winand::Encoding::Utf8));
+        ranges.push_back({const_cast<char*>(bytes.data()), bytes.size()});
+        files.push_back(std::move(file));
+    };
+    for (const auto* name : {L"boot.art", L"boot.oat", L"boot.vdex"})
+        map(directory / name);
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        const auto& path = entry.path();
+        const auto name = path.filename().wstring();
+        const auto extension = path.extension();
+        if (name.starts_with(L"boot-") &&
+            (extension == L".art" || extension == L".oat" || extension == L".vdex") &&
+            entry.is_regular_file())
+            map(path);
+    }
+    // Prefetch is advisory. File views are still valid if Windows declines it.
+    ::PrefetchVirtualMemory(::GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+    return files;
 }
 
 bool PrepareAppDataDirectories(const std::filesystem::path& root, std::wstring& error) {

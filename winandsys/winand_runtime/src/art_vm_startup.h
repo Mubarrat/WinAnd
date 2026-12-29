@@ -9,8 +9,13 @@
 #include <vector>
 #include "app_config.h"
 #include "export.h"
+#include "package_file.h"
 
 namespace winand::runtime {
+
+// Read-only file views warm the boot artifacts before ART creates its image space.
+std::vector<std::unique_ptr<winand::PackageFile>> MapArtBootFiles(
+    const std::filesystem::path& system);
 
 namespace detail {
 bool IsOptionalProcessLifecycleFailure(std::wstring_view initializer_name,

@@ -246,6 +246,12 @@ for that GC mode.
 
 ### Universal dynamic-code execution (WUGE)
 
+The ART bridge prefetches read-only views of the staged x86-64 boot ART,
+OAT, and VDEX files after framework image construction and before ELF
+constructors run.
+ART's image loader still owns boot-image admission and compiled boot-method
+execution remains unverified.
+
 WUGE is estimated at 42% across its 15 architecture invariants. WinAnd assigns
 process-local identities to shared disk/memfd views and ashmem descriptor
 aliases, tracks code-range generations, snapshots code through its publication API, stores

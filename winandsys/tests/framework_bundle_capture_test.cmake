@@ -98,4 +98,18 @@ if(NOT call_log STREQUAL "xx")
     message(FATAL_ERROR "Stale cache validation did not attempt exactly one fresh capture")
 endif()
 
+unset(ENV{WINAND_FAKE_BUNDLE_FAIL})
+set(ENV{WINAND_FAKE_BUNDLE_VERSION} "9")
+execute_process(COMMAND "${CMAKE_COMMAND}" ${capture_args}
+    RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+if("${result}" STREQUAL "0" OR NOT error MATCHES "not a supported WFB1 v10 artifact")
+    message(FATAL_ERROR "An obsolete framework bundle was accepted: ${output}${error}")
+endif()
+file(SHA256 "${bundle}" after_obsolete_hash)
+file(READ "${bundle}.manifest" after_obsolete_manifest)
+if(NOT after_obsolete_hash STREQUAL initial_bundle_hash OR
+   NOT after_obsolete_manifest STREQUAL initial_manifest)
+    message(FATAL_ERROR "Obsolete capture replaced the published bundle or its identity")
+endif()
+
 message(STATUS "Framework capture cache identity and fail-closed behavior passed")

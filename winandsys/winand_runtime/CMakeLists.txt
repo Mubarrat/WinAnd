@@ -291,6 +291,7 @@ target_include_directories(winand_art_vm_session_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/common/include")
 target_link_libraries(winand_art_vm_session_tests PRIVATE libbionic-win winand_common)
 add_test(NAME winand_runtime.art_vm_session COMMAND winand_art_vm_session_tests)
+add_test(NAME winand_runtime.art_boot_files COMMAND winand_art_vm_session_tests --boot-files)
 
 add_executable(winand_runtime_dex_source_tests
     tests/app_dex_file_tests.cpp

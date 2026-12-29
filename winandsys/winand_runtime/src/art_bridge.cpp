@@ -722,6 +722,13 @@ public:
 
     bool FrameworkBundleRestored() const { return bundle_restored_; }
 
+    std::vector<std::unique_ptr<winand::PackageFile>> RestoreFrameworkForStartup() {
+        const std::lock_guard loader_lock(load_mutex_);
+        std::vector<std::unique_ptr<winand::PackageFile>> boot_files;
+        RestoreFrameworkBundle(&boot_files);
+        return boot_files;
+    }
+
     // Shared import resolution used by both pristine loading and bundle
     // restore, with the same precedence in both paths.
     void* ResolveGuestSymbol(std::string_view symbol,
@@ -982,7 +989,8 @@ public:
     // registration order (and therefore frozen module IDs) matches capture
     // exactly instead of depending on lazy load order.
     bool RestoreBundleInOrder(winand::elf::FrameworkBundle& bundle, bool& usable,
-                              std::int64_t& tls_delta, bool& in_progress) {
+                              std::int64_t& tls_delta, bool& in_progress,
+                              std::vector<std::unique_ptr<winand::PackageFile>>* boot_files = nullptr) {
         if (!usable || in_progress) return true;
         const auto restore_started = std::chrono::steady_clock::now();
         in_progress = true;
@@ -1010,6 +1018,10 @@ public:
             prepare_workers = missing_ ? 1
                 : (std::min)({entries.size(), kMaximumElfWorkers,
                     ActiveLogicalProcessorCount()});
+            // Placeholder splits and replacements mutate the same arena.
+            // Resolve paths and validate metadata in parallel, then protect
+            // the split/replace pair from other mapping workers.
+            std::mutex arena_mapping_mutex;
             const auto prepare_one = [&](size_t index) {
                 auto& slot = prepared[index];
                 const auto& entry = entries[index];
@@ -1022,8 +1034,11 @@ public:
                     } else {
                         const auto canonical = bundle.data().canonical_base + entry.canonical_offset;
                         std::wstring map_error;
-                        slot.mapped_image = bundle.MapImage(entry,
-                            reinterpret_cast<void*>(static_cast<std::uintptr_t>(canonical)), map_error);
+                        {
+                            const std::lock_guard map_lock(arena_mapping_mutex);
+                            slot.mapped_image = bundle.MapImage(entry,
+                                reinterpret_cast<void*>(static_cast<std::uintptr_t>(canonical)), map_error);
+                        }
                         slot.ready = slot.mapped_image != nullptr;
                         if (!slot.ready) {
                             slot.failure = map_error.empty()
@@ -1320,6 +1335,21 @@ public:
             L"Constructed bundle images; elapsed " +
             std::to_wstring(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - restore_started).count()) + L" ms");
+        if (ok && boot_files) {
+            try {
+                *boot_files = winand::runtime::MapArtBootFiles(system_);
+                RecordDiagnostic(L"art.boot_image.files.mapped", L"art.boot_image.mapping",
+                    L"information", L"Mapped " + std::to_wstring(boot_files->size()) +
+                    L" staged ART boot artifacts read-only before VM creation.");
+            } catch (const std::exception& failure) {
+                restore_failure = winand::decode_text(failure.what());
+                restore_failure_module = L"framework/x86_64";
+                RecordDiagnostic(L"art.boot_image.files.failed", L"art.boot_image.mapping",
+                    L"error", restore_failure, restore_failure_module);
+                usable = false;
+                ok = false;
+            }
+        }
         if (ok && !suppress_bundle_initializers_) {
             // Initialize in pristine DFS post-order over the bundle's
             // dependency graph (roots in manifest order), matching the
@@ -1381,15 +1411,19 @@ public:
         return ok;
     }
 
+    void RestoreFrameworkBundle(
+        std::vector<std::unique_ptr<winand::PackageFile>>* boot_files = nullptr) {
+        if (bundle_restored_) return;
+        if (!RestoreBundleInOrder(bundle_, bundle_usable_, bundle_tls_delta_,
+                                  bundle_restoring_, boot_files))
+            throw std::runtime_error(
+                "Framework bundle restoration failed; refusing pristine ELF fallback");
+        bundle_restored_ = bundle_usable_;
+    }
+
     bool LoadFromBundle(const std::filesystem::path& path, bool uses_bionic) {
         if (bundle_usable_ && !bundle_restoring_) {
-            if (!bundle_restored_) {
-                if (!RestoreBundleInOrder(bundle_, bundle_usable_, bundle_tls_delta_,
-                                          bundle_restoring_))
-                    throw std::runtime_error(
-                        "Framework bundle restoration failed; refusing pristine ELF fallback");
-                bundle_restored_ = bundle_usable_;
-            }
+            RestoreFrameworkBundle();
             if (images_.contains(path)) return true;
             // Not a framework image: fall through to the app bundle.
         } else if (RestoreFromBundle(bundle_, bundle_usable_, bundle_tls_delta_,
@@ -3036,6 +3070,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t* error, std
             });
             RecordDiagnostic(L"runtime.fast_paths.selected", L"art.vm.startup", L"information",
                 L"fs_mode=guest_state_thunks; syscall_mode=generation_bound_shadow_veh");
+            const auto boot_files = libraries.RestoreFrameworkForStartup();
             libraries.LoadGuestUnwinder();
             SeedBuildProperties(system);
             std::wstring property_error;

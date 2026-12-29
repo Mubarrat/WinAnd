@@ -112,10 +112,15 @@ std::vector<char> RebaseFipsImage(std::span<const char> original, std::span<cons
         if (FipsOverlap(changed[i - 1], changed[i])) throw std::runtime_error("Overlapping BoringCrypto TLS patches");
     if (hmac(projected, ranges) != after)
         throw std::runtime_error("Prepared BoringCrypto integrity hash mismatch");
-    // Undo the projected TLS changes: the loader will validate and apply them.
+    // Undo the projected TLS changes: WUGE executes those replacements from
+    // generation-owned shadows and deliberately leaves the mapped ELF bytes
+    // source-identical. BoringCrypto hashes its mapped text/rodata ranges, not
+    // the translated shadow, so its in-image expected digest must remain the
+    // source digest. `after` is still verified above as the translation-plan
+    // integrity check; it is not the digest visible to the guest self-test.
     for (const auto range : changed)
         std::memcpy(projected.data() + range.offset, executable.data() + range.offset, range.size);
-    std::memcpy(projected.data() + expected.offset, after.data(), after.size());
+    std::memcpy(projected.data() + expected.offset, before.data(), before.size());
     return projected;
 }
 

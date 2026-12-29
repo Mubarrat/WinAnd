@@ -13,11 +13,24 @@ Instead of mapping, relocating, and patching every guest ELF on each launch,
 WinAnd captures each image once — after relocation and prepared
 FS/GS/syscall patching, before any `DT_INIT_ARRAY` initializer runs — into a
 single verifiable bundle file. At launch the bundle is memory-mapped, its
-manifest and per-image payloads are SHA-256 verified, and images are restored
-at deterministic canonical arena bases. Process-local values (host import
+manifest is SHA-256 verified, and images are restored at deterministic
+canonical arena bases. Process-local values (host import
 addresses, GuestThreadState API helper addresses, the fused-syscall dispatcher
 address, and TLS module IDs) are rebound from a recorded fixup table;
 everything else is byte-identical to the captured post-relocation image.
+
+After constructing the restored framework images and before running their
+ELF constructors, the ART bridge maps the primary
+`framework/x86_64/boot.art`, `boot.oat`, and `boot.vdex` and any staged
+`boot-*` ART/OAT/VDEX companions as read-only file views. It requests
+advisory Windows prefetch and retains the views through VM startup. Missing
+or empty primary files fail at the boot-file mapping stage. The views warm
+the backing files for ART's own mappings, whose compatibility and image-space
+admission checks still apply. The framework snapshot predates ELF
+constructors, so process-local initialization still runs at launch.
+Restore workers resolve paths and validate metadata concurrently. They
+serialize the placeholder split and file-view replacement in the shared
+canonical arena.
 
 Two bundles exist:
 
@@ -66,11 +79,10 @@ applied to `DTPMOD` fixup slots, which tolerates the framework image count
 changing across WinAndSys updates (`N` shifts; app IDs remain `N..N+M-1`
 relative to the bundle's recorded sequence).
 
-Each arena is reserved once per process with
-`VirtualAlloc(base, arena_size, MEM_RESERVE, PAGE_NOACCESS)`; individual
-images commit pages at their canonical offsets. If a canonical base is
-unavailable, the affected bundle is rejected and pristine loading takes over
-automatically.
+Each arena is reserved once per process as a Windows placeholder range.
+Individual image payloads replace subranges at their canonical offsets
+with file-backed views. If the required canonical base is unavailable,
+the bundle is rejected.
 
 ## Fixup kinds
 
@@ -119,17 +131,98 @@ are covered by WUGE.
 
 Restoring is eager and ordered, by design:
 
-1. **Prepare (parallel):** resolve each image's staged path, verify its
-   original-file hash, and materialize its payload.
-2. **Construct (serial, manifest order):** allocate at the canonical base,
-   copy segments, register TLS (preserving capture order), apply fixups,
-   set protections, flush instruction cache, register phdr/image metadata
-   (required for CFI owner lookup, exactly as pristine loading does).
-3. **Initialize (DFS post-order):** run initializers in pristine graph
-   order over the bundle's dependency graph.
+1. **Prepare:** open and hash-check the manifest, resolve staged paths,
+   validate source-bound admission records, and map each prepared payload
+   copy-on-write at its canonical address. Eager restore uses the mapped
+   payload directly. It skips segment copying and does not rehash staged
+   ELFs or the payloads on this path. The capture cache separately records
+   and validates the complete bundle digest.
+2. **Construct:** register TLS in capture order, rebuild the dependency
+   levels, and construct one `elf::Image` per entry in dependency order.
+   Each image binds recorded fixups, copies symbol names and builds the
+   function/object/TLS lookup indexes, computes page protection runs, and
+   registers load ranges, phdrs, precompiled unwind programs, syscall PCs,
+   and static WUGE ranges. Bionic copies phdrs into its registry records.
+   The eager path flushes the instruction cache for the constructed extent.
+3. **Initialize (DFS post-order):** map the boot files for ART startup,
+   then run the ELF initializers in pristine dependency order. App capture
+   uses framework construct-only mode.
 
-Any failure marks the bundle unusable and the caller falls back to pristine
-ELF loading; a partially restored image is never published.
+A failed required framework restore rejects the launch. Bundle-backed
+construction and process-local initialization are separate costs.
+
+## Proposed WFB1 v11 framework layout
+
+The v11 target is a staged, directly mapped ELF registry. This is a format
+proposal. The reader, writer, compatible ART image adapter, and performance
+results are pending. Keep the v10 framework reader and the current packaged
+app bundle format during migration. Require v11 staging to produce all
+mandatory sections before publishing a v11 framework file.
+
+| Section | Staged content | Use at launch |
+| --- | --- | --- |
+| Header and section directory | WFB1/version, header length, feature bits, arena base and size, stage identity, digest of directory and metadata. Each fixed-width entry has a kind, flags, file offset, byte size, record count, and stride. File and arena offsets are little-endian u64; counts, strides, kinds, and table indexes are u32. | Validate version, required sections, ranges, alignment, limits, and digests before admitting views. |
+| Mapping runs | File offset, arena offset, length, protection class, and prepared digest for each contiguous run. Distinguish read-only source, copy-on-write data, and immutable executable WUGE shadows. Keep holes reserved and inaccessible. | Reserve the canonical arena and map once per contiguous run with its final protection. |
+| Image and dependency tables | Stable image IDs, guest path offsets, canonical ranges, original ELF digests, dependency/lookup scopes, and constructor order. Use offset/count slices into shared tables. | Use a bundle-owned registry view and small mutable state for references and lifecycle. |
+| Exports and address lookup | Contiguous symbol records, NUL-terminated string table, and per-image name indexes. Record value as guest-relative address or TLS offset, with symbol kind and size. Build a second interval index for address queries. | Resolve exports from mapped metadata, compare full names on hash matches, and preserve the current first-export and function-before-object rules. |
+| Loader and WUGE metadata | Phdr bytes, load intervals, TLS templates, CIE/FDE programs, CFI descriptors, trap/entry indexes, shadow relocation descriptors, and guest-PC maps. | Attach mapped tables under the registry lifetime protocol. Publish a generation only after its live mapping, bindings, and executable shadow have been admitted. |
+| Process binding records | Deduplicated provider/symbol/type/addend records plus destination slices; an ordered set of TLS templates and their stable bundle IDs. | Bind host imports and helper slots, allocate live TLS module IDs, and apply any required mutable-slot fixups before publication. |
+| ART boot files | Indexed, aligned ranges containing the original ART, OAT, and VDEX files and selected splits. Record guest paths, content digests, and compatibility metadata for the pinned ART build. | Keep these ranges file-backed and let ART admit the image through a range-aware adapter. Publish boot code as executable only after WUGE and ART metadata integration. |
+
+### Layout and binding constraints
+
+- Version the metadata separately from the Windows in-memory structs. A
+  `dl_phdr_info` includes live pointers and TLS information. Store phdr bytes
+  and offsets, then make the callback record from the active bundle and calling
+  thread. Pin the bundle for callbacks, unwinding, and accepted WUGE executions.
+- A single file view occupies one contiguous virtual range. Three views are
+  possible only for an arena laid out as three compatible contiguous runs.
+  Current v10 payloads preserve interleaved ELF segment virtual addresses,
+  gaps, and relative displacements. Preserve those relationships in the
+  first writer and use as many allocation-granularity-aligned runs as needed.
+  Treat a changed layout as a separate linker/translator change with explicit
+  proofs for PC-relative references, reachability, and protection boundaries.
+- Canonical local pointers and imports proven to resolve to fixed guest
+  definitions can be baked, including internal RELATIVE and supported
+  RELR relocations. In v10, `kHostFunction` also covers unresolved ELF
+  symbols that may bind to other guest libraries. Classify their winning
+  provider while staging and preserve the current dependency precedence.
+  Keep process-selected providers in the binding list. A fixed-address
+  dispatch slot can serve eligible function calls. Host object addresses,
+  TLS module IDs, and address-sensitive function relocations need their
+  own typed bindings. Keep writes confined to declared mutable ranges.
+- Separate source pages from executable shadows. A staged shadow may carry
+  immutable code and relative metadata. Host helper entry addresses,
+  generation identities, lease state, and registration still belong to
+  the live process. Reject unsupported entries instead of exposing source
+  bytes as executable.
+- The staged `boot.oat` is x86-64 `ET_DYN`. Packing it and `boot.art` only
+  changes storage. The ART loader still needs coherent file identity and
+  offsets across ART/OAT/VDEX, validation for the matching boot class path and
+  collector, and a valid image-space mapping. ART-owned heap state, runtime
+  metadata, and entrypoint registration must be established in the process.
+  Native ELF constructors can also depend on that process's environment,
+  TLS, and resources. A preinitialized snapshot would need a separate,
+  verified rebinding contract for each captured effect.
+
+### Rollout and measurement
+
+First ship mapped export, phdr, unwind, and dependency tables with the
+existing per-image address layout. Then separate and measure pure guest
+relocations, process bindings, and final-protection mapping runs. Gate
+executable shadow slabs on complete admitted coverage for the staged inputs.
+Add the ART boot-file range adapter after verifying it with the pinned stock
+ART build. Preserve source and artifact digests, validate record references
+and non-overlapping runs before making any entry visible, and fail closed on
+incompatible or partial outputs.
+
+Use `WINAND_PROFILE_ELF_PHASES=1` and a packaged DAP launch to compare mapping
+count, copied segment bytes, protection transitions, fixups by kind, symbol
+and phdr allocations, and publication time for the same staged input. Record
+construct, native constructors, `JNI_CreateJavaVM`, and first frame
+separately in Debug and Release. Test fixed-base collisions, wrong digests,
+malformed offsets, exact export-resolution parity, TLS and phdr callbacks,
+and ART image admission before assigning a startup time target.
 
 ## Build-local framework bundle
 

@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <source_location>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 
@@ -354,9 +355,58 @@ void TestBuildArtBootClassPath() {
     std::filesystem::remove_all(root, ignored);
 }
 
+void TestMapArtBootFiles() {
+    const auto root = std::filesystem::temp_directory_path() /
+        (L"winand-art-boot-files-" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    const auto directory = root / L"framework/x86_64";
+    std::filesystem::create_directories(directory);
+    const auto write = [&](const wchar_t* name, std::string_view data) {
+        std::ofstream out(directory / name, std::ios::binary);
+        out << data;
+        Require(static_cast<bool>(out));
+    };
+    const auto require_rejected = [&] {
+        bool rejected = false;
+        try {
+            (void)winand::runtime::MapArtBootFiles(root);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected);
+    };
+    write(L"boot.art", "image");
+    write(L"boot.vdex", "dex");
+    require_rejected();
+    write(L"boot.oat", "");
+    require_rejected();
+    write(L"boot.oat", "code");
+    write(L"boot-framework.oat", "split code");
+    write(L"boot-framework.oat.fsv_meta", "metadata");
+    write(L"other.art", "unrelated");
+    {
+        const auto files = winand::runtime::MapArtBootFiles(root);
+        Require(files.size() == 4);
+        constexpr std::string_view expected[] = {"image", "code", "dex", "split code"};
+        for (size_t index = 0; index < files.size(); ++index) {
+            const auto bytes = files[index]->bytes();
+            Require(std::string_view(bytes.data(), bytes.size()) == expected[index]);
+            MEMORY_BASIC_INFORMATION memory{};
+            Require(::VirtualQuery(bytes.data(), &memory, sizeof(memory)) == sizeof(memory));
+            Require(memory.Type == MEM_MAPPED && memory.Protect == PAGE_READONLY);
+        }
+    }
+    std::filesystem::remove_all(root, ignored);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--boot-files") {
+        TestMapArtBootFiles();
+        return 0;
+    }
     static_assert(std::is_same_v<winand::runtime::JavaVmSession::DestroyFunction,
                                  int (BIONIC_CALL *)(void*)>);
     Require(winand::runtime::detail::IsOptionalProcessLifecycleFailure(

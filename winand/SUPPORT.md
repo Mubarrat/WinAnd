@@ -40,6 +40,11 @@ This install rule does not stage the Android system image or other runtime data.
 
 ## ART and WUGE status
 
+Packaged ART startup requires the staged primary x86-64 boot ART, OAT, and
+VDEX files. WinAnd maps them read-only after framework image construction.
+The views prefetch file data before VM startup. ART still checks boot-image
+compatibility and runs process initialization.
+
 WinAnd stages the unmodified ART runtime from the pinned Android system image.
 The ART source patch files, ART-specific GitHub workflows, and every file in
 `scripts/` have been removed. WinAnd builds and runs on Windows without WSL.

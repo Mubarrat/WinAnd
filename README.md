@@ -119,19 +119,24 @@ is never rebound for guest TLS. `%gs` guest accesses use prepared thunks while
 Windows GS remains the TEB base. Packed TLS plans use WATLS005 and bind the
 API helper at load time.
 AOSP staging validates the pinned image and preparation generation, then
-captures a canonical WFB1 v6 `framework-bundle.bin` with the build's
+captures a canonical WFB1 v10 `framework-bundle.bin` with the build's
 `winand_aot_worker`. The generated cache lives at
 `build/winand/winandsys/bin/android/framework-bundle.bin`; CMake copies it into
 the staged system tree for runtime and app preparation. The generated bundle
 is not stored in or fetched from the source tree. Launch memory-maps and
-restores it instead of re-running relocation or translation, with automatic
-pristine fallback on any source mismatch.
+restores its prepared images with recorded process-local fixups. A source
+mismatch fails framework restoration.
 AOSP libc/libm are provided by `libbionic-win.dll`
 and are not loaded as guest ELF files. See the
 [native translation design](docs/design/1-AOT-Translation.md) for limits and
 integrity details.
 
 ### ART and WUGE
+
+After constructing the framework images from the bundle, startup maps the staged x86-64
+`boot.art`, `boot.oat`, `boot.vdex`, and their available split artifacts
+read-only and asks Windows to prefetch them before ART creates the VM.
+ART still performs image admission and process initialization.
 
 WinAnd uses the pinned, unmodified ART runtime from the Android system image.
 Both ART source patch files and the ART build scripts have been removed; WSL is

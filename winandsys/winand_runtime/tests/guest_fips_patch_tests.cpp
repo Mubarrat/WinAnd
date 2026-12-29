@@ -55,9 +55,10 @@ void TestRebase() {
     const std::vector<Patch> patches{{161, {1}, {4}}};
     const auto rebound = RebaseFipsImage(original, executable, layout, patches, before, after, BoringCryptoHmac);
     Require(rebound[160] == 3 && rebound[161] == 1, "TLS branch must be applied only by the ELF loader");
-    Require(std::memcmp(rebound.data() + 256, after.data(), after.size()) == 0, "Expected hash not updated");
+    Require(std::memcmp(rebound.data() + 256, before.data(), before.size()) == 0,
+        "Mapped-image FIPS digest must remain source-identical while translation is shadow-only");
     auto comparison = executable;
-    std::memcpy(comparison.data() + 256, after.data(), after.size());
+    std::memcpy(comparison.data() + 256, before.data(), before.size());
     Require(rebound == comparison, "Unrelated image bytes were modified");
     Reject([&] { RebaseFipsImage(original, executable, layout, patches, before, before, BoringCryptoHmac); });
     auto damaged = original;
@@ -96,8 +97,8 @@ void TestFusedSyscallSourceAuthority() {
     Require(rebound[syscall_address + 5] == 0x0f &&
             rebound[syscall_address + 6] == 0x05,
             "FIPS rebasing must preserve the original fused syscall bytes");
-    Require(std::memcmp(rebound.data() + 256, after.data(), after.size()) == 0,
-            "FIPS rebasing must select the source-preserving shadow hash");
+    Require(std::memcmp(rebound.data() + 256, before.data(), before.size()) == 0,
+            "FIPS self-test must hash the unchanged mapped ELF, not translated shadow bytes");
 }
 
 void TestRejectMalformedHmacRanges() {
