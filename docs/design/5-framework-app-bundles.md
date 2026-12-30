@@ -355,6 +355,8 @@ to cold loads.
   restore (capture records the in-segment phdr offset when present);
   affected images would fail CFI owner lookup and abort — none of the
   staged framework images have this shape today.
+- Runtime bundle startup is always map-only and skips eager framework/app ELF
+  Image construction. This behavior has no app-config or environment override.
 - Framework capture is a Windows build step and requires the staged image,
   prepared libraries, and a successfully built `winand_aot_worker`. Capture or
   WFB1 v11 validation failure stops the prepared build; there is no source-tree

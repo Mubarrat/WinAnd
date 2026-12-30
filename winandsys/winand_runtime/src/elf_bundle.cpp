@@ -404,6 +404,11 @@ void* FrameworkBundle::MapImage(const BundleImage& image, void* desired_base,
         error = L"Prepared image mapping metadata is invalid.";
         return nullptr;
     }
+    MEMORY_BASIC_INFORMATION existing{};
+    if (::VirtualQuery(desired_base, &existing, sizeof(existing)) == sizeof(existing) &&
+        existing.State == MEM_COMMIT) {
+        return desired_base;
+    }
     const auto map_view = GetMapViewOfFile3();
     if (!map_view) {
         error = L"Windows MapViewOfFile3 placeholder mapping support is unavailable.";

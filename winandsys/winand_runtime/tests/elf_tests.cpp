@@ -1204,6 +1204,10 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
         if (!mapped)
             throw std::runtime_error("Cannot directly map test bundle image: " +
                 winand::encode_text(error, winand::Encoding::Utf8));
+        void* repeated = bundle.MapImage(*entry,
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(base)), error);
+        if (repeated != mapped)
+            throw std::runtime_error("Repeated bundle image map did not reuse the canonical view");
         return std::make_unique<Image>(entry->guest_path, entry->capture,
             entry->original_sha256, base,
             std::move(resolve), std::move(resolve_tls),

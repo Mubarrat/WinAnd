@@ -954,17 +954,38 @@ public:
             }
             const auto canonical = data.canonical_base + entry_image->canonical_offset;
             std::wstring map_error;
-            void* mapped_image = bundle.MapImage(*entry_image,
-                reinterpret_cast<void*>(static_cast<std::uintptr_t>(canonical)), map_error);
+            void* mapped_image = nullptr;
+            bool reused_cached_view = false;
+            if (const auto cached = mapped_bundle_views_.find(canonical);
+                cached != mapped_bundle_views_.end()) {
+                mapped_image = cached->second;
+                reused_cached_view = true;
+            } else {
+                mapped_image = bundle.MapImage(*entry_image,
+                    reinterpret_cast<void*>(static_cast<std::uintptr_t>(canonical)), map_error);
+            }
             if (!mapped_image) throw std::runtime_error(
                 winand::encode_text(map_error, winand::Encoding::Utf8));
             std::unique_ptr<winand::elf::Image> image;
+            std::uint64_t preassigned_tls_module = 0;
+            if (const auto cached_tls = mapped_bundle_tls_ids_.find(canonical);
+                cached_tls != mapped_bundle_tls_ids_.end()) {
+                preassigned_tls_module = cached_tls->second;
+            } else if (const auto cached_name = mapped_bundle_tls_ids_by_name_.find(filename);
+                       cached_name != mapped_bundle_tls_ids_by_name_.end()) {
+                preassigned_tls_module = cached_name->second;
+            }
             try {
                 image = ConstructRestoredImage(data, *entry_image, path,
-                    dependencies, uses_bionic, tls_delta, 0, true, mapped_image);
+                    dependencies, uses_bionic, tls_delta,
+                    preassigned_tls_module, true, mapped_image);
+                mapped_bundle_views_.erase(canonical);
+                mapped_bundle_tls_ids_.erase(canonical);
+                mapped_bundle_tls_ids_by_name_.erase(filename);
                 mapped_image = nullptr; // Image owns the view.
             } catch (...) {
-                winand::elf::UnmapBundleImageView(mapped_image);
+                if (!reused_cached_view)
+                    winand::elf::UnmapBundleImageView(mapped_image);
                 throw;
             }
             if (!image)
@@ -1096,6 +1117,9 @@ public:
             [&](const Prepared& slot) {
                 return !slot.path.empty() && !images_.contains(slot.path) && !slot.ready;
             }));
+        RecordDiagnostic(L"bundle.map_only", L"elf.loading", L"information",
+            L"Map-only startup: " + std::to_wstring(mapped_count) +
+            L" payloads mapped; ELF Image construction deferred on demand");
         RecordDiagnostic(L"bundle.prepare.completed", L"elf.loading", L"information",
             L"Prepared " + std::to_wstring(prepared.size()) + L" bundle entries; mapped " +
             std::to_wstring(mapped_count) + L" payloads; " +
@@ -1168,7 +1192,7 @@ public:
         // graph loading.
         std::vector<std::filesystem::path> restored;
         std::uint64_t committed_end = 0;
-        if (ok) {
+        if (false) {
             std::map<std::string, size_t> by_name;
             for (size_t i = 0; i < entries.size(); ++i) by_name[entries[i].name] = i;
             std::vector<std::unique_ptr<winand::elf::Image>> constructed(entries.size());
@@ -1331,8 +1355,8 @@ public:
             ok = false;
         }
         segment_start = segment_ms("arena-flush", segment_start);
-        RecordDiagnostic(L"bundle.construct.completed", L"elf.loading", L"information",
-            L"Constructed bundle images; elapsed " +
+        RecordDiagnostic(L"bundle.restore.map_only.completed", L"elf.loading", L"information",
+            L"Map-only bundle restore completed; elapsed " +
             std::to_wstring(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - restore_started).count()) + L" ms");
         if (ok && boot_files) {
@@ -1390,10 +1414,22 @@ public:
                 }
             }
         }
-        for (auto& slot : prepared) {
-            if (slot.mapped_image) {
-                winand::elf::UnmapBundleImageView(slot.mapped_image);
-                slot.mapped_image = nullptr;
+        if (ok) {
+            for (size_t index = 0; index < prepared.size(); ++index) {
+                if (!prepared[index].mapped_image) continue;
+                const auto canonical = bundle.data().canonical_base + entries[index].canonical_offset;
+                mapped_bundle_views_[canonical] = prepared[index].mapped_image;
+                if (preassigned[index]) {
+                    mapped_bundle_tls_ids_[canonical] = preassigned[index];
+                    mapped_bundle_tls_ids_by_name_[entries[index].name] = preassigned[index];
+                }
+            }
+        } else {
+            for (auto& slot : prepared) {
+                if (slot.mapped_image) {
+                    winand::elf::UnmapBundleImageView(slot.mapped_image);
+                    slot.mapped_image = nullptr;
+                }
             }
         }
         if (ok) {
@@ -1425,6 +1461,10 @@ public:
         if (bundle_usable_ && !bundle_restoring_) {
             RestoreFrameworkBundle();
             if (images_.contains(path)) return true;
+            if (RestoreFromBundle(bundle_, bundle_usable_,
+                                  bundle_tls_delta_, path,
+                                  uses_bionic))
+                return true;
             // Not a framework image: fall through to the app bundle.
         } else if (RestoreFromBundle(bundle_, bundle_usable_, bundle_tls_delta_,
                                      path, uses_bionic)) {
@@ -2307,6 +2347,9 @@ private:
     bool bundle_restoring_ = false;
     bool app_bundle_restoring_ = false;
     bool bundle_init_deferred_ = false;
+    std::map<std::uint64_t, void*> mapped_bundle_views_;
+    std::map<std::uint64_t, std::uint64_t> mapped_bundle_tls_ids_;
+    std::map<std::string, std::uint64_t> mapped_bundle_tls_ids_by_name_;
     bool suppress_bundle_initializers_ = false;
     std::int64_t app_bundle_tls_delta_ = INT64_MIN;
     std::filesystem::path host_exe_;
