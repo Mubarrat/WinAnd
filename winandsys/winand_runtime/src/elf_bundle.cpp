@@ -252,18 +252,20 @@ bool WriteFrameworkBundle(const BundleData& bundle,
             manifest.U32(static_cast<std::uint32_t>(image.capture.unwind_programs.size()));
             std::uint64_t unwind_bytes = 0;
             for (const auto& program : image.capture.unwind_programs) {
+                const auto cie = program.CieBytes();
+                const auto fde = program.FdeBytes();
                 if (!program.code_alignment ||
                     program.function_begin >= program.function_end ||
                     program.function_end > image.capture.allocation_size ||
-                    program.cie_instructions.size() > 1024 * 1024 ||
-                    program.fde_instructions.size() > 1024 * 1024 ||
+                    cie.size() > 1024 * 1024 ||
+                    fde.size() > 1024 * 1024 ||
                     unwind_bytes > 64 * 1024 * 1024 -
-                        program.cie_instructions.size() ||
-                    unwind_bytes + program.cie_instructions.size() >
-                        64 * 1024 * 1024 - program.fde_instructions.size())
+                        cie.size() ||
+                    unwind_bytes + cie.size() >
+                        64 * 1024 * 1024 - fde.size())
                     throw std::runtime_error("Invalid precompiled unwind program");
-                unwind_bytes += program.cie_instructions.size() +
-                    program.fde_instructions.size();
+                unwind_bytes += cie.size() +
+                    fde.size();
                 manifest.U64(program.function_begin);
                 manifest.U64(program.function_end);
                 manifest.U64(program.code_alignment);
@@ -276,12 +278,12 @@ bool WriteFrameworkBundle(const BundleData& bundle,
                     (program.has_signal_frame ? 8u : 0u) |
                     (program.has_legacy_eh_augmentation ? 16u : 0u);
                 manifest.U32(flags);
-                manifest.U32(static_cast<std::uint32_t>(program.cie_instructions.size()));
-                if (!program.cie_instructions.empty())
-                    manifest.Raw(program.cie_instructions.data(), program.cie_instructions.size());
-                manifest.U32(static_cast<std::uint32_t>(program.fde_instructions.size()));
-                if (!program.fde_instructions.empty())
-                    manifest.Raw(program.fde_instructions.data(), program.fde_instructions.size());
+                manifest.U32(static_cast<std::uint32_t>(cie.size()));
+                if (!cie.empty())
+                    manifest.Raw(cie.data(), cie.size());
+                manifest.U32(static_cast<std::uint32_t>(fde.size()));
+                if (!fde.empty())
+                    manifest.Raw(fde.data(), fde.size());
             }
             const bool canonical = image.canonical_offset <= UINT64_MAX - bundle.canonical_base &&
                 image.capture.capture_base == bundle.canonical_base + image.canonical_offset;
@@ -426,21 +428,30 @@ void* FrameworkBundle::MapImage(const BundleImage& image, void* desired_base,
     return mapped;
 }
 
+struct FrameworkBundle::Backing {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    const unsigned char* view = nullptr;
+
+    ~Backing() {
+        if (view) UnmapViewOfFile(view);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    }
+};
+
+FrameworkBundle::FrameworkBundle() = default;
+
 FrameworkBundle::~FrameworkBundle() { Close(); }
 
 void FrameworkBundle::Close() noexcept {
-    if (map_base_) UnmapViewOfFile(map_base_);
     if (copy_mapping_) CloseHandle(copy_mapping_);
     if (mapping_) CloseHandle(mapping_);
-    if (file_) CloseHandle(file_);
-    map_base_ = nullptr;
     view_ = nullptr;
     mapping_ = nullptr;
     copy_mapping_ = nullptr;
-    file_ = nullptr;
     view_size_ = 0;
     view_file_offset_ = 0;
     data_ = {};
+    backing_.reset();
 }
 
 const BundleImage* FrameworkBundle::Find(std::string_view name) const noexcept {
@@ -465,17 +476,19 @@ bool FrameworkBundle::OpenRange(const std::filesystem::path& path,
     Close();
     // The copy-on-write section is executable, so Windows requires both
     // GENERIC_READ and GENERIC_EXECUTE on the backing file handle.
-    file_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_EXECUTE,
+    backing_ = std::make_shared<Backing>();
+    backing_->file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_EXECUTE,
                         FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                         FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (!file_ || file_ == INVALID_HANDLE_VALUE) {
-        file_ = nullptr;
+    if (backing_->file == INVALID_HANDLE_VALUE) {
+        const auto open_error = GetLastError();
+        backing_.reset();
         error = L"Cannot open framework bundle (Windows error " +
-            std::to_wstring(GetLastError()) + L").";
+            std::to_wstring(open_error) + L").";
         return false;
     }
     LARGE_INTEGER file_size{};
-    if (!GetFileSizeEx(file_, &file_size) || file_size.QuadPart < 0) {
+    if (!GetFileSizeEx(backing_->file, &file_size) || file_size.QuadPart < 0) {
         error = L"Cannot size framework bundle.";
         Close();
         return false;
@@ -504,7 +517,7 @@ bool FrameworkBundle::OpenRange(const std::filesystem::path& path,
     const std::uint64_t aligned = offset & ~(granularity - 1);
     const std::uint64_t delta = offset - aligned;
     view_size_ = static_cast<size_t>(size);
-    mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    mapping_ = CreateFileMappingW(backing_->file, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!mapping_) {
         error = L"Cannot create framework bundle mappings (Windows error " +
             std::to_wstring(GetLastError()) + L").";
@@ -513,20 +526,20 @@ bool FrameworkBundle::OpenRange(const std::filesystem::path& path,
     }
     const DWORD offset_low = static_cast<DWORD>(aligned & 0xffffffffULL);
     const DWORD offset_high = static_cast<DWORD>(aligned >> 32);
-    map_base_ = static_cast<const unsigned char*>(
+    backing_->view = static_cast<const unsigned char*>(
         MapViewOfFile(mapping_, FILE_MAP_READ, offset_high, offset_low,
                       view_size_ + static_cast<size_t>(delta)));
-    if (!map_base_) {
+    if (!backing_->view) {
         error = L"Cannot view framework bundle (Windows error " +
             std::to_wstring(GetLastError()) + L").";
         Close();
         return false;
     }
-    view_ = map_base_ + delta;
+    view_ = backing_->view + delta;
     view_file_offset_ = offset;
     if (!ParseView(error)) return false;
 
-    copy_mapping_ = CreateFileMappingW(file_, nullptr, PAGE_EXECUTE_WRITECOPY, 0, 0, nullptr);
+    copy_mapping_ = CreateFileMappingW(backing_->file, nullptr, PAGE_EXECUTE_WRITECOPY, 0, 0, nullptr);
     if (!copy_mapping_) {
         error = L"Cannot create framework bundle copy-on-write mapping (Windows error " +
             std::to_wstring(GetLastError()) + L").";
@@ -627,6 +640,7 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
                 throw std::runtime_error("Invalid precompiled unwind program count");
             std::uint64_t total_unwind_bytes = 0;
             image.capture.unwind_programs.reserve(unwind_count);
+            if (unwind_count) image.capture.unwind_mapping_owner = backing_;
             for (std::uint32_t unwind_index = 0; unwind_index < unwind_count; ++unwind_index) {
                 detail::EhFrameCfiProgram program;
                 program.function_begin = m.U64();
@@ -649,9 +663,8 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
                     total_unwind_bytes > 64 * 1024 * 1024 - cie_size)
                     throw std::runtime_error("Invalid precompiled CIE instruction size");
                 m.Need(cie_size);
-                program.cie_instructions.assign(
-                    reinterpret_cast<const char*>(m.base + m.pos),
-                    reinterpret_cast<const char*>(m.base + m.pos + cie_size));
+                program.mapped_cie = {
+                    reinterpret_cast<const char*>(m.base + m.pos), cie_size};
                 m.pos += cie_size;
                 total_unwind_bytes += cie_size;
                 const auto fde_size = m.U32();
@@ -659,9 +672,8 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
                     total_unwind_bytes > 64 * 1024 * 1024 - fde_size)
                     throw std::runtime_error("Invalid precompiled FDE instruction size");
                 m.Need(fde_size);
-                program.fde_instructions.assign(
-                    reinterpret_cast<const char*>(m.base + m.pos),
-                    reinterpret_cast<const char*>(m.base + m.pos + fde_size));
+                program.mapped_fde = {
+                    reinterpret_cast<const char*>(m.base + m.pos), fde_size};
                 m.pos += fde_size;
                 total_unwind_bytes += fde_size;
                 image.capture.unwind_programs.push_back(std::move(program));

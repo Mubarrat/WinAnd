@@ -8,6 +8,7 @@
 #include <optional>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -159,6 +160,7 @@ public:
         // Parsed .eh_frame programs are part of the offline-prepared artifact.
         // Runtime restore must not walk and decode every FDE again.
         std::vector<detail::EhFrameCfiProgram> unwind_programs;
+        std::shared_ptr<const void> unwind_mapping_owner;
         std::vector<SnapshotFixup> fixups;
         std::vector<std::uint64_t> trap_sites;  // guest offsets to register as VEH traps
         // Shadow-PC map: (guest site offset, thunk guest offset, thunk size)

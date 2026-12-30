@@ -2612,7 +2612,6 @@ public:
             };
             const auto* tls = find(".winand-tls.bin");
             const auto* syscall = find(".winand-syscalls.bin");
-            const auto* translated = find(".winand-syscalls.elf");
             if (!tls || !syscall)
                 throw std::runtime_error("Missing embedded native plans. Rebuild the APK package.");
             if (syscall) {
@@ -2628,13 +2627,10 @@ public:
             }
             if (directory.empty()) CreateDirectory();
             const auto path = directory / filename;
+            // ART's class loader still probes a real library path. The ELF
+            // loader only restores this image from WINANDAB, so keep its
+            // prepared plans and translated payload in the package.
             Write(path, record.bytes);
-            Write(path.wstring() + L".winand-tls.bin", *tls);
-            if (syscall) {
-                Write(path.wstring() + L".winand-syscalls.bin", *syscall);
-                if (translated)
-                    Write(path.wstring() + L".winand-syscalls.elf", *translated);
-            }
             paths.push_back(path);
         }
     }

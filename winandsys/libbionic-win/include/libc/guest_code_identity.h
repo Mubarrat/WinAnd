@@ -4,6 +4,10 @@
 #include <stdint.h>
 #include "export.h"
 
+#ifdef __cplusplus
+#include <memory>
+#endif
+
 typedef struct winand_guest_code_identity {
     uint64_t object_id;
     uint64_t backing_offset;
@@ -176,6 +180,11 @@ BIONIC_API void winand_guest_jit_cleanup_thread(void);
 }
 
 namespace bionic {
+// Copy descriptors and retain the mapping owner with the registered image.
+BIONIC_API int register_mapped_image_unwind_programs(const void* image_base,
+    const winand_guest_unwind_program* programs, size_t count,
+    const std::shared_ptr<const void>& mapping_owner);
+
 // Attach a dynamically resolved native function to the active static ELF
 // caller. Native callers and non-function symbols need no registration.
 int register_guest_dynamic_import(const void* address) noexcept;

@@ -886,6 +886,12 @@ Static ELF function registrations and executable source ranges are indexed by gu
 
 ### Framework restore registration scaling
 
+WFB1 framework and app restore keep precompiled CIE/FDE instruction bytes
+file-backed in the verified metadata view. Live image registration installs
+range descriptors and holds the view until unregister; ordinary ELF loading
+still owns copies of its parsed CIE/FDE programs. Translating a shadow still
+has to rewrite its CFI where supported.
+
 Static ELF function/FDE ranges are registered in one batch per image rather than through one image-registry and mapping-registry transaction per function. The batch path stages immutable source snapshots, validates executable bounds and overlaps, and commits the per-image function index and global entry index only after source-range registration succeeds. Function lookup entries are published only after source-range registration succeeds, so a failed source transaction never exposes a partially registered batch. The single-function API delegates to the batch API, preserving existing callers.
 
 Initializer-fault diagnostics now preserve the exception `CONTEXT`, access kind/address, and up to 16 bytes at the faulting shadow PC. The loader reports the guest/source generation mapping alongside the register state, so an illegal instruction or access violation can be investigated without first reproducing the fault under a debugger. This is diagnostic evidence only; it does not change exception handling or claim to repair the current `libc++.so` initializer fault.

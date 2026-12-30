@@ -539,7 +539,8 @@ void AppendAndroidRela(Bytes bytes, std::vector<Relocation>& entries) {
 }
 
 int RegisterUnwindPrograms(const void* image_base,
-        std::span<const detail::EhFrameCfiProgram> source_programs) {
+        std::span<const detail::EhFrameCfiProgram> source_programs,
+        const std::shared_ptr<const void>& mapping_owner = {}) {
     try {
     std::vector<winand_guest_unwind_program> programs;
     programs.reserve(source_programs.size());
@@ -548,20 +549,23 @@ int RegisterUnwindPrograms(const void* image_base,
         if (source.function_begin > UINTPTR_MAX - base ||
             source.function_end > UINTPTR_MAX - base)
             return -1;
+        const auto cie = source.CieBytes();
+        const auto fde = source.FdeBytes();
         programs.push_back({
             base + static_cast<std::uintptr_t>(source.function_begin),
             base + static_cast<std::uintptr_t>(source.function_end),
             source.code_alignment, source.data_alignment, source.return_register,
-            source.cie_instructions.data(), source.cie_instructions.size(),
-            source.fde_instructions.data(), source.fde_instructions.size(),
+            cie.data(), cie.size(), fde.data(), fde.size(),
             static_cast<std::uint8_t>(source.has_personality_augmentation),
             static_cast<std::uint8_t>(source.has_lsda_encoding),
             static_cast<std::uint8_t>(source.has_fde_augmentation),
             static_cast<std::uint8_t>(source.has_signal_frame),
             static_cast<std::uint8_t>(source.has_legacy_eh_augmentation)});
     }
-    return winand_register_image_unwind_programs(image_base, programs.data(),
-        programs.size());
+    return mapping_owner
+        ? bionic::register_mapped_image_unwind_programs(
+              image_base, programs.data(), programs.size(), mapping_owner)
+        : winand_register_image_unwind_programs(image_base, programs.data(), programs.size());
     } catch (...) {
         return -1;
     }
@@ -1774,7 +1778,8 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
             const auto& unwind_programs = snapshot.unwind_programs;
             unwind_fde_count = unwind_programs.size();
             const auto unwind_register_started = std::chrono::steady_clock::now();
-            if (RegisterUnwindPrograms(memory_, unwind_programs) != 0) {
+            if (RegisterUnwindPrograms(memory_, unwind_programs,
+                    snapshot.unwind_mapping_owner) != 0) {
                 std::fprintf(stderr,
                     "[WinAnd ELF] restored static unwind metadata was unavailable for %s\n",
                     path_.c_str());

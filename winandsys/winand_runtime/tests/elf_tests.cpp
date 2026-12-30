@@ -1113,19 +1113,29 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
             throw std::runtime_error("WFB1 v11 full-image payload did not round-trip");
     }
     const auto* bundled_main = bundle.Find("elf_fixture.so");
-    if (!bundled_main || bundled_main->capture.unwind_programs.size() !=
+    if (!bundled_main || main_capture.unwind_programs.empty() ||
+        bundled_main->capture.unwind_programs.size() !=
             main_capture.unwind_programs.size())
         throw std::runtime_error("WFB1 v11 did not round-trip precompiled unwind programs");
     for (size_t index = 0; index < main_capture.unwind_programs.size(); ++index) {
         const auto& expected = main_capture.unwind_programs[index];
         const auto& actual = bundled_main->capture.unwind_programs[index];
+        const auto check_mapping = [](std::span<const char> bytes) {
+            if (bytes.empty()) return;
+            MEMORY_BASIC_INFORMATION info{};
+            if (!::VirtualQuery(bytes.data(), &info, sizeof(info)) ||
+                info.Type != MEM_MAPPED || info.Protect != PAGE_READONLY)
+                throw std::runtime_error("WFB1 v11 unwind bytes were copied out of the read-only file view");
+        };
+        check_mapping(actual.CieBytes());
+        check_mapping(actual.FdeBytes());
         if (actual.function_begin != expected.function_begin ||
             actual.function_end != expected.function_end ||
             actual.code_alignment != expected.code_alignment ||
             actual.data_alignment != expected.data_alignment ||
             actual.return_register != expected.return_register ||
-            actual.cie_instructions != expected.cie_instructions ||
-            actual.fde_instructions != expected.fde_instructions ||
+            !std::ranges::equal(actual.CieBytes(), expected.CieBytes()) ||
+            !std::ranges::equal(actual.FdeBytes(), expected.FdeBytes()) ||
             actual.has_personality_augmentation != expected.has_personality_augmentation ||
             actual.has_lsda_encoding != expected.has_lsda_encoding ||
             actual.has_fde_augmentation != expected.has_fde_augmentation ||
@@ -1233,6 +1243,21 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
     };
     verify_bytes(*restored_dependency, dependency_capture);
     verify_bytes(*restored_main, main_capture);
+    const auto dependency_payload = bundle.data().images.front().payload_offset;
+    // The live unwind registry must keep borrowing valid bytes even after
+    // its originating bundle object closes its mapping handles.
+    bundle.Close();
+    const auto& unwind = main_capture.unwind_programs.front();
+    const auto* unwind_pc = reinterpret_cast<const void*>(restore_base + slot +
+        unwind.function_begin);
+    winand_guest_unwind_program_info unwind_info{};
+    std::vector<char> cie(unwind.CieBytes().size());
+    std::vector<char> fde(unwind.FdeBytes().size());
+    if (winand_guest_jit_copy_static_unwind_program(unwind_pc, &unwind_info,
+            cie.data(), cie.size(), fde.data(), fde.size()) != 1 ||
+        !std::ranges::equal(cie, unwind.CieBytes()) ||
+        !std::ranges::equal(fde, unwind.FdeBytes()))
+        throw std::runtime_error("Restored WFB1 v11 unwind bytes did not survive closing its bundle");
     restored_dependency->Initialize();
     restored_main->Initialize();
 
@@ -1260,8 +1285,6 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
     // Corruption: a flipped payload byte must fail materialization; a
     // flipped manifest byte must fail Open.
     {
-        const auto dependency_payload = bundle.data().images.front().payload_offset;
-        bundle.Close();
         std::vector<char> corrupted;
         {
             const winand::PackageFile source(bundle_path);

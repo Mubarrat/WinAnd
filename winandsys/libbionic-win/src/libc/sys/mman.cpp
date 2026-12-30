@@ -320,6 +320,8 @@ struct StaticUnwindProgram {
     int64_t data_alignment = 0;
     uint64_t return_register = 0;
     std::shared_ptr<const std::vector<char>> cie_instructions;
+    std::span<const char> cie_bytes;
+    std::span<const char> mapped_fde;
     size_t fde_instruction_offset = 0;
     size_t fde_instruction_size = 0;
     bool has_personality_augmentation = false;
@@ -340,6 +342,7 @@ struct StaticGuestImage {
     // image. A per-FDE std::vector caused thousands of small heap allocations
     // while restoring large Android libraries (libart, ICU, HarfBuzz, etc.).
     std::shared_ptr<const std::vector<char>> unwind_fde_storage;
+    std::shared_ptr<const void> unwind_mapping_owner;
 };
 
 struct StaticGuestCodeRangeRef {
@@ -1854,9 +1857,10 @@ void winand_unregister_image(const void* base) {
     loaded_images.erase(image);
 }
 
-extern "C" BIONIC_API int winand_register_image_unwind_programs(
-        const void* image_base, const winand_guest_unwind_program* programs,
-        size_t count) {
+static int register_image_unwind_programs(const void* image_base,
+        const winand_guest_unwind_program* programs, size_t count,
+        const std::shared_ptr<const void>& mapping_owner) {
+    const bool mapped = static_cast<bool>(mapping_owner);
     if (!image_base || (count && !programs) || count > 65536)
         return -1;
     try {
@@ -1869,15 +1873,17 @@ extern "C" BIONIC_API int winand_register_image_unwind_programs(
         // function record.
         std::unordered_map<std::uint64_t,
             std::vector<std::shared_ptr<const std::vector<char>>>> cie_cache;
-        cie_cache.reserve((std::min)(count, size_t{64}));
         std::vector<char> fde_storage;
-        size_t total_fde_bytes = 0;
-        for (size_t index = 0; index < count; ++index) {
-            const auto size = programs[index].fde_instruction_size;
-            if (size > 64 * 1024 * 1024 - total_fde_bytes) return -1;
-            total_fde_bytes += size;
+        if (!mapped) {
+            cie_cache.reserve((std::min)(count, size_t{64}));
+            size_t total_fde_bytes = 0;
+            for (size_t index = 0; index < count; ++index) {
+                const auto size = programs[index].fde_instruction_size;
+                if (size > 64 * 1024 * 1024 - total_fde_bytes) return -1;
+                total_fde_bytes += size;
+            }
+            fde_storage.reserve(total_fde_bytes);
         }
-        fde_storage.reserve(total_fde_bytes);
 
         for (size_t index = 0; index < count; ++index) {
             const auto& source = programs[index];
@@ -1902,7 +1908,12 @@ extern "C" BIONIC_API int winand_register_image_unwind_programs(
             program.code_alignment = source.code_alignment;
             program.data_alignment = source.data_alignment;
             program.return_register = source.return_register;
-            if (source.cie_instruction_size) {
+            if (mapped) {
+                program.cie_bytes = {static_cast<const char*>(source.cie_instructions),
+                    source.cie_instruction_size};
+                program.mapped_fde = {static_cast<const char*>(source.fde_instructions),
+                    source.fde_instruction_size};
+            } else if (source.cie_instruction_size) {
                 const auto* const cie_bytes = static_cast<const char*>(source.cie_instructions);
                 std::uint64_t hash = 1469598103934665603ull;
                 for (size_t byte = 0; byte < source.cie_instruction_size; ++byte) {
@@ -1926,10 +1937,11 @@ extern "C" BIONIC_API int winand_register_image_unwind_programs(
                     program.cie_instructions = cie;
                     candidates.push_back(std::move(cie));
                 }
+                program.cie_bytes = *program.cie_instructions;
             }
             program.fde_instruction_offset = fde_storage.size();
             program.fde_instruction_size = source.fde_instruction_size;
-            if (source.fde_instruction_size) {
+            if (!mapped && source.fde_instruction_size) {
                 const auto* const fde_bytes =
                     static_cast<const char*>(source.fde_instructions);
                 fde_storage.insert(fde_storage.end(), fde_bytes,
@@ -1969,14 +1981,27 @@ extern "C" BIONIC_API int winand_register_image_unwind_programs(
         // Publish the immutable backing store and its offset-based index as
         // one transaction under mapping_mutex. Readers never observe a table
         // whose FDE storage has not been installed.
-        auto immutable_fde_storage =
+        image->second.unwind_fde_storage = mapped ? nullptr :
             std::make_shared<const std::vector<char>>(std::move(fde_storage));
-        image->second.unwind_fde_storage = std::move(immutable_fde_storage);
         image->second.unwind_programs = std::move(staged);
+        image->second.unwind_mapping_owner = mapping_owner;
         return 0;
     } catch (...) {
         return -1;
     }
+}
+
+extern "C" BIONIC_API int winand_register_image_unwind_programs(
+        const void* image_base, const winand_guest_unwind_program* programs,
+        size_t count) {
+    return register_image_unwind_programs(image_base, programs, count, {});
+}
+
+BIONIC_API int bionic::register_mapped_image_unwind_programs(
+        const void* image_base, const winand_guest_unwind_program* programs,
+        size_t count, const std::shared_ptr<const void>& mapping_owner) {
+    if (!mapping_owner) return -1;
+    return register_image_unwind_programs(image_base, programs, count, mapping_owner);
 }
 
 extern "C" BIONIC_API int winand_guest_jit_copy_static_unwind_program(
@@ -2003,8 +2028,7 @@ extern "C" BIONIC_API int winand_guest_jit_copy_static_unwind_program(
         info->code_alignment = program.code_alignment;
         info->data_alignment = program.data_alignment;
         info->return_register = program.return_register;
-        info->cie_instruction_size = program.cie_instructions
-            ? program.cie_instructions->size() : 0;
+        info->cie_instruction_size = program.cie_bytes.size();
         info->fde_instruction_size = program.fde_instruction_size;
         info->has_personality_augmentation = program.has_personality_augmentation;
         info->has_lsda_encoding = program.has_lsda_encoding;
@@ -2012,19 +2036,20 @@ extern "C" BIONIC_API int winand_guest_jit_copy_static_unwind_program(
         info->has_signal_frame = program.has_signal_frame;
         info->has_legacy_eh_augmentation = program.has_legacy_eh_augmentation;
         if (!cie_buffer && !fde_buffer && !cie_capacity && !fde_capacity) return 1;
-        const size_t cie_size = program.cie_instructions
-            ? program.cie_instructions->size() : 0;
+        const size_t cie_size = program.cie_bytes.size();
         if (cie_capacity < cie_size ||
             fde_capacity < program.fde_instruction_size) return -1;
-        if (program.fde_instruction_size &&
+        if (program.mapped_fde.empty() && program.fde_instruction_size &&
             (!image.unwind_fde_storage ||
              program.fde_instruction_offset > image.unwind_fde_storage->size() ||
              program.fde_instruction_size > image.unwind_fde_storage->size() -
                  program.fde_instruction_offset))
             return -1;
         if (cie_size)
-            std::memcpy(cie_buffer, program.cie_instructions->data(), cie_size);
-        if (program.fde_instruction_size)
+            std::memcpy(cie_buffer, program.cie_bytes.data(), cie_size);
+        if (!program.mapped_fde.empty())
+            std::memcpy(fde_buffer, program.mapped_fde.data(), program.mapped_fde.size());
+        else if (program.fde_instruction_size)
             std::memcpy(fde_buffer,
                 image.unwind_fde_storage->data() + program.fde_instruction_offset,
                 program.fde_instruction_size);

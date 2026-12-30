@@ -543,7 +543,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
         add_custom_command(OUTPUT "${elf_fixture}"
             COMMAND "${WINAND_ELF_TEST_CLANG}" --target=x86_64-linux-gnu
                 "--ld-path=${WINAND_ELF_TEST_LLD}" -ffreestanding -fno-stack-protector
-                -fPIC -fvisibility=hidden -nostdlib -shared "-Wl,--hash-style=gnu,-z,separate-code,--pack-dyn-relocs=android"
+                -fasynchronous-unwind-tables -fPIC -fvisibility=hidden -nostdlib -shared
+                "-Wl,--hash-style=gnu,--eh-frame-hdr,-z,separate-code,--pack-dyn-relocs=android"
                 -o "${elf_fixture}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/elf_fixture.c" "${elf_dependency}"
             DEPENDS tests/elf_fixture.c "${elf_dependency}" VERBATIM)
         add_custom_target(winand_elf_fixture DEPENDS "${elf_fixture}")

@@ -27,6 +27,18 @@ struct EhFrameCfiProgram final {
 	bool has_fde_augmentation = false;
 	bool has_signal_frame = false;
 	bool has_legacy_eh_augmentation = false;
+
+	// Bundle readers borrow these streams from the sealed metadata view;
+	// ELF parsers and shadow rewriters continue to own editable streams.
+	std::span<const char> mapped_cie;
+	std::span<const char> mapped_fde;
+
+	std::span<const char> CieBytes() const noexcept {
+		return mapped_cie.empty() ? std::span<const char>(cie_instructions) : mapped_cie;
+	}
+	std::span<const char> FdeBytes() const noexcept {
+		return mapped_fde.empty() ? std::span<const char>(fde_instructions) : mapped_fde;
+	}
 };
 
 struct EhFrameCfiOperation final {
@@ -537,13 +549,14 @@ inline std::optional<std::vector<char>> BuildShadowEhFrame(
 			static_cast<std::size_t>(program.function_end - program.function_begin),
 			mapped_function_end) || mapped_function_end != shadow_size)
 		return std::nullopt;
-	const auto rewritten = RewriteEhFrameCfiForShadow(program.fde_instructions,
+	const auto rewritten = RewriteEhFrameCfiForShadow(program.FdeBytes(),
 		program.function_begin, program.function_end, program.code_alignment,
 		mappings, shadow_base);
 	if (!rewritten) return std::nullopt;
 
 	std::vector<char> cie;
-	cie.reserve(program.cie_instructions.size() + 32);
+	const auto cie_bytes = program.CieBytes();
+	cie.reserve(cie_bytes.size() + 32);
 	cie.push_back('\3'); // CIE version 3: ULEB128 return-register encoding.
 	cie.insert(cie.end(), {'z', 'R', '\0'});
 	AppendUleb(cie, program.code_alignment);
@@ -551,8 +564,7 @@ inline std::optional<std::vector<char>> BuildShadowEhFrame(
 	AppendUleb(cie, program.return_register);
 	AppendUleb(cie, 1); // augmentation data length
 	cie.push_back('\0'); // DW_EH_PE_absptr
-	cie.insert(cie.end(), program.cie_instructions.begin(),
-		program.cie_instructions.end());
+	cie.insert(cie.end(), cie_bytes.begin(), cie_bytes.end());
 	if (cie.size() > UINT32_MAX - 4) return std::nullopt;
 
 	std::vector<char> result;

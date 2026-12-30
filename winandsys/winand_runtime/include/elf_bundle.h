@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -66,7 +67,7 @@ void UnmapBundleImageView(void* view) noexcept;
 // stay valid until Close.
 class FrameworkBundle {
 public:
-    FrameworkBundle() = default;
+    FrameworkBundle();
     ~FrameworkBundle();
     FrameworkBundle(const FrameworkBundle&) = delete;
     FrameworkBundle& operator=(const FrameworkBundle&) = delete;
@@ -93,10 +94,10 @@ public:
 
 private:
     bool ParseView(std::wstring& error);
-    void* file_ = nullptr;
+    struct Backing;
+    std::shared_ptr<Backing> backing_;
     void* mapping_ = nullptr;       // read-only metadata view
     void* copy_mapping_ = nullptr;  // copy-on-write executable image views
-    const unsigned char* map_base_ = nullptr;  // exact pointer to pass UnmapViewOfFile
     const unsigned char* view_ = nullptr;
     std::size_t view_size_ = 0;
     std::uint64_t view_file_offset_ = 0;

@@ -155,10 +155,12 @@ construction and process-local initialization are separate costs.
 
 With ELF phase profiling enabled, `precompiled-FDEs` counts CIE/FDE
 programs decoded at capture, not during launch. `unwind-bind` measures
-installing those programs in the live image registry, including repacking
-their instruction bytes. A mapped unwind table could remove that
-repacking, but its lifetime would still need to be registered with the
-live image and its executable shadow generation.
+installing those programs in the live image registry. Framework and
+embedded app snapshots borrow CIE/FDE instruction streams directly from the
+verified read-only metadata view rather than copying or interning them
+during restore. A live image retains that view until registry teardown.
+Registration still validates unwind ranges and binds descriptors to the
+live image; the WFB1 wire format is unchanged.
 
 The initializer timing includes both WUGE's first-entry shadow preparation
 and the constructor's execution. AOT can remove the former only for
@@ -301,6 +303,12 @@ exposed through:
   by the `winand_package_tools` target. The staged system root is found via
   `WINAND_SYSTEM_ROOT` or relative layouts; if unavailable, app-bundle
   capture is skipped with a warning and the package uses pristine loading.
+
+At launch the app loader maps native image payloads from the embedded
+bundle. Native preparation sidecars remain in the package; they are not
+written to temporary files. ART still needs filesystem-visible APK and
+native-library paths, so this does not eliminate the APK/ELF file
+preparation needed for native-library discovery and the class loader.
 
 ## Measured effect
 
