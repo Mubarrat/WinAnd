@@ -101,13 +101,40 @@ void Wfb11EnvelopeValidation() {
         }
     } cleanup{path};
     constexpr std::array<char, 8> payload{};
+    constexpr std::array<char, 16> boot_payload{'A', 'R', 'T', 0, 0, 0, 0, 0,
+                                                'O', 'A', 'T', 0, 0, 0, 0, 0};
     const std::array<std::span<const char>, 5> slabs{
-        payload, payload, payload, payload, payload};
-    Require(WriteWfb11Slabs(path, header, slabs, error), "write WFB1 v11 mapping fixture");
-    if (!CheckWfb11DataMappings(path, error)) {
+        payload, payload, payload, boot_payload, payload};
+    auto boot_header = header;
+    boot_header.flags = static_cast<std::uint64_t>(WfbFlags::HasPreRelocatedBoot);
+    boot_header.boot_image_begin_va = kInitializedBase;
+    boot_header.boot_image_size = 8;
+    boot_header.boot_oat_begin_va = kInitializedBase + 8;
+    boot_header.boot_oat_size = 8;
+    Require(WriteWfb11Slabs(path, boot_header, slabs, error), "write WFB1 v11 mapping fixture");
+    Wfb11DataViews views;
+    if (!views.Open(path, error)) {
         std::wcerr << error << L'\n';
         Require(false, "map valid WFB1 v11 slabs");
     }
+    const auto art = views.BootArt();
+    const auto oat = views.BootOat();
+    Require(reinterpret_cast<std::uintptr_t>(art.data()) == kInitializedBase &&
+                art.size() == 8 && std::string_view(art.data(), 3) == "ART" &&
+                reinterpret_cast<std::uintptr_t>(oat.data()) == kInitializedBase + 8 &&
+                oat.size() == 8 && std::string_view(oat.data(), 3) == "OAT",
+            "boot bytes are borrowed from the declared fixed ranges");
+    MEMORY_BASIC_INFORMATION shadow{};
+    Require(::VirtualQuery(reinterpret_cast<void*>(kShadowBase), &shadow, sizeof(shadow)) ==
+                sizeof(shadow) && shadow.Protect == PAGE_READONLY,
+            "WFB1 v11 data inspection never exposes executable shadows");
+    views.Close();
+    Require(views.BootArt().empty() && views.BootOat().empty() && views.header().magic == 0,
+            "closed WFB1 v11 views expose no boot data");
+    boot_header.boot_oat_begin_va = kInitializedBase;
+    Require(!WriteWfb11Slabs(path, boot_header, slabs, error) &&
+                error.find(L"Overlapping") != std::wstring::npos,
+            "WFB1 v11 rejects overlapping boot data");
     void* collision = ::VirtualAlloc(reinterpret_cast<void*>(kInitializedBase),
         kSlabAlignment, MEM_RESERVE, PAGE_NOACCESS);
     Require(collision != nullptr, "reserve fixed address for collision test");

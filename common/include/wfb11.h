@@ -107,8 +107,29 @@ bool WriteWfb11Slabs(const std::filesystem::path& path, WfbHeaderV11 header,
                     const std::array<std::span<const char>, 5>& payloads,
                     std::wstring& error);
 
-// Offline Windows check. Validate and map all slabs at their declared VAs.
-// The shadow slab is read-only until a runtime can admit its WUGE records.
+// Owns the validated, fixed-address data views and keeps the backing file
+// open without write sharing. The shadow slab is read-only. These views
+// carry no WUGE admission or ART image-space registration.
+class Wfb11DataViews {
+public:
+    Wfb11DataViews() = default;
+    ~Wfb11DataViews();
+    Wfb11DataViews(const Wfb11DataViews&) = delete;
+    Wfb11DataViews& operator=(const Wfb11DataViews&) = delete;
+
+    bool Open(const std::filesystem::path& path, std::wstring& error);
+    void Close() noexcept;
+    const WfbHeaderV11& header() const noexcept { return header_; }
+    // Borrowed file-backed bytes. Valid until Close or a subsequent Open.
+    std::span<const char> BootArt() const noexcept;
+    std::span<const char> BootOat() const noexcept;
+
+private:
+    WfbHeaderV11 header_{};
+    std::array<void*, 5> views_{};
+    void* file_ = nullptr;
+};
+
 bool CheckWfb11DataMappings(const std::filesystem::path& path, std::wstring& error);
 
 Digest ComputeWfb11ContentDigest(std::span<const char> file);

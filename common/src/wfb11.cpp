@@ -126,6 +126,9 @@ void ValidateEnvelope(std::span<const char> file, const WfbHeaderV11& header) {
         !OptionalRange(initialized, header.boot_image_begin_va, header.boot_image_size, 8) ||
         !OptionalRange(initialized, header.boot_oat_begin_va, header.boot_oat_size, 8))
         throw std::runtime_error("Invalid WFB1 v11 boot image descriptors");
+    if (boot && header.boot_image_begin_va < header.boot_oat_begin_va + header.boot_oat_size &&
+        header.boot_oat_begin_va < header.boot_image_begin_va + header.boot_image_size)
+        throw std::runtime_error("Overlapping WFB1 v11 boot images");
     const bool heap = (header.flags & Flag(WfbFlags::HasPreZygoteVmHeap)) != 0;
     const bool shadows = (header.flags & Flag(WfbFlags::HasBakedWugeShadows)) != 0;
     const auto& shadow = header.wuge_shadow_rx;
@@ -287,7 +290,30 @@ bool WriteWfb11Slabs(const std::filesystem::path& path, WfbHeaderV11 header,
     }
 }
 
-bool CheckWfb11DataMappings(const std::filesystem::path& path, std::wstring& error) {
+Wfb11DataViews::~Wfb11DataViews() { Close(); }
+
+void Wfb11DataViews::Close() noexcept {
+    for (auto& view : views_) {
+        if (view) ::UnmapViewOfFile(std::exchange(view, nullptr));
+    }
+    if (file_) ::CloseHandle(std::exchange(file_, nullptr));
+    header_ = {};
+}
+
+std::span<const char> Wfb11DataViews::BootArt() const noexcept {
+    if (!header_.boot_image_size) return {};
+    return {reinterpret_cast<const char*>(header_.boot_image_begin_va),
+        static_cast<size_t>(header_.boot_image_size)};
+}
+
+std::span<const char> Wfb11DataViews::BootOat() const noexcept {
+    if (!header_.boot_oat_size) return {};
+    return {reinterpret_cast<const char*>(header_.boot_oat_begin_va),
+        static_cast<size_t>(header_.boot_oat_size)};
+}
+
+bool Wfb11DataViews::Open(const std::filesystem::path& path, std::wstring& error) {
+    Close();
     struct Handle {
         HANDLE value;
         ~Handle() {
@@ -295,7 +321,7 @@ bool CheckWfb11DataMappings(const std::filesystem::path& path, std::wstring& err
         }
     };
     struct View {
-        const void* address = nullptr;
+        void* address = nullptr;
         ~View() {
             if (address) ::UnmapViewOfFile(address);
         }
@@ -306,7 +332,7 @@ bool CheckWfb11DataMappings(const std::filesystem::path& path, std::wstring& err
     };
     // Keep the file open without write or delete sharing for both validation
     // and fixed-address mapping. All views are created from the same section.
-    const Handle file{::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+    Handle file{::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
     if (file.value == INVALID_HANDLE_VALUE)
         return fail(L"Cannot open WFB1 v11 file", ::GetLastError());
@@ -346,7 +372,16 @@ bool CheckWfb11DataMappings(const std::filesystem::path& path, std::wstring& err
             return false;
         }
     }
+    for (size_t index = 0; index < views.size(); ++index)
+        views_[index] = std::exchange(views[index].address, nullptr);
+    file_ = std::exchange(file.value, nullptr);
+    header_ = header;
     return true;
+}
+
+bool CheckWfb11DataMappings(const std::filesystem::path& path, std::wstring& error) {
+    Wfb11DataViews views;
+    return views.Open(path, error);
 }
 
 } // namespace winand::wfb

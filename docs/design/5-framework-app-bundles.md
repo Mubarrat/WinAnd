@@ -169,6 +169,11 @@ The worker also maps all five slabs at their declared addresses and releases
 the views on success or failure. It uses copy-on-write mappings for the two
 mutable slabs and read-only mappings for the other three, including the
 unadmitted shadow slab. An address collision fails validation.
+The data view owner can retain these mappings and borrow the declared
+`boot.art` and `boot.oat` ranges from the copy-on-write slab. It rejects
+overlapping boot ranges and keeps the backing file open without write
+sharing. The views expose bytes only. ART image-space registration remains
+part of the restore implementation.
 This check does not validate individual records or establish source
 provenance, runtime compatibility, or executable admission. The launch
 reader recognizes v11 and checks the envelope before creating an executable
