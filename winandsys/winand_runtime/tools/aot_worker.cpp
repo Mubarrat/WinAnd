@@ -1,3 +1,4 @@
+#include "elf_bundle.h"
 #include "guest_elf_process_api.h"
 #include "wfb11.h"
 
@@ -72,6 +73,23 @@ LONG CALLBACK ReportFirstChanceAccessViolation(EXCEPTION_POINTERS* exception) {
 
 int wmain(int argc, wchar_t** argv) {
     ::SetUnhandledExceptionFilter(ReportUnhandledException);
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--validate-framework-bundle") {
+        if (argc != 3) {
+            std::wcerr << L"Usage: winand_aot_worker.exe --validate-framework-bundle <bundle>\n";
+            return ERROR_INVALID_PARAMETER;
+        }
+        winand::elf::FrameworkBundle bundle;
+        std::wstring error;
+        if (!bundle.Open(argv[2], error)) {
+            std::wcerr << error << L'\n';
+            return ERROR_INVALID_DATA;
+        }
+        if (bundle.data().canonical_base != winand::elf::kBundleCanonicalBase) {
+            std::wcerr << L"Expected a WFB1 v11 framework arena.\n";
+            return ERROR_INVALID_DATA;
+        }
+        return 0;
+    }
     if (argc >= 2 && std::wstring_view(argv[1]) == L"--validate-wfb11") {
         if (argc != 3) {
             std::wcerr << L"Usage: winand_aot_worker.exe --validate-wfb11 <bundle>\n";

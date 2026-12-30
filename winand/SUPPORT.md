@@ -189,7 +189,9 @@ RAM per worker and reserves 2 GiB for the host when possible.
 the bundled `winand_native_prep.exe` (its plan modes need no winandsys
 runtime); `WINAND_NATIVE_PREP` overrides the bundled tool. No winandsys
 runtime DLLs are staged beside `winand.exe`. Set `WINAND_LLVM_OBJDUMP`
-to use a specific executable. App-bundle capture runs implicitly during
+to use a specific executable. Framework and embedded app snapshots require WFB1 v11.
+Rebuild the staged runtime and regenerate packaged EXEs to replace old
+snapshots; the APK package records are unchanged. App-bundle capture runs implicitly during
 package build when a staged system root (and its sibling runtime bridge)
 is available; set `WINAND_CAPTURE_APP_BUNDLE=0` to opt out.
 The build embeds the translated image and packed binary plans in the EXE.

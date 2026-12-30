@@ -4,8 +4,8 @@ This document describes the two-tier canonical snapshot system that replaces
 per-launch ELF loading for the staged framework libraries and, conditionally,
 for APK native libraries. Current engineering-completeness estimates are 65%
 for framework snapshot generation/restoration and 75% for APK native-library
-bundling. These are scope estimates, not test-pass rates; the latest AOSP
-staging attempt remains blocked by an unsupported indirect ART call.
+bundling. These are scope estimates, not test-pass rates. Capturing the
+framework does not by itself establish that ART can start from it.
 
 ## Overview
 
@@ -86,11 +86,11 @@ the bundle is rejected.
 
 ## Fixup kinds
 
-The v10 writer omits same-image guest pointer records when the capture
+The v11 writer omits same-image guest pointer records when the capture
 address equals the canonical restore address. The payload already contains
-the final values. Existing v10 files with these records remain readable.
-Captures at other addresses retain the adjustment records. Host imports,
-TLS module IDs and dispatcher bindings still require launch-time processing.
+the final values. Captures at other addresses retain the adjustment records.
+Host imports, TLS module IDs and dispatcher bindings still require launch-time
+processing.
 
 | Kind | Meaning |
 | --- | --- |
@@ -100,46 +100,44 @@ TLS module IDs and dispatcher bindings still require launch-time processing.
 | `kGuestPointer` | 8-byte absolute pointer into the same image (RELATIVE/RELR/internal-symbol/PLT-internal writes), adjusted by `restore_base - capture_base` |
 | `kTlsModule` | 8-byte `DTPMOD` module ID, adjusted by the bundle TLS delta |
 
-No absolute host pointers are baked into a bundle: every captured pointer to
-host code is a fixup slot. WFB1 version 8 bundles use the documented
-GuestThreadState lookup helper for translated guest FS/GS code. Older versions
-are rejected; regenerate staged framework bundles after upgrading because
-they can encode guest segment accesses through Windows static TLS vectors or
-the removed inline TEB anchor.
+No absolute host pointers are authoritative at restore: bundle fixups
+rebind host code and other process-local values. WFB1 v11 is the only
+supported framework and app snapshot format. Regenerate framework bundles
+and rebuild app EXEs to replace obsolete embedded snapshots. The outer WPK
+package format is unchanged.
 
-## Bundle format (WFB1 version 10)
+## Bundle format (WFB1 version 11)
 
-64-byte-aligned header (128 bytes), manifest, then 64 KiB-aligned per-image
-payloads. The manifest is SHA-256 hashed into the header; payloads point into
-the `MapViewOfFile` mapping and are hashed lazily at restore
-(`FrameworkBundle::Materialize`), so opening a large bundle stays fast. Every
-image also records the SHA-256 of its original staged ELF; restore refuses
-(rather than partially applying) an image whose staged file no longer matches
-— it falls back to pristine loading for that image.
+The 512-byte header describes five allocation-granularity-aligned slabs.
+The production format writes the indexed image records into the 64 MiB
+metadata address range and complete address-layout payloads into the initialized copy-on-write
+slab. The other slabs have empty placeholders backed by zero-filled pages;
+the writer does not claim preinitialized data, pre-relocated ART files,
+baked shadows, or an ART heap snapshot.
 
-Version 6 records private executable code ranges derived from local
-`STT_FUNC` and `STT_NOTYPE` symbols in the ELF symbol table. These ranges are
-kept separate from the exported symbol index and restored with the image so
-the static-image WUGE publisher can lazily prepare them through the shared
-guest-code translation and dispatch path. Version 7 adds source-bound WUGE
-execution admission to each image: the policy version, WATLS format version,
-syscall-plan version, executable-coverage flags, source ELF digest, final
-executable digest, TLS payload digest, full TLS-plan digest, and syscall-plan digest are serialized
-in the manifest. The source digest must equal the bundle's original-image
-hash; restore rejects a snapshot without a valid matching admission capability. Ranges outside executable load
-segments or overlapping exported functions are excluded. Stripped ELFs may
-have no local ranges; that does not imply that their other code entry paths
-are covered by WUGE.
+After the header, metadata starts with the canonical arena base and size,
+then an array of 64-bit offsets relative to the start of the metadata
+slab, one per image in capture order. Each image record is bounded by the
+next offset (or the metadata end). Records hold source and snapshot digests,
+segments, imports and exports, TLS, phdr references, precompiled CIE/FDE
+programs, and guest-code ranges. Image payload offsets are relative to the
+initialized slab; the reader checks both backing and guest extents and
+rejects overlapping ranges. The v11 envelope authenticates neither the
+producer nor the artifact: its SHA-256 checks file integrity, including the
+header with its digest set to zero, before any image is mapped for execution.
+The graph identity hashes the ordered original ELF digests; the binding ABI
+identity identifies the supported record and binding contract. The framework
+build cache separately binds the staged AOSP generation and runtime binaries.
 
 ## Restore order and initialization
 
 Restoring is eager and ordered, by design:
 
-1. **Prepare:** open and hash-check the manifest, resolve staged paths,
+1. **Prepare:** open and hash-check the bundle, resolve staged paths,
    validate source-bound admission records, and map each prepared payload
    copy-on-write at its canonical address. Eager restore uses the mapped
-   payload directly. It skips segment copying and does not rehash staged
-   ELFs or the payloads on this path. The capture cache separately records
+   payload directly. It skips segment copying, per-image payload rehashing, and staged ELF
+   rehashing on this path. The capture cache separately records
    and validates the complete bundle digest.
 2. **Construct:** register TLS in capture order, rebuild the dependency
    levels, and construct one `elf::Image` per entry in dependency order.
@@ -155,35 +153,18 @@ Restoring is eager and ordered, by design:
 A failed required framework restore rejects the launch. Bundle-backed
 construction and process-local initialization are separate costs.
 
-## Proposed WFB1 v11 framework layout
+## Remaining v11 architecture
 
-The v11 target is a staged, directly mapped ELF registry. A fixed-layout
-header and offline envelope validator are implemented in
-`common/include/wfb11.h` and `common/src/wfb11.cpp`. Run
-`winand_aot_worker.exe --validate-wfb11 <bundle>` to check the five fixed
-slabs, backing extents, protection declarations, top-level table descriptors,
-feature dependencies, and file digest. The digest covers the full file,
-including the header with the digest field treated as zero. All mapped bytes,
-including zero-filled slab tails, must be explicitly backed by the file.
-The worker also maps all five slabs at their declared addresses and releases
-the views on success or failure. It uses copy-on-write mappings for the two
-mutable slabs and read-only mappings for the other three, including the
-unadmitted shadow slab. An address collision fails validation.
-The data view owner can retain these mappings and borrow the declared
-`boot.art` and `boot.oat` ranges from the copy-on-write slab. It rejects
-overlapping boot ranges and keeps the backing file open without write
-sharing. The views expose bytes only. ART image-space registration remains
-part of the restore implementation.
-This check does not validate individual records or establish source
-provenance, runtime compatibility, or executable admission. The launch
-reader recognizes v11 and checks the envelope before creating an executable
-section. It rejects invalid files with the validation error and valid
-envelopes with an explicit restore support error. `WriteWfb11Slabs` can
-serialize five already prepared slabs, assign their aligned backing ranges,
-seal the file digest, and publish the validated envelope. It relies on
-its caller to prepare the payloads and metadata. Staging and successful
-launches still use v10. The v11 capture worker, record consumer, registry,
-ART heap restoration, and performance results are pending.
+`winand_aot_worker.exe --validate-wfb11 <bundle>` checks the envelope, file
+digest, and the five declared Windows mappings. Its diagnostic mappings
+are read-only or copy-on-write, including a read-only shadow view;
+success does not establish record compatibility or executable admission.
+Launch uses the existing per-image placeholder mapping and constructs
+runtime-owned registry records. The launch reader rejects feature flags
+for which it has no record consumer.
+
+The following table describes the remaining direct-mapped registry and ART
+design, not a list of currently implemented features.
 
 | Section | Staged content | Use at launch |
 | --- | --- | --- |
@@ -203,14 +184,14 @@ ART heap restoration, and performance results are pending.
   thread. Pin the bundle for callbacks, unwinding, and accepted WUGE executions.
 - A single file view occupies one contiguous virtual range. Three views are
   possible only for an arena laid out as three compatible contiguous runs.
-  Current v10 payloads preserve interleaved ELF segment virtual addresses,
+  Current image payloads preserve interleaved ELF segment virtual addresses,
   gaps, and relative displacements. Preserve those relationships in the
   first writer and use as many allocation-granularity-aligned runs as needed.
   Treat a changed layout as a separate linker/translator change with explicit
   proofs for PC-relative references, reachability, and protection boundaries.
 - Canonical local pointers and imports proven to resolve to fixed guest
   definitions can be baked, including internal RELATIVE and supported
-  RELR relocations. In v10, `kHostFunction` also covers unresolved ELF
+  RELR relocations. In the current image record, `kHostFunction` also covers unresolved ELF
   symbols that may bind to other guest libraries. Classify their winning
   provider while staging and preserve the current dependency precedence.
   Keep process-selected providers in the binding list. A fixed-address
@@ -257,7 +238,8 @@ and ART image admission before assigning a startup time target.
 
 The build captures the framework graph after AOSP staging and native
 preparation complete. `winand_aot_worker --capture-bundle` writes a temporary
-WFB1 v10 file, and CMake validates its header and size before publishing it to
+WFB1 v11 file, and CMake checks its framing and opens it through the
+production reader with `--validate-framework-bundle` before publishing it to
 `build/winand/winandsys/bin/android/framework-bundle.bin`. That generated file
 is the build cache: Ninja reruns capture when the staged-image stamp, worker,
 or capture script changes. CMake copies the cached file into
@@ -269,10 +251,9 @@ staged image SHA-256, staged build metadata, AOSP preparation generation,
 WFB1 format version and hashes of the worker and runtime capture dependencies.
 The CMake capture script remains a build dependency but is deliberately absent
 from the distributable manifest. A cache hit requires both a matching identity and a
-valid bundle digest/header. WFB1 v10 extends the manifest with source-bound
-execution admission and requires pristine mapped TLS instruction bytes, so
-v7 snapshots containing loader-installed TLS branches are rejected and must
-be recaptured before execution. If the image or preparation generation changes,
+valid bundle digest/header. WFB1 v11 requires source-bound execution
+admission and pristine mapped TLS instruction bytes. Older snapshots
+must be recaptured before execution. If the image or preparation generation changes,
 capture must succeed for the new key before the build can stage or install a
 replacement. An older cached artifact is retained only for rollback and is
 not accepted as the current generation. These local hashes detect staleness
@@ -355,12 +336,8 @@ to cold loads.
   staged framework images have this shape today.
 - Framework capture is a Windows build step and requires the staged image,
   prepared libraries, and a successfully built `winand_aot_worker`. Capture or
-  WFB1 v10 validation failure stops the prepared build; there is no source-tree
+  WFB1 v11 validation failure stops the prepared build; there is no source-tree
   bundle fallback.
 - The bundle is an integrity mechanism (SHA-256 of manifest, payloads, and
   original ELFs), not a signature: it detects corruption and staleness, it
   does not authenticate provenance.
-
-## Direct-mapped WFB1 v10 images
-
-WFB1 v10 stores complete guest-address-layout payloads and maps them into replaceable Windows placeholders with copy-on-write protection. Immutable pages remain file-backed and shareable across processes. Runtime payload materialization, PT_LOAD copying, and staged-ELF hashing are removed; process-specific TLS/import binding, metadata registration, and ELF initializers remain. WFB1 v10 additionally serializes parsed CIE/FDE programs, eliminating runtime `.eh_frame` reconstruction and parsing.

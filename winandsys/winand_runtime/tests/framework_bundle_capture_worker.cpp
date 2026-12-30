@@ -19,6 +19,8 @@ std::wstring environment_variable(const wchar_t* name) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--validate-framework-bundle")
+        return environment_variable(L"WINAND_FAKE_BUNDLE_INVALID") == L"1" ? 13 : 0;
     if (argc != 4 || std::wstring_view(argv[1]) != L"--capture-bundle")
         return 2;
 
@@ -31,17 +33,18 @@ int wmain(int argc, wchar_t** argv) {
     if (environment_variable(L"WINAND_FAKE_BUNDLE_FAIL") == L"1")
         return 7;
 
-    unsigned version = 10;
+    unsigned version = 11;
     const auto version_text = environment_variable(L"WINAND_FAKE_BUNDLE_VERSION");
     if (!version_text.empty())
         version = static_cast<unsigned>(std::wcstoul(version_text.c_str(), nullptr, 10));
-    std::array<unsigned char, 128> bundle{};
+    std::array<unsigned char, 5 * 65536> bundle{};
     bundle[0] = 'W';
     bundle[1] = 'F';
     bundle[2] = 'B';
     bundle[3] = '1';
-    for (unsigned i = 0; i < 4; ++i)
-        bundle[4 + i] = static_cast<unsigned char>(version >> (i * 8));
+    bundle[4] = static_cast<unsigned char>(version);
+    if (version == 11)
+        bundle[7] = 2; // High byte of the v11 header size (512).
 
     std::ofstream output(argv[3], std::ios::binary | std::ios::trunc);
     output.write(reinterpret_cast<const char*>(bundle.data()),

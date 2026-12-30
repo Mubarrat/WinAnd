@@ -1,6 +1,7 @@
 #include "elf_bundle.h"
 
 #include "encoding.h"
+#include "prepared_tls_plan.h"
 #include "wfb11.h"
 
 #include <windows.h>
@@ -14,18 +15,16 @@ namespace winand::elf {
 
 namespace {
 
-constexpr char kMagic[4] = {'W', 'F', 'B', '1'};
-// v3 appends shadow-PC thunk sites; v4 removes Windows TLS-vector fixups;
-// v5 binds generated guest-state thunks through the documented TLS API;
-// v6 carries private local ELF code ranges for lazy WUGE dispatch; v7 binds
-// snapshots to source-validated admission; v8 preserves pristine TLS code for
-// translation into generation-owned executable shadows; v9 stores complete,
-// canonical-address-layout payloads for direct copy-on-write file mapping;
-// v10 stores precompiled CIE/FDE programs so restore never reparses .eh_frame.
-constexpr std::uint32_t kFormatVersion = 10;
-constexpr std::uint32_t kMinReadableVersion = 10;
-constexpr std::uint32_t kHeaderSize = 128;
-constexpr std::uint64_t kAlignment = 64 * 1024;
+// Indexed image record schema carried by the v11 metadata slab.
+constexpr std::uint64_t kImageSchemaVersion = 1;
+constexpr std::string_view kBindingAbi = "WinAnd WFB11 x86-64 binding schema 1";
+constexpr std::uint64_t kAlignment = wfb::kSlabAlignment;
+constexpr std::uint64_t kImageTableOffset = sizeof(wfb::WfbHeaderV11) + 2 * sizeof(std::uint64_t);
+
+std::span<const char> Bytes(std::span<const unsigned char> bytes) {
+    return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
 constexpr ULONG kMemReservePlaceholder = 0x00040000;
 constexpr ULONG kMemReplacePlaceholder = 0x00004000;
 constexpr ULONG kMemPreservePlaceholder = 0x00000002;
@@ -61,18 +60,14 @@ struct Writer {
     void I64(std::int64_t v) { Append(&v, sizeof(v)); }
     void Raw(const void* p, size_t n) { Append(p, n); }
     void Str(const std::string& s) {
+        if (s.size() > UINT16_MAX || s.find('\0') != std::string::npos)
+            throw std::runtime_error("Invalid WFB1 v11 string");
         U16(static_cast<std::uint16_t>(s.size()));
         Append(s.data(), s.size());
     }
     size_t Size() const { return bytes.size(); }
-    void Align(std::uint64_t alignment) {
-        while (bytes.size() % alignment) bytes.push_back(0);
-    }
     void PatchU64(size_t offset, std::uint64_t v) {
         std::memcpy(bytes.data() + offset, &v, sizeof(v));
-    }
-    void PatchBytes(size_t offset, const unsigned char* p, size_t n) {
-        std::memcpy(bytes.data() + offset, p, n);
     }
 
 private:
@@ -98,12 +93,9 @@ struct Reader {
         Need(len);
         std::string s(reinterpret_cast<const char*>(base + pos), len);
         pos += len;
+        if (s.find('\0') != std::string::npos)
+            throw std::runtime_error("Invalid WFB1 v11 string");
         return s;
-    }
-    void Skip(size_t n) { Need(n); pos += n; }
-    void Align(std::uint64_t alignment) {
-        const size_t rem = pos % alignment;
-        if (rem) Skip(alignment - rem);
     }
 };
 
@@ -172,23 +164,41 @@ bool WriteFrameworkBundle(const BundleData& bundle,
         const auto align_up = [](std::uint64_t value) {
             return (value + kAlignment - 1) / kAlignment * kAlignment;
         };
-        // Build complete address-layout payloads at AOT time. The runtime can
-        // map these at the canonical guest base without allocating an image,
-        // copying PT_LOAD segments, or rebuilding BSS/gap pages.
-        std::vector<std::vector<char>> image_payloads;
-        std::vector<std::array<unsigned char, 32>> payload_hashes;
-        image_payloads.reserve(bundle.images.size());
-        payload_hashes.reserve(bundle.images.size());
-        for (const auto& image : bundle.images) {
+        if (bundle.images.empty() || bundle.images.size() > UINT32_MAX ||
+            (bundle.canonical_base != kBundleCanonicalBase &&
+             bundle.canonical_base != kAppBundleCanonicalBase) ||
+            !bundle.arena_size || bundle.arena_size % kAlignment)
+            throw std::runtime_error("Invalid WFB1 v11 bundle arena or image count");
+        Writer metadata;
+        metadata.U64(bundle.canonical_base);
+        metadata.U64(bundle.arena_size);
+        // Reserve the directory; each entry is patched with its record offset.
+        metadata.bytes.resize(metadata.Size() + bundle.images.size() * sizeof(std::uint64_t));
+        Writer source_identity;
+        std::vector<char> payloads;
+        wfb::WfbHeaderV11 header{};
+        header.image_count = static_cast<std::uint32_t>(bundle.images.size());
+        header.image_table_va = wfb::kMetadataBase + kImageTableOffset;
+        header.wuge_policy_version = runtime::kGuestExecutionAdmissionPolicyVersion;
+        header.translator_version = kImageSchemaVersion;
+        header.bionic_abi_sha256 = BundleSha256({kBindingAbi.data(), kBindingAbi.size()});
+        for (size_t index = 0; index < bundle.images.size(); ++index) {
+            const auto& image = bundle.images[index];
             if (!image.capture.allocation_size ||
                 image.capture.allocation_size > SIZE_MAX)
                 throw std::runtime_error("Invalid prepared image allocation size");
             if (image.capture.allocation_size > UINT64_MAX - (kAlignment - 1))
                 throw std::runtime_error("Prepared image allocation size overflows mapping alignment");
             const auto mapped_size = align_up(image.capture.allocation_size);
-            if (mapped_size > SIZE_MAX)
-                throw std::runtime_error("Prepared image mapping exceeds the process address space");
-            std::vector<char> payload(static_cast<size_t>(mapped_size), 0);
+            const auto payload_offset = payloads.size();
+            const auto slab_capacity = wfb::kHostTableBase - wfb::kInitializedBase;
+            if (mapped_size > slab_capacity - payload_offset ||
+                image.canonical_offset % kAlignment ||
+                image.canonical_offset > bundle.arena_size ||
+                mapped_size > bundle.arena_size - image.canonical_offset)
+                throw std::runtime_error("Prepared image exceeds the WFB1 v11 mapping range");
+            payloads.resize(payload_offset + static_cast<size_t>(mapped_size));
+            auto payload = std::span(payloads).subspan(payload_offset);
             size_t source_cursor = 0;
             for (const auto& segment : image.capture.segments) {
                 if (source_cursor > image.capture.segment_bytes.size() ||
@@ -204,196 +214,130 @@ bool WriteFrameworkBundle(const BundleData& bundle,
             }
             if (source_cursor != image.capture.segment_bytes.size())
                 throw std::runtime_error("Prepared image segment payload has trailing bytes");
-            payload_hashes.push_back(BundleSha256(payload));
-            image_payloads.push_back(std::move(payload));
-        }
-        const auto build_layout_manifest = [&](const std::vector<std::uint64_t>& offsets) {
-            // Reuse the established manifest encoder, substituting the full
-            // image digest and full allocation size in each image record.
-            Writer manifest;
-            for (size_t index = 0; index < bundle.images.size(); ++index) {
-                const auto& image = bundle.images[index];
-                if (!image.capture.admission.IsValid() ||
-                    !image.capture.admission.MatchesSourceDigest(image.original_sha256))
-                    throw std::runtime_error("Framework bundle image lacks source-bound WUGE admission");
-                manifest.Str(image.name); manifest.Str(image.guest_path);
-                manifest.Raw(image.original_sha256.data(), 32);
-                manifest.Raw(payload_hashes[index].data(), 32);
-                manifest.U64(image.canonical_offset);
-                manifest.U64(image.capture.capture_base);
-                manifest.U64(image.capture.allocation_size);
-                manifest.U32(static_cast<std::uint32_t>(image.capture.tls_module_id));
-                manifest.U32(image.uses_bionic ? 1 : 0);
-                manifest.U64(image.capture.tls_size);
-                manifest.U64(image.capture.tls_initialized_size);
-                manifest.U64(image.capture.tls_alignment);
-                manifest.U64(image.capture.tls_segment_address);
-                manifest.I64(image.capture.entry_point_offset == UINT64_MAX ? -1 : static_cast<std::int64_t>(image.capture.entry_point_offset));
-                manifest.I64(image.capture.program_headers_offset == UINT64_MAX ? -1 : static_cast<std::int64_t>(image.capture.program_headers_offset));
-                manifest.U16(image.capture.program_header_entry_size); manifest.U16(image.capture.program_header_count);
-                manifest.U32(static_cast<std::uint32_t>(image.dependencies.size()));
-                for (const auto& dep : image.dependencies) manifest.Str(dep);
-                manifest.U32(static_cast<std::uint32_t>(image.capture.segments.size()));
-                for (const auto& segment : image.capture.segments) {
-                    manifest.U64(segment.address); manifest.U64(segment.memory_size);
-                    manifest.U64(segment.file_size); manifest.U64(segment.file_offset);
-                    manifest.U32(segment.protection); manifest.U32(0);
-                }
-                if (image.capture.unwind_programs.size() > 65536)
-                    throw std::runtime_error("Too many precompiled unwind programs");
-                manifest.U32(static_cast<std::uint32_t>(image.capture.unwind_programs.size()));
-                std::uint64_t unwind_bytes = 0;
-                for (const auto& program : image.capture.unwind_programs) {
-                    if (!program.code_alignment ||
-                        program.function_begin >= program.function_end ||
-                        program.function_end > image.capture.allocation_size ||
-                        program.cie_instructions.size() > 1024 * 1024 ||
-                        program.fde_instructions.size() > 1024 * 1024 ||
-                        unwind_bytes > 64 * 1024 * 1024 -
-                            program.cie_instructions.size() ||
-                        unwind_bytes + program.cie_instructions.size() >
-                            64 * 1024 * 1024 - program.fde_instructions.size())
-                        throw std::runtime_error("Invalid precompiled unwind program");
-                    unwind_bytes += program.cie_instructions.size() +
-                        program.fde_instructions.size();
-                    manifest.U64(program.function_begin);
-                    manifest.U64(program.function_end);
-                    manifest.U64(program.code_alignment);
-                    manifest.I64(program.data_alignment);
-                    manifest.U64(program.return_register);
-                    const std::uint32_t flags =
-                        (program.has_personality_augmentation ? 1u : 0u) |
-                        (program.has_lsda_encoding ? 2u : 0u) |
-                        (program.has_fde_augmentation ? 4u : 0u) |
-                        (program.has_signal_frame ? 8u : 0u) |
-                        (program.has_legacy_eh_augmentation ? 16u : 0u);
-                    manifest.U32(flags);
-                    manifest.U32(static_cast<std::uint32_t>(program.cie_instructions.size()));
-                    if (!program.cie_instructions.empty())
-                        manifest.Raw(program.cie_instructions.data(), program.cie_instructions.size());
-                    manifest.U32(static_cast<std::uint32_t>(program.fde_instructions.size()));
-                    if (!program.fde_instructions.empty())
-                        manifest.Raw(program.fde_instructions.data(), program.fde_instructions.size());
-                }
-                const bool canonical = image.canonical_offset <= UINT64_MAX - bundle.canonical_base &&
-                    image.capture.capture_base == bundle.canonical_base + image.canonical_offset;
-                const auto needs_binding = [canonical](const SnapshotFixup& fixup) {
-                    return !canonical || fixup.kind != SnapshotFixupKind::kGuestPointer;
-                };
-                const auto binding_count = std::ranges::count_if(image.capture.fixups, needs_binding);
-                if (binding_count > UINT32_MAX)
-                    throw std::runtime_error("Too many bundle fixups");
-                manifest.U32(static_cast<std::uint32_t>(binding_count));
-                for (const auto& fixup : image.capture.fixups) {
-                    if (fixup.offset > image.capture.allocation_size ||
-                        sizeof(std::uint64_t) > image.capture.allocation_size - fixup.offset)
-                        throw std::runtime_error("Prepared image contains an invalid fixup range");
-                    if (!needs_binding(fixup)) continue;
-                    manifest.U64(fixup.offset); manifest.U32(static_cast<std::uint32_t>(fixup.kind));
-                    manifest.U32(fixup.aux); manifest.U64(fixup.extra);
-                }
-                manifest.U32(static_cast<std::uint32_t>(image.capture.trap_sites.size()));
-                for (const auto site : image.capture.trap_sites) manifest.U64(site);
-                manifest.U32(static_cast<std::uint32_t>(image.capture.initializers.size()));
-                for (const auto init : image.capture.initializers) manifest.U64(init);
-                manifest.U32(static_cast<std::uint32_t>(image.capture.functions.size()));
-                for (const auto& sym : image.capture.functions) { manifest.Str(sym.name); manifest.U64(sym.offset); manifest.U64(sym.size); }
-                manifest.U32(static_cast<std::uint32_t>(image.capture.guest_code_ranges.size()));
-                for (const auto& range : image.capture.guest_code_ranges) {
-                    if (!range.size || range.offset > image.capture.allocation_size || range.size > image.capture.allocation_size - range.offset)
-                        throw std::runtime_error("Invalid captured WUGE guest code range");
-                    manifest.U64(range.offset); manifest.U64(range.size);
-                }
-                manifest.U32(static_cast<std::uint32_t>(image.capture.objects.size()));
-                for (const auto& sym : image.capture.objects) { manifest.Str(sym.name); manifest.U64(sym.offset); manifest.U64(sym.size); }
-                manifest.U32(static_cast<std::uint32_t>(image.capture.tls_symbols.size()));
-                for (const auto& sym : image.capture.tls_symbols) { manifest.Str(sym.first); manifest.U64(sym.second); }
-                manifest.U32(static_cast<std::uint32_t>(image.capture.import_names.size()));
-                for (const auto& name : image.capture.import_names) manifest.Str(name);
-                manifest.U32(static_cast<std::uint32_t>(image.capture.thunk_sites.size()));
-                for (const auto& thunk : image.capture.thunk_sites) { manifest.U64(thunk.site_offset); manifest.U64(thunk.thunk_offset); manifest.U64(thunk.thunk_size); }
-                manifest.U32(image.capture.admission.PolicyVersion()); manifest.U32(image.capture.admission.TlsFormatVersion());
-                manifest.U32(image.capture.admission.SyscallPlanVersion()); manifest.U32(image.capture.admission.CoverageFlags());
-                manifest.Raw(image.capture.admission.SourceSha256().data(), 32);
-                manifest.Raw(image.capture.admission.ExecutableSha256().data(), 32);
-                manifest.Raw(image.capture.admission.TlsPayloadSha256().data(), 32);
-                manifest.Raw(image.capture.admission.TlsPlanSha256().data(), 32);
-                manifest.Raw(image.capture.admission.SyscallPlanSha256().data(), 32);
-                manifest.U64(offsets[index]); manifest.U64(image_payloads[index].size());
+            const auto payload_hash = BundleSha256(payload);
+            source_identity.Raw(image.original_sha256.data(), image.original_sha256.size());
+            metadata.PatchU64(2 * sizeof(std::uint64_t) + index * sizeof(std::uint64_t),
+                              sizeof(header) + metadata.Size());
+            if (image.capture.tls_module_id)
+                ++header.tls_module_count;
+            auto& manifest = metadata;
+            if (!image.capture.admission.IsValid() ||
+                !image.capture.admission.MatchesSourceDigest(image.original_sha256))
+                throw std::runtime_error("Framework bundle image lacks source-bound WUGE admission");
+            manifest.Str(image.name); manifest.Str(image.guest_path);
+            manifest.Raw(image.original_sha256.data(), 32);
+            manifest.Raw(payload_hash.data(), 32);
+            manifest.U64(image.canonical_offset);
+            manifest.U64(image.capture.capture_base);
+            manifest.U64(image.capture.allocation_size);
+            manifest.U32(static_cast<std::uint32_t>(image.capture.tls_module_id));
+            manifest.U32(image.uses_bionic ? 1 : 0);
+            manifest.U64(image.capture.tls_size);
+            manifest.U64(image.capture.tls_initialized_size);
+            manifest.U64(image.capture.tls_alignment);
+            manifest.U64(image.capture.tls_segment_address);
+            manifest.I64(image.capture.entry_point_offset == UINT64_MAX ? -1 : static_cast<std::int64_t>(image.capture.entry_point_offset));
+            manifest.I64(image.capture.program_headers_offset == UINT64_MAX ? -1 : static_cast<std::int64_t>(image.capture.program_headers_offset));
+            manifest.U16(image.capture.program_header_entry_size); manifest.U16(image.capture.program_header_count);
+            manifest.U32(static_cast<std::uint32_t>(image.dependencies.size()));
+            for (const auto& dep : image.dependencies) manifest.Str(dep);
+            manifest.U32(static_cast<std::uint32_t>(image.capture.segments.size()));
+            for (const auto& segment : image.capture.segments) {
+                manifest.U64(segment.address); manifest.U64(segment.memory_size);
+                manifest.U64(segment.file_size); manifest.U64(segment.file_offset);
+                manifest.U32(segment.protection); manifest.U32(0);
             }
-            return manifest;
-        };
-        const std::vector<std::uint64_t> placeholders(bundle.images.size(), 0);
-        const auto sizing_manifest = build_layout_manifest(placeholders);
-        std::vector<std::uint64_t> payload_offsets(bundle.images.size(), 0);
-        std::uint64_t cursor = align_up(kHeaderSize + sizing_manifest.Size());
-        for (size_t i = 0; i < bundle.images.size(); ++i) {
-            payload_offsets[i] = cursor;
-            cursor = align_up(cursor + image_payloads[i].size());
-        }
-        const auto manifest = build_layout_manifest(payload_offsets);
-
-        Writer w;
-        w.Raw(kMagic, 4);
-        w.U32(kFormatVersion);
-        w.U32(kHeaderSize);
-        w.U32(static_cast<std::uint32_t>(bundle.images.size()));
-        w.U32(0); // reserved
-        w.U64(bundle.canonical_base);
-        w.U64(bundle.arena_size);
-        w.U64(kHeaderSize);
-        w.U64(manifest.Size());
-        const auto digest = BundleSha256(std::span<const char>(
-            reinterpret_cast<const char*>(manifest.bytes.data()), manifest.Size()));
-        w.Raw(digest.data(), digest.size());
-        while (w.Size() < kHeaderSize) w.bytes.push_back(0);
-
-        std::error_code ec;
-        std::filesystem::create_directories(output_path.parent_path(), ec);
-        const auto temp_path = std::filesystem::path(output_path.wstring() + L".tmp");
-        std::FILE* file = nullptr;
-        if (_wfopen_s(&file, temp_path.c_str(), L"wb") != 0 || !file) {
-            error = L"Cannot create framework bundle temp file.";
-            return false;
-        }
-        bool written = std::fwrite(w.bytes.data(), 1, w.bytes.size(), file) == w.bytes.size() &&
-            std::fwrite(manifest.bytes.data(), 1, manifest.Size(), file) == manifest.Size();
-        std::uint64_t file_cursor = kHeaderSize + manifest.Size();
-        std::array<unsigned char, 64 * 1024> zero_padding{};
-        const auto write_padding = [&](std::uint64_t count) {
-            while (count) {
-                const auto chunk = static_cast<size_t>((std::min)(
-                    count, static_cast<std::uint64_t>(zero_padding.size())));
-                if (std::fwrite(zero_padding.data(), 1, chunk, file) != chunk)
-                    return false;
-                count -= chunk;
+            if (image.capture.unwind_programs.size() > 65536)
+                throw std::runtime_error("Too many precompiled unwind programs");
+            manifest.U32(static_cast<std::uint32_t>(image.capture.unwind_programs.size()));
+            std::uint64_t unwind_bytes = 0;
+            for (const auto& program : image.capture.unwind_programs) {
+                if (!program.code_alignment ||
+                    program.function_begin >= program.function_end ||
+                    program.function_end > image.capture.allocation_size ||
+                    program.cie_instructions.size() > 1024 * 1024 ||
+                    program.fde_instructions.size() > 1024 * 1024 ||
+                    unwind_bytes > 64 * 1024 * 1024 -
+                        program.cie_instructions.size() ||
+                    unwind_bytes + program.cie_instructions.size() >
+                        64 * 1024 * 1024 - program.fde_instructions.size())
+                    throw std::runtime_error("Invalid precompiled unwind program");
+                unwind_bytes += program.cie_instructions.size() +
+                    program.fde_instructions.size();
+                manifest.U64(program.function_begin);
+                manifest.U64(program.function_end);
+                manifest.U64(program.code_alignment);
+                manifest.I64(program.data_alignment);
+                manifest.U64(program.return_register);
+                const std::uint32_t flags =
+                    (program.has_personality_augmentation ? 1u : 0u) |
+                    (program.has_lsda_encoding ? 2u : 0u) |
+                    (program.has_fde_augmentation ? 4u : 0u) |
+                    (program.has_signal_frame ? 8u : 0u) |
+                    (program.has_legacy_eh_augmentation ? 16u : 0u);
+                manifest.U32(flags);
+                manifest.U32(static_cast<std::uint32_t>(program.cie_instructions.size()));
+                if (!program.cie_instructions.empty())
+                    manifest.Raw(program.cie_instructions.data(), program.cie_instructions.size());
+                manifest.U32(static_cast<std::uint32_t>(program.fde_instructions.size()));
+                if (!program.fde_instructions.empty())
+                    manifest.Raw(program.fde_instructions.data(), program.fde_instructions.size());
             }
-            return true;
-        };
-        for (size_t i = 0; written && i < image_payloads.size(); ++i) {
-            if (file_cursor > payload_offsets[i]) {
-                written = false;
-                break;
+            const bool canonical = image.canonical_offset <= UINT64_MAX - bundle.canonical_base &&
+                image.capture.capture_base == bundle.canonical_base + image.canonical_offset;
+            const auto needs_binding = [canonical](const SnapshotFixup& fixup) {
+                return !canonical || fixup.kind != SnapshotFixupKind::kGuestPointer;
+            };
+            const auto binding_count = std::ranges::count_if(image.capture.fixups, needs_binding);
+            if (binding_count > UINT32_MAX)
+                throw std::runtime_error("Too many bundle fixups");
+            manifest.U32(static_cast<std::uint32_t>(binding_count));
+            for (const auto& fixup : image.capture.fixups) {
+                if (fixup.offset > image.capture.allocation_size ||
+                    sizeof(std::uint64_t) > image.capture.allocation_size - fixup.offset)
+                    throw std::runtime_error("Prepared image contains an invalid fixup range");
+                if (!needs_binding(fixup)) continue;
+                manifest.U64(fixup.offset); manifest.U32(static_cast<std::uint32_t>(fixup.kind));
+                manifest.U32(fixup.aux); manifest.U64(fixup.extra);
             }
-            written = write_padding(payload_offsets[i] - file_cursor);
-            if (!written) break;
-            const auto& payload = image_payloads[i];
-            written = std::fwrite(payload.data(), 1, payload.size(), file) == payload.size();
-            file_cursor = payload_offsets[i] + payload.size();
+            manifest.U32(static_cast<std::uint32_t>(image.capture.trap_sites.size()));
+            for (const auto site : image.capture.trap_sites) manifest.U64(site);
+            manifest.U32(static_cast<std::uint32_t>(image.capture.initializers.size()));
+            for (const auto init : image.capture.initializers) manifest.U64(init);
+            manifest.U32(static_cast<std::uint32_t>(image.capture.functions.size()));
+            for (const auto& sym : image.capture.functions) { manifest.Str(sym.name); manifest.U64(sym.offset); manifest.U64(sym.size); }
+            manifest.U32(static_cast<std::uint32_t>(image.capture.guest_code_ranges.size()));
+            for (const auto& range : image.capture.guest_code_ranges) {
+                if (!range.size || range.offset > image.capture.allocation_size || range.size > image.capture.allocation_size - range.offset)
+                    throw std::runtime_error("Invalid captured WUGE guest code range");
+                manifest.U64(range.offset); manifest.U64(range.size);
+            }
+            manifest.U32(static_cast<std::uint32_t>(image.capture.objects.size()));
+            for (const auto& sym : image.capture.objects) { manifest.Str(sym.name); manifest.U64(sym.offset); manifest.U64(sym.size); }
+            manifest.U32(static_cast<std::uint32_t>(image.capture.tls_symbols.size()));
+            for (const auto& sym : image.capture.tls_symbols) { manifest.Str(sym.first); manifest.U64(sym.second); }
+            manifest.U32(static_cast<std::uint32_t>(image.capture.import_names.size()));
+            for (const auto& name : image.capture.import_names) manifest.Str(name);
+            manifest.U32(static_cast<std::uint32_t>(image.capture.thunk_sites.size()));
+            for (const auto& thunk : image.capture.thunk_sites) { manifest.U64(thunk.site_offset); manifest.U64(thunk.thunk_offset); manifest.U64(thunk.thunk_size); }
+            manifest.U32(image.capture.admission.PolicyVersion()); manifest.U32(image.capture.admission.TlsFormatVersion());
+            manifest.U32(image.capture.admission.SyscallPlanVersion()); manifest.U32(image.capture.admission.CoverageFlags());
+            manifest.Raw(image.capture.admission.SourceSha256().data(), 32);
+            manifest.Raw(image.capture.admission.ExecutableSha256().data(), 32);
+            manifest.Raw(image.capture.admission.TlsPayloadSha256().data(), 32);
+            manifest.Raw(image.capture.admission.TlsPlanSha256().data(), 32);
+            manifest.Raw(image.capture.admission.SyscallPlanSha256().data(), 32);
+            manifest.U64(payload_offset); manifest.U64(mapped_size);
         }
-        const bool closed = std::fclose(file) == 0;
-        if (!written || !closed) {
-            error = L"Cannot write framework bundle.";
-            std::filesystem::remove(temp_path, ec);
-            return false;
-        }
-        std::filesystem::rename(temp_path, output_path, ec);
-        if (ec) {
-            error = L"Cannot publish framework bundle.";
-            std::filesystem::remove(temp_path, ec);
-            return false;
-        }
-        return true;
+        header.aosp_build_sha256 = BundleSha256(Bytes(source_identity.bytes));
+        // The remaining slabs are reserved for features not advertised by
+        // this capture path. No executable shadow or ART state is published.
+        constexpr std::array<char, 1> empty_slab{};
+        const std::array<std::span<const char>, 5> slabs{
+            Bytes(metadata.bytes), empty_slab, empty_slab, payloads, empty_slab};
+        if (output_path.has_parent_path())
+            std::filesystem::create_directories(output_path.parent_path());
+        return wfb::WriteWfb11Slabs(output_path, header, slabs, error);
     } catch (const std::exception& failure) {
         error = winand::decode_text(failure.what());
         return false;
@@ -522,7 +466,7 @@ bool FrameworkBundle::OpenRange(const std::filesystem::path& path,
     // The copy-on-write section is executable, so Windows requires both
     // GENERIC_READ and GENERIC_EXECUTE on the backing file handle.
     file_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_EXECUTE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                        FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                         FILE_ATTRIBUTE_NORMAL, nullptr);
     if (!file_ || file_ == INVALID_HANDLE_VALUE) {
         file_ = nullptr;
@@ -594,57 +538,36 @@ bool FrameworkBundle::OpenRange(const std::filesystem::path& path,
 
 bool FrameworkBundle::ParseView(std::wstring& error) {
     try {
-        // v11 uses a 16-bit version followed by a 16-bit header size.
-        // Detect it before interpreting any fields using the v10 layout.
-        if (view_size_ >= 6 && std::memcmp(view_, kMagic, sizeof(kMagic)) == 0) {
-            std::uint16_t version = 0;
-            std::memcpy(&version, view_ + sizeof(kMagic), sizeof(version));
-            if (version == wfb::kVersion) {
-                wfb::WfbHeaderV11 header{};
-                if (wfb::ValidateWfb11Envelope(
-                        {reinterpret_cast<const char*>(view_), view_size_}, header, error)) {
-                    error = L"WFB1 v11 envelope is valid, but this runtime has no "
-                        L"WFB1 v11 ELF, WUGE, or ART restore implementation.";
-                }
-                Close();
-                return false;
-            }
+        wfb::WfbHeaderV11 header{};
+        if (!wfb::ValidateWfb11Envelope(
+                {reinterpret_cast<const char*>(view_), view_size_}, header, error)) {
+            Close();
+            return false;
         }
-        Reader r{view_, view_size_};
-        if (r.size < kHeaderSize || std::memcmp(r.base, kMagic, 4) != 0)
-            throw std::runtime_error("Bad framework bundle magic");
-        r.pos = 4;
-        const auto version = r.U32();
-        const auto header_size = r.U32();
-        const auto image_count = r.U32();
-        r.U32();
-        const auto canonical_base = r.U64();
-        const auto arena_size = r.U64();
-        const auto manifest_offset = r.U64();
-        const auto manifest_size = r.U64();
-        unsigned char stored_hash[32]{};
-        r.Need(32);
-        std::memcpy(stored_hash, r.base + r.pos, 32);
-        if (version < kMinReadableVersion || version > kFormatVersion ||
-            header_size != kHeaderSize ||
-            manifest_offset != kHeaderSize ||
-            manifest_offset > view_size_ || manifest_size > view_size_ - manifest_offset)
-            throw std::runtime_error("Invalid framework bundle header");
-        const auto digest = BundleSha256(std::span<const char>(
-            reinterpret_cast<const char*>(view_ + manifest_offset),
-            static_cast<size_t>(manifest_size)));
-        if (std::memcmp(digest.data(), stored_hash, 32) != 0)
-            throw std::runtime_error("Framework bundle manifest hash mismatch");
+        if (header.flags || header.phdr_count || header.symbol_bucket_count ||
+            header.wuge_policy_version != runtime::kGuestExecutionAdmissionPolicyVersion ||
+            header.translator_version != kImageSchemaVersion ||
+            header.bionic_abi_sha256 != BundleSha256({kBindingAbi.data(), kBindingAbi.size()}) ||
+            header.image_table_va != wfb::kMetadataBase + kImageTableOffset)
+            throw std::runtime_error("Unsupported WFB1 v11 image record schema or features");
 
-        if (!canonical_base || !arena_size ||
-            canonical_base % kAlignment || arena_size % kAlignment ||
-            canonical_base > UINT64_MAX - arena_size)
+        Reader directory{view_, static_cast<size_t>(header.metadata_ro.file_size), sizeof(header)};
+        const auto canonical_base = directory.U64();
+        const auto arena_size = directory.U64();
+        if ((canonical_base != kBundleCanonicalBase && canonical_base != kAppBundleCanonicalBase) ||
+            !arena_size || arena_size % kAlignment || canonical_base > UINT64_MAX - arena_size)
             throw std::runtime_error("Invalid framework bundle canonical arena");
 
+        const auto image_count = header.image_count;
         BundleData parsed;
         parsed.canonical_base = canonical_base;
         parsed.arena_size = arena_size;
-        Reader m{view_ + manifest_offset, static_cast<size_t>(manifest_size)};
+        const auto records_begin = kImageTableOffset + image_count * sizeof(std::uint64_t);
+        auto record_offset = directory.U64();
+        if (record_offset != records_begin)
+            throw std::runtime_error("Invalid WFB1 v11 image directory");
+        Writer source_identity;
+        std::uint32_t tls_module_count = 0;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> payload_ranges;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> guest_ranges;
         std::vector<std::string> image_names;
@@ -652,8 +575,15 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
         guest_ranges.reserve(image_count);
         image_names.reserve(image_count);
         for (std::uint32_t i = 0; i < image_count; ++i) {
+            const auto next_offset = i + 1 < image_count ? directory.U64() : directory.size;
+            if (next_offset <= record_offset || next_offset > directory.size)
+                throw std::runtime_error("Invalid WFB1 v11 image record range");
+            Reader m{view_ + record_offset, static_cast<size_t>(next_offset - record_offset)};
+            record_offset = next_offset;
             BundleImage image;
             image.name = m.Str();
+            if (image.name.empty())
+                throw std::runtime_error("Empty WFB1 v11 image name");
             image.guest_path = m.Str();
             m.Need(32);
             std::memcpy(image.original_sha256.data(), m.base + m.pos, 32); m.pos += 32;
@@ -663,6 +593,7 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
             image.capture.capture_base = m.U64();
             image.capture.allocation_size = m.U64();
             const auto tls_id = m.U32();
+            if (tls_id) ++tls_module_count;
             image.uses_bionic = m.U32() != 0;
             image.capture.tls_size = m.U64();
             image.capture.tls_initialized_size = m.U64();
@@ -828,11 +759,13 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
             if (!image.capture.admission.IsValid() ||
                 !image.capture.admission.MatchesSourceDigest(image.original_sha256))
                 throw std::runtime_error("Framework bundle WUGE admission provenance is invalid");
-            const auto payload_offset = m.U64();
+            const auto relative_offset = m.U64();
             const auto payload_size = m.U64();
-            if (payload_offset > view_size_ ||
-                payload_size > view_size_ - payload_offset)
-                throw std::runtime_error("Framework bundle payload out of range");
+            const auto& slab = header.initialized_cow;
+            if (relative_offset > slab.file_size ||
+                payload_size > slab.file_size - relative_offset || m.pos != m.size)
+                throw std::runtime_error("WFB1 v11 image payload or record out of range");
+            const auto payload_offset = slab.file_offset + relative_offset;
             if (!image.capture.allocation_size ||
                 image.capture.allocation_size > UINT64_MAX - (kAlignment - 1) ||
                 image.canonical_offset % kAlignment ||
@@ -840,9 +773,7 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
                 payload_size != ((image.capture.allocation_size + kAlignment - 1) / kAlignment) * kAlignment ||
                 payload_size % kAlignment != 0 || payload_offset % kAlignment != 0 ||
                 payload_size > arena_size ||
-                image.canonical_offset > arena_size - payload_size ||
-                payload_offset < manifest_offset + manifest_size ||
-                payload_offset > UINT64_MAX - payload_size)
+                image.canonical_offset > arena_size - payload_size)
                 throw std::runtime_error("Prepared image payload is not directly mappable");
             for (const auto& segment : image.capture.segments) {
                 if (segment.address > image.capture.allocation_size ||
@@ -875,10 +806,12 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
             image.payload_offset = payload_offset;
             image.payload_size = payload_size;
             image.materialized = false;
+            source_identity.Raw(image.original_sha256.data(), image.original_sha256.size());
             parsed.images.push_back(std::move(image));
         }
-        if (m.pos != m.size)
-            throw std::runtime_error("Framework bundle manifest has trailing data");
+        if (tls_module_count != header.tls_module_count ||
+            BundleSha256(Bytes(source_identity.bytes)) != header.aosp_build_sha256)
+            throw std::runtime_error("WFB1 v11 image directory identity mismatch");
         const auto reject_overlaps = [](auto& ranges, const char* message) {
             std::ranges::sort(ranges);
             for (size_t index = 1; index < ranges.size(); ++index)

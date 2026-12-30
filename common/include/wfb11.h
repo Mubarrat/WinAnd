@@ -13,7 +13,9 @@ inline constexpr std::uint32_t kMagic = 0x31424657;
 inline constexpr std::uint16_t kVersion = 11;
 inline constexpr std::uint64_t kSlabAlignment = 0x10000;
 inline constexpr std::uint64_t kMetadataBase = 0x0000020000000000;
-inline constexpr std::uint64_t kSourceBase = 0x0000020001000000;
+// Leave 64 MiB for indexed metadata; the staged framework's symbol and
+// precompiled unwind records alone do not fit in the original 16 MiB.
+inline constexpr std::uint64_t kSourceBase = 0x0000020004000000;
 inline constexpr std::uint64_t kShadowBase = 0x0000020081000000;
 inline constexpr std::uint64_t kInitializedBase = 0x0000020101000000;
 inline constexpr std::uint64_t kHostTableBase = 0x0000020141000000;

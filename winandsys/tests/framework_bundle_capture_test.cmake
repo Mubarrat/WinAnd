@@ -26,6 +26,7 @@ set(calls "${TEST_ROOT}/worker-calls.txt")
 set(ENV{WINAND_FAKE_BUNDLE_CALLS} "${calls}")
 unset(ENV{WINAND_FAKE_BUNDLE_FAIL})
 unset(ENV{WINAND_FAKE_BUNDLE_VERSION})
+unset(ENV{WINAND_FAKE_BUNDLE_INVALID})
 
 set(capture_args
     "-DWORKER=${runtime_worker}"
@@ -99,10 +100,10 @@ if(NOT call_log STREQUAL "xx")
 endif()
 
 unset(ENV{WINAND_FAKE_BUNDLE_FAIL})
-set(ENV{WINAND_FAKE_BUNDLE_VERSION} "9")
+set(ENV{WINAND_FAKE_BUNDLE_VERSION} "10")
 execute_process(COMMAND "${CMAKE_COMMAND}" ${capture_args}
     RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
-if("${result}" STREQUAL "0" OR NOT error MATCHES "not a supported WFB1 v10 artifact")
+if("${result}" STREQUAL "0" OR NOT error MATCHES "not a supported WFB1 v11 artifact")
     message(FATAL_ERROR "An obsolete framework bundle was accepted: ${output}${error}")
 endif()
 file(SHA256 "${bundle}" after_obsolete_hash)
@@ -110,6 +111,20 @@ file(READ "${bundle}.manifest" after_obsolete_manifest)
 if(NOT after_obsolete_hash STREQUAL initial_bundle_hash OR
    NOT after_obsolete_manifest STREQUAL initial_manifest)
     message(FATAL_ERROR "Obsolete capture replaced the published bundle or its identity")
+endif()
+
+unset(ENV{WINAND_FAKE_BUNDLE_VERSION})
+set(ENV{WINAND_FAKE_BUNDLE_INVALID} "1")
+execute_process(COMMAND "${CMAKE_COMMAND}" ${capture_args}
+    RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+if("${result}" STREQUAL "0" OR NOT error MATCHES "failed restore validation")
+    message(FATAL_ERROR "An invalid v11 framework bundle was accepted: ${output}${error}")
+endif()
+file(SHA256 "${bundle}" after_invalid_hash)
+file(READ "${bundle}.manifest" after_invalid_manifest)
+if(NOT after_invalid_hash STREQUAL initial_bundle_hash OR
+   NOT after_invalid_manifest STREQUAL initial_manifest)
+    message(FATAL_ERROR "Invalid v11 capture replaced the published bundle or its identity")
 endif()
 
 message(STATUS "Framework capture cache identity and fail-closed behavior passed")

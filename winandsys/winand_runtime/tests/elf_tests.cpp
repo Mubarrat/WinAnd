@@ -981,19 +981,15 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
 
     {
         const winand::PackageFile written(bundle_path);
-        std::uint32_t version = 0;
-        if (written.bytes().size() < 8)
-            throw std::runtime_error("Written framework bundle header is truncated");
-        std::memcpy(&version, written.bytes().data() + 4, sizeof(version));
-        if (version != 10)
-            throw std::runtime_error("Framework bundle writer did not emit WFB1 version 10");
+        winand::wfb::WfbHeaderV11 header{};
+        if (!winand::wfb::ValidateWfb11Envelope(written.bytes(), header, error) ||
+            header.image_count != 2)
+            throw std::runtime_error("Framework bundle writer did not emit a sealed WFB1 v11 bundle");
     }
 
-    // The v10 bundle contract stores canonical image layouts and precompiled
-    // unwind programs; older snapshots cannot provide runtime-prepared metadata.
     {
         const winand::PackageFile source(bundle_path);
-        for (const std::uint32_t legacy_version : {3u, 4u, 5u, 6u, 7u, 8u, 9u}) {
+        for (const std::uint32_t legacy_version : {3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u}) {
             std::vector<char> legacy(source.bytes().begin(), source.bytes().end());
             std::memcpy(legacy.data() + 4, &legacy_version, sizeof(legacy_version));
             const auto legacy_path = bundle_path.wstring() +
@@ -1040,11 +1036,11 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
         if (!WriteWfb11Slabs(path, header, slabs, error))
             throw std::runtime_error("Cannot write WFB1 v11 fixture: " +
                 winand::encode_text(error, winand::Encoding::Utf8));
-        check(L"no WFB1 v11 ELF, WUGE, or ART restore");
+        check(L"Unsupported WFB1 v11 image record schema or features");
         header.image_count = 2;
         if (WriteWfb11Slabs(path, header, slabs, error))
             throw std::runtime_error("WFB1 v11 writer accepted an out-of-range image table");
-        check(L"no WFB1 v11 ELF, WUGE, or ART restore");
+        check(L"Unsupported WFB1 v11 image record schema or features");
         std::fstream output(path, std::ios::in | std::ios::out | std::ios::binary);
         output.seekp(kSlabAlignment);
         output.put(1);
@@ -1053,9 +1049,57 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
             throw std::runtime_error("Cannot corrupt WFB1 v11 fixture");
         check(L"file digest mismatch");
     }
+    {
+        using namespace winand::wfb;
+        const winand::PackageFile source(bundle_path);
+        std::vector<char> bytes(source.bytes().begin(), source.bytes().end());
+        WfbHeaderV11 header{};
+        std::memcpy(&header, bytes.data(), sizeof(header));
+        const std::uint64_t invalid_offset = header.metadata_ro.file_size;
+        std::memcpy(bytes.data() + (header.image_table_va - kMetadataBase),
+                    &invalid_offset, sizeof(invalid_offset));
+        header.bundle_content_sha256 = ComputeWfb11ContentDigest(bytes);
+        std::memcpy(bytes.data(), &header, sizeof(header));
+        const auto path = bundle_path.wstring() + L".invalid-directory";
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        output.close();
+        if (!output)
+            throw std::runtime_error("Cannot write malformed WFB1 v11 image directory");
+        const bool opened = bundle.Open(path, error);
+        bundle.Close();
+        std::filesystem::remove(path);
+        if (opened || error.find(L"Invalid WFB1 v11 image directory") == std::wstring::npos)
+            throw std::runtime_error("WFB1 v11 accepted a sealed invalid image directory");
+    }
     if (!bundle.Open(bundle_path, error))
         throw std::runtime_error("Cannot open the test bundle: " +
                                  winand::encode_text(error, winand::Encoding::Utf8));
+    {
+        // Embedded WINANDAB payloads are allocation-granularity aligned and
+        // may have unrelated executable/package bytes on either side.
+        const winand::PackageFile source(bundle_path);
+        const auto path = bundle_path.wstring() + L".embedded";
+        struct Cleanup {
+            std::filesystem::path path;
+            ~Cleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+        } cleanup{path};
+        const std::vector<char> prefix(winand::wfb::kSlabAlignment, 'x');
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output.write(prefix.data(), static_cast<std::streamsize>(prefix.size()));
+        output.write(source.bytes().data(), static_cast<std::streamsize>(source.bytes().size()));
+        output.put('y');
+        output.close();
+        if (!output)
+            throw std::runtime_error("Cannot write embedded WFB1 v11 fixture");
+        winand::elf::FrameworkBundle embedded;
+        if (!embedded.OpenRange(path, prefix.size(), source.bytes().size(), error) ||
+            embedded.data().canonical_base != winand::elf::kAppBundleCanonicalBase ||
+            embedded.data().images.size() != 2)
+            throw std::runtime_error("Embedded WFB1 v11 did not round-trip");
+        if (embedded.OpenRange(path, prefix.size(), source.bytes().size() + 1, error))
+            throw std::runtime_error("Embedded WFB1 v11 accepted bytes outside its range");
+    }
     if (bundle.data().images.size() != 2)
         throw std::runtime_error("Test bundle image count mismatch");
     for (const auto& [name, expected] : std::array{
@@ -1066,12 +1110,12 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
             entry->payload_size % (64 * 1024) != 0 ||
             !bundle.Materialize(*entry, error) ||
             entry->capture.segment_bytes != expected->segment_bytes)
-            throw std::runtime_error("WFB1 v10 full-image payload did not round-trip");
+            throw std::runtime_error("WFB1 v11 full-image payload did not round-trip");
     }
     const auto* bundled_main = bundle.Find("elf_fixture.so");
     if (!bundled_main || bundled_main->capture.unwind_programs.size() !=
             main_capture.unwind_programs.size())
-        throw std::runtime_error("WFB1 v10 did not round-trip precompiled unwind programs");
+        throw std::runtime_error("WFB1 v11 did not round-trip precompiled unwind programs");
     for (size_t index = 0; index < main_capture.unwind_programs.size(); ++index) {
         const auto& expected = main_capture.unwind_programs[index];
         const auto& actual = bundled_main->capture.unwind_programs[index];
@@ -1087,23 +1131,23 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
             actual.has_fde_augmentation != expected.has_fde_augmentation ||
             actual.has_signal_frame != expected.has_signal_frame ||
             actual.has_legacy_eh_augmentation != expected.has_legacy_eh_augmentation)
-            throw std::runtime_error("WFB1 v10 changed a precompiled unwind program");
+            throw std::runtime_error("WFB1 v11 changed a precompiled unwind program");
     }
     if (!bundled_main || bundled_main->capture.guest_code_ranges.size() !=
             main_capture.guest_code_ranges.size())
-        throw std::runtime_error("WFB1 v10 did not round-trip local WUGE code ranges");
+        throw std::runtime_error("WFB1 v11 did not round-trip local WUGE code ranges");
     if (!bundled_main->capture.admission.IsValid() ||
         !bundled_main->capture.admission.MatchesSourceDigest(bundled_main->original_sha256) ||
         bundled_main->capture.admission.TlsPlanSha256() ==
             std::array<unsigned char, 32>{} ||
         bundled_main->capture.admission.SyscallPlanSha256() ==
             std::array<unsigned char, 32>{})
-        throw std::runtime_error("WFB1 v10 did not preserve WUGE admission provenance");
+        throw std::runtime_error("WFB1 v11 did not preserve WUGE admission provenance");
     for (size_t index = 0; index < main_capture.guest_code_ranges.size(); ++index) {
         const auto& expected = main_capture.guest_code_ranges[index];
         const auto& actual = bundled_main->capture.guest_code_ranges[index];
         if (actual.offset != expected.offset || actual.size != expected.size)
-            throw std::runtime_error("WFB1 v10 changed a local WUGE code range");
+            throw std::runtime_error("WFB1 v11 changed a local WUGE code range");
     }
 
     std::wstring arena_error;
