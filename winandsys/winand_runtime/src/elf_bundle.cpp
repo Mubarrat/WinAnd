@@ -296,9 +296,8 @@ bool WriteFrameworkBundle(const BundleData& bundle,
                 throw std::runtime_error("Too many bundle fixups");
             manifest.U32(static_cast<std::uint32_t>(binding_count));
             for (const auto& fixup : image.capture.fixups) {
-                if (fixup.offset > image.capture.allocation_size ||
-                    sizeof(std::uint64_t) > image.capture.allocation_size - fixup.offset)
-                    throw std::runtime_error("Prepared image contains an invalid fixup range");
+                if (!image.capture.IsWritableFixup(fixup.offset))
+                    throw std::runtime_error("Prepared image process fixup is outside writable data");
                 if (!needs_binding(fixup)) continue;
                 manifest.U64(fixup.offset); manifest.U32(static_cast<std::uint32_t>(fixup.kind));
                 manifest.U32(fixup.aux); manifest.U64(fixup.extra);
@@ -844,9 +843,8 @@ bool FrameworkBundle::ParseView(std::wstring& error) {
                     throw std::runtime_error("Prepared image contains an invalid segment range");
             }
             for (const auto& fixup : image.capture.fixups) {
-                if (fixup.offset > image.capture.allocation_size ||
-                    sizeof(std::uint64_t) > image.capture.allocation_size - fixup.offset)
-                    throw std::runtime_error("Prepared image contains an invalid fixup range");
+                if (!image.capture.IsWritableFixup(fixup.offset))
+                    throw std::runtime_error("Prepared image process fixup is outside writable data");
             }
             for (const auto site : image.capture.trap_sites)
                 if (site >= image.capture.allocation_size)

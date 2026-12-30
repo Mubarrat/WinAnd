@@ -15,9 +15,9 @@ open-source way to bring Android apps to the Windows desktop.
 
 WinAnd packages an APK as an EXE that can open from Explorer or the Start menu
 and run in a Windows window. WinAndSys runs Android x86-64 guest code in the
-Windows process without a separate Android virtual machine. Breezy Weather
-reaches Activity resume, and the first-frame and search-click interaction tests
-pass through the software fallback. Broad app compatibility and the full
+Windows process without a separate Android virtual machine. Earlier Breezy Weather runs reached Activity resume and passed the
+software first-frame and search-click gates. The current packaged check
+did not reach the first Android frame. Broad app compatibility and the full
 Android window, graphics, and input pipelines remain in development.
 
 - **Run Android code in a Windows process.** WinAndSys maps x86-64 Android ELF
@@ -57,11 +57,10 @@ Our goal is to achieve this through legitimate, user-provided components and sup
 
 ## Project status
 
-**Current status:** DevTools verifies Breezy Weather creating and resuming its
-launcher Activity. The first-frame and interaction gates pass: clicking “Add a
-new location” launches `SearchActivity`, produces a changed software-frame
-fingerprint, and completes a newer `Choreographer.doFrame`. The latest full
-source-only Windows Debug CTest run passes 58/60: `winand.service_lifecycle`
+**Current status:** WinAnd keeps the native window hidden until its
+first frame is presented and committed. Software and DirectComposition
+fixtures verify the reveal; a packaged Breezy Weather first-frame run
+still timed out. An earlier source-only Windows Debug CTest run passes 58/60: `winand.service_lifecycle`
 fails because its broker control section cannot be created, and
 `winandsys.binder_services` fails its Android 17 `WindowSession.relayout`
 reply-layout assertion. Input still uses the detached software fallback, and
@@ -74,7 +73,7 @@ test because there is no staged system tree in this configuration.
 | --- | --- |
 | Windows launcher | Inspects and packages Android inputs, selects a WinAndSys runtime, and opens the Win32 host. Direct APK launch and packaged EXE launch use separate preparation paths. |
 | ART and app launch | ART creates the VM. First-launch app ODEX/VDEX preparation is runtime-owned and can produce a cache, but compiled ODEX installation/execution is not currently verified with stock ART. ART JIT is rejected at startup until WUGE provides ART entry dispatch, metadata integration, invalidation, and reclamation. Boot-image code execution is also unverified. |
-| Unified guest execution (WUGE) | Mapping identities, dynamic publication, immutable RX shadows, and translation for tested instruction subsets are implemented. Dynamic near CALL/RET use generation-aware dispatch. Indirect JMP can resolve a verified same-generation entry or transfer its active lease to a verified published target generation, preserving the current guest return frame. Static ELF process entry and initializers and arbitrary guest entrypoints still do not use one universal dispatcher. No ART publication adapter is active; ART JIT compiled-method execution, runtime metadata integration, complete alias write tracking, and safe reclamation are not implemented. AOT plan integration for control-flow gates remains incomplete. |
+| Unified guest execution (WUGE) | Mapping identities, dynamic publication, immutable RX shadows, and translation for tested instruction subsets are implemented. Dynamic near CALL/RET use generation-aware dispatch. Indirect JMP can resolve a verified same-generation entry or transfer its active lease to a verified published target generation, preserving the current guest return frame. The Windows `winand_runtime.guest_process_start` gate passes (1/1) for the static ELF process-entry fixture, and `winand_runtime.art_vm_session` passes (1/1) for ART VM lifecycle/native callback dispatch. Static ELF initializers and arbitrary guest entrypoints still do not use one universal dispatcher. No ART publication adapter is active; ART JIT compiled-method execution, runtime metadata integration, complete alias write tracking, and safe reclamation are not implemented. AOT plan integration for control-flow gates remains incomplete. |
 | Rendering and input | Win32 mouse, wheel, keyboard, character, and IME input conversion is implemented. The software Breezy interaction gate passes through the detached DecorView fallback and advances Choreographer. GPU mode renders Breezy HWUI through ANGLE/D3D11 directly into the DirectComposition swap-chain buffer; the resize gate passes with `readbacks=0`, while the latest GPU interaction gate fails before confirming Android input dispatch, location-search launch, and the next frame. Software mode remains supported. Normal attached ViewRootImpl input and the Android SurfaceControl/BLAST/BufferQueue path are still incomplete. |
 | Binder and services | The out-of-process broker implements a tested subset of Android 17 Binder transport and framework services. It also has a tested bounded desktop Section/Event channel and in-memory task/window state, but framework launch/window transactions do not yet use that state. The Binder driver, service coverage, FD/reference semantics, and WindowManager integration remain partial. |
 | GPU and JIT | ANGLE chromium_7258#3 can be staged beside the runtime. GPU mode initializes HWUI on ANGLE/D3D11 and presents directly to the host swap chain without CPU pixel readback; Breezy resize passes, while the latest GPU interaction gate fails. This uses a host-backed EGL client-buffer surface, not a complete Android native-window/BufferQueue implementation. Stock ART JIT publication, GS translation, ART metadata integration, and safe invalidation remain incomplete. |
@@ -184,6 +183,47 @@ The experimental ART `CommitCode` detour has been removed because it did not
 register shadow code with ART or satisfy ART's metadata and execution-lifetime
 contracts. A configured ART JIT request now fails explicitly until those WUGE
 requirements are implemented; no ART JIT execution capability is claimed.
+
+**WUGE-005 bundle binding check (2026-12-31):** WFB1 capture and restore
+reject process fixups outside writable data, including slots sharing a
+page with declared guest code. The full Windows clang-cl/Ninja build
+with AOSP staging passed, and the rebuilt worker validated the staged
+framework bundle. Focused CTest: 3 passed, 0 failed (bundle round-trip,
+capture cache, and AOT worker smoke). Static ELF source mappings can
+still be executable; this does not complete WUGE-005.
+
+**Full Windows CTest before and after the ELF CFI change (2026-12-31):
+77 passed, 13 failed or timed out in each 90-test run.** All seven configured Breezy Weather DevTools ART gates
+failed or timed out. The JIT-at-first-use and AOT first-frame configurations
+both encountered the pre-VM ART JIT admission guard. The plain first-frame
+test timed out at 180 seconds. No JIT-enabled target reached a first frame,
+so the JIT sizing stress run could not be verified.
+
+**WUGE-009 ELF CFI check (2026-12-31):** Bionic now dispatches ELF
+`__cfi_check` through a generation lease and aborts on failed admission.
+The Windows regression executes the check from a shadow with read-only
+guest source and verifies call-depth cleanup. Full clang-cl/Ninja with
+AOSP staging passed; focused CTest: 4 passed, 0 failed (native import/CFI,
+translator, bundle round-trip, and AOT worker smoke). ART quick entrypoints
+and other unaudited entry paths remain open.
+
+**Pre-boot launcher reuse (2026-12-31):** With a staged Windows
+clang-cl/Ninja build, the packaged Breezy Weather relaunch reused the
+existing broker task and exited with code 0 in about 0.30 seconds. The
+second process did not open the guest bundles or create a window. The
+existing window was visible under the earlier reveal policy (1008 x 729 client area); foreground activation
+was attempted but did not change the foreground window in this run.
+Focused CTest: 4 passed, 0 failed. This path does not deliver a Binder
+Intent and did not add WUGE invariant coverage. All 15 conformance
+estimates are unchanged; their arithmetic mean is **47.50%**.
+
+**First-frame window reveal (2026-12-31):** The Win32 host stays hidden
+during startup and is shown only after successful frame presentation and
+DirectComposition commit. It then requests foreground activation. The
+Windows clang-cl/Ninja build with AOSP staging passed. Focused CTest:
+6 passed, 0 failed, including software and DirectComposition regressions
+that check the first committed frame reveals the host with non-zero
+client bounds. No WUGE estimate changed.
 
 ## Build and test on Windows
 

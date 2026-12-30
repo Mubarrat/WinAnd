@@ -220,6 +220,19 @@ protocol work.
 
 ### Intent handoff
 
+For an ordinary launcher invocation, the runtime entry called by the stub
+queries the desktop broker before loading Bionic, creating a window, or
+mapping guest bundles. A successful reply reports the owner PID in the
+event's `code` field; `client_id` still identifies the recipient. The
+launcher looks for that process's visible WinAnd host window, asks Windows
+to restore or foreground it if possible, and returns success without
+booting a second guest. Broker unavailability keeps the existing launch
+path. New task registration is still done by the ART bridge, not by this
+probe. Argument-bearing launches do not use the preflight reuse path.
+
+The Intent queue and Binder component delivery below remain a design,
+not a capability of the existing-instance query.
+
 Each running package registers a versioned endpoint in the namespace:
 
 - `pkg.<validated-package-name>.ring`: a Section containing a bounded,

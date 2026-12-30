@@ -141,6 +141,17 @@ CPU memory. The software path remains available as a fallback.
 
 ## Current implementation
 
+**First-frame window reveal (2026-12-31):** The Win32 host stays hidden
+during startup and is shown only after successful frame presentation and
+DirectComposition commit. It then requests foreground activation. The
+Windows clang-cl/Ninja build with AOSP staging passed. Focused CTest:
+6 passed, 0 failed, including software and DirectComposition regressions
+that check the first committed frame reveals the host with non-zero
+client bounds. No WUGE estimate changed.
+The packaged first-frame gate timed out. The implementation still creates a
+hidden HWND for the composition target before the Activity starts; it does
+not implement windowless service activation or Binder-controlled HWND creation.
+
 - `winand_framework.dll` owns a Win32 window, a D3D11 composition swap chain,
   a DirectComposition visual, and a runtime worker thread. Win32 mouse,
   wheel, keyboard, character, and IME messages are queued to that worker.

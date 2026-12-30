@@ -884,7 +884,12 @@ extern "C" BIONIC_API void __cfi_slowpath_diag(uint64_t type, void* target, void
     // They are valid CFI targets, but cannot perform an instrumented check.
     if (!owner->cfi_check) return;
     using Check = void (BIONIC_CALL *)(uint64_t, void*, void*);
-    reinterpret_cast<Check>(owner->cfi_check)(type, target, diagnostic);
+    if (!winand_invoke_guest_entry(reinterpret_cast<Check>(owner->cfi_check),
+            type, target, diagnostic)) {
+        std::fprintf(stderr, "[WinAnd WUGE] Cannot admit ELF CFI check in %s\n",
+            owner->path.c_str());
+        bionic_abort();
+    }
 }
 
 extern "C" BIONIC_API void __cfi_slowpath(uint64_t type, void* target) {

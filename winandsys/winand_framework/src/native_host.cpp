@@ -308,10 +308,10 @@ private:
             next_tick += period;
             const auto now = steady_clock::now();
             if (next_tick <= now) next_tick = now + period;
-            // Source gating: tick only while the window is revealed and
-            // not minimized. Input/resize wakes travel the existing
-            // wake path and do not depend on the pacers.
-            if (runtime_ready_ && window_visible_ && !minimized_ && !stop_requested_)
+            // Ready engines must receive frame requests while the host is
+            // hidden, or a delayed first frame can never reveal the window.
+            // RequestFrame checks stop_requested_ under work_mutex_.
+            if (runtime_ready_ && !minimized_)
                 RequestFrame();
             std::this_thread::sleep_until(next_tick);
         }
@@ -574,7 +574,7 @@ private:
     }
 
     void OnActivate(CWnd, UINT state, bool, HWND) {
-        if (!attached_) return;
+        if (!attached_ || !runtime_ready_) return;
         const bool active = state != WA_INACTIVE;
         if (active == active_) return;
         active_ = active;
@@ -605,26 +605,9 @@ private:
         if (id == 1 && !minimized_) RequestFrame();
     }
 
-    // Android desktop semantics: the window shows immediately (blank
-    // background) once the runtime is ready; real content replaces it when
-    // the first frame presents. The host applies no reveal animation of
-    // its own: presentation follows exactly what the app draws (its
-    // splash/startup frames included). Show-only (no Present/Commit) to
-    // avoid blocking the UI thread on the composition engine; the swap
-    // chain's default buffer shows as the blank.
-    void RevealWindow() {
-        if (window_visible_ || minimized_ || !handle) return;
-        Window().Show(SW_SHOWNORMAL);
-        UpdateWindow(handle);
-        window_visible_ = true;
-        std::fprintf(stderr, "[WinAnd host] Window shown (awaiting first Android frame)\n");
-        std::fflush(stderr);
-    }
-
     void OnRuntimeEvent(CWnd, UINT event) {
         if (event == runtime_ready_event) {
             runtime_ready_ = true;
-            RevealWindow();
             return;
         }
         if (event == runtime_failed_event) {
@@ -648,7 +631,6 @@ private:
         // The worker waits for acknowledgement before ResizeBuffers, so the
         // completed frame still owns this buffer even if WM_SIZE raced it.
         const bool can_present = attached_ && !minimized_;
-        const bool reveal_after_present = window_visible_ || activation_queued_;
         if (can_present && frame.format == WinAndPixelFormatV1::Bgra8) {
             result_ = UploadFrame(frame);
         }
@@ -698,17 +680,27 @@ private:
                             ? "DirectComposition" : "software");
                     std::fflush(stderr);
                 }
-                if (SUCCEEDED(presented) && !window_visible_ && reveal_after_present) {
+                if (presented == S_OK && !window_visible_) {
                     const auto committed = composition_->Commit();
                     if (FAILED(committed)) {
                         result_ = committed;
                     } else {
                         active_ = true;
-                        Window().Show(SW_SHOWNORMAL);
-                        UpdateWindow(handle);
-                        window_visible_ = true;
-                        std::fprintf(stderr, "[WinAnd host] Window shown with first Android frame\n");
-                        std::fflush(stderr);
+                        Window().Show(SW_SHOW);
+                        // The first ShowWindow can honor a launcher-supplied
+                        // startup show state. This host is ready to reveal now.
+                        if (!::IsWindowVisible(handle))
+                            ::SetWindowPos(handle, nullptr, 0, 0, 0, 0,
+                                SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE);
+                        window_visible_ = ::IsWindowVisible(handle) != FALSE;
+                        if (window_visible_) {
+                            ::SetForegroundWindow(handle);
+                            UpdateWindow(handle);
+                            std::fprintf(stderr, "[WinAnd host] Window shown with first Android frame\n");
+                            std::fflush(stderr);
+                        } else {
+                            result_ = ERROR_INVALID_WINDOW_HANDLE;
+                        }
                     }
                 }
             }
@@ -922,12 +914,12 @@ private:
     HICON icon_ = nullptr;
     bool attached_ = false;
     bool active_ = false;
-    bool minimized_ = false;
+    std::atomic_bool minimized_{false};
     bool resize_pending_ = false;
     bool visual_flipped_ = false;
     UINT transform_height_ = 0;
     bool closed_ = false;
-    bool runtime_ready_ = false;
+    std::atomic_bool runtime_ready_{false};
     bool window_visible_ = false;
     bool activation_queued_ = false;
     bool pointer_capture_active_ = false;

@@ -196,7 +196,7 @@ add_test(NAME winand_runtime.guest_segment_base_thunk
 add_library(winand_runtime SHARED src/runtime.cpp)
 winand_apply_defaults(winand_runtime)
 target_link_libraries(winand_runtime PRIVATE winand_framework winand_common
-    user32)
+    winandsys_ipc user32 version)
 add_dependencies(winand_runtime libbionic-win)
 
 add_library(winand_engine_fixture SHARED tests/engine_fixture.cpp)
@@ -209,6 +209,9 @@ add_dependencies(winand_framework_tests winand_engine_fixture)
 add_test(NAME winand_runtime.direct_composition
     COMMAND winand_framework_tests --direct "$<TARGET_FILE_DIR:winand_engine_fixture>")
 set_tests_properties(winand_runtime.direct_composition PROPERTIES TIMEOUT 20)
+add_test(NAME winand_runtime.software_frame_visibility
+    COMMAND winand_framework_tests --direct "$<TARGET_FILE_DIR:winand_engine_fixture>" --software)
+set_tests_properties(winand_runtime.software_frame_visibility PROPERTIES TIMEOUT 20)
 add_test(NAME winand_runtime.framework_wake
     COMMAND winand_framework_tests --wake "$<TARGET_FILE_DIR:winand_engine_fixture>")
 

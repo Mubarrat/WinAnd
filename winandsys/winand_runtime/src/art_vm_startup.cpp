@@ -2159,7 +2159,8 @@ int JavaVmSession::Destroy() noexcept {
         // DestroyJavaVM may have partially torn ART down even when it reports an
         // error. Never call it a second time from the session destructor.
         destroy_attempted_ = true;
-        destroy_result_ = winand::guest::InvokeGuestCodeEntry(destroy_, vm_);
+        if (!winand_invoke_guest_callback(destroy_, destroy_result_, vm_))
+            destroy_result_ = ERROR_INVALID_FUNCTION;
         if (android_runtime_vm_slot_ && *android_runtime_vm_slot_ == vm_)
             *android_runtime_vm_slot_ = nullptr;
         android_runtime_vm_slot_ = nullptr;

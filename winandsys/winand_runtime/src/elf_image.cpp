@@ -1637,6 +1637,9 @@ Image::Image(std::string_view guest_path, const SnapshotCapture& snapshot,
             static_cast<std::int64_t>(snapshot.capture_base);
         std::vector<std::uintptr_t> host_function_imports;
         host_function_imports.reserve(snapshot.fixups.size());
+        for (const auto& fixup : snapshot.fixups)
+            if (!snapshot.IsWritableFixup(fixup.offset))
+                throw std::runtime_error("Snapshot process fixup is outside writable data");
         for (const auto& fixup : snapshot.fixups) {
             switch (fixup.kind) {
             case SnapshotFixupKind::kHostFunction: {
@@ -1968,6 +1971,34 @@ void Image::PublishDebugMapping(std::string_view host_path) noexcept {
         const auto message = winand::debug_mapping::Load(reinterpret_cast<uintptr_t>(memory_), size, host_path);
         if (!message.empty()) { ::OutputDebugStringA(message.c_str()); debug_published_ = true; }
     } catch (...) {} // Debug announcements must never alter guest execution.
+}
+
+bool Image::SnapshotCapture::IsWritableFixup(std::uint64_t offset) const noexcept {
+    constexpr auto width = sizeof(std::uint64_t);
+    constexpr std::uint64_t page_size = 4096; // Windows x64 commit page size.
+    if (offset > allocation_size || width > allocation_size - offset)
+        return false;
+    const auto first_page = offset / page_size;
+    const auto last_page = (offset + width - 1) / page_size;
+    bool in_writable_data = false;
+    for (const auto& segment : segments) {
+        if (segment.address > allocation_size ||
+            segment.memory_size > allocation_size - segment.address)
+            return false;
+        if (!segment.memory_size) continue;
+        const auto protection = segment.protection & 0xff;
+        const bool executable = protection == PAGE_EXECUTE ||
+            protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE ||
+            protection == PAGE_EXECUTE_WRITECOPY;
+        if (executable && segment.address / page_size <= last_page &&
+            (segment.address + segment.memory_size - 1) / page_size >= first_page)
+            return false;
+        if ((protection == PAGE_READWRITE || protection == PAGE_WRITECOPY) &&
+            offset >= segment.address && offset - segment.address <= segment.memory_size &&
+            width <= segment.memory_size - (offset - segment.address))
+            in_writable_data = true;
+    }
+    return in_writable_data;
 }
 
 Image::~Image() {

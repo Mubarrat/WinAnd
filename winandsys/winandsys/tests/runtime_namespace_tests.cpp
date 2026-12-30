@@ -1768,9 +1768,29 @@ bool broker_routes_desktop_request(winand::ipc::BrokerLease& lease) {
     DesktopEventRecord response{};
     if (lease.desktop_transport().ReceiveEvent(response, 5000) !=
         DesktopTransportResult::Success) return false;
-    return response.kind == DesktopEventKind::Rejected &&
+    if (!(response.kind == DesktopEventKind::Rejected &&
         response.status == ERROR_NOT_FOUND && response.task_id == request.task_id &&
-        response.client_id == GetCurrentProcessId() && response.sequence > 0;
+        response.client_id == GetCurrentProcessId() && response.sequence > 0))
+        return false;
+
+    DesktopRequestRecord registration{};
+    registration.kind = DesktopRequestKind::RegisterRunningTask;
+    constexpr std::u16string_view package = u"org.winand.preboot.fixture";
+    registration.text_length = static_cast<uint32_t>(package.size());
+    std::copy(package.begin(), package.end(), registration.text.begin());
+    if (lease.desktop_transport().SendRequest(registration, 1000) != DesktopTransportResult::Success ||
+        lease.desktop_transport().ReceiveEvent(response, 5000) != DesktopTransportResult::Success ||
+        response.status != ERROR_SUCCESS || !response.task_id)
+        return false;
+    const auto task = response.task_id;
+    DesktopRequestRecord query{};
+    query.kind = DesktopRequestKind::QueryRunningTask;
+    query.text_length = registration.text_length;
+    query.text = registration.text;
+    return lease.desktop_transport().SendRequest(query, 1000) == DesktopTransportResult::Success &&
+        lease.desktop_transport().ReceiveEvent(response, 5000) == DesktopTransportResult::Success &&
+        response.kind == DesktopEventKind::TaskState && response.status == ERROR_SUCCESS &&
+        response.task_id == task && response.code == GetCurrentProcessId();
 }
 
 std::vector<std::byte> service_manager_transaction(uint32_t code,

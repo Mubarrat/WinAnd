@@ -14,13 +14,13 @@
 #include "art_guest_symbol_resolver.h"
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #endif
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <atomic>
 #include <cstdint>
+#include <iterator>
 #include <string_view>
 #include <vector>
 
@@ -31,6 +31,8 @@ struct DirectSession {
     WinAndTaskSurfaceV3 task_surface{};
     bool has_task_surface = false;
     unsigned presented = 0;
+    bool software = false;
+    std::vector<std::uint32_t> pixels;
 #ifdef WINAND_TEST_ANGLE
     std::unique_ptr<winand::runtime::AngleEglBridge> bridge;
     std::unique_ptr<winand::elf::Image> image;
@@ -63,7 +65,7 @@ void* ResolveBionic(std::string_view name) {
 
 struct NativeGuest {
     winand::elf::Image image;
-    bool has_window = false;
+    HWND window = nullptr;
     bool preview = false;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
@@ -76,7 +78,22 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t*, std::uint
     if (guest->package_count != 1)
         return 91;
     if (std::wstring_view(guest->packages[0].name) == L"direct-test.apk") {
+        // Engine startup must not reveal the native host before a frame.
+        bool visible = false;
+        ::EnumWindows([](HWND window, LPARAM result) -> BOOL {
+            DWORD process = 0;
+            wchar_t name[64]{};
+            ::GetWindowThreadProcessId(window, &process);
+            if (process != ::GetCurrentProcessId() || !::IsWindowVisible(window) ||
+                !::GetClassNameW(window, name, static_cast<int>(std::size(name))) ||
+                std::wstring_view(name) != L"WinAnd.NativeHost.V1")
+                return TRUE;
+            *reinterpret_cast<bool*>(result) = true;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&visible));
+        if (visible) return ERROR_INVALID_WINDOW_HANDLE;
         direct = {};
+        direct.software = guest->argc == 1 && std::wstring_view(guest->argv[0]) == L"--software";
 #ifdef WINAND_TEST_ANGLE
         if (guest->argc == 2) {
             try {
@@ -118,7 +135,7 @@ int WINAPI Start(const WinAndGuestV1* guest, void** session, wchar_t*, std::uint
                 winand::runtime::test::CreateVerifiedEmptyAdmission(
                     {static_cast<const char*>(package.data), static_cast<size_t>(package.size)}),
                 ResolveBionic),
-                false, preview, 0, 0, {}, 0};
+                nullptr, preview, 0, 0, {}, 0};
             return 0;
         } catch (...) {
             return 94;
@@ -158,9 +175,9 @@ void WINAPI Surface(void* session, const WinAndSurfaceV1* surface) {
     if (session == &wake_test_session) return;
 #ifdef WINAND_TEST_ELF_ENGINE
     auto& guest = *static_cast<NativeGuest*>(session);
-    guest.has_window = surface && surface->window && surface->dxgi_swap_chain;
-    guest.width = guest.has_window ? surface->width : 0;
-    guest.height = guest.has_window ? surface->height : 0;
+    guest.window = surface && surface->dxgi_swap_chain ? surface->window : nullptr;
+    guest.width = guest.window ? surface->width : 0;
+    guest.height = guest.window ? surface->height : 0;
 #endif
 }
 void WINAPI Activity(void*, WinAndActivityV1) {}
@@ -174,7 +191,19 @@ int WINAPI Frame(void* session, WinAndFrameV1* frame) {
         UINT presents = 0;
         if (!chain || !device || FAILED(chain->GetLastPresentCount(&presents)) ||
             presents != direct.presented) return 96;
+        RECT client{};
+        if ((::IsWindowVisible(surface.window) != FALSE) != (presents != 0) ||
+            !::GetClientRect(surface.window, &client) || client.right <= 0 || client.bottom <= 0)
+            return ERROR_INVALID_WINDOW_HANDLE;
         if (presents == 3) return 43;
+        if (direct.software) {
+            direct.pixels.assign(static_cast<size_t>(surface.width) * surface.height, 0xff386bd1U);
+            ++direct.presented;
+            *frame = {direct.pixels.data(), direct.pixels.size() * sizeof(std::uint32_t),
+                surface.width, surface.height, surface.width * 4U,
+                WinAndPixelFormatV1::Bgra8};
+            return 0;
+        }
         Microsoft::WRL::ComPtr<ID3D11Texture2D> buffer;
         if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&buffer)))) return 97;
 #ifdef WINAND_TEST_ANGLE
@@ -204,7 +233,9 @@ int WINAPI Frame(void* session, WinAndFrameV1* frame) {
     auto& guest = *static_cast<NativeGuest*>(session);
     using Answer = int (__attribute__((sysv_abi)) *)(int, int);
     const auto answer = reinterpret_cast<Answer>(guest.image.FindFunction("fixture_answer"));
-    if (!guest.has_window || !answer) return 95;
+    if (!guest.window || !answer) return 95;
+    if (!guest.preview && ((::IsWindowVisible(guest.window) != FALSE) != (guest.frames != 0)))
+        return ERROR_INVALID_WINDOW_HANDLE;
     const int result = answer(3, 5);
     if (!guest.preview && guest.frames == 0 && frame && guest.width && guest.height) {
         const auto pixel_count = static_cast<std::size_t>(guest.width) * guest.height;

@@ -2202,6 +2202,7 @@ int RunBroker(const std::filesystem::path& runtime_directory) {
                                 binder_state.desktop_state.SetFocusedTask(
                                     running->task_id, running->generation);
                                 response.task_id = running->task_id;
+                                response.code = running->client_id;
                                 response.status = ERROR_SUCCESS;
                             }
                         }

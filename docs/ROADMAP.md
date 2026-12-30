@@ -55,7 +55,7 @@ framework ELF loading took 8.078 seconds, `JNI_CreateJavaVM` 4.328 seconds,
 and parallel system typeface initialization 5.500 seconds. These phase costs
 overlap and the instrumented values are diagnostic, not a speed claim. Both
 runs used earlier ART artifacts. The end-to-end gate still fails. The earlier
-Windows CTest run passed 71/76. The latest 2026-12-16 full run passed 73/78:
+Windows CTest run passed 71/76. The 2026-12-16 full run passed 73/78:
 `art_first_frame` timed out, `art_jit_execution` faulted in
 `art_quick_alloc_object_resolved_region_tlab+0x9`, `art_aot_first_frame`
 faulted before the first frame, and `art_hwui_interaction` faulted in stock
@@ -183,7 +183,7 @@ for that GC mode.
 ## Current priorities
 
 1. **Replace the detached input fallback with Android window/input contracts.**
-   The latest documented full Windows Debug CTest run, on 2026-12-16, passed
+   The full Windows Debug CTest run on 2026-12-16 passed
    73/78; the software `art_interaction` gate records a newer Choreographer
    `doFrame` after opening SearchActivity.
    The broker now has an independently tested desktop Section/Event channel
@@ -259,7 +259,48 @@ constructors run.
 ART's image loader still owns boot-image admission and compiled boot-method
 execution remains unverified.
 
-WUGE is estimated at 42% across its 15 architecture invariants. WinAnd assigns
+**WUGE-005 bundle binding check (2026-12-31):** WFB1 capture and restore
+reject process fixups outside writable data, including slots sharing a
+page with declared guest code. The full Windows clang-cl/Ninja build
+with AOSP staging passed, and the rebuilt worker validated the staged
+framework bundle. Focused CTest: 3 passed, 0 failed (bundle round-trip,
+capture cache, and AOT worker smoke). Static ELF source mappings can
+still be executable; this does not complete WUGE-005.
+
+**Full Windows CTest before and after the ELF CFI change (2026-12-31):
+77 passed, 13 failed or timed out in each 90-test run.** All seven configured Breezy Weather DevTools ART gates
+failed or timed out. The JIT-at-first-use and AOT first-frame configurations
+both encountered the pre-VM ART JIT admission guard. The plain first-frame
+test timed out at 180 seconds. No JIT-enabled target reached a first frame,
+so the JIT sizing stress run could not be verified.
+
+**WUGE-009 ELF CFI check (2026-12-31):** Bionic now dispatches ELF
+`__cfi_check` through a generation lease and aborts on failed admission.
+The Windows regression executes the check from a shadow with read-only
+guest source and verifies call-depth cleanup. Full clang-cl/Ninja with
+AOSP staging passed; focused CTest: 4 passed, 0 failed (native import/CFI,
+translator, bundle round-trip, and AOT worker smoke). ART quick entrypoints
+and other unaudited entry paths remain open.
+
+**Pre-boot launcher reuse (2026-12-31):** With a staged Windows
+clang-cl/Ninja build, the packaged Breezy Weather relaunch reused the
+existing broker task and exited with code 0 in about 0.30 seconds. The
+second process did not open the guest bundles or create a window. The
+existing window was visible under the earlier reveal policy (1008 x 729 client area); foreground activation
+was attempted but did not change the foreground window in this run.
+Focused CTest: 4 passed, 0 failed. This path does not deliver a Binder
+Intent and did not add WUGE invariant coverage. All 15 conformance
+estimates are unchanged; their arithmetic mean is **47.50%**.
+
+WUGE is estimated at 47.50% across its 15 architecture invariants. The Windows
+`winand_runtime.guest_process_start` gate passes (1/1), verifying the Android
+ELF process-entry fixture reaches its expected guest status through the
+generation-aware entry path. This is a focused process-entry milestone, not
+universal WUGE conformance. The Windows `winand_runtime.art_vm_session`
+gate also passes (1/1) after rebuilding with clang-cl, covering host/native
+callback dispatch and `DestroyJavaVM` lifecycle routing. The full 90-test
+baseline completed with 76/90 passing; 14 tests failed or timed out, and that
+suite has since been rerun (see the 2026-12-31 results above). WinAnd assigns
 process-local identities to shared disk/memfd views and ashmem descriptor
 aliases, tracks code-range generations, snapshots code through its publication API, stores
 translated RX shadows, and exposes lease-based entry helpers. The
@@ -375,6 +416,15 @@ The runtime should translate Android application behavior into appropriate Windo
 ### Native application windows
 
 Android applications are intended to appear in independent Windows-native windows.
+
+**First-frame window reveal (2026-12-31):** The Win32 host stays hidden
+during startup and is shown only after successful frame presentation and
+DirectComposition commit. It then requests foreground activation. The
+Windows clang-cl/Ninja build with AOSP staging passed. Focused CTest:
+6 passed, 0 failed, including software and DirectComposition regressions
+that check the first committed frame reveals the host with non-zero
+client bounds. No WUGE estimate changed.
+The packaged Breezy Weather first-frame gate has not passed.
 
 The windowing experience should integrate with standard Windows conventions, including:
 

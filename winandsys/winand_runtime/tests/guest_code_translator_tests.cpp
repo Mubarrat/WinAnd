@@ -3045,6 +3045,42 @@ void static_guest_callback_uses_scoped_generation_dispatch() {
     require(::VirtualFree(guest, 0, MEM_RELEASE) != FALSE);
 }
 
+void cfi_slowpath_dispatches_from_non_executable_source() {
+    constexpr size_t page = 4096;
+    auto* const guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, page * 2,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(guest != nullptr);
+    constexpr uint8_t code[]{0x89, 0x3e, 0xc3}; // mov [rsi], edi; ret
+    std::memcpy(guest, code, sizeof(code));
+    DWORD previous = 0;
+    require(::VirtualProtect(guest, page, PAGE_READONLY, &previous) != FALSE);
+
+    const auto base = reinterpret_cast<uintptr_t>(guest);
+    const winand_image_segment segment{base, base + page * 2, 0};
+    require(winand_register_image(guest, "wuge-cfi-test", &segment, 1) == 0);
+    const Elf64_Phdr headers[]{
+        {1, 5, 0, 0, 0, page, page, page},
+        {1, 6, page, page, page, page, page, page},
+    };
+    require(winand_register_phdrs(guest, "wuge-cfi-test", headers, 2, 0, guest) == 0);
+    require(winand_register_guest_image_function(guest, guest, sizeof(code),
+        winand::guest::PrepareStaticGuestFunction,
+        winand::guest::DispatchStaticGuestCallback) == 0);
+
+    using SlowPath = void (BIONIC_CALL *)(uint64_t, void*, void*);
+    const auto slowpath = reinterpret_cast<SlowPath>(::GetProcAddress(
+        ::GetModuleHandleW(L"libbionic-win.dll"), "__cfi_slowpath_diag"));
+    require(slowpath != nullptr);
+    const auto depth = winand_guest_jit_call_depth();
+    auto* const result = reinterpret_cast<int*>(guest + page);
+    slowpath(42, result, nullptr);
+    require(*result == 42);
+    require(winand_guest_jit_call_depth() == depth);
+
+    winand_unregister_phdrs(guest);
+    winand_unregister_image(guest);
+}
+
 void imported_native_functions_dispatch_without_guest_image_lookup(bool lookup_only = false) {
     auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -3210,6 +3246,7 @@ int main(int argc, char** argv) {
         winand_guest_jit_set_control_flow_dispatcher(
             winand::guest::DispatchGuestControlFlow);
         if (argc == 2 && std::strcmp(argv[1], "--native-import-dispatch") == 0) {
+            cfi_slowpath_dispatches_from_non_executable_source();
             imported_native_functions_dispatch_without_guest_image_lookup(true);
             return 0;
         }

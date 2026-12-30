@@ -1,3 +1,4 @@
+#include "app_version_resource.h"
 #include "android_engine.h"
 #include "art_vm_startup.h"
 #include "art_software_renderer.h"
@@ -2718,7 +2719,7 @@ struct AndroidPackageIdentity {
     std::vector<std::wstring> startup_initializers;
 };
 
-std::wstring ReadVersionString(const std::filesystem::path& executable, const wchar_t* name);
+using winand::runtime::ReadVersionString;
 
 std::uint32_t ReadVersionNumber(const std::filesystem::path& executable, const wchar_t* name) {
     const auto value = ReadVersionString(executable, name);
@@ -2734,24 +2735,6 @@ std::uint32_t ReadVersionNumber(const std::filesystem::path& executable, const w
     return result;
 }
 
-std::wstring ReadVersionString(const std::filesystem::path& executable, const wchar_t* name) {
-    DWORD ignored = 0;
-    const DWORD size = ::GetFileVersionInfoSizeW(executable.c_str(), &ignored);
-    if (!size) return {};
-    if (size > 1024 * 1024)
-        throw std::runtime_error("WinAnd executable version metadata exceeds 1 MiB");
-    std::vector<char> bytes(size);
-    if (!::GetFileVersionInfoW(executable.c_str(), 0, size, bytes.data()))
-        throw std::runtime_error("Cannot read WinAnd executable version metadata");
-    std::wstring query = L"\\StringFileInfo\\040904B0\\";
-    query += name;
-    wchar_t* value = nullptr;
-    UINT length = 0;
-    if (!::VerQueryValueW(bytes.data(), query.c_str(), reinterpret_cast<void**>(&value), &length) ||
-        !value || !length)
-        return {};
-    return std::wstring(value);
-}
 
 bool ValidAndroidIdentifier(std::wstring_view value, bool allow_dollar) {
     if (value.empty() || value.size() > 1024) return false;

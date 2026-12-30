@@ -968,6 +968,23 @@ static void check_bundle_round_trip(const winand::PackageFile& main_file,
                                  winand::encode_text(error, winand::Encoding::Utf8));
 
     {
+        auto with_text_fixup = data;
+        auto& capture = with_text_fixup.images.back().capture;
+        const auto text = std::ranges::find(capture.segments,
+            PAGE_EXECUTE_READ, &Image::SnapshotSegment::protection);
+        if (text == capture.segments.end() || text->memory_size < sizeof(std::uint64_t))
+            throw std::runtime_error("Missing executable segment in bundle fixture");
+        capture.fixups.push_back({text->address, Image::SnapshotFixupKind::kHostFunction, 0, 0});
+        const auto rejected_path = bundle_path.wstring() + L".text-fixup";
+        std::wstring rejected_error;
+        if (winand::elf::WriteFrameworkBundle(with_text_fixup, rejected_path, rejected_error)) {
+            std::error_code ignored;
+            std::filesystem::remove(rejected_path, ignored);
+            throw std::runtime_error("Framework bundle writer accepted a source-text fixup");
+        }
+    }
+
+    {
         auto without_admission = data;
         without_admission.images.front().capture.admission = {};
         const auto rejected_path = bundle_path.wstring() + L".without-admission";

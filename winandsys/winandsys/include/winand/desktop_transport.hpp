@@ -85,6 +85,8 @@ struct DesktopEventRecord {
     DesktopEventKind kind = DesktopEventKind::Rejected;
     DesktopInputKind input_kind = DesktopInputKind::PointerMove;
     uint32_t status{};
+    // Successful QueryRunningTask replies carry the task owner's Windows PID.
+    // client_id identifies the receiving client, not the running task owner.
     uint32_t code{};
     uint32_t modifiers{};
     int32_t value_x{};

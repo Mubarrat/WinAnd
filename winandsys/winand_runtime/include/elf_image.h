@@ -153,6 +153,9 @@ public:
         std::uint32_t protection = 0;   // PAGE_* value
     };
     struct SnapshotCapture {
+        // Process bindings may only target writable data, never a source-code page.
+        bool IsWritableFixup(std::uint64_t offset) const noexcept;
+
         std::uint64_t capture_base = 0;  // absolute base the snapshot was taken at
         std::uint64_t allocation_size = 0;
         std::vector<SnapshotSegment> segments;
