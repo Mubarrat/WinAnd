@@ -3,6 +3,7 @@
 #include "encoding.h"
 #include "prepared_tls_plan.h"
 #include "wfb11.h"
+#include "elf_page_protection.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -424,6 +425,50 @@ void* FrameworkBundle::MapImage(const BundleImage& image, void* desired_base,
         error = L"Cannot map prepared image into its placeholder (Windows error " +
             std::to_wstring(GetLastError()) + L").";
         return nullptr;
+    }
+
+    std::vector<detail::ElfPageProtectionRange> ranges;
+    ranges.reserve(image.capture.segments.size());
+    SYSTEM_INFO system_info{};
+    GetSystemInfo(&system_info);
+    const auto page = system_info.dwPageSize ?
+        static_cast<std::uint64_t>(system_info.dwPageSize) : kAlignment;
+    const auto round_up = [page](std::uint64_t value) {
+        return (value + page - 1) / page * page;
+    };
+    for (const auto& segment : image.capture.segments) {
+        if (!segment.memory_size) continue;
+        if (segment.address > image.capture.allocation_size ||
+            segment.memory_size > image.capture.allocation_size - segment.address) {
+            error = L"Prepared image contains an invalid segment range.";
+            UnmapBundleImageView(mapped);
+            return nullptr;
+        }
+        auto protection = static_cast<std::uint32_t>(segment.protection);
+        if (protection == PAGE_READWRITE)
+            protection = PAGE_WRITECOPY;
+        ranges.push_back({segment.address / page * page,
+            round_up(segment.address + segment.memory_size), protection});
+    }
+
+    const auto total_end = round_up(image.capture.allocation_size);
+    std::vector<detail::ElfPageProtectionRun> runs;
+    if (!detail::BuildElfPageProtectionRuns(total_end, page, ranges,
+            PAGE_NOACCESS, runs)) {
+        error = L"Prepared image has invalid segment page protections.";
+        UnmapBundleImageView(mapped);
+        return nullptr;
+    }
+    for (const auto& run : runs) {
+        DWORD previous = 0;
+        if (!VirtualProtect(static_cast<char*>(mapped) + run.begin,
+                            static_cast<SIZE_T>(run.end - run.begin),
+                            static_cast<DWORD>(run.protection), &previous)) {
+            error = L"Cannot apply prepared image segment protections (Windows error " +
+                std::to_wstring(GetLastError()) + L").";
+            UnmapBundleImageView(mapped);
+            return nullptr;
+        }
     }
     return mapped;
 }

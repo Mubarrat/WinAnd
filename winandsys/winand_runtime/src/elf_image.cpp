@@ -1265,6 +1265,9 @@ Image::Image(Bytes bytes, GuestExecutionAdmission admission,
                         !segment_at(address, decoded.length, 1) ||
                         std::memcmp(base + address, source.data(), decoded.length) != 0)
                         throw std::runtime_error("Invalid decoded legacy ELF guest TLS site");
+                    if (decoded.is_indirect_branch)
+                        throw std::runtime_error(
+                            "indirect guest control flow requires generation-aware dispatch");
 
                     const bool segment_matches = decoded.is_segment_base_instruction
                         ? (expected_segment == winand::guest::SegmentRegister::fs

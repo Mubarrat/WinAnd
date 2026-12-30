@@ -1391,9 +1391,7 @@ static void check_guest_gs_patch_execution(const winand::PackageFile& file) {
             static_cast<const uint8_t*>(original.MappingBase()) + site;
         const auto* const loaded_bytes =
             static_cast<const uint8_t*>(rewritten.MappingBase()) + site;
-        const auto decoded = winand::guest::DecodeGuestInstruction(
-            std::span<const uint8_t>(original_bytes, 15), site);
-        if (std::memcmp(original_bytes, loaded_bytes, decoded.length) != 0)
+        if (std::memcmp(original_bytes, loaded_bytes, 15) != 0)
             throw std::runtime_error("ELF load modified an authoritative guest TLS instruction");
     }
     const auto load = reinterpret_cast<Load>(rewritten.FindFunction("elf_gs_load_fixture"));
