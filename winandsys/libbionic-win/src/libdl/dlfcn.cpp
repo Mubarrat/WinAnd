@@ -49,7 +49,10 @@ void* dlsym(void* handle, const char* symbol) {
         return nullptr;
     }
     auto* address = active->symbol(active->context, handle, symbol);
-    if (!address) set_error("dlsym failed", symbol);
+    if (!address || bionic::register_guest_dynamic_import(address) < 0) {
+        set_error("dlsym failed", symbol);
+        return nullptr;
+    }
     return address;
 }
 

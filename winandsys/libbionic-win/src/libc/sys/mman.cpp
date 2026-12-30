@@ -4546,6 +4546,28 @@ extern "C" BIONIC_API void* winand_guest_jit_lease_entry(
         translated_entry_offset;
 }
 
+int bionic::register_guest_dynamic_import(const void* address) noexcept {
+    const auto* active = active_guest_code_execution;
+    if (!active || !active->entered) return 0;
+
+    const void* image_base = nullptr;
+    {
+        std::lock_guard lock(mapping_mutex);
+        const auto next = static_guest_code_ranges.upper_bound(active->guest_begin);
+        if (next == static_guest_code_ranges.begin()) return 0;
+        const auto& owner = std::prev(next)->second;
+        if (active->guest_begin >= owner.range->end) return 0;
+        const auto image = loaded_images.find(owner.image_base);
+        if (image == loaded_images.end() ||
+            image->second.object_id != active->source_object_id)
+            return 0;
+        image_base = owner.image_base;
+    }
+    // The active generation pins the caller. Do not hold the mapping lock
+    // while the import registry checks the target's mapping and ELF owner.
+    return winand_register_guest_host_function(image_base, address);
+}
+
 extern "C" BIONIC_API void* winand_guest_jit_call_begin(const void* guest_entry) {
     if (!guest_entry) {
         errno = EINVAL;

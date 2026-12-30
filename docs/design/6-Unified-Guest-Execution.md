@@ -632,6 +632,13 @@ partially published or stale code, including through aliases and direct
 branches. Old translated code can be reclaimed only after no thread can enter
 it or return into it.
 
+When a leased static ELF calls Bionic `dlsym`, executable native results
+are registered as exact targets owned by that caller's ELF image, just
+like its relocation-time imports. Non-executable results, guest code,
+and lookups made without a static ELF lease do not add native targets.
+Unregistering the ELF image drops its references. The dispatcher does
+not admit arbitrary addresses from the same native DLL.
+
 ### ART source patch removal
 
 The former ART source patch files have been removed. New builds use the

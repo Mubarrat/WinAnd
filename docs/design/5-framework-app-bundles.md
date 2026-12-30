@@ -153,6 +153,19 @@ Restoring is eager and ordered, by design:
 A failed required framework restore rejects the launch. Bundle-backed
 construction and process-local initialization are separate costs.
 
+With ELF phase profiling enabled, `precompiled-FDEs` counts CIE/FDE
+programs decoded at capture, not during launch. `unwind-bind` measures
+installing those programs in the live image registry, including repacking
+their instruction bytes. A mapped unwind table could remove that
+repacking, but its lifetime would still need to be registered with the
+live image and its executable shadow generation.
+
+The initializer timing includes both WUGE's first-entry shadow preparation
+and the constructor's execution. AOT can remove the former only for
+admitted, prebuilt shadows. It cannot replace constructors that initialize
+current-process TLS, locks, native handles, or services with bytes captured
+from a different process.
+
 ## Remaining v11 architecture
 
 `winand_aot_worker.exe --validate-wfb11 <bundle>` checks the envelope, file

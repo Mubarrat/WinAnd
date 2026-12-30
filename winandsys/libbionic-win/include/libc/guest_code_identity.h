@@ -174,4 +174,10 @@ BIONIC_API void winand_guest_jit_cleanup_thread(void);
 
 #ifdef __cplusplus
 }
+
+namespace bionic {
+// Attach a dynamically resolved native function to the active static ELF
+// caller. Native callers and non-function symbols need no registration.
+int register_guest_dynamic_import(const void* address) noexcept;
+}
 #endif

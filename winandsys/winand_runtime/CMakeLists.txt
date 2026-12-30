@@ -181,6 +181,8 @@ target_link_libraries(winand_guest_code_translator_tests PRIVATE
     winand_guest_code_translator libbionic-win)
 add_test(NAME winand_runtime.guest_code_translator
     COMMAND winand_guest_code_translator_tests)
+add_test(NAME winand_runtime.wuge_native_import_dispatch
+    COMMAND winand_guest_code_translator_tests --native-import-dispatch)
 
 add_executable(winand_guest_segment_base_thunk_tests
     tests/guest_segment_base_thunk_tests.cpp)

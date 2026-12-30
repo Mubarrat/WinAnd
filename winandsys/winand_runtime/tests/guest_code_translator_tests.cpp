@@ -11,6 +11,7 @@
 #include "libc/guest_code_identity.h"
 #include "libc/sys/sendfile.h"
 #include "winand/mapped_image.h"
+#include "winand/dl_backend.h"
 
 #include <Windows.h>
 #include <immintrin.h>
@@ -3044,7 +3045,7 @@ void static_guest_callback_uses_scoped_generation_dispatch() {
     require(::VirtualFree(guest, 0, MEM_RELEASE) != FALSE);
 }
 
-void imported_native_functions_dispatch_without_guest_image_lookup() {
+void imported_native_functions_dispatch_without_guest_image_lookup(bool lookup_only = false) {
     auto* guest = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     require(guest != nullptr);
@@ -3109,6 +3110,29 @@ void imported_native_functions_dispatch_without_guest_image_lookup() {
     // preparer must still receive the owning function's true entry and extent.
     require(winand_prepare_guest_image_code(guest + direct_offset + 1) == 0);
     require(winand_prepare_guest_image_code(guest + plt_offset + 1) == 0);
+    if (lookup_only) {
+        winand_guest_code_identity identity{};
+        winand_guest_code_lease lease{};
+        require(winand_guest_jit_acquire_guest_entry(
+            guest + plt_offset, &identity, &lease) == 0);
+        require(winand_guest_jit_lease_entry(&lease, guest + plt_offset) != nullptr);
+        const WinAndDlBackend backend{nullptr, nullptr,
+            [](void*, void*, const char* symbol) noexcept -> void* {
+                return reinterpret_cast<void*>(::GetProcAddress(
+                    ::GetModuleHandleW(L"libbionic-win.dll"), symbol));
+            }, nullptr, nullptr};
+        const auto* previous_backend = winand_set_dl_backend(&backend);
+        auto* const dynamic_target = dlsym(RTLD_DEFAULT, "sigaction64");
+        winand_set_dl_backend(previous_backend);
+        require(dynamic_target != nullptr);
+        require(winand_is_guest_host_function(reinterpret_cast<uintptr_t>(dynamic_target)));
+        require(winand_guest_jit_call_begin(dynamic_target) == dynamic_target);
+        winand_guest_jit_call_end();
+        winand_guest_jit_release(&lease);
+        winand_unregister_phdrs(guest);
+        require(!winand_is_guest_host_function(reinterpret_cast<uintptr_t>(dynamic_target)));
+        return;
+    }
     int result = 0;
     require(winand::guest::DispatchStaticGuestCallback(
         guest + direct_offset, direct_size, &result) == 0);
@@ -3179,12 +3203,16 @@ void imported_native_functions_dispatch_without_guest_image_lookup() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         require(::SetEnvironmentVariableW(
             L"WINAND_DISABLE_TEB_ANCHOR_FAST_PATH", L"1") != FALSE);
         winand_guest_jit_set_control_flow_dispatcher(
             winand::guest::DispatchGuestControlFlow);
+        if (argc == 2 && std::strcmp(argv[1], "--native-import-dispatch") == 0) {
+            imported_native_functions_dispatch_without_guest_image_lookup(true);
+            return 0;
+        }
         publication_cache_tracks_translated_instruction_prefix();
         standalone_translation_does_not_publish_thunk_metadata();
         translates_call_and_return_to_generation_dispatch_sites();
