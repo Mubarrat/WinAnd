@@ -292,6 +292,15 @@ Focused CTest: 4 passed, 0 failed. This path does not deliver a Binder
 Intent and did not add WUGE invariant coverage. All 15 conformance
 estimates are unchanged; their arithmetic mean is **47.50%**.
 
+**Private ELF callback lifetime (2026-12-31):** Private ELF unload
+now leaves teardown to the Bionic program-header owner. Pending TLS and
+pthread destructors can still dispatch against the pinned image; its
+allocation, TLS module and code registration retire with the final owner.
+The Windows clang-cl/Ninja build staged a fresh framework bundle.
+Focused CTest passed 2/2: ELF image lifetime and framework bundle
+round-trip. This does not prove mapped-view callback lifetime or universal
+reclamation. The 15 conformance estimates are unchanged (mean 47.50%).
+
 WUGE is estimated at 47.50% across its 15 architecture invariants. The Windows
 `winand_runtime.guest_process_start` gate passes (1/1), verifying the Android
 ELF process-entry fixture reaches its expected guest status through the

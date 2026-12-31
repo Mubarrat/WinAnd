@@ -1357,8 +1357,9 @@ void wuge_mremap_shrink_retires_removed_published_tail() {
     auto* const prefix_shadow = winand_guest_jit_lease_entry(&prefix_lease, code);
     auto* const tail_shadow = winand_guest_jit_lease_entry(&tail_lease, code + page_size);
     require(prefix_shadow != nullptr && tail_shadow != nullptr);
-    winand_guest_jit_release(&prefix_lease);
     winand_guest_jit_release(&tail_lease);
+    winand_guest_jit_release(&prefix_lease);
+    require(!prefix_lease.opaque && !tail_lease.opaque);
 
     require(mremap(code, mapping_size, page_size, 0) == code);
     require(winand_guest_shadow_location_for_pc(reinterpret_cast<uintptr_t>(prefix_shadow),
@@ -1408,8 +1409,9 @@ void wuge_partial_munmap_retires_exact_shared_backing_range() {
     auto* const second_shadow = winand_guest_jit_lease_entry(
         &second_lease, executable_alias + page_size);
     require(first_shadow != nullptr && second_shadow != nullptr);
-    winand_guest_jit_release(&first_lease);
     winand_guest_jit_release(&second_lease);
+    winand_guest_jit_release(&first_lease);
+    require(!first_lease.opaque && !second_lease.opaque);
 
     // A full unmap of one executable alias retires both backing intervals,
     // even though another executable alias still maps the same memfd.

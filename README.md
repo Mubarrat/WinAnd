@@ -234,6 +234,15 @@ committed frame. The packaged Breezy Weather first-frame test still timed
 out at 180 seconds, and all seven configured ART DevTools gates failed or
 timed out. No claim is made that a packaged Android frame was rendered.
 
+**Private ELF callback lifetime (2026-12-31):** Private ELF unload
+now leaves teardown to the Bionic program-header owner. Pending TLS and
+pthread destructors can still dispatch against the pinned image; its
+allocation, TLS module and code registration retire with the final owner.
+The Windows clang-cl/Ninja build staged a fresh framework bundle.
+Focused CTest passed 2/2: ELF image lifetime and framework bundle
+round-trip. This does not prove mapped-view callback lifetime or universal
+reclamation. The 15 conformance estimates are unchanged (mean 47.50%).
+
 ## Build and test on Windows
 
 Open an x64 Visual Studio developer prompt with the Windows SDK, clang-cl, Ninja, and CMake 3.24 or newer available.

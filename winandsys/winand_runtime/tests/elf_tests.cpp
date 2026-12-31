@@ -124,11 +124,12 @@ static void check_deferred_initializers(const winand::PackageFile& dependency) {
                             winand::elf::Image::Initialization::deferred);
     const auto* value = static_cast<const int*>(image.FindSymbol("fixture_dependency_value"));
     auto* reader = image.FindSymbol("fixture_dependency_read");
-    auto* guest_getpid = image.FindSymbol("fixture_dependency_getpid");
+    auto* guest_getpid = image.FindSymbol("elf_fused_getpid_fixture");
     auto* hidden_code_pointer = static_cast<int (**)(void)>(
         image.FindSymbol("fixture_hidden_global_code_pointer"));
-    if (!value || !reader || !guest_getpid || !hidden_code_pointer ||
-        !*hidden_code_pointer || *value != 0)
+    if (!value || !reader || !guest_getpid || !hidden_code_pointer || !*hidden_code_pointer)
+        throw std::runtime_error("Deferred ELF dependency fixture is missing a required symbol");
+    if (*value != 0)
         throw std::runtime_error("Deferred image initialized before publication");
 
     // Hidden internal functions must be registered even though they are not
@@ -1883,6 +1884,19 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 6 && std::wstring_view(argv[1]) == L"--preparation")
         return RunPreparationTests(argv);
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--image-lifetime") {
+        try {
+            const winand::PackageFile dependency(argv[2]);
+            check_image_mapping_lifetime(dependency);
+            check_thread_destructors_pin_guest_image(dependency);
+            check_pthread_destructor_pins_guest_image(dependency);
+            check_deferred_initializers(dependency);
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+        return 0;
+    }
     if (argc == 3 && std::wstring_view(argv[1]) == L"--stripped-code-ranges") {
         try {
             if (!SetEnvironmentVariableW(L"WINAND_DISABLE_TEB_ANCHOR_FAST_PATH", L"1"))

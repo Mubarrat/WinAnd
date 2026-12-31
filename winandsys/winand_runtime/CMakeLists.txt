@@ -628,6 +628,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
         add_dependencies(winand_elf_tests winand_elf_fixture winand_elf_process_fixture
             winand_elf_stripped_code_ranges_fixture)
         add_test(NAME winand_runtime.elf_execution COMMAND winand_elf_tests "${elf_fixture}" "${elf_dependency}" "${elf_process_fixture}")
+        add_test(NAME winand_runtime.elf_image_lifetime
+            COMMAND winand_elf_tests --image-lifetime "${elf_dependency}")
         add_test(NAME winand_runtime.elf_stripped_code_ranges
             COMMAND winand_elf_tests --stripped-code-ranges
                 "${elf_stripped_code_ranges_fixture}")

@@ -2030,8 +2030,19 @@ void Image::Release() noexcept {
         for (const auto pc : syscall_traps_) syscall_traps.erase(pc);
     }
     if (phdrs_registered_) {
+        // For a private image, the phdr registry owns the allocation, TLS
+        // module, and code registration. Pending destructors can still hold
+        // a registry reference after the image is removed from lookup.
+        const bool registry_owns_allocation = !memory_mapped_;
         winand_unregister_phdrs(memory_);
         phdrs_registered_ = false;
+        if (registry_owns_allocation) {
+            registered_ = false;
+            tls_module_ = 0;
+            memory_ = nullptr;
+            memory_size_ = 0;
+            return;
+        }
     }
     if (registered_) {
         winand_unregister_image(memory_);
