@@ -25,20 +25,20 @@ Activity frame over an icon splash. The HWND is shown after its first software
 frame has been presented; the app icon remains in the normal title-bar and
 taskbar slots.
 
-Window reveal follows Android desktop semantics without any host-invented
-animation: the window is shown blank (swap-chain background) as soon as the
-runtime is ready, and the first presented frame replaces the blank. The
-native host deliberately applies no scale/fade/expand reveal of its own;
-presentation follows exactly what the app draws, splash/startup frames
-included.
+The host does not reveal a blank swap chain when the runtime signals ready.
+It stays hidden until the first Android frame has been successfully presented
+and its DirectComposition commit succeeds. Then the host shows and updates the
+HWND and asks Windows to foreground it. Presentation applies no host-invented
+scale, fade, or expand animation.
 
 Frame pacing is source-driven and asynchronous. Tick sources are: one
 pacer thread per attached monitor ticking at that monitor's own refresh
 period, plus immediate wakes from input devices and resizes. All sources
 feed a single deduplicated pending-frame request, so simultaneous ticks
-collapse to one frame. Pacers run off the UI thread and stop while the
-window is minimized or hidden; guest relayout and drawing happen on the
-runtime worker, so Win32 never waits on Android frame work. Resizes
+collapse to one frame. Pacers run off the UI thread, do not run while
+minimized, and request startup frames while the HWND is hidden. Guest
+relayout and drawing happen on the runtime worker, so Win32 never waits
+on Android frame work. Resizes
 publish the new chain before presenting the first correctly-sized frame
 (no one-frame-stale live resize). In AOSP, the activity-open animation is a
 WindowManager/SurfaceFlinger feature: `SurfaceAnimationRunner` (system
@@ -139,18 +139,25 @@ mode renders through a Bitmap; GPU mode renders Android HWUI through ANGLE on
 D3D11 directly into the Win32 composition swap chain without copying pixels to
 CPU memory. The software path remains available as a fallback.
 
+**First-frame-only reveal verification (2026-12-31):** The complete
+Windows CTest run passed 78/91. The new software and DirectComposition
+visibility gates passed; they assert the host HWND is hidden before frame
+presentation, then visible with non-zero client bounds after the first
+committed frame. The packaged Breezy Weather first-frame test still timed
+out at 180 seconds, and all seven configured ART DevTools gates failed or
+timed out. No claim is made that a packaged Android frame was rendered.
+
 ## Current implementation
 
 **First-frame window reveal (2026-12-31):** The Win32 host stays hidden
-during startup and is shown only after successful frame presentation and
-DirectComposition commit. It then requests foreground activation. The
-Windows clang-cl/Ninja build with AOSP staging passed. Focused CTest:
-6 passed, 0 failed, including software and DirectComposition regressions
-that check the first committed frame reveals the host with non-zero
-client bounds. No WUGE estimate changed.
-The packaged first-frame gate timed out. The implementation still creates a
-hidden HWND for the composition target before the Activity starts; it does
-not implement windowless service activation or Binder-controlled HWND creation.
+during startup and is shown only after the first successful frame presentation
+and DirectComposition commit. Focused CTest passed 6/6, including regressions
+that verify hidden-before-frame and visible-with-nonzero-client-bounds after
+software and DirectComposition frame commits. A packaged Breezy Weather launch
+verified its HWND remains hidden before a frame; its Android first-frame gate
+still timed out. The HWND and composition target are created before Activity
+startup. Windowless service activation and Binder-controlled HWND creation
+are not implemented.
 
 - `winand_framework.dll` owns a Win32 window, a D3D11 composition swap chain,
   a DirectComposition visual, and a runtime worker thread. Win32 mouse,

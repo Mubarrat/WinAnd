@@ -820,6 +820,14 @@ Windows clang-cl/Ninja build with AOSP staging passed. Focused CTest:
 that check the first committed frame reveals the host with non-zero
 client bounds. No WUGE estimate changed.
 
+**First-frame-only reveal verification (2026-12-31):** The complete
+Windows CTest run passed 78/91. The new software and DirectComposition
+visibility gates passed; they assert the host HWND is hidden before frame
+presentation, then visible with non-zero client bounds after the first
+committed frame. The packaged Breezy Weather first-frame test still timed
+out at 180 seconds, and all seven configured ART DevTools gates failed or
+timed out. No claim is made that a packaged Android frame was rendered.
+
 **WUGE-005 bundle binding check (2026-12-31):** WFB1 capture and restore
 reject process fixups outside writable data, including slots sharing a
 page with declared guest code. The full Windows clang-cl/Ninja build

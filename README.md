@@ -59,8 +59,9 @@ Our goal is to achieve this through legitimate, user-provided components and sup
 
 **Current status:** WinAnd keeps the native window hidden until its
 first frame is presented and committed. Software and DirectComposition
-fixtures verify the reveal; a packaged Breezy Weather first-frame run
-still timed out. An earlier source-only Windows Debug CTest run passes 58/60: `winand.service_lifecycle`
+fixtures verify the reveal, and a packaged Breezy Weather run confirmed
+the HWND stayed hidden while ART started. The packaged Android first-frame
+run still timed out. An earlier source-only Windows Debug CTest run passes 58/60: `winand.service_lifecycle`
 fails because its broker control section cannot be created, and
 `winandsys.binder_services` fails its Android 17 `WindowSession.relayout`
 reply-layout assertion. Input still uses the detached software fallback, and
@@ -224,6 +225,14 @@ Windows clang-cl/Ninja build with AOSP staging passed. Focused CTest:
 6 passed, 0 failed, including software and DirectComposition regressions
 that check the first committed frame reveals the host with non-zero
 client bounds. No WUGE estimate changed.
+
+**First-frame-only reveal verification (2026-12-31):** The complete
+Windows CTest run passed 78/91. The new software and DirectComposition
+visibility gates passed; they assert the host HWND is hidden before frame
+presentation, then visible with non-zero client bounds after the first
+committed frame. The packaged Breezy Weather first-frame test still timed
+out at 180 seconds, and all seven configured ART DevTools gates failed or
+timed out. No claim is made that a packaged Android frame was rendered.
 
 ## Build and test on Windows
 
