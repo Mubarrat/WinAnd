@@ -594,7 +594,7 @@ static void check_guest_exception_bridge(const winand::elf::Image& image) {
         throw std::runtime_error("Cannot prepare guest exception fixture");
 
     // Act
-    const int result = fault(expected_fault);
+    const int result = winand::guest::InvokeGuestCodeEntry(fault, expected_fault);
     const int restored = sigaction(BIONIC_SIGSEGV, &previous, nullptr);
     const bool freed = VirtualFree(expected_fault, 0, MEM_RELEASE);
 
@@ -711,7 +711,10 @@ static void check_stack_guard_after_guest_callback(const winand::elf::Image& mod
     if (!probe || sigaction(BIONIC_SIGSEGV, &action, &previous) != 0)
         throw std::runtime_error("Unable to set up the guest stack guard test");
 
-    const int result = probe(clear_fs_base);
+    if (winand_register_guest_host_function(module.MappingBase(),
+            reinterpret_cast<const void*>(&clear_fs_base)) != 1)
+        throw std::runtime_error("Cannot register the native stack guard callback");
+    const int result = winand::guest::InvokeGuestCodeEntry(probe, &clear_fs_base);
 
     if (sigaction(BIONIC_SIGSEGV, &previous, nullptr) != 0 || result != 1)
         throw std::runtime_error("Guest stack guard changed across a native callback");

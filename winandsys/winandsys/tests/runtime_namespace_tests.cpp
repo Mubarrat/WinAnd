@@ -1006,7 +1006,8 @@ bool typed_service_replies_match_aidl_wire_layout() {
         return false;
     }
     auto malformed_add_window_request = request_for(u"android.view.IWindowSession");
-    if (BuiltinWindowSession::Reply(2, malformed_add_window_request, add_window_reply)) {
+    std::vector<std::byte> malformed_add_window_reply;
+    if (BuiltinWindowSession::Reply(2, malformed_add_window_request, malformed_add_window_reply)) {
         std::cerr << "WindowSession accepted a truncated addToDisplayAsUser request\n";
         return false;
     }

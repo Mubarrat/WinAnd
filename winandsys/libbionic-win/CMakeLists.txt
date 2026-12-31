@@ -72,6 +72,8 @@ if(BIONIC_TEST_SOURCES)
 
     add_test(NAME libbionic-win.all COMMAND libbionic-win_tests)
     set_tests_properties(libbionic-win.all PROPERTIES TIMEOUT 30)
+    add_test(NAME libbionic-win.pthread_barrier COMMAND libbionic-win_tests --pthread-barrier)
+    set_tests_properties(libbionic-win.pthread_barrier PROPERTIES TIMEOUT 10)
     add_test(NAME libbionic-win.wuge_jit_identity
         COMMAND libbionic-win_tests --wuge-jit-identity)
     set_tests_properties(libbionic-win.wuge_jit_identity PROPERTIES TIMEOUT 30)

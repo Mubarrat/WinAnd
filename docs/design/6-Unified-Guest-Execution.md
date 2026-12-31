@@ -802,6 +802,31 @@ the supported Windows build and runtime suite.
 
 ### Architecture conformance estimates
 
+**Windows verification (2026-12-31 to 2027-01-01):** Focused Windows
+clang-cl/Ninja gates passed for ELF image lifetime and framework bundle
+round-trip (2/2), corrected WUGE lease fixtures (3/3), ELF execution and
+image lifetime (2/2), native preparation (1/1), and Binder services (1/1).
+Native preparation uses the production WATLS007 parser for Nterp GS
+load/push, a tagged FS segment-base operation, and a segmented indirect CALL.
+
+The full Windows CTest run on 2026-12-31 passed 83/92. CW32 private objects,
+full Bionic, and all seven packaged ART gates failed or timed out. DevTools
+located the Bionic timeout in a reusable pthread barrier. The new 2,048-round
+test timed out before the fix (0/1); the futex now compares the generation
+instead of an arrival count that can recur in the next round. The Windows
+clang-cl/Ninja build with AOSP staging passed, followed by barrier, full
+Bionic, and WUGE JIT identity passing 3/3 on 2027-01-01.
+
+Separate AOT and JIT-at-first-use gates built with clang-cl and passed 0/2.
+The AOT gate disables JIT and requires compiled app OAT execution and a
+visible window. The launch reached the VM startup diagnostic, did not render
+a frame, and reported no staged app OAT in its isolated cache. WUGE rejected
+the JIT launch. A separate profiled launch still logged ELF symbol indexing
+and range registration (for example, libcodec2_vndk.so: symbols=36978us,
+register=52041us). These results do not establish map-only startup or
+packaged first-frame visibility. All 15 WUGE conformance estimates remain
+unchanged (mean 47.50%).
+
 **Private ELF callback lifetime (2026-12-31):** Private ELF unload
 now leaves teardown to the Bionic program-header owner. Pending TLS and
 pthread destructors can still dispatch against the pinned image; its

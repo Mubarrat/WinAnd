@@ -937,7 +937,7 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
         } else {
             const auto cache = aot_test_root.path / L"cache";
             const auto cache_json = winand::encode_text(cache.generic_wstring(), winand::Encoding::Utf8);
-            file << "{\"runtime\":{\"optimization\":{\"aot\":true,\"jit\":true,\"mode\":\"aot\",\"cache_directory\":\""
+            file << "{\"runtime\":{\"optimization\":{\"aot\":true,\"jit\":false,\"mode\":\"aot\",\"cache_directory\":\""
                  << cache_json << "\"}},\"graphics\":{\"renderer\":\"software\"}}";
         }
         Check(static_cast<bool>(file), "Write temporary ART optimization app config");
@@ -1004,8 +1004,6 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
         bool cache_event_seen = false;
         bool oat_event_seen = false;
         bool compiled_app_oat_executed = false;
-        bool compiled_app_oat_capability_reported = false;
-        bool compiled_app_oat_supported = false;
         bool app_jit_enabled_reported = false;
         bool jit_probe_input_sent = false;
         bool jit_probe_input_dispatched = false;
@@ -1141,13 +1139,6 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                 output += chunk;
                 compiled_app_oat_executed = compiled_app_oat_executed ||
                     chunk.find(L"Executed compiled app OAT method:") != std::wstring::npos;
-                if (chunk.find(L"compiled app methods are enabled.") != std::wstring::npos) {
-                    compiled_app_oat_capability_reported = true;
-                    compiled_app_oat_supported = true;
-                } else if (chunk.find(L"compiled app methods remain disabled.") != std::wstring::npos) {
-                    compiled_app_oat_capability_reported = true;
-                    compiled_app_oat_supported = false;
-                }
                 if (chunk.find(L"App OAT cache hit;") != std::wstring::npos)
                     cache_event_seen = required_cache_event == L"app.oat.cache.hit";
                 if (chunk.find(L"App OAT cache miss;") != std::wstring::npos &&
@@ -1199,7 +1190,7 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                     chunk.find(L"Prepared verified app OAT cache") != std::wstring::npos ||
                     chunk.find(L"Loaded verified, translated OAT ELF") != std::wstring::npos;
                 if (!required_cache_event.empty() &&
-                    (!cache_event_seen || (aot && !app_jit_enabled_reported) ||
+                    (!cache_event_seen || frame_chunk ||
                      (expect_compiled_app_oat &&
                      (!oat_event_seen || !compiled_app_oat_executed))) &&
                     (frame_chunk || oat_diagnostic_chunk || deferred_cache_check_reported ||
@@ -1256,25 +1247,21 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                         winand::encode_text(output, winand::Encoding::Utf8));
                 }
                 if (frame_chunk) {
-                    const bool expect_compiled_execution =
-                        expect_compiled_app_oat && compiled_app_oat_supported;
-                    if (aot && !app_jit_enabled_reported)
-                        throw std::runtime_error("AOT/JIT launch did not confirm that ART started with app JIT enabled.");
-                    if (required_cache_event == L"app.oat.cache.hit" &&
-                        !compiled_app_oat_capability_reported)
-                        throw std::runtime_error("AOT cache-hit launch did not report whether its ART build "
-                            "supports compiled app methods. Output: " +
-                            winand::encode_text(output, winand::Encoding::Utf8));
-                    if (!required_cache_event.empty() && oat_event_seen != expect_compiled_execution) {
-                        const auto mode_error = expect_compiled_execution
+                    if (aot && app_jit_enabled_reported)
+                        throw std::runtime_error("AOT-only launch unexpectedly enabled ART JIT.");
+                    if (aot && oat_event_seen != expect_compiled_app_oat) {
+                        const auto mode_error = expect_compiled_app_oat
                             ? std::string("AOT cache-hit launch rendered before loading app OAT. Output: ")
                             : std::string("Interpreter-mode AOT launch unexpectedly loaded app OAT before its first frame. Output: ");
                         throw std::runtime_error(mode_error +
                             winand::encode_text(output, winand::Encoding::Utf8));
                     }
-                    if (expect_compiled_execution && !compiled_app_oat_executed)
+                    if (expect_compiled_app_oat && !compiled_app_oat_executed)
                         throw std::runtime_error("AOT cache-hit launch did not execute a compiled app method. Output: " +
                             winand::encode_text(output, winand::Encoding::Utf8));
+                    if (aot)
+                        Check(WaitForProcessWindow(static_cast<DWORD>(pid)) != nullptr,
+                            "AOT launch rendered a frame but did not show its Win32 window");
                     wchar_t profile_enabled[2]{};
                     if (::GetEnvironmentVariableW(L"WINAND_PROFILE_ELF", profile_enabled,
                             static_cast<DWORD>(std::size(profile_enabled))) == 1 &&
@@ -1306,10 +1293,8 @@ void WaitForRuntimeEvent(const std::filesystem::path& adapter,
                         continue;
                 }
                 if (first_frame_seen && !required_cache_event.empty() && cache_event_seen) {
-                    const bool expect_compiled_execution =
-                        expect_compiled_app_oat && compiled_app_oat_supported;
-                    if (oat_event_seen != expect_compiled_execution ||
-                        compiled_app_oat_executed != expect_compiled_execution)
+                    if (app_jit_enabled_reported || oat_event_seen != expect_compiled_app_oat ||
+                        compiled_app_oat_executed != expect_compiled_app_oat)
                         throw std::runtime_error("AOT cache and compiled execution observations do not match "
                             "the requested launch mode. Output: " +
                             winand::encode_text(output, winand::Encoding::Utf8));

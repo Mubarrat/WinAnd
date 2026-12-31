@@ -292,15 +292,6 @@ Focused CTest: 4 passed, 0 failed. This path does not deliver a Binder
 Intent and did not add WUGE invariant coverage. All 15 conformance
 estimates are unchanged; their arithmetic mean is **47.50%**.
 
-**Private ELF callback lifetime (2026-12-31):** Private ELF unload
-now leaves teardown to the Bionic program-header owner. Pending TLS and
-pthread destructors can still dispatch against the pinned image; its
-allocation, TLS module and code registration retire with the final owner.
-The Windows clang-cl/Ninja build staged a fresh framework bundle.
-Focused CTest passed 2/2: ELF image lifetime and framework bundle
-round-trip. This does not prove mapped-view callback lifetime or universal
-reclamation. The 15 conformance estimates are unchanged (mean 47.50%).
-
 WUGE is estimated at 47.50% across its 15 architecture invariants. The Windows
 `winand_runtime.guest_process_start` gate passes (1/1), verifying the Android
 ELF process-entry fixture reaches its expected guest status through the
@@ -433,14 +424,6 @@ Windows clang-cl/Ninja build with AOSP staging passed. Focused CTest:
 6 passed, 0 failed, including software and DirectComposition regressions
 that check the first committed frame reveals the host with non-zero
 client bounds. No WUGE estimate changed.
-
-**First-frame-only reveal verification (2026-12-31):** The complete
-Windows CTest run passed 78/91. The new software and DirectComposition
-visibility gates passed; they assert the host HWND is hidden before frame
-presentation, then visible with non-zero client bounds after the first
-committed frame. The packaged Breezy Weather first-frame test still timed
-out at 180 seconds, and all seven configured ART DevTools gates failed or
-timed out. No claim is made that a packaged Android frame was rendered.
 The packaged Breezy Weather first-frame gate has not passed.
 
 The windowing experience should integrate with standard Windows conventions, including:

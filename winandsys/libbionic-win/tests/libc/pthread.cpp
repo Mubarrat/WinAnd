@@ -191,7 +191,7 @@ void once_publishes_initialization_to_each_caller() {
 
 void barrier_releases_all_participants_each_round() {
     // Arrange
-    constexpr size_t rounds = 100;
+    constexpr size_t rounds = 2048;
     pthread_barrier_t barrier;
     require(pthread_barrier_init(&barrier, nullptr, 2) == 0);
     std::array<int, rounds> first_results{};
@@ -2750,6 +2750,7 @@ void wuge_static_image_function_registration_is_batched() {
 void wuge_static_image_code_uses_generation_leases() {
     constexpr size_t code_size = 6;
     constexpr size_t second_offset = code_size;
+    constexpr size_t mutated_offset = 2 * code_size;
     auto* guest = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     require(guest != nullptr);
@@ -2757,8 +2758,9 @@ void wuge_static_image_code_uses_generation_leases() {
     const unsigned char second_code[code_size] = {0xb8, 84, 0, 0, 0, 0xc3};
     std::memcpy(guest, first_code, sizeof(first_code));
     std::memcpy(guest + second_offset, second_code, sizeof(second_code));
+    std::memcpy(guest + mutated_offset, first_code, sizeof(first_code));
     DWORD previous = 0;
-    require(VirtualProtect(guest, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    require(VirtualProtect(guest, 4096, PAGE_READONLY, &previous) != 0);
     const winand_image_segment segment{
         reinterpret_cast<uintptr_t>(guest),
         reinterpret_cast<uintptr_t>(guest) + 4096, 0};
@@ -2777,19 +2779,17 @@ void wuge_static_image_code_uses_generation_leases() {
         guest + 3 * code_size, code_size) == 0);
     require(winand_register_guest_image_code_range(guest,
         guest + 3 * code_size + 2, code_size) == -1);
-    constexpr size_t mutated_offset = 2 * code_size;
     const winand_guest_pc_map_entry pc_map{0, code_size, 0, code_size, 1, 0};
     const size_t instruction_entries[] = {0, 5};
-    std::memcpy(guest + mutated_offset, first_code, sizeof(first_code));
     require(winand_register_guest_image_code_range(
         guest, guest + mutated_offset, code_size) == 0);
 
     // Registration captures the authoritative source bytes. A later host-side
     // mutation must make publication fail even if the caller supplies a shadow
     // translated from the modified bytes.
-    require(VirtualProtect(guest, 4096, PAGE_EXECUTE_READWRITE, &previous) != 0);
+    require(VirtualProtect(guest, 4096, PAGE_READWRITE, &previous) != 0);
     guest[mutated_offset + 1] ^= 1;
-    require(VirtualProtect(guest, 4096, PAGE_EXECUTE_READ, &previous) != 0);
+    require(VirtualProtect(guest, 4096, PAGE_READONLY, &previous) != 0);
     auto* mutated_shadow = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     require(mutated_shadow != nullptr);
@@ -3681,6 +3681,10 @@ int main(int argc, char** argv) {
     _set_error_mode(_OUT_TO_STDERR);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     if (argc == 2 && std::string_view(argv[1]) == "--assert-child") __assert2(__FILE__, __LINE__, __func__, "intentional test failure");
+    if (argc == 2 && std::string_view(argv[1]) == "--pthread-barrier") {
+        barrier_releases_all_participants_each_round();
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--wuge-jit-identity") {
         wuge_gate_rejects_entry_after_retirement();
         wuge_fixed_mapping_transition_advances_generation();

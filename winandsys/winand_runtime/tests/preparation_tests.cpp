@@ -2,16 +2,21 @@
 #include "guest_fips.h"
 #include "guest_execution_admission_test_helpers.h"
 #include "package_file.h"
+#include "prepared_tls_plan.h"
 
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -289,6 +294,15 @@ BORINGSSL_bcm_text_hash:
     return bytes;
 }
 
+winand::runtime::PackedTlsPlan ParseFixtureTlsPlan(
+        const fs::path& library, std::span<const char> bytes, std::span<const char> original) {
+    const fs::path translated_path = library.wstring()+L".winand-syscalls.elf";
+    std::optional<winand::PackageFile> translated;
+    if (fs::exists(translated_path)) translated.emplace(translated_path);
+    return winand::runtime::ParsePackedTlsPlan(bytes, original,
+        translated ? std::optional{translated->bytes()} : std::nullopt);
+}
+
 void CheckPreparation(wchar_t **argv) {
     {
         const fs::path native_prep=argv[2], clang=argv[3], linker=argv[4], decoder=argv[5];
@@ -358,11 +372,12 @@ void CheckPreparation(wchar_t **argv) {
                 "Native binary AOT preparation failed");
         const auto tls=Read(library.wstring()+L".winand-tls.bin");
         const auto syscalls=Read(library.wstring()+L".winand-syscalls.bin");
-        const bool plans_valid = tls.starts_with("WATLS007") && tls.size()==128+3*309 &&
-                static_cast<unsigned char>(tls[8])==3 &&
-                (static_cast<unsigned char>(tls[112+308])&1)!=0 &&
-                static_cast<unsigned char>(tls[112+307])!=0 &&
-                syscalls.starts_with("WASYSP03") && syscalls.size()==120+2*24 &&
+        const auto parsed = ParseFixtureTlsPlan(library, tls, original);
+        Require(parsed.format_version == winand::runtime::Watls007Traits::kVersion &&
+                parsed.patches.size() == 3 && parsed.patches.front().api_lookup &&
+                parsed.patches.front().helper_offset != 0,
+                "Native preparation did not preserve the WATLS007 TLS helper records");
+        const bool plans_valid = syscalls.starts_with("WASYSP03") && syscalls.size()==120+2*24 &&
                 static_cast<unsigned char>(syscalls[8])==3 &&
                 (static_cast<unsigned char>(syscalls[12])&2)!=0 &&
                 static_cast<unsigned char>(syscalls[16])==1 && static_cast<unsigned char>(syscalls[20])==1 &&
@@ -387,42 +402,36 @@ void CheckPreparation(wchar_t **argv) {
                     "Concurrent AOT preparation left temporary output behind");
 
         const auto nterp_boundary=root/"nterp-boundary.so";
-        BuildElf(nterp_boundary,clang,linker,false,false,true);
+        const auto nterp_source = BuildElf(nterp_boundary,clang,linker,false,false,true);
         Require(Run(native_prep,{L"aot-plan",nterp_boundary.wstring(),L"--objdump",decoder.wstring()})==0,
                 "Native AOT preparation failed to recover a GS instruction after overlapping prefix bytes");
-        const auto nterp_tls=Read(nterp_boundary.wstring()+L".winand-tls.bin");
-        Require(nterp_tls.starts_with("WATLS007") && nterp_tls.size()>128+3*309,
+        const auto nterp_tls = Read(nterp_boundary.wstring()+L".winand-tls.bin");
+        const auto nterp_plan = ParseFixtureTlsPlan(nterp_boundary, nterp_tls, nterp_source);
+        Require(nterp_plan.format_version == winand::runtime::Watls007Traits::kVersion &&
+                nterp_plan.patches.size() > 3,
                 "Native AOT preparation did not retain the recovered Nterp GS load");
-        bool prepared_addr32_gs_push=false;
-        for (size_t record=112; record+309<=nterp_tls.size(); record+=309) {
-            prepared_addr32_gs_push |=
-                static_cast<unsigned char>(nterp_tls[record+17])==9 &&
-                static_cast<unsigned char>(nterp_tls[record+21])==0x67 &&
-                static_cast<unsigned char>(nterp_tls[record+22])==0x65 &&
-                static_cast<unsigned char>(nterp_tls[record+23])==0xff &&
-                static_cast<unsigned char>(nterp_tls[record+24])==0x34 &&
-                static_cast<unsigned char>(nterp_tls[record+25])==0x25;
-        }
+        constexpr std::array<uint8_t, 5> push_prefix{0x67, 0x65, 0xff, 0x34, 0x25};
+        const bool prepared_addr32_gs_push = std::ranges::any_of(
+            nterp_plan.patches, [&](const auto& patch) {
+                return !patch.fs && patch.expected_size == 9 &&
+                    std::equal(push_prefix.begin(), push_prefix.end(), patch.expected.begin());
+            });
         Require(prepared_addr32_gs_push,
                 "Native AOT preparation did not emit the shared 32-bit GS push thunk");
 
         const auto indirect_gs_call=root/"indirect-gs-call.so";
-        BuildElf(indirect_gs_call,clang,linker,false,false,false,false,true);
+        const auto indirect_source = BuildElf(indirect_gs_call,clang,linker,false,false,false,false,true);
         Require(Run(native_prep,{L"aot-plan",indirect_gs_call.wstring(),L"--objdump",decoder.wstring()})==0,
                 "Native AOT preparation failed to encode indirect GS control flow into WATLS007");
         const auto indirect_gs_tls=Read(indirect_gs_call.wstring()+L".winand-tls.bin");
-        Require(indirect_gs_tls.size()>=120 &&
-                std::memcmp(indirect_gs_tls.data(),"WATLS007",8)==0,
-                "Native AOT preparation did not emit WATLS007 for indirect GS control flow");
-        uint32_t indirect_gs_cf_count=0;
-        std::memcpy(&indirect_gs_cf_count,indirect_gs_tls.data()+16,sizeof(indirect_gs_cf_count));
-        Require(indirect_gs_cf_count==1,
-                "Native AOT preparation did not record exactly one control-flow site");
-        const auto cf_offset=indirect_gs_tls.size()-32;
-        const auto cf_kind=static_cast<unsigned char>(indirect_gs_tls[cf_offset+8]);
-        const auto cf_flags=static_cast<unsigned char>(indirect_gs_tls[cf_offset+10]);
-        Require(cf_kind==1 && cf_flags==0x02,
-                "Native AOT preparation recorded unexpected control-flow kind or GS flag");
+        const auto indirect_plan = ParseFixtureTlsPlan(indirect_gs_call, indirect_gs_tls, indirect_source);
+        Require(indirect_plan.format_version == winand::runtime::Watls007Traits::kVersion &&
+                indirect_plan.control_flow_sites.size() == 1,
+                "Native AOT preparation did not record exactly one WATLS007 control-flow site");
+        const auto& indirect_site = indirect_plan.control_flow_sites.front();
+        Require(indirect_site.kind == winand::runtime::PreparedControlFlowKind::call &&
+                indirect_site.has_gs_override(),
+                "Native AOT preparation did not tag the GS-relative indirect CALL");
 
         const auto linux_int80=root/"linux-int80.so";
         BuildElf(linux_int80,clang,linker,false,false,false,false,false,true);
@@ -437,24 +446,16 @@ void CheckPreparation(wchar_t **argv) {
                 "Native AOT preparation accepted an unvirtualized guest SYSENTER");
 
         const auto host_segment_base=root/"host-segment-base.so";
-        BuildElf(host_segment_base,clang,linker,false,false,false,true);
+        const auto segment_source = BuildElf(host_segment_base,clang,linker,false,false,false,true);
         Require(Run(native_prep,{L"aot-plan",host_segment_base.wstring(),L"--objdump",decoder.wstring()})==0,
                 "Native AOT preparation failed to translate guest WRFSBASE into guest-owned state");
         const auto segment_base_plan=Read(host_segment_base.wstring()+L".winand-tls.bin");
-        Require(segment_base_plan.starts_with("WATLS007") && segment_base_plan.size()>=128+309,
-                "Native AOT preparation omitted its segment-base translation record");
-        const auto segment_base_count=static_cast<uint32_t>(
-            static_cast<unsigned char>(segment_base_plan[8]) |
-            (static_cast<uint32_t>(static_cast<unsigned char>(segment_base_plan[9]))<<8) |
-            (static_cast<uint32_t>(static_cast<unsigned char>(segment_base_plan[10]))<<16) |
-            (static_cast<uint32_t>(static_cast<unsigned char>(segment_base_plan[11]))<<24));
-        bool has_segment_base_record=false;
-        for(uint32_t index=0;index<segment_base_count;++index){
-            const auto flags=static_cast<unsigned char>(segment_base_plan[112+
-                static_cast<size_t>(index)*309+308]);
-            has_segment_base_record |= (flags&0x02)!=0;
-        }
-        Require(has_segment_base_record,
+        const auto segment_plan = ParseFixtureTlsPlan(host_segment_base,
+            segment_base_plan, segment_source);
+        Require(segment_plan.format_version == winand::runtime::Watls007Traits::kVersion &&
+                std::ranges::any_of(segment_plan.patches, [](const auto& patch) {
+                    return patch.fs && patch.segment_base;
+                }),
                 "Native AOT segment-base translation record was not tagged for load-time validation");
 
         Require(Run(native_prep,{L"fips-plan",library.wstring()})==0,

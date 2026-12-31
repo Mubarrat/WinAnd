@@ -54,8 +54,8 @@ static_assert(sizeof(pthread_key_t) == 4 && alignof(pthread_key_t) == 4);
 // All guest synchronization MUST use the single guest_futex queue: ART
 // mixes raw FUTEX syscalls with libstdc++ condition variables (which
 // land here), and separate WaitOnAddress queues lose wakeups across the
-// boundary. 64-bit words wait on their low 32 bits; every state change
-// alters the low word, and callers recheck the full word after waking.
+// boundary. Waiters on 64-bit words compare the low 32 bits and recheck
+// their condition against the full word after waking.
 // Returns 0=woken, 1=timeout/value-changed (recheck), -1=error.
 int WaitWord(const void* address, uint32_t expected, DWORD timeout_ms) {
     bionic_timespec timeout{};
@@ -387,9 +387,10 @@ int pthread_barrier_destroy(pthread_barrier_t* barrier) {
     auto& count = barrier->__private[0];
     if (count == 0) return kInvalid;
     std::atomic_ref state(barrier->__private[1]);
-    if (static_cast<uint32_t>(state.load(std::memory_order_acquire)) != 0) return kBusy;
+    if ((static_cast<uint64_t>(state.load(std::memory_order_acquire)) >> 32) != 0)
+        return kBusy;
     std::atomic_ref active(barrier->__private[2]);
-    // A completed round can still have threads returning from WaitOnAddress.
+    // A completed round can still have threads returning from the futex wait.
     while (active.load(std::memory_order_acquire) != 0) Sleep(0);
     count = 0;
     return 0;
@@ -401,6 +402,8 @@ int pthread_barrier_wait(pthread_barrier_t* barrier) {
 
     // Commit the generation and arrival count together so a returning thread
     // can enter the next round without waiting for every prior caller to return.
+    // The futex compares the low word. Put the generation there, since the
+    // arrival count can already match again by the time a waiter tries to park.
     auto& state_word = barrier->__private[1];
     std::atomic_ref state(state_word);
     std::atomic_ref active(barrier->__private[2]);
@@ -411,12 +414,12 @@ int pthread_barrier_wait(pthread_barrier_t* barrier) {
     bool last;
     do {
         const auto bits = static_cast<uint64_t>(previous);
-        generation = static_cast<uint32_t>(bits >> 32);
-        const auto arrivals = static_cast<uint32_t>(bits) + 1;
+        generation = static_cast<uint32_t>(bits);
+        const auto arrivals = static_cast<uint32_t>(bits >> 32) + 1;
         last = arrivals == count;
         const auto next_generation = last ? generation + 1 : generation;
-        const auto next = (static_cast<uint64_t>(next_generation) << 32) |
-                          (last ? 0 : arrivals);
+        const auto next = (static_cast<uint64_t>(last ? 0 : arrivals) << 32) |
+                          next_generation;
         if (state.compare_exchange_weak(previous, std::bit_cast<int64_t>(next),
                                         std::memory_order_acq_rel,
                                         std::memory_order_relaxed)) break;
@@ -425,11 +428,8 @@ int pthread_barrier_wait(pthread_barrier_t* barrier) {
     if (last) {
         WakeWord(&state_word, true);
     } else {
-        auto expected = state.load(std::memory_order_acquire);
-        while ((static_cast<uint64_t>(expected) >> 32) == generation) {
-            WaitWord(&state_word, static_cast<uint32_t>(expected), INFINITE);
-            expected = state.load(std::memory_order_acquire);
-        }
+        while (static_cast<uint32_t>(state.load(std::memory_order_acquire)) == generation)
+            WaitWord(&state_word, generation, INFINITE);
     }
     active.fetch_sub(1, std::memory_order_release);
     return last ? PTHREAD_BARRIER_SERIAL_THREAD : 0;
