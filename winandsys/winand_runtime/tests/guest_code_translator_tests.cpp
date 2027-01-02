@@ -2971,6 +2971,9 @@ void static_guest_callback_uses_scoped_generation_dispatch() {
     std::memcpy(guest, code.data(), code.size());
     std::array<uint8_t, code_size> authoritative_source{};
     std::copy_n(guest, code_size, authoritative_source.begin());
+    auto* const incomplete = guest + 64;
+    incomplete[0] = 0xc3; // ret
+    incomplete[1] = 0x00; // truncated ADD, not an instruction boundary
     DWORD previous = 0;
     require(::VirtualProtect(guest, 4096, PAGE_EXECUTE_READ, &previous) != FALSE);
 
@@ -2979,6 +2982,8 @@ void static_guest_callback_uses_scoped_generation_dispatch() {
         reinterpret_cast<uintptr_t>(guest) + 4096, 0};
     require(winand_register_image(guest, "wuge-callback-test", &segment, 1) == 0);
     require(winand_register_guest_image_code_range(guest, guest, code_size) == 0);
+    require(winand_register_guest_image_code_range(guest, incomplete, 2) == 0);
+    require(winand::guest::PrepareStaticGuestFunction(incomplete, 2) == -1);
 
     int result = 0;
     require(winand::guest::PrepareStaticGuestFunction(guest, code_size) == 0);

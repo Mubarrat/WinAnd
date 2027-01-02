@@ -1357,28 +1357,9 @@ int BIONIC_CALL PrepareStaticGuestFunction(const void* guest_entry,
     };
     if (!guest_entry || !code_size || code_size > 1024 * 1024)
         return reject("invalid source range or size limit exceeded");
-    const auto* const source_bytes = static_cast<const uint8_t*>(guest_entry);
-    try {
-        DecodeGuestCode(std::span<const uint8_t>(source_bytes, code_size),
-                        reinterpret_cast<uintptr_t>(guest_entry));
-    } catch (const std::exception&) {
-        size_t trimmed = code_size;
-        bool decoded_prefix = false;
-        while (trimmed && (source_bytes[trimmed - 1] == 0x00 ||
-                           source_bytes[trimmed - 1] == 0x90)) {
-            --trimmed;
-            try {
-                DecodeGuestCode(std::span<const uint8_t>(source_bytes, trimmed),
-                                reinterpret_cast<uintptr_t>(guest_entry));
-                decoded_prefix = true;
-                break;
-            } catch (const std::exception&) {
-            }
-        }
-        if (!decoded_prefix)
-            return reject("source range contains undecodable instructions");
-        code_size = trimmed;
-    }
+    // A cache hit already verifies the exact registered source and generation.
+    // On a miss, the common translator decodes the entire source snapshot.
+    // Never shorten the authoritative extent to fit a decodable prefix.
     if (winand_guest_jit_has_image_shadow(guest_entry, code_size, DispatchGuestControlFlow))
         return 0;
     const auto page_size = [] {

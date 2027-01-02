@@ -802,6 +802,16 @@ the supported Windows build and runtime suite.
 
 ### Architecture conformance estimates
 
+**Static source range validation (2027-01-02):** The Windows clang-cl build
+and focused CTest gates passed for ELF execution, stripped ELF code ranges,
+and the guest translator (3/3). Static cache hits validate the registered
+source extent; misses use the common decoder without trimming undecodable
+trailing bytes. The new fixture rejects a valid RET followed by a truncated
+instruction. Making the existing callback fixture's source non-executable
+caused a Windows access violation in CTest and remains unresolved. This
+does not close WUGE-005 or change the conformance estimates.
+
+
 **WUGE syscall gateway (2027-01-02):** The Windows clang-cl build and
 the full Bionic CTest gate passed (1/1). The libc wrapper and raw x86-64
 syscall now share process-private expedited `membarrier` support. Query

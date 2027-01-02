@@ -238,6 +238,15 @@ reports only supported commands; an unregistered call, invalid flags,
 and the unsupported sync-core variant fail with guest errno. This
 does not establish ART startup or change the WUGE conformance estimates.
 
+**Static source range validation (2027-01-02):** The Windows clang-cl build
+and focused CTest gates passed for ELF execution, stripped ELF code ranges,
+and the guest translator (3/3). Static cache hits validate the registered
+source extent; misses use the common decoder without trimming undecodable
+trailing bytes. The new fixture rejects a valid RET followed by a truncated
+instruction. Making the existing callback fixture's source non-executable
+caused a Windows access violation in CTest and remains unresolved. This
+does not close WUGE-005 or change the conformance estimates.
+
 ## Build and test on Windows
 
 Open an x64 Visual Studio developer prompt with the Windows SDK, clang-cl, Ninja, and CMake 3.24 or newer available.
