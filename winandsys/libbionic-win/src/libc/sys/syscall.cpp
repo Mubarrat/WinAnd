@@ -5,6 +5,7 @@
 #include "libc/sched.h"
 #include "libc/sys/epoll.h"
 #include "libc/sys/eventfd.h"
+#include "libc/sys/membarrier.h"
 #include "libc/sys/mman.h"
 #include "libc/sys/pidfd.h"
 #include "libc/sys/socket.h"
@@ -86,6 +87,7 @@ extern "C" BIONIC_CALL int64_t bionic_syscall_dispatch(int64_t number, uintptr_t
     case 292: return dup3(fd, static_cast<int>(b), static_cast<int>(c));
     case 294: return inotify_init1(fd);
     case 319: return memfd_create(reinterpret_cast<const char*>(a), static_cast<unsigned>(b));
+    case 324: return bionic_membarrier(static_cast<int>(a), static_cast<int>(b));
     case 332: return statx(fd, reinterpret_cast<const char*>(b), static_cast<int>(c),
                            static_cast<unsigned>(d), reinterpret_cast<struct statx*>(e));
     case 318: return getrandom(reinterpret_cast<void*>(a), b, static_cast<unsigned>(c));

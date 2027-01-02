@@ -1,10 +1,11 @@
 #include "libc/sys/wait.h"
+#include "libc/sys/membarrier.h"
 #include "libc/unistd.h"
-#include "libc/errno.h"
 #include "libc/sys/stat.h"
 #include "libc/sys/time.h"
 
 #include <Windows.h>
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <new>
 #include <string>
 #include <vector>
+#include "libc/errno.h"
 
 extern "C" intptr_t _get_osfhandle(int fd);
 
@@ -182,10 +184,31 @@ extern "C" BIONIC_CALL int bionic_cacheflush(void* start, int length, int cache)
     return 0;
 }
 extern "C" BIONIC_CALL int bionic_membarrier(int command, int flags) {
-    (void)flags;
-    // MEMBARRIER_CMD_QUERY = 0, GLOBAL=1, GLOBAL_EXPEDITED=2, REGISTER=4...
-    if (command == 0) return 0x3FF;
-    return 0;
+    constexpr int private_expedited = 1 << 3;
+    constexpr int register_private_expedited = 1 << 4;
+    static std::atomic<bool> registered{false};
+
+    if (flags != 0) {
+        errno = 22; // EINVAL
+        return -1;
+    }
+    switch (command) {
+    case 0: // MEMBARRIER_CMD_QUERY
+        return private_expedited | register_private_expedited;
+    case register_private_expedited:
+        registered.store(true, std::memory_order_release);
+        return 0;
+    case private_expedited:
+        if (!registered.load(std::memory_order_acquire)) {
+            errno = 1; // EPERM
+            return -1;
+        }
+        ::FlushProcessWriteBuffers();
+        return 0;
+    default:
+        errno = 22; // EINVAL
+        return -1;
+    }
 }
 extern "C" BIONIC_CALL int bionic_mseal(void* address, size_t length, unsigned long flags) {
     (void)address; (void)length; (void)flags;

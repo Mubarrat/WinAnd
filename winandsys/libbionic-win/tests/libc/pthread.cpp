@@ -839,6 +839,25 @@ void guest_signal_mask_defers_software_delivery_until_unblocked() {
     require(sigismember(&handler_mask, 12) == 1);
 }
 
+void guest_membarrier_requires_private_registration() {
+    constexpr int membarrier_syscall = 324;
+    constexpr int private_expedited = 1 << 3;
+    constexpr int register_private_expedited = 1 << 4;
+    constexpr int private_expedited_sync_core = 1 << 5;
+    const auto module = GetModuleHandleW(L"libbionic-win.dll");
+    using Syscall = int64_t (BIONIC_CALL *)(int64_t, ...);
+    const auto call = reinterpret_cast<Syscall>(GetProcAddress(module, "syscall"));
+    using Membarrier = int (BIONIC_CALL *)(int, int);
+    const auto wrapper = reinterpret_cast<Membarrier>(GetProcAddress(module, "membarrier"));
+    require(call && wrapper);
+    require(call(membarrier_syscall, 0, 0, 0) == (private_expedited | register_private_expedited));
+    require(wrapper(private_expedited, 0) == -1 && errno == 1);
+    require(wrapper(register_private_expedited, 1) == -1 && errno == 22);
+    require(wrapper(register_private_expedited, 0) == 0);
+    require(call(membarrier_syscall, private_expedited, 0, 0) == 0);
+    require(call(membarrier_syscall, private_expedited_sync_core, 0, 0) == -1 && errno == 22);
+}
+
 void guest_syscall_dispatch_wakes_futex_waiters_and_reports_errors() {
     // Arrange
     const auto module = GetModuleHandleW(L"libbionic-win.dll");
@@ -3728,6 +3747,7 @@ int main(int argc, char** argv) {
     wuge_typed_callback_adapter_dispatches_and_fails_closed();
     wuge_libc_comparators_use_generation_dispatch();
     wuge_signal_redirect_transfers_to_target_generation();
+    guest_membarrier_requires_private_registration();
     guest_syscall_dispatch_wakes_futex_waiters_and_reports_errors();
     guest_futex_requeues_waiters_to_the_target_word();
     guest_resource_queries_report_windows_cpu_time_and_identity();

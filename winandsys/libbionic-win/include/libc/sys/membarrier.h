@@ -1,5 +1,5 @@
 #pragma once
-/* WinAnd membarrier: MEMBARRIER_CMD_QUERY only. */
+/* Process-private expedited memory barriers; query reports supported commands. */
 #include "export.h"
 #ifdef __cplusplus
 extern "C" {

@@ -802,6 +802,14 @@ the supported Windows build and runtime suite.
 
 ### Architecture conformance estimates
 
+**WUGE syscall gateway (2027-01-02):** The Windows clang-cl build and
+the full Bionic CTest gate passed (1/1). The libc wrapper and raw x86-64
+syscall now share process-private expedited `membarrier` support. Query
+reports only supported commands; an unregistered call, invalid flags,
+and the unsupported sync-core variant fail with guest errno. This
+does not establish ART startup or change the WUGE conformance estimates.
+
+
 **WUGE Windows regression run (2027-01-02):** The Windows clang-cl build
 and eight focused CTest gates passed: ELF execution, stripped code ranges,
 process entry, guest translator, native import dispatch, native preparation,

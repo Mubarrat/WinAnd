@@ -298,6 +298,13 @@ process entry, guest translator, native import dispatch, native preparation,
 framework bundle round-trip, and Bionic JIT identity. These results do not
 verify packaged ART execution or change the WUGE conformance estimates.
 
+**WUGE syscall gateway (2027-01-02):** The Windows clang-cl build and
+the full Bionic CTest gate passed (1/1). The libc wrapper and raw x86-64
+syscall now share process-private expedited `membarrier` support. Query
+reports only supported commands; an unregistered call, invalid flags,
+and the unsupported sync-core variant fail with guest errno. This
+does not establish ART startup or change the WUGE conformance estimates.
+
 WUGE is estimated at 47.50% across its 15 architecture invariants. The Windows
 `winand_runtime.guest_process_start` gate passes (1/1), verifying the Android
 ELF process-entry fixture reaches its expected guest status through the
