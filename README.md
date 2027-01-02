@@ -225,6 +225,12 @@ Windows clang-cl/Ninja build with AOSP staging passed. Focused CTest:
 that check the first committed frame reveals the host with non-zero
 client bounds. No WUGE estimate changed.
 
+**WUGE Windows regression run (2027-01-02):** The Windows clang-cl build
+and eight focused CTest gates passed: ELF execution, stripped code ranges,
+process entry, guest translator, native import dispatch, native preparation,
+framework bundle round-trip, and Bionic JIT identity. These results do not
+verify packaged ART execution or change the WUGE conformance estimates.
+
 ## Build and test on Windows
 
 Open an x64 Visual Studio developer prompt with the Windows SDK, clang-cl, Ninja, and CMake 3.24 or newer available.

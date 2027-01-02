@@ -115,8 +115,8 @@ int ServiceListAction(const fs::path& selected, Output& output) {
 
 int ServiceAction(const std::string& action, const fs::path& selected, const std::string& input_name,
                   Output& output) {
-    const auto runtime = winand::cli::Select(PathText(selected));
     const auto key = ipc::NormalizeServiceName(utf16(input_name));
+    const auto runtime = winand::cli::Select(PathText(selected));
     auto entries = ipc::ReadServices(runtime.root);
     auto entry = std::ranges::find(entries, key, &RuntimeService::name);
     if (entry == entries.end()) throw std::runtime_error("Service is not registered in the selected runtime");

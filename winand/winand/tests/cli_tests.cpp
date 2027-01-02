@@ -38,7 +38,8 @@ void TestCommands(const std::filesystem::path& cli, const std::filesystem::path&
     shortcut.insert(shortcut.begin(), L"app");
     const auto nested = Run(cli, shortcut, log);
     const auto extra = Run(cli, {L"app", L"run", base, split}, log);
-    const auto bad_name = Run(cli, {L"service", L"status", L"invalid/name"}, log);
+    const auto bad_name = Run(cli, {L"service", L"status", L"invalid/name",
+                                   L"--runtime", (work / L"missing-runtime").wstring()}, log);
     const auto doctor = Run(cli, {L"doctor", L"--winandsys", runtime.wstring()}, log);
 
     // Assert
@@ -50,7 +51,7 @@ void TestCommands(const std::filesystem::path& cli, const std::filesystem::path&
     Require(launched.code == 42 && nested.code == 42, "Run lost the guest arguments");
     Require(extra.code != 0, "Unexpected positional input accepted");
     Require(bad_name.code != 0 && bad_name.output.find("Expected a service name") != std::string::npos,
-        "Invalid service name accepted");
+        "Invalid service name was not rejected before runtime selection");
     Require(doctor.code == 0 && doctor.output.find("package ABI V1 present") != std::string::npos, "Doctor missed fixture ABI");
 }
 

@@ -556,6 +556,12 @@ inline std::optional<std::vector<char>> BuildShadowEhFrame(
 
 	std::vector<char> cie;
 	const auto cie_bytes = program.CieBytes();
+	// CIE rules are shared by all FDEs, so a location change has no
+	// function-relative PC map. Never copy such a rule into the shadow.
+	if (!cfi_detail::VisitOperations(cie_bytes, 0, 0, program.code_alignment,
+			[](auto, auto, bool changes_location, auto) {
+				return !changes_location;
+			})) return std::nullopt;
 	cie.reserve(cie_bytes.size() + 32);
 	cie.push_back('\3'); // CIE version 3: ULEB128 return-register encoding.
 	cie.insert(cie.end(), {'z', 'R', '\0'});

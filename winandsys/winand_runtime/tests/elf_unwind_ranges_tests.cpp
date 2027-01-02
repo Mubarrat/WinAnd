@@ -621,6 +621,12 @@ void BuildsShadowFdesWithCieOnlyRules() {
 			shadow_base, shadow_base + 32}});
 	Require(rewritten.size() == 1);
 	Require(rewritten.front().fde_instructions.empty());
+
+	// A CIE producer must not smuggle an absolute PC into a shadow record.
+	std::array<char, 9> cie_set_location{0x01};
+	programs.front().mapped_cie = cie_set_location;
+	Require(!winand::elf::detail::BuildShadowEhFrame(
+		programs.front(), mappings, shadow_base, 32));
 }
 
 void RefusesShadowFdesThatWouldDropExceptionSemantics() {

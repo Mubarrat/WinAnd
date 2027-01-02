@@ -292,6 +292,12 @@ Focused CTest: 4 passed, 0 failed. This path does not deliver a Binder
 Intent and did not add WUGE invariant coverage. All 15 conformance
 estimates are unchanged; their arithmetic mean is **47.50%**.
 
+**WUGE Windows regression run (2027-01-02):** The Windows clang-cl build
+and eight focused CTest gates passed: ELF execution, stripped code ranges,
+process entry, guest translator, native import dispatch, native preparation,
+framework bundle round-trip, and Bionic JIT identity. These results do not
+verify packaged ART execution or change the WUGE conformance estimates.
+
 WUGE is estimated at 47.50% across its 15 architecture invariants. The Windows
 `winand_runtime.guest_process_start` gate passes (1/1), verifying the Android
 ELF process-entry fixture reaches its expected guest status through the

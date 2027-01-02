@@ -802,6 +802,12 @@ the supported Windows build and runtime suite.
 
 ### Architecture conformance estimates
 
+**WUGE Windows regression run (2027-01-02):** The Windows clang-cl build
+and eight focused CTest gates passed: ELF execution, stripped code ranges,
+process entry, guest translator, native import dispatch, native preparation,
+framework bundle round-trip, and Bionic JIT identity. These results do not
+verify packaged ART execution or change the WUGE conformance estimates.
+
 **Windows verification (2026-12-31 to 2027-01-01):** Focused Windows
 clang-cl/Ninja gates passed for ELF image lifetime and framework bundle
 round-trip (2/2), corrected WUGE lease fixtures (3/3), ELF execution and
