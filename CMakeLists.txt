@@ -52,7 +52,16 @@ include(WinAndDefaults)
 
 option(WINAND_BUILD_DEVTOOLS "Build the optional Developer Tools executable" ON)
 
-add_subdirectory(cw32)
+include(FetchContent)
+FetchContent_Declare(
+    cw32
+    GIT_REPOSITORY https://github.com/Mubarrat/cw32.git
+    GIT_TAG 7ba74f79e9b779ff54c07448c74883f7024091a0
+    GIT_SHALLOW FALSE
+)
+set(CW32_BUILD_TESTS ON CACHE BOOL "Build cw32 compile-time interface tests" FORCE)
+FetchContent_MakeAvailable(cw32)
+
 add_subdirectory(common)
 add_subdirectory(winand)
 add_subdirectory(winandsys)
