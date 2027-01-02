@@ -1,6 +1,7 @@
+#include <user32/menu.h>
+
 #include "package_launch.h"
 #include "package_file.h"
-#include "../../winand_framework/src/menu.h"
 
 #include <filesystem>
 #include <iostream>
@@ -8,31 +9,20 @@
 
 namespace {
 
-bool menu_preserves_command_state_and_handles_empty_popups() {
-    using namespace winand::framework;
-    // Arrange
-    CMenu menu;
-    const CAndroidPopupMenu::Item items[] = {{0, L"Copy & paste"}, {-1, L"Disabled", false}};
-    CAndroidPopupMenu android_menu(items);
-    CAndroidPopupMenu material(items, CAndroidPopupMenu::Presentation::AndroidMaterial);
-    CAndroidPopupMenu empty({});
-
-    // Act
-    const bool inserted = menu.AppendCommand(7, L"Checked", false, true) && menu.AppendSeparator();
-    const auto state = GetMenuState(menu.Handle(), 7, MF_BYCOMMAND);
-    const auto cancelled = android_menu.Show(nullptr, POINT{});
-
-    // Assert
-    return inserted && GetMenuItemCount(menu.Handle()) == 2 && state != UINT(-1) &&
-        (state & MF_GRAYED) && (state & MF_CHECKED) &&
-        android_menu.IsValid() && material.IsValid() && !empty.IsValid() && !cancelled &&
-        material.Style() == CAndroidPopupMenu::Presentation::AndroidMaterial;
+bool cw32_menu_api_creates_and_populates_native_menu() {
+    auto* menu = cw32::Menu::CreatePopup();
+    if (!menu) return false;
+    const bool inserted = menu->Append(MF_STRING | MF_GRAYED | MF_CHECKED, 7, L"Checked") &&
+        menu->Append(MF_SEPARATOR, 0, nullptr);
+    const bool valid = inserted && menu->GetItemCount() == 2;
+    menu->Destroy();
+    return valid;
 }
 
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (!menu_preserves_command_state_and_handles_empty_popups()) {
+    if (!cw32_menu_api_creates_and_populates_native_menu()) {
         std::cerr << "Native menu assertions failed\n";
         return 1;
     }

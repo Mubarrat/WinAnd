@@ -215,9 +215,9 @@ set_tests_properties(winand_runtime.software_frame_visibility PROPERTIES TIMEOUT
 add_test(NAME winand_runtime.framework_wake
     COMMAND winand_framework_tests --wake "$<TARGET_FILE_DIR:winand_engine_fixture>")
 
-add_executable(winand_runtime_tests tests/runtime_tests.cpp ../winand_framework/src/menu.cpp)
+add_executable(winand_runtime_tests tests/runtime_tests.cpp)
 winand_apply_defaults(winand_runtime_tests)
-target_link_libraries(winand_runtime_tests PRIVATE winand_common user32 comctl32 gdi32)
+target_link_libraries(winand_runtime_tests PRIVATE cw32::cw32 winand_common user32)
 set(runtime_fixture_stamp "${test_runtime_dir}/dependencies-$<CONFIG>.stamp")
 add_custom_command(OUTPUT "${runtime_fixture_stamp}"
     DEPENDS winand_runtime winand_framework libbionic-win winand_engine_fixture

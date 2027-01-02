@@ -163,6 +163,11 @@ are not implemented.
   a DirectComposition visual, and a runtime worker thread. Win32 mouse,
   wheel, keyboard, character, and IME messages are queued to that worker.
   `WM_MOUSELEAVE` is tracked and forwarded as an explicit pointer-leave input.
+- The native host uses the upstream cw32 `WndImpl`/`MsgTraits` dispatch,
+  window/message-loop, input-state, shell/icon, version, multimedia, and COM
+  facades. The duplicate framework window/menu/message-trait wrappers have
+  been removed. D3D11/DXGI/DirectComposition and the currently unwrapped
+  monitor, mouse-leave, pointer-info, and IME APIs remain direct SDK boundaries.
 - `winand_art_bridge.dll` converts Win32 pointer, wheel, keyboard, character,
   and IME input to Android `MotionEvent` and `KeyEvent` objects. When a
   `WindowInputEventReceiver` exists it queues through `ViewRootImpl`; in the

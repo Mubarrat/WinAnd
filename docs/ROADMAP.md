@@ -955,6 +955,10 @@ centered splash or fades the first Activity frame over it. The host shows the
 window after presenting that first frame. The Android icon remains in the
 normal window/taskbar icon slots. DirectComposition initialization overlaps ART
 startup, and the worker waits for a surface before requesting a frame. During package startup,
+the host uses cw32's `WndImpl`/`MsgTraits`, window, message-loop, input-state,
+shell/icon, version, multimedia, and COM facades; the old framework-local
+window/menu/message-trait wrappers are removed. Graphics and specialized
+monitor, pointer-info, mouse-leave, and IME calls remain direct SDK boundaries.
 all syscall plans from the same APK share one source hash calculation and
 still check their individual expected hashes. ART
 uses the interpreter by default. Patched ART can enable app JIT and execute
